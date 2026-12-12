@@ -4,8 +4,14 @@ HEARTBEAT_TIMEOUT_SEC = 300  # running task with older heartbeat is requeued
 STALL_TIMEOUT_SEC = 900      # running task with no update this long is stalled
 WORKER_ONLINE_SEC = 120
 EVENT_LIMIT = 10000          # append-only trace kept in memory / store
+EVENT_DETAIL_MAX_BYTES = 4096  # one event detail cap (Worker parity)
+MAX_TASKS = 10000            # stored-task quota; creation past it -> 429
+MAX_WORKERS = 256            # registered-worker quota
+MAX_PROCESSED_KEYS = 50000   # result idempotency keys kept (oldest evicted)
+PRIORITY_MIN, PRIORITY_MAX = -1000, 1000  # clamp: no priority starvation
 # ===== 配置区结束 =====
-import copy, json, threading, time, uuid
+import copy, json, math, threading, time, uuid
+from .identity import valid_worker_name
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -35,6 +41,10 @@ def normalize_artifacts(artifacts):
     Accepts strings (path/URL) or dicts with name/url (ref/path as url alias).
     Large results stay outside the message body; only references travel.
     """
+    if artifacts is not None and not isinstance(artifacts, (list, tuple)):
+        raise ValueError("artifacts must be an array")
+    if artifacts and len(artifacts) > 100:
+        raise ValueError("artifacts capped at 100 references")
     out=[]; seen=set()
     for item in artifacts or []:
         if isinstance(item, str):
@@ -46,6 +56,8 @@ def normalize_artifacts(artifacts):
             continue
         if not name and not url: continue
         name=name or url
+        if len(name) > 500 or len(url) > 4096:
+            raise ValueError("artifact name/url too long")
         if (name,url) in seen: continue
         seen.add((name,url))
         entry={"name":name,"url":url}
@@ -64,7 +76,9 @@ def normalize_capabilities(caps):
     out=[]; seen=set()
     for c in caps or []:
         c=str(c).strip()
+        if len(c) > 128: raise ValueError("capability label too long")
         if c and c not in seen: seen.add(c); out.append(c)
+    if len(out) > 64: raise ValueError("capabilities capped at 64 labels")
     return out
 
 def normalize_depends_on(depends_on):
@@ -75,6 +89,8 @@ def normalize_depends_on(depends_on):
     so a corrected retry with the same key can still create the task.
     """
     if depends_on is None: return []
+    if isinstance(depends_on, (list, tuple)) and len(depends_on) > 8192:
+        raise ValueError("depends_on capped at 8192 task ids")
     if not isinstance(depends_on, (list, tuple)):
         raise ValueError("depends_on must be a list of task ids")
     out=[]; seen=set()
@@ -110,7 +126,7 @@ def repair_depends_on(value):
 class Task:
     title: str
     prompt: str
-    id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
     status: TaskStatus = TaskStatus.PENDING
     result: str = ""
     error: str = ""
@@ -135,6 +151,7 @@ class Task:
     input_request: dict = None     # set while status == input_required
     updated_at: float = field(default_factory=time.time)
     claim_id: str = ""      # nonce of the current claim; stale attempts differ
+    created_by: str = ""    # principal that created it (idempotency scope)
     notified: bool = False  # terminal notification delivered (at-least-once)
 
 class TaskQueue:
@@ -143,15 +160,25 @@ class TaskQueue:
         self._tasks={}; self._workers={}; self._lock=threading.RLock()
         self._events=[]; self._event_seq=0
         self._idem={}          # idempotency_key -> task_id
-        self._processed=set()  # processed message idempotency keys
+        self._processed={}   # scoped result keys, insertion-ordered for eviction
         self._notification_claims=set()  # in-flight terminal notifications
 
     # ---- event trace (append-only) ----
     def record_event(self, type, task_id="", worker="", detail=None):
         with self._lock:
             self._event_seq+=1
+            detail=dict(detail or {})
+            try:
+                size=len(json.dumps(detail, ensure_ascii=False, default=str).encode())
+            except Exception:
+                detail={"truncated":True,"reason":"unserializable detail"}; size=0
+            if size>EVENT_DETAIL_MAX_BYTES:
+                keys=list(detail)[:20]
+                detail={"truncated":True,"bytes":size,"keys":keys}
+                if len(json.dumps(detail, ensure_ascii=False).encode())>EVENT_DETAIL_MAX_BYTES:
+                    detail={"truncated":True,"bytes":size,"key_count":len(keys)}
             ev={"seq":self._event_seq,"ts":time.time(),"type":type,
-                "task_id":task_id or "","worker":worker or "","detail":dict(detail or {})}
+                "task_id":task_id or "","worker":worker or "","detail":detail}
             self._events.append(ev)
             if len(self._events)>EVENT_LIMIT: del self._events[:len(self._events)-EVENT_LIMIT]
             return dict(ev)
@@ -166,11 +193,19 @@ class TaskQueue:
 
     # ---- idempotent messages ----
     def mark_processed(self, key):
-        """True if key is new (caller should apply), False if duplicate."""
+        """True if key is new (caller should apply), False if duplicate.
+
+        Keys are scoped by the caller (task+worker+key); past the quota
+        the oldest keys evict -- a replay that old is stopped by the
+        terminal/claim check instead of the dedup record.
+        """
         if not key: return True
         with self._lock:
             if key in self._processed: return False
-            self._processed.add(key); return True
+            self._processed[key]=True
+            while len(self._processed)>MAX_PROCESSED_KEYS:
+                del self._processed[next(iter(self._processed))]
+            return True
     def was_processed(self, key):
         with self._lock: return bool(key) and key in self._processed
 
@@ -178,13 +213,32 @@ class TaskQueue:
             idempotency_key="", artifacts=None, required_capabilities=None,
             role="general", expected_output="", acceptance="", budget=None,
             task_ledger=None, progress_ledger=None, stall_count=0,
-            input_request=None):
+            input_request=None, created_by=""):
         key=str(idempotency_key or "")
+        if len(key) > 256: raise ValueError("idempotency_key too long")
+        # Type/length validation before storing anything: a numeric title
+        # used to poison the board (html.escape 500 forever), priority
+        # 1e999 crashed, unbounded priority starved every other task.
+        for fname, value, cap in (("title", title, 500), ("prompt", prompt, 200000),
+                                  ("context", context, 500000),
+                                  ("role", role, 64),
+                                  ("expected_output", expected_output, 10000),
+                                  ("acceptance", acceptance, 10000)):
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{fname} must be a string")
+            if value and len(value) > cap:
+                raise ValueError(f"{fname} exceeds {cap} characters")
+        if not str(title or "").strip():
+            raise ValueError("title is required")
+        if isinstance(priority, bool) or not isinstance(priority, (int, float)) \
+                or (isinstance(priority, float) and not math.isfinite(priority)):
+            raise ValueError("priority must be a finite number")
+        priority = max(PRIORITY_MIN, min(PRIORITY_MAX, int(priority)))
         # Validate/normalize every field before storing anything: a bad
         # depends_on (or ledger/budget) must not leave a task or consume
         # the idempotency key, so a corrected retry can still create it.
         deps=normalize_depends_on(depends_on)
-        fields=dict(depends_on=deps, context=context, priority=int(priority),
+        fields=dict(depends_on=deps, context=context or "", priority=priority,
                idempotency_key=key, artifacts=normalize_artifacts(artifacts),
                required_capabilities=normalize_capabilities(required_capabilities),
                role=str(role or "general"), expected_output=str(expected_output or ""),
@@ -192,21 +246,31 @@ class TaskQueue:
                task_ledger=normalize_ledger(task_ledger, default_task_ledger),
                progress_ledger=normalize_ledger(progress_ledger, default_progress_ledger),
                stall_count=int(stall_count or 0),
+               created_by=str(created_by or ""),
                input_request=dict(input_request) if isinstance(input_request, dict) else None)
+        # Idempotency keys are scoped to the creating principal: another
+        # creator reusing/guessing the same key gets its own task, never
+        # this task's envelope, and cannot pre-claim the key.
+        scoped = f"{fields['created_by']}\0{key}" if key else ""
         with self._lock:
-            if key:
-                existing=self.get_by_idempotency_key(key)
+            if scoped:
+                existing=self.get_by_idempotency_key(scoped)
                 if existing is not None:
                     self.record_event("task_deduplicated", existing.id,
                                       detail={"deduplicated":True})
                     return existing
-            t=Task(title=title,prompt=prompt,**fields)
+            if len(self._tasks) >= MAX_TASKS:
+                raise ValueError("task quota exceeded")
+            t=Task(title=title,prompt=prompt or "",**fields)
+            while t.id in self._tasks:  # full UUID; collision never overwrites
+                t.id=uuid.uuid4().hex
             t.updated_at=t.created_at
             self._tasks[t.id]=t
-            if key: self._idem[key]=t.id
+            if scoped: self._idem[scoped]=t.id
             self.record_event("task_created", t.id,
                               detail={"title":t.title,"priority":t.priority,
-                                      "depends_on":list(t.depends_on)})
+                                      "depends_on":list(t.depends_on),
+                                      "created_by":t.created_by})
             return t
     def get_by_idempotency_key(self, key):
         with self._lock:
@@ -368,6 +432,8 @@ class TaskQueue:
         Card fields left as None keep their registered values; defaults are
         tools=[], model_tier/cost_level="unknown", max_concurrency=1 (1-32).
         """
+        if not valid_worker_name(name):
+            raise ValueError("worker name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
         if max_concurrency is not None:
             # Strict int: 1.5 / true / "2" are caller errors, not 1.
             if type(max_concurrency) is not int or not 1<=max_concurrency<=32:
@@ -375,6 +441,8 @@ class TaskQueue:
         now=time.time()
         with self._lock:
             is_new=name not in self._workers
+            if is_new and len(self._workers) >= MAX_WORKERS:
+                raise ValueError("worker quota exceeded")
             w=self._workers.get(name, {"name":name,"registered_at":now,"tasks_done":0,"tasks_failed":0})
             if capabilities is not None:
                 w["capabilities"]=normalize_capabilities(capabilities)
@@ -406,7 +474,7 @@ class TaskQueue:
             w=self._workers.get(name)
             return self._worker_dict_locked(w) if w else None
     def touch_worker(self, name):
-        if not name: return
+        if not valid_worker_name(name): return
         with self._lock:
             w=self._workers.setdefault(name,{"name":name,"registered_at":time.time(),
                 "capabilities":[],"tools":[],"model_tier":"unknown",

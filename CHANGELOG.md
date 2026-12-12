@@ -1,4 +1,8 @@
 # 更新日志
+## v0.7.0
+- 独立身份权限（审计 P0/P1 收尾，Python 与 Worker 双端同步）：新增 `COORDINATOR_WORKER_TOKENS`（JSON：每个 worker 一把自己的令牌，可带服务端分配的能力上限与 `max_concurrency`）；令牌绑定 worker 名，冒名注册/领取/回传 403，自报能力钳制到分配上限，配置独立身份后旧共享令牌立即失效，撤销单个 worker 只删其一条、其余不轮换。弱/占位/重复令牌（含与主人令牌相同）双端拒绝启动/500 fail-closed；Worker 的 `ALLOW_NO_AUTH` 只认 localhost 主机名。
+- 强制 claim 下沉协议层：`apply_message` 直调同样要求 `claim_id` 与当前领取一致（作用域幂等重放除外）；幂等键作用域化——建任务按创建者、结果按（任务，执行者），猜键/跨任务复用不再窃取信封或吞掉合法结果；上游结果信封标 `upstream_trusted:false`。
+- 防护补齐：POST 必须 `application/json` 且 Origin 同 Host（CSRF/DNS rebinding）；按主体限流 429；任务/协作者配额；标题/优先级等类型校验与优先级钳制 [-1000,1000]；任务 id 改完整 UUID 防碰撞覆盖；worker 名白名单（`__proto__` 等拒绝）；Python 事件 detail 限 4KiB；心跳 progress 白名单（completion/next_action）不能改写任意账本；维护超时校验 [0,86400]；密钥扫描扩面（赋值式 password/api_key、Telegram/JWT）并覆盖建任务/账本/输入请求与中枢自身令牌；Markdown 导出转义且产物只链 http(s)；worker_client/CommandAdapter 子进程剥离中枢凭据环境变量、输出限长读取。破坏性：回传不带 `claim_id` 一律拒绝；短于 32 字符的令牌拒绝；POST 非 JSON 拒绝。
 ## v0.6.1
 - 安全审计全链加固：主人令牌最小权限（设主人令牌后协作者只能注册/领取/回传，不能注入任务/读他人上下文/改写任务）；`claim_id` 回传必填且不在列表/事件中泄露（幂等键同）；无令牌默认拒绝、占位/弱/相同令牌拒绝启动；令牌常数时间比较、响应安全头、看板不存令牌到 localStorage；worker_client 令牌走环境变量、强制 HTTPS（回环除外）、拒绝重定向；通知/适配器外发同样校验；VPS 代码 root 只读+`data/` 状态目录隔离、双令牌自动生成、数据库 600、systemd/Docker 沙箱收紧；bootstrap 校验远程/属主并可锁定 commit；Actions 密钥只进部署步骤、checkout 不持久化凭据。
 - 安全默认：两端中枢未设置任何令牌时 API 一律 401（`/health` 除外），本地开发须显式 `ALLOW_NO_AUTH=1` 才放行。

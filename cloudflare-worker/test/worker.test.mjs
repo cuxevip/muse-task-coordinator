@@ -58,7 +58,7 @@ async function post(h, path, body, headers = {}) {
     const cid = claimIds.get(h)?.get(body.task_id);
     if (cid) body = { ...body, claim_id: cid };
   }
-  const res = await h.fetch(new Request("https://hub" + path, {
+  const res = await h.fetch(new Request("https://localhost" + path, {
     method: "POST", headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify(body) }));
   if ((path === "/api/claim" || (path === "/api/message" && body?.type === "claim")) &&
@@ -87,18 +87,18 @@ test("queue claim result dependency flow", async () => {
   await post(h, "/api/message", { type: "result", task_id: a.task.id, worker: "muse-2", ok: true, result: "done" });
   const claim2 = await (await post(h, "/api/claim", { worker: "muse-3" })).json();
   assert.equal(claim2.task.id, b.task.id);
-  const list = await (await h.fetch(new Request("https://hub/api/tasks"))).json();
+  const list = await (await h.fetch(new Request("https://localhost/api/tasks"))).json();
   assert.equal(list.counts.done, 1); assert.equal(list.counts.running, 1);
 });
 
 test("auth and retry", async () => {
-  const h = hub({ COORDINATOR_TOKEN: "secret-token", MAX_RETRIES: "0" });
+  const h = hub({ COORDINATOR_TOKEN: "secret-token-0123456789abcdef0123", MAX_RETRIES: "0" });
   assert.equal((await post(h, "/api/tasks", { title: "X" })).status, 401);
-  const auth = { authorization: "Bearer secret-token" };
+  const auth = { authorization: "Bearer secret-token-0123456789abcdef0123" };
   const x = await (await post(h, "/api/tasks", { title: "X", prompt: "p" }, auth)).json();
   await post(h, "/api/claim", { worker: "w" }, auth);
   await post(h, "/api/message", { type: "result", task_id: x.task.id, worker: "w", ok: false, error: "boom" }, auth);
-  const list = await (await h.fetch(new Request("https://hub/api/tasks", { headers: auth }))).json();
+  const list = await (await h.fetch(new Request("https://localhost/api/tasks", { headers: auth }))).json();
   assert.equal(list.counts.failed, 1);
 });
 
@@ -109,21 +109,21 @@ test("priority, registry, heartbeat requeue", async () => {
   assert.equal((await post(h, "/api/workers", { worker: "muse-2", capabilities: ["code"] })).status, 201);
   const claim = await (await post(h, "/api/claim", { worker: "muse-2" })).json();
   assert.equal(claim.task.id, high.task.id);
-  const workers = await (await h.fetch(new Request("https://hub/api/workers"))).json();
+  const workers = await (await h.fetch(new Request("https://localhost/api/workers"))).json();
   assert.equal(workers.workers[0].name, "muse-2"); assert.equal(workers.workers[0].online, true);
   await new Promise(r => setTimeout(r, 1100));
-  const list = await (await h.fetch(new Request("https://hub/api/tasks"))).json();
+  const list = await (await h.fetch(new Request("https://localhost/api/tasks"))).json();
   assert.equal(list.counts.pending, 2); assert.equal(list.counts.running, 0);
 });
 
 test("health, summary, events, idempotency, artifacts", async () => {
-  const h = hub({ COORDINATOR_TOKEN: "s3cret" });
-  const health = await h.fetch(new Request("https://hub/health"));  // no auth
+  const h = hub({ COORDINATOR_TOKEN: "s3cret-token-0123456789abcdef0123" });
+  const health = await h.fetch(new Request("https://localhost/health"));  // no auth
   assert.equal(health.status, 200);
   const hj = await health.json();
-  assert.equal(hj.ok, true); assert.equal(hj.version, "0.6.1");
-  assert.equal((await h.fetch(new Request("https://hub/api/summary"))).status, 401);
-  const auth = { authorization: "Bearer s3cret" };
+  assert.equal(hj.ok, true); assert.equal(hj.version, "0.7.0");
+  assert.equal((await h.fetch(new Request("https://localhost/api/summary"))).status, 401);
+  const auth = { authorization: "Bearer s3cret-token-0123456789abcdef0123" };
   const r1 = await post(h, "/api/tasks",
     { title: "A", prompt: "p", idempotency_key: "k1" }, auth);
   const a = await r1.json();
@@ -143,20 +143,20 @@ test("health, summary, events, idempotency, artifacts", async () => {
     { ...msg, ok: false, error: "boom" }, auth)).json();
   assert.equal(dup.deduplicated, true);  // retry applied once, still done
   const summary = await (await h.fetch(
-    new Request("https://hub/api/summary", { headers: auth }))).json();
+    new Request("https://localhost/api/summary", { headers: auth }))).json();
   assert.equal(summary.counts.done, 1); assert.equal(summary.total, 1);
   assert.equal(summary.workers.online, 1);
   assert.deepEqual(summary.tasks[0].artifacts,
     [{ name: "报告", url: "https://example.com/r.md" }]);
   assert.match(summary.markdown, /\[报告\]\(https:\/\/example\.com\/r\.md\)/);
   const events = await (await h.fetch(new Request(
-    `https://hub/api/events?task_id=${a.task.id}`, { headers: auth }))).json();
+    `https://localhost/api/events?task_id=${a.task.id}`, { headers: auth }))).json();
   assert.deepEqual(events.events.map(e => e.type),
     ["task_created", "task_deduplicated", "task_claimed", "task_done",
      "message_deduplicated"]);
   const since = events.events.at(-2).seq;
   const tail = await (await h.fetch(new Request(
-    `https://hub/api/events?since=${since}`, { headers: auth }))).json();
+    `https://localhost/api/events?since=${since}`, { headers: auth }))).json();
   assert.deepEqual(tail.events.map(e => e.type), ["message_deduplicated"]);
 });
 
@@ -183,22 +183,22 @@ test("caps claim, state, export.md, upstream_results", async () => {
   assert.equal(claim3.task.id, b.task.id);
   assert.equal(claim3.upstream_results[a.task.id].result, "A-out");
   assert.equal(claim3.upstream_results[a.task.id].artifacts[0].name, "r");
-  const state = await (await h.fetch(new Request("https://hub/api/state"))).json();
+  const state = await (await h.fetch(new Request("https://localhost/api/state"))).json();
   assert.equal(state.counts.done, 1);
   assert.equal(state.tasks[a.task.id].status, "done");
   assert.equal(state.workers.scholar.online, true);
   assert.deepEqual(state.workers.scholar.capabilities, ["research", "coding"]);
   assert.ok(state.events.some(e => e.type === "task_done"));
-  const exp = await h.fetch(new Request("https://hub/api/export.md"));
+  const exp = await h.fetch(new Request("https://localhost/api/export.md"));
   assert.match(exp.headers.get("content-type"), /text\/markdown/);
   assert.match(exp.headers.get("content-disposition"), /muse-summary-report\.md/);
   const md = await exp.text();
   assert.match(md, /A-out/); assert.match(md, /\[r\]\(https:\/\/example\.com\/r\)/);
-  const board = await (await h.fetch(new Request("https://hub/"))).text();
+  const board = await (await h.fetch(new Request("https://localhost/"))).text();
   assert.match(board, /导出汇总报告/); assert.match(board, /exportMarkdown/);
 });
 
-const get = (h, path, headers = {}) => h.fetch(new Request("https://hub" + path, { headers }));
+const get = (h, path, headers = {}) => h.fetch(new Request("https://localhost" + path, { headers }));
 
 test("task contract fields, defaults, templates", async () => {
   const h = hub();
@@ -480,7 +480,7 @@ test("request body byte cap aborts oversized bodies with 413", async () => {
   const chunk = new TextEncoder().encode("x".repeat(600 * 1024));
   const stream = new ReadableStream({
     start(c) { c.enqueue(chunk); c.enqueue(chunk); c.close(); } });
-  const streamed = await h.fetch(new Request("https://hub/api/tasks", {
+  const streamed = await h.fetch(new Request("https://localhost/api/tasks", {
     method: "POST", headers: { "content-type": "application/json" },
     body: stream, duplex: "half" }));
   assert.equal(streamed.status, 413);
@@ -562,7 +562,7 @@ test("result and idempotency key commit atomically or not at all", async () => {
   assert.equal(retry.deduplicated, false); assert.equal(retry.status, "done");
   const replay = await (await post(h, "/api/message", msg)).json();
   assert.equal(replay.deduplicated, true);
-  assert.equal(h.store.has("processed:atomic-1"), true);
+  assert.equal([...h.store.keys()].some(k => k.startsWith("processed:")), true);  // scoped key record
   assert.equal(h.store.has("processed_keys"), false);  // no growing array
 });
 
@@ -634,7 +634,7 @@ test("slow POST body cannot overwrite a concurrent cancel", async () => {
   let controller;
   const stream = new ReadableStream({ start(c) { controller = c; } });
   const pending = h.fetch(new Request(
-    `https://hub/api/tasks/${x.task.id}/ledger`, {
+    `https://localhost/api/tasks/${x.task.id}/ledger`, {
       method: "POST", headers: { "content-type": "application/json" },
       body: stream, duplex: "half" }));
   await new Promise(r => setTimeout(r, 10));  // first request waits on body
@@ -854,10 +854,10 @@ test("stale claim_id cannot move a re-claimed task", async () => {
 });
 
 test("owner token guards approve/cancel/ledger", async () => {
-  const h = hub({ COORDINATOR_TOKEN: "shared",
-                  COORDINATOR_OWNER_TOKEN: "owner" });
-  const shared = { authorization: "Bearer shared" };
-  const owner = { authorization: "Bearer owner" };
+  const h = hub({ COORDINATOR_TOKEN: "shared-token-0123456789abcdef0123",
+                  COORDINATOR_OWNER_TOKEN: "owner-token-0123456789abcdef0123" });
+  const shared = { authorization: "Bearer shared-token-0123456789abcdef0123" };
+  const owner = { authorization: "Bearer owner-token-0123456789abcdef0123" };
   assert.equal((await post(h, "/api/tasks",
     { title: "A", prompt: "p" }, shared)).status, 403);  // no task injection
   assert.equal((await get(h, "/api/tasks", shared)).status, 403);  // no reads
@@ -909,10 +909,10 @@ test("no token denied by default; ALLOW_NO_AUTH opts in", async () => {
 });
 
 test("security: owner least privilege, claim nonce required, headers", async () => {
-  const h = hub({ COORDINATOR_TOKEN: "shared-token-0123456789abcdef",
-                  COORDINATOR_OWNER_TOKEN: "owner-token-0123456789abcdef0" });
-  const shared = { authorization: "Bearer shared-token-0123456789abcdef" };
-  const owner = { authorization: "Bearer owner-token-0123456789abcdef0" };
+  const h = hub({ COORDINATOR_TOKEN: "shared-token-0123456789abcdef0123",
+                  COORDINATOR_OWNER_TOKEN: "owner-token-0123456789abcdef01234" });
+  const shared = { authorization: "Bearer shared-token-0123456789abcdef0123" };
+  const owner = { authorization: "Bearer owner-token-0123456789abcdef01234" };
   assert.equal((await post(h, "/api/tasks", { title: "inject" }, shared)).status, 403);
   assert.equal((await get(h, "/api/tasks", shared)).status, 403);
   assert.equal((await get(h, "/", shared)).status, 403);
@@ -928,7 +928,7 @@ test("security: owner least privilege, claim nonce required, headers", async () 
   assert.ok(!("claim_id" in list.tasks[0]));
   assert.ok(!("idempotency_key" in list.tasks[0]));
   // forged result without the nonce (raw fetch: helper would auto-fill)
-  const forged = await h.fetch(new Request("https://hub/api/message", {
+  const forged = await h.fetch(new Request("https://localhost/api/message", {
     method: "POST", headers: { "content-type": "application/json", ...shared },
     body: JSON.stringify({ type: "result", task_id: a.task.id,
       worker: "w", ok: true, result: "forged" }) }));
@@ -937,4 +937,91 @@ test("security: owner least privilege, claim nonce required, headers", async () 
     task_id: a.task.id, worker: "w", ok: true, result: "real",
     claim_id: claim.task.claim_id }, shared);
   assert.equal(real.status, 200);
+});
+
+test("v0.7 independent worker identities bind name and cap ceiling", async () => {
+  const W2 = "worker2-token-0123456789abcdef012";
+  const W3 = "worker3-token-0123456789abcdef012";
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const SHARED = "shared-token-0123456789abcdef0123";
+  const h = hub({ COORDINATOR_TOKEN: SHARED, COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({
+      "muse-2": { token: W2, capabilities: ["research"], max_concurrency: 1 },
+      "muse-3": W3 }) });
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const w2 = { authorization: `Bearer ${W2}` };
+  const w3 = { authorization: `Bearer ${W3}` };
+  const a = await (await post(h, "/api/tasks",
+    { title: "A", prompt: "p", required_capabilities: ["research"] }, owner)).json();
+  const b = await (await post(h, "/api/tasks",
+    { title: "B", prompt: "p", required_capabilities: ["coding"] }, owner)).json();
+  // legacy shared token dead; impersonation and reads refused
+  assert.equal((await post(h, "/api/claim", { worker: "muse-2" },
+    { authorization: `Bearer ${SHARED}` })).status, 401);
+  assert.equal((await post(h, "/api/claim", { worker: "muse-3" }, w2)).status, 403);
+  assert.equal((await get(h, "/api/tasks", w2)).status, 403);
+  // declared coding clamped to assigned research: claims A, not B
+  const claim = await (await post(h, "/api/claim",
+    { capabilities: ["research", "coding"], max_concurrency: 32 }, w2)).json();
+  assert.equal(claim.task.id, a.task.id);
+  assert.equal(claim.upstream_trusted, false);
+  // stolen claim_id under another identity cannot forge the result
+  assert.equal((await post(h, "/api/message",
+    { type: "result", task_id: a.task.id, worker: "muse-3", ok: true,
+      result: "forged", claim_id: claim.task.claim_id }, w3)).status, 409);
+  assert.equal((await post(h, "/api/message",
+    { type: "result", task_id: a.task.id, ok: true, result: "real",
+      claim_id: claim.task.claim_id }, w2)).status, 200);
+  const claimB = await (await post(h, "/api/claim",
+    { capabilities: ["coding"] }, w3)).json();
+  assert.equal(claimB.task.id, b.task.id);
+});
+
+test("v0.7 config fail-closed, CSRF, type validation, scoped idempotency", async () => {
+  // weak token / duplicate identity token -> 500, never silent shared mode
+  const weak = hub({ COORDINATOR_TOKEN: "short" });
+  assert.equal((await get(weak, "/api/tasks",
+    { authorization: "Bearer short" })).status, 500);
+  const dup = hub({ COORDINATOR_WORKER_TOKENS: JSON.stringify({
+    a: "worker2-token-0123456789abcdef012",
+    b: "worker2-token-0123456789abcdef012" }) });
+  assert.equal((await get(dup, "/api/tasks")).status, 500);
+  // ALLOW_NO_AUTH does not apply on a public hostname
+  const pub = hub();
+  assert.equal((await pub.fetch(new Request(
+    "https://hub.example.workers.dev/api/tasks"))).status, 401);
+
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const h = hub({ COORDINATOR_OWNER_TOKEN: OWNER });
+  const owner = { authorization: `Bearer ${OWNER}` };
+  // text/plain simple request and cross-origin POST refused
+  const plain = await h.fetch(new Request("https://localhost/api/tasks", {
+    method: "POST", headers: { "content-type": "text/plain", ...owner },
+    body: JSON.stringify({ title: "x" }) }));
+  assert.equal(plain.status, 415);
+  assert.equal((await post(h, "/api/tasks", { title: "x" },
+    { ...owner, origin: "https://evil.example.com" })).status, 403);
+  // numeric title, secret context, negative stall timeout refused;
+  // priority clamped
+  assert.equal((await post(h, "/api/tasks", { title: 123 }, owner)).status, 400);
+  assert.equal((await post(h, "/api/tasks",
+    { title: "x", context: "api_key=abcdefgh12345678" }, owner)).status, 422);
+  assert.equal((await post(h, "/api/maintenance/stalls",
+    { timeout_sec: -5 }, owner)).status, 400);
+  const big = await (await post(h, "/api/tasks",
+    { title: "x", priority: 1e9 }, owner)).json();
+  assert.equal(big.task.priority, 1000);
+  // result idempotency scoped per task: same raw key, second task lands
+  const t2 = await (await post(h, "/api/tasks", { title: "y" }, owner)).json();
+  await post(h, "/api/workers", { worker: "w", max_concurrency: 4 }, owner);
+  const c1 = await (await post(h, "/api/claim", { worker: "w" }, owner)).json();
+  const c2 = await (await post(h, "/api/claim", { worker: "w" }, owner)).json();
+  for (const c of [c1, c2]) {
+    const res = await post(h, "/api/message",
+      { type: "result", task_id: c.task.id, worker: "w", ok: true,
+        result: "ok", idempotency_key: "same",
+        claim_id: c.task.claim_id }, owner);
+    assert.equal((await res.json()).deduplicated, false);
+  }
+  assert.ok(t2.task.id.length >= 32);  // full UUID task ids
 });

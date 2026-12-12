@@ -22,25 +22,30 @@ POST /api/tasks/{id}/ledger   merge task_ledger / progress_ledger
 GET  /api/templates role templates + SOPs
 POST /api/maintenance/stalls  mark running tasks past the stall timeout
 
-Auth: COORDINATOR_TOKEN is the shared collaborator token (claim/report
-only). When an owner token is configured (COORDINATOR_OWNER_TOKEN),
+Auth (v0.7 independent identities): COORDINATOR_WORKER_TOKENS maps each
+worker name to its own token (see coordinator/identity.py); that token
+can only register/claim/report AS that worker -- naming another worker
+is 403, self-declared capabilities are clamped to the assigned ceiling,
+and the legacy shared COORDINATOR_TOKEN stops granting access once
+independent identities are configured. COORDINATOR_OWNER_TOKEN guards
 task creation, maintenance, approve/cancel/ledger, the board and every
-read route (tasks/summary/state/events/export/workers) require it, so a
-collaborator token alone cannot inject tasks for other workers to run,
-read other tasks' context/results, or cancel/rewrite them; without an
-owner token the shared token can call every route (trusted-collaborator
-deployment). Owner and collaborator tokens must differ. Result /
-input_required / heartbeat messages must echo the claim_id from the
-claim envelope (idempotent result replays excepted); claim_id and
-idempotency keys are never exposed in list/read outputs. Request bodies
-over 1 MiB get 413, matching the Worker hub.
+read route. Without worker tokens, the shared token remains the legacy
+trusted-collaborator mode (owner token still separates owner routes).
+All tokens must be >=32 chars, placeholders refused, no two principals
+share a token. Result/input_required/heartbeat must echo the claim_id
+from the claim envelope (scoped idempotent result replays excepted);
+claim_id and idempotency keys are never exposed in list/read outputs.
+POST requires application/json and a same-host Origin when present
+(CSRF/DNS-rebinding guard for no-auth/reverse-proxy deployments);
+per-principal rate limits return 429. Bodies over 1 MiB get 413.
 """
-import hmac, html, json, time
+import hmac, html, json, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from . import __version__
 from .protocol import (task_envelope, apply_message_outcome,
-                       ResultRejected, InvalidTransition)
+                       ResultRejected, InvalidTransition, contains_secret)
+from .identity import parse_worker_tokens, check_token_strength, valid_worker_name
 
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
 from .queue import STALL_TIMEOUT_SEC
@@ -67,7 +72,8 @@ TEMPLATES = {
 
 def _task_dict(t):
     return {"id": t.id, "title": t.title, "status": t.status.value,
-            "claimed_by": t.claimed_by, "result": t.result, "error": t.error,
+            "claimed_by": t.claimed_by, "created_by": getattr(t, "created_by", ""),
+            "result": t.result, "error": t.error,
             "priority": t.priority, "retries": t.retries,
             "required_capabilities": list(getattr(t, "required_capabilities", []) or []),
             "depends_on": list(t.depends_on),
@@ -84,11 +90,36 @@ def _task_dict(t):
             "notified": bool(getattr(t, "notified", False)),
             "updated_at": getattr(t, "updated_at", t.created_at)}
 
+RATE_LIMIT_PER_MIN = 1200       # per principal+IP; worker poll is ~12/min
+RATE_LIMIT_CREATE_PER_MIN = 600  # task creation, per principal+IP
+
 def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=300, allow_no_auth=False,
-                 owner_token=""):
+                 owner_token="", worker_tokens=None):
+    identities = parse_worker_tokens(worker_tokens)
+    check_token_strength("COORDINATOR_TOKEN", token)
+    check_token_strength("COORDINATOR_OWNER_TOKEN", owner_token)
+    all_tokens = [t for t in (token, owner_token) if t] + \
+        [spec["token"] for spec in identities.values()]
+    if len(set(all_tokens)) != len(all_tokens):
+        raise ValueError("owner/shared/worker tokens must all differ; "
+                         "one secret must mean one identity")
+    hub_secrets = tuple(all_tokens)
+    _rate = {}; _rate_lock = threading.Lock()
+    def rate_ok(key, limit):
+        now = time.time()
+        with _rate_lock:
+            hits = [t for t in _rate.get(key, []) if now - t < 60]
+            if len(hits) >= limit:
+                _rate[key] = hits; return False
+            hits.append(now); _rate[key] = hits
+            if len(_rate) > 4096:  # bound memory under IP churn
+                for k in [k for k, v in _rate.items() if not v or now - v[-1] >= 60]:
+                    del _rate[k]
+            return True
     def persist():
         if store: store.save(queue)
     class H(BaseHTTPRequestHandler):
+        timeout = 30  # slow-loris: idle connections die instead of piling up
         def log_message(self, *a): pass
         def _send(self, code, body, ctype="application/json", headers=None):
             data = body.encode() if isinstance(body, str) else body
@@ -114,22 +145,83 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             auth = self.headers.get("Authorization") or ""
             return bool(expected) and auth.startswith("Bearer ") and \
                 hmac.compare_digest(auth[7:], expected)
+        def _principal(self):
+            # -> ("owner"|"worker"|"shared"|"anon", worker_name|"") or None.
+            # Independent identities configured => shared token is dead:
+            # a leaked legacy token must not impersonate any worker.
+            if owner_token and self._bearer_ok(owner_token):
+                return ("owner", "")
+            for name, spec in identities.items():
+                if self._bearer_ok(spec["token"]):
+                    return ("worker", name)
+            if identities:
+                return None
+            if token and self._bearer_ok(token):
+                return ("shared", "")
+            if not token and not owner_token and allow_no_auth:
+                return ("anon", "")  # loopback dev only; server enforces host
+            return None
         def _authorized(self):
-            if not token and not owner_token: return allow_no_auth  # deny by default; local dev opts in explicitly
-            return self._bearer_ok(token) or self._bearer_ok(owner_token)
-        def _owner_authorized(self):
-            # Owner routes: shared token suffices only when no separate
-            # owner token is configured (trusted collaborators).
-            return not owner_token or self._bearer_ok(owner_token)
+            return self._principal() is not None
+        def _owner_authorized(self, principal=None):
+            # Owner routes: shared/anon suffices only when no separate
+            # owner token is configured (trusted collaborators). A worker
+            # identity never suffices, owner token or not.
+            principal = principal or self._principal()
+            if principal is None: return False
+            if principal[0] == "owner": return True
+            if principal[0] == "worker": return False
+            return not owner_token
+        def _rate_limited(self, principal, create=False):
+            ip = self.client_address[0] if self.client_address else ""
+            who = principal[1] or principal[0]
+            if not rate_ok(f"{who}|{ip}", RATE_LIMIT_PER_MIN):
+                return True
+            return create and not rate_ok(f"create|{who}|{ip}",
+                                           RATE_LIMIT_CREATE_PER_MIN)
+        def _identity_gate(self, principal, body):
+            # Worker identity: body may omit worker (filled from token)
+            # but never name someone else; declared caps/concurrency are
+            # clamped to the server-assigned ceiling. Returns error str.
+            if principal[0] != "worker":
+                return None
+            name = principal[1]
+            named = body.get("worker")
+            if named not in (None, "", name):
+                return f"token is bound to worker {name}; cannot act as {named}"
+            body["worker"] = name
+            spec = identities[name]
+            ceiling = spec.get("capabilities")
+            if ceiling is not None:
+                for field in ("capabilities", "caps"):
+                    if body.get(field) is not None:
+                        declared = body[field]
+                        if isinstance(declared, str):
+                            declared = declared.split(",")
+                        if isinstance(declared, (list, tuple)):
+                            body[field] = [c for c in
+                                           (str(x).strip() for x in declared)
+                                           if c in ceiling]
+                if body.get("capabilities") is None and body.get("caps") is None:
+                    body["capabilities"] = list(ceiling)
+            cap_mc = spec.get("max_concurrency")
+            if cap_mc is not None:
+                mc = body.get("max_concurrency")
+                body["max_concurrency"] = cap_mc if type(mc) is not int \
+                    else min(mc, cap_mc)
+            return None
         def do_GET(self):
             parsed = urlparse(self.path); path = parsed.path
             qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
             if path == "/health":  # unauthenticated liveness, no task data
                 return self._send(200, json.dumps(
                     {"ok": True, "status": "ok", "version": __version__, "ts": time.time()}))
-            if not self._authorized(): return self._send(401, '{"error":"unauthorized"}')
-            if owner_token and path != "/api/templates" and \
-                    not self._owner_authorized():
+            principal = self._principal()
+            if principal is None: return self._send(401, '{"error":"unauthorized"}')
+            if self._rate_limited(principal):
+                return self._send(429, '{"error":"rate limited"}',
+                                  headers={"Retry-After": "60"})
+            if path != "/api/templates" and not self._owner_authorized(principal):
                 return self._send(403, '{"error":"owner token required"}')
             queue.reap_stale(heartbeat_timeout)
             if path == "/api/workers":
@@ -191,7 +283,21 @@ async function exportMarkdown() {{
             else: self._send(404, "{}")
         def do_POST(self):
             path = urlparse(self.path).path
-            if not self._authorized(): return self._send(401, '{"error":"unauthorized"}')
+            principal = self._principal()
+            if principal is None: return self._send(401, '{"error":"unauthorized"}')
+            # CSRF / DNS-rebinding: a cross-site simple request cannot set
+            # application/json, and a browser Origin must match our Host.
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return self._send(415, '{"error":"content-type must be application/json"}')
+            origin = self.headers.get("Origin")
+            if origin:
+                oh = urlparse(origin).netloc
+                if oh and oh != (self.headers.get("Host") or ""):
+                    return self._send(403, '{"error":"cross-origin request refused"}')
+            if self._rate_limited(principal, create=(path == "/api/tasks")):
+                return self._send(429, '{"error":"rate limited"}',
+                                  headers={"Retry-After": "60"})
             try:
                 if not 0 <= int(self.headers.get("Content-Length", 0)) <= BODY_MAX_BYTES:
                     return self._send(413, '{"error":"bad or oversized request body"}')
@@ -200,6 +306,9 @@ async function exportMarkdown() {{
             try: body = self._json()
             except Exception: return self._send(400, '{"error":"bad json"}')
             if not isinstance(body, dict): body = {"value": body}
+            if path in ("/api/workers", "/api/claim", "/api/message"):
+                err = self._identity_gate(principal, body)
+                if err: return self._send(403, json.dumps({"error": err}))
             if path != "/api/maintenance/stalls":
                 queue.reap_stale(heartbeat_timeout)
             if path == "/api/workers":
@@ -214,15 +323,23 @@ async function exportMarkdown() {{
                     return self._send(400, json.dumps({"error": str(e)}))
                 persist(); self._send(201, json.dumps(w, ensure_ascii=False))
             elif path == "/api/tasks":
-                if not self._owner_authorized():
+                if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
                 key = str(body.get("idempotency_key") or "")
+                if contains_secret({k: body.get(k) for k in
+                        ("title", "prompt", "context", "artifacts",
+                         "task_ledger", "progress_ledger", "budget")},
+                        hub_secrets):
+                    return self._send(422, '{"error":"task appears to contain '
+                                      'a credential; redact it before submission"}')
+                creator = principal[1] or principal[0]
                 try:
                     # Dedup flag read in the same critical section as the
                     # insert, so concurrent same-key posts report exactly
                     # one creation.
                     with queue._lock:
-                        dedup = bool(key and queue.get_by_idempotency_key(key))
+                        dedup = bool(key and queue.get_by_idempotency_key(
+                            f"{creator}\0{key}"))
                         t = queue.add(body.get("title", "task"), body.get("prompt", ""),
                                       depends_on=body.get("depends_on"), context=body.get("context", ""),
                                       priority=body.get("priority", 0),
@@ -234,9 +351,11 @@ async function exportMarkdown() {{
                                       acceptance=body.get("acceptance", ""),
                                       budget=body.get("budget"),
                                       task_ledger=body.get("task_ledger"),
-                                      progress_ledger=body.get("progress_ledger"))
+                                      progress_ledger=body.get("progress_ledger"),
+                                      created_by=creator)
                 except (ValueError, TypeError) as e:
-                    return self._send(400, json.dumps({"error": str(e)}))
+                    code = 429 if "quota" in str(e) else 400
+                    return self._send(code, json.dumps({"error": str(e)}))
                 persist()
                 env = task_envelope(t); env["deduplicated"] = dedup
                 # The claim nonce belongs only to the claiming worker;
@@ -264,11 +383,21 @@ async function exportMarkdown() {{
                 self._send(200, json.dumps(task_envelope(t, queue),
                                            ensure_ascii=False))
             elif path == "/api/message":
+                if body.get("type") in ("result", "input_required") and \
+                        contains_secret({k: body.get(k) for k in
+                            ("result", "error", "artifacts", "input_request")},
+                            hub_secrets, patterns=False):
+                    # exact hub-token check here; pattern scan stays in
+                    # the protocol layer so rejections are event-traced
+                    return self._send(422, '{"error":"result appears to contain '
+                                      'a credential; redact it before submission"}')
                 if body.get("type") in ("result", "input_required", "heartbeat") \
                         and not body.get("claim_id") and not (
                             body.get("type") == "result"
                             and body.get("idempotency_key")
-                            and queue.was_processed(str(body["idempotency_key"]))):
+                            and queue.was_processed(
+                                f"{body.get('task_id','')}\0{body.get('worker','')}"
+                                f"\0{body['idempotency_key']}")):
                     # Worker names are visible to every token holder;
                     # without the per-claim nonce anyone could forge a
                     # result for another worker's running task.
@@ -309,22 +438,29 @@ async function exportMarkdown() {{
                     out["claim_id"] = snap.claim_id  # only to the claimer
                 self._send(200 if t else 404, json.dumps(out))
             elif path == "/api/maintenance/stalls":
-                if not self._owner_authorized():
+                if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
                 timeout = body.get("timeout_sec", body.get(
                     "stall_timeout_sec", STALL_TIMEOUT_SEC))
-                try: detected = queue.detect_stalls(float(timeout))
+                try:
+                    timeout = float(timeout)
+                    if not 0 <= timeout <= 86400:
+                        raise ValueError
                 except (ValueError, TypeError):
                     return self._send(400, '{"error":"bad timeout"}')
+                detected = queue.detect_stalls(timeout)
                 persist()
                 self._send(200, json.dumps({"ok": True, "detected": detected}))
             elif path.startswith("/api/tasks/") and path.rsplit("/", 1)[-1] in \
                     ("approve", "cancel", "ledger"):
                 parts = path.strip("/").split("/")
                 if len(parts) != 4: return self._send(404, "{}")
-                if not self._owner_authorized():
+                if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
                 tid, action = parts[2], parts[3]
+                if action == "ledger" and contains_secret(body, hub_secrets):
+                    return self._send(422, '{"error":"ledger appears to contain '
+                                      'a credential; redact it"}')
                 try:
                     if action == "approve":
                         response = body.get("response", body)
@@ -349,7 +485,9 @@ async function exportMarkdown() {{
     return H
 
 def serve(queue, host="127.0.0.1", port=9529, store=None, token="", notifier=None, allow_no_auth=False,
-          owner_token=""):
-    ThreadingHTTPServer((host, port), make_handler(
+          owner_token="", worker_tokens=None):
+    httpd = ThreadingHTTPServer((host, port), make_handler(
         queue, store, token, notifier=notifier, allow_no_auth=allow_no_auth,
-        owner_token=owner_token)).serve_forever()
+        owner_token=owner_token, worker_tokens=worker_tokens))
+    httpd.daemon_threads = True
+    httpd.serve_forever()

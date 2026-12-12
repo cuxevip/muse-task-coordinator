@@ -5,7 +5,9 @@ run a command with the task envelope on stdin, post the result back.
   COORDINATOR_TOKEN=... python3 worker_client.py --hub https://hub.example.com \
       --worker muse-2 --caps research,coding --command 'my-agent-runner' [--once]
 Token comes from COORDINATOR_TOKEN env (preferred; --token argv is visible
-in ps/history). Hub must be https (http only for loopback / --allow-http);
+in ps/history) -- with independent identities (v0.7) this is YOUR worker
+token from COORDINATOR_WORKER_TOKENS and --worker must be your bound name.
+Hub must be https (http only for loopback / --allow-http);
 redirects are refused so the token never leaks to another host.
 --caps declares capabilities; only tasks whose required_capabilities are
 all held are claimed. The capability card (--tools, --model-tier,
@@ -17,7 +19,9 @@ only when the command's JSON output declares it, or the operator passes
 Plain-stdout commands therefore cannot silently complete a task that
 carries acceptance criteria (the hub 422s and a sanitized failure is
 posted instead).
-Command stdout becomes the result; stdout JSON {"result":..,"artifacts":
+The command runs with hub/notify credentials stripped from its
+environment and stdout/stderr capped while reading. Command stdout
+becomes the result; stdout JSON {"result":..,"artifacts":
 [{"name":..,"url":..}]} attaches artifact references. Non-zero exit posts
 a failure (retry). Each result carries a fresh idempotency_key.
 Command success is not submission success: if the hub rejects the result
@@ -30,6 +34,44 @@ rejected output after lease expiry. Heartbeat/result echo the claim_id
 from the envelope, so a stale attempt cannot move a re-claimed task.
 """
 import argparse, json, os, subprocess, sys, threading, time, urllib.parse, urllib.request, urllib.error, uuid
+
+_SECRET_ENV = ("COORDINATOR_TOKEN", "COORDINATOR_OWNER_TOKEN",
+               "COORDINATOR_WORKER_TOKENS", "BARK_KEY",
+               "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+               "NOTIFY_WEBHOOK_URL", "CF_API_TOKEN",
+               "CLOUDFLARE_API_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
+
+def _run_capped(command, input_text, timeout=3600, cap=256 * 1024):
+    # The command reads worker-produced context: it must not inherit
+    # hub credentials, and runaway output must not OOM this client.
+    env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
+    p = subprocess.Popen(command, shell=True, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, env=env)
+    out, err = [], []
+    def drain(stream, sink):
+        total = 0
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk: break
+                if total < cap: sink.append(chunk[:cap - total])
+                total += len(chunk)
+        except Exception:
+            pass
+    threads = [threading.Thread(target=drain, args=(p.stdout, out), daemon=True),
+               threading.Thread(target=drain, args=(p.stderr, err), daemon=True)]
+    for t in threads: t.start()
+    try:
+        p.stdin.write(input_text); p.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass
+    try:
+        rc = p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill(); p.wait(); raise
+    for t in threads: t.join(timeout=5)
+    return rc, "".join(out), "".join(err)
 
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 def check_hub_url(hub, allow_http=False):
@@ -53,7 +95,7 @@ def call(hub, token, path, obj, allow_http=False):
     check_hub_url(hub, allow_http)
     req = urllib.request.Request(hub.rstrip("/") + path,
         data=json.dumps(obj).encode(),
-        headers={"Content-Type": "application/json", "User-Agent": "muse-task-coordinator/0.5",
+        headers={"Content-Type": "application/json", "User-Agent": "muse-task-coordinator/0.7",
                  **({"Authorization": f"Bearer {token}"} if token else {})})
     try:
         with _OPENER.open(req, timeout=30) as r:
@@ -122,9 +164,8 @@ def run_once(hub, token, worker, command, capabilities=None,
                 pass  # a missed ping must not kill the worker thread
     threading.Thread(target=beat, daemon=True).start()
     try:
-        p = subprocess.run(command, shell=True, input=json.dumps(env),
-                           capture_output=True, text=True, timeout=3600)
-        ok, result, error = p.returncode == 0, p.stdout.strip(), p.stderr.strip()[-500:]
+        rc, stdout, stderr = _run_capped(command, json.dumps(env))
+        ok, result, error = rc == 0, stdout.strip(), stderr.strip()[-500:]
         artifacts = []
         acceptance_passed = bool(ok and attest_acceptance)
         if ok:

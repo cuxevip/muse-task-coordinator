@@ -239,7 +239,7 @@ python3 -m unittest discover -s tests
 
 ## 9. Security checklist
 
-- Both tokens: >=32 random chars, different from each other, only in a mode-`600` env file and a password manager; install.sh generates both (shown once) and placeholder/weak tokens refuse to start. The worker token can only register/claim/report; creating tasks, board/summary reads and approve/cancel/ledger require the owner token. Program code is root-owned read-only, the service user writes only `data/`, and the DB is mode `600`.
+- Both tokens: >=32 random chars, different from each other, only in a mode-`600` env file and a password manager; install.sh generates both (shown once) and placeholder/weak tokens refuse to start. The worker token can only register/claim/report; creating tasks, board/summary reads and approve/cancel/ledger require the owner token. Program code is root-owned read-only, the service user writes only `data/`, and the DB is mode `600`. **Independent identities (v0.7, recommended)**: add `COORDINATOR_WORKER_TOKENS={"muse-2":{"token":"<32+ random>","capabilities":["research"]}}` to the env file and restart; each Muse connects with its own token and bound name (impersonation 403, capabilities clamped to the assigned ceiling); once set, the shared `COORDINATOR_TOKEN` stops working; revoke by deleting one entry.
 - Bind the hub to localhost or a private network; external access only over HTTPS; never open `9529` in the firewall.
 - Manage notification secrets like the token; keep passwords, private keys, and long-lived credentials out of tasks and results.
 - Back up regularly, verify restores, and back up before upgrades.

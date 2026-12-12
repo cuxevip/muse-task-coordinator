@@ -9,7 +9,7 @@
 [![讨论评论](https://img.shields.io/github/discussions/jimu2000/muse-task-coordinator?label=%E8%AE%A8%E8%AE%BA%E8%AF%84%E8%AE%BA&color=purple)](https://github.com/jimu2000/muse-task-coordinator/discussions)
 [![最后提交](https://img.shields.io/github/last-commit/jimu2000/muse-task-coordinator?label=%E6%9C%80%E5%90%8E%E6%8F%90%E4%BA%A4)](https://github.com/jimu2000/muse-task-coordinator/commits/main)
 
-当前版本 v0.6.1 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md) · [多 Muse 聚合教程](docs/MULTI-MUSE.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions) · 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
+当前版本 v0.7.0 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md) · [多 Muse 聚合教程](docs/MULTI-MUSE.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions) · 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
 多 Muse 任务自动化分发与共同协作：任务队列 + 并行子代理 + 协作协议 + Web 看板。
 
@@ -26,7 +26,7 @@
 - 产物引用：结果带 `artifacts:[{name,url}]`，大结果外置、只传引用，汇总与看板展示
 - 能力匹配领取：任务 `required_capabilities`，协作者 `--caps research,coding`，只领能力齐的任务；领取信封带 `upstream_results`
 - 状态接口：`GET /health`（免鉴权存活）、`/api/summary`（计数+任务+Markdown）、`/api/state`（看板一站式状态）
-- 协作中枢部署：Cloudflare Worker（Durable Object 单写队列）或 VPS（systemd+SQLite+nginx），同一 API、Bearer 令牌鉴权，`worker_client.py` 协作者客户端
+- 协作中枢部署：Cloudflare Worker（Durable Object 单写队列）或 VPS（systemd+SQLite+nginx），同一 API、独立身份令牌鉴权（每 worker 一把、绑定名字与能力上限、强制 claim_id），`worker_client.py` 协作者客户端
 
 ## 共同协作
 ```bash
@@ -37,7 +37,7 @@ curl -X POST localhost:9529/api/message -d '{"type":"result","task_id":"<id>","w
 ```
 
 ## 把几个 Muse 聚在一起
-只建一个中枢（Worker 或 VPS 二选一），几个 Muse 连同一个中枢地址、共用同一把协作者令牌、各自唯一 `--worker` 名字与 `--caps` 能力跑 `worker_client.py` 领取任务；主 Muse 建任务拆活（写全 `context`/`required_capabilities`/`depends_on`/`acceptance`），看 `/api/workers`、`/api/state`、`/api/summary` 汇总验收。不要每个 Muse 各建一个中枢。Worker 用 `*.workers.dev` 地址，VPS 外网用 HTTPS 域名（不要直连 9529）。完整教程（含只能发消息的 Muse 的加入提示词与验证清单）见 [docs/MULTI-MUSE.md](docs/MULTI-MUSE.md)。
+只建一个中枢（Worker 或 VPS 二选一），几个 Muse 连同一个中枢地址、各自一把独立身份令牌（`COORDINATOR_WORKER_TOKENS` 绑定名字与能力上限，v0.7；旧共享令牌仅可信模式）、唯一 `--worker` 名字与 `--caps` 能力跑 `worker_client.py` 领取任务；主 Muse 建任务拆活（写全 `context`/`required_capabilities`/`depends_on`/`acceptance`），看 `/api/workers`、`/api/state`、`/api/summary` 汇总验收。不要每个 Muse 各建一个中枢。Worker 用 `*.workers.dev` 地址，VPS 外网用 HTTPS 域名（不要直连 9529）。完整教程（含只能发消息的 Muse 的加入提示词与验证清单）见 [docs/MULTI-MUSE.md](docs/MULTI-MUSE.md)。
 
 ## 部署中枢
 - Cloudflare Worker 一键部署：[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker)（点按钮按提示填 `COORDINATOR_TOKEN` 即部署到自己的 Cloudflare 账号，Durable Object 自动开通；也可 GitHub Actions 自动部署，见 [docs/WORKER.md](docs/WORKER.md)）

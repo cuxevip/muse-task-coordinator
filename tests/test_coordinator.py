@@ -54,7 +54,7 @@ class TestCollaboration(unittest.TestCase):
         env = task_envelope(a); self.assertEqual(env["task"]["context"], "ctx")
         apply_message(q, claim_msg(a.id, "worker-1"))
         self.assertEqual(a.status, TaskStatus.RUNNING); self.assertEqual(a.claimed_by, "worker-1")
-        apply_message(q, result_msg(a.id, "worker-1", True, result="done!"))
+        apply_message(q, result_msg(a.id, "worker-1", True, result="done!",claim_id=a.claim_id))
         self.assertEqual(a.status, TaskStatus.DONE); self.assertEqual(a.result, "done!")
     def test_subagent_adapter(self):
         from coordinator import SubagentAdapter
@@ -103,12 +103,12 @@ class TestHubDeployment(unittest.TestCase):
         return q, srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def test_token_auth(self):
         import urllib.request, urllib.error
-        q, srv, base = self._srv(token="secret-token")
+        q, srv, base = self._srv(token="secret-token-0123456789abcdef0123")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(base + "/api/tasks")
         self.assertEqual(cm.exception.code, 401)
         req = urllib.request.Request(base + "/api/tasks",
-            headers={"Authorization": "Bearer secret-token"})
+            headers={"Authorization": "Bearer secret-token-0123456789abcdef0123"})
         with urllib.request.urlopen(req) as r: self.assertEqual(r.status, 200)
         srv.shutdown()
     def test_worker_client_roundtrip(self):
@@ -194,10 +194,10 @@ class TestV050(unittest.TestCase):
             artifacts=[{"name":"报告","url":"https://example.com/r.md"},
                        "https://example.com/r.md",
                        {"name":"报告","url":"https://example.com/r.md"}],
-            idempotency_key="res-1"))
+            idempotency_key="res-1",claim_id=a.claim_id))
         # duplicate result message: no state change, no double count
         apply_message(q, result_msg(a.id,"muse-2",False,error="boom",
-                                    idempotency_key="res-1"))
+                                    idempotency_key="res-1",claim_id=a.claim_id))
         self.assertEqual(a.status,TaskStatus.DONE); self.assertEqual(a.retries,0)
         self.assertEqual(len(a.artifacts),2)  # dict + string form, exact dup dropped
         types=[e["type"] for e in q.events(task_id=a.id)]
@@ -209,13 +209,13 @@ class TestV050(unittest.TestCase):
     def test_health_summary_events_api(self):
         import json, urllib.request, urllib.error
         q=TaskQueue(); a=q.add("A","p",idempotency_key="k9")
-        srv,base=self._srv(q,token="s3cret")
+        srv,base=self._srv(q,token="s3cret-token-0123456789abcdef0123")
         with urllib.request.urlopen(base+"/health") as r:  # no auth needed
-            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.6.1")
+            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.0")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(base+"/api/summary")
         self.assertEqual(cm.exception.code,401)
-        auth={"Authorization":"Bearer s3cret"}
+        auth={"Authorization":"Bearer s3cret-token-0123456789abcdef0123"}
         with urllib.request.urlopen(urllib.request.Request(base+"/api/summary",headers=auth)) as r:
             s=json.loads(r.read())
         self.assertEqual(s["counts"]["pending"],1); self.assertEqual(s["total"],1)
@@ -234,13 +234,13 @@ class TestV050(unittest.TestCase):
         apply_message(q,claim_msg(a.id,"w"))
         apply_message(q,result_msg(a.id,"w",True,result="ok",
                       artifacts=[{"name":"out","ref":"https://example.com/o"}],
-                      idempotency_key="res-1"))
+                      idempotency_key="res-1",claim_id=a.claim_id))
         store.save(q); store.close()
         q2=SQLiteStore(path).load()
         t=q2.get(a.id)
         self.assertEqual(t.artifacts,[{"name":"out","url":"https://example.com/o"}])
         self.assertEqual(q2.add("A","p",idempotency_key="k1").id,a.id)  # dedup after restart
-        self.assertTrue(q2.was_processed("res-1"))
+        self.assertTrue(q2.was_processed(f"{a.id}\0w\0res-1"))  # scoped key
         self.assertEqual([e["type"] for e in q2.events(task_id=a.id)],
                          ["task_created","task_claimed","task_done","task_deduplicated"])
         os.unlink(path)
@@ -309,7 +309,7 @@ class TestCapsStateExportDemo(unittest.TestCase):
         a=q.add("A","p"); b=q.add("B","p",depends_on=[a.id])
         apply_message(q,claim_msg(a.id,"muse-2"))
         apply_message(q,result_msg(a.id,"muse-2",True,result="A-out",
-                      artifacts=[{"name":"r","url":"https://example.com/r"}]))
+                      artifacts=[{"name":"r","url":"https://example.com/r"}],claim_id=a.claim_id))
         srv,base=self._srv(q)
         def post(path,obj):
             req=urllib.request.Request(base+path,data=json.dumps(obj).encode(),
@@ -440,16 +440,16 @@ class TestFullMerge(unittest.TestCase):
         q=TaskQueue(); a=q.add("A","p",acceptance="tests pass")
         apply_message(q,claim_msg(a.id,"w"))
         with self.assertRaises(ResultRejected):
-            apply_message(q,result_msg(a.id,"w",True,result="done"))
+            apply_message(q,result_msg(a.id,"w",True,result="done",claim_id=a.claim_id))
         with self.assertRaises(ValueError):  # subclass: protocol callers see ValueError
-            apply_message(q,result_msg(a.id,"w",True,result="done",acceptance_passed=False))
+            apply_message(q,result_msg(a.id,"w",True,result="done",acceptance_passed=False,claim_id=a.claim_id))
         self.assertEqual(a.status,TaskStatus.RUNNING)  # resubmittable
         self.assertIn("result_rejected",[e["type"] for e in q.events(task_id=a.id)])
-        apply_message(q,result_msg(a.id,"w",True,result="done",acceptance_passed=True))
+        apply_message(q,result_msg(a.id,"w",True,result="done",acceptance_passed=True,claim_id=a.claim_id))
         self.assertEqual(a.status,TaskStatus.DONE)
         # failure results need no attestation; no-acceptance tasks unaffected
         b=q.add("B","p",acceptance="x"); apply_message(q,claim_msg(b.id,"w"))
-        apply_message(q,result_msg(b.id,"w",False,error="boom"))
+        apply_message(q,result_msg(b.id,"w",False,error="boom",claim_id=b.claim_id))
         self.assertEqual(b.status,TaskStatus.PENDING)
 
     def test_result_size_and_secret_guards(self):
@@ -459,11 +459,11 @@ class TestFullMerge(unittest.TestCase):
         a=q.add("A","p"); apply_message(q,claim_msg(a.id,"w"))
         with self.assertRaises(ResultRejected):  # >50 KB payload
             apply_message(q,result_msg(a.id,"w",True,result="x"*60000,
-                                       idempotency_key="big-1"))
+                                       idempotency_key="big-1",claim_id=a.claim_id))
         self.assertEqual(a.status,TaskStatus.RUNNING)
         # rejection does not consume the idempotency key
         apply_message(q,result_msg(a.id,"w",True,result="small",
-                                   idempotency_key="big-1"))
+                                   idempotency_key="big-1",claim_id=a.claim_id))
         self.assertEqual(a.status,TaskStatus.DONE)
         secrets=["-----BEGIN RSA PRIVATE KEY-----",
                  "Authorization: Bearer "+"x"*24,
@@ -473,13 +473,13 @@ class TestFullMerge(unittest.TestCase):
         for i,secret in enumerate(secrets):
             t=q.add(f"S{i}","p"); apply_message(q,claim_msg(t.id,"w"))
             with self.assertRaises(ResultRejected,msg=secret[:20]):
-                apply_message(q,result_msg(t.id,"w",True,result=f"leaked {secret}"))
+                apply_message(q,result_msg(t.id,"w",True,result=f"leaked {secret}",claim_id=t.claim_id))
             self.assertEqual(t.status,TaskStatus.RUNNING)
         # ordinary prose mentioning credentials is not rejected
         t=q.add("ok","p"); apply_message(q,claim_msg(t.id,"w"))
         apply_message(q,result_msg(t.id,"w",True,result=(
             "the password field is required; the bearer of this news paid "
-            "the token fee; Bearer token auth is documented; sk-short ok")))
+            "the token fee; Bearer token auth is documented; sk-short ok"),claim_id=t.claim_id))
         self.assertEqual(t.status,TaskStatus.DONE)
 
     def test_heartbeat_progress_and_input_required_flow(self):
@@ -488,12 +488,12 @@ class TestFullMerge(unittest.TestCase):
         q=TaskQueue(); q.register_worker("w",max_concurrency=1)
         a=q.add("A","p",context="bg"); apply_message(q,claim_msg(a.id,"w"))
         apply_message(q,heartbeat_msg(a.id,"w",progress={"completion":40,
-                                                          "next_action":"tests"}))
+                                                          "next_action":"tests"},claim_id=a.claim_id))
         self.assertEqual(a.progress_ledger["completion"],40)
         self.assertEqual(a.progress_ledger["next_action"],"tests")
         self.assertFalse(a.progress_ledger["stalled"])
         self.assertGreaterEqual(a.updated_at,a.created_at)
-        apply_message(q,input_required_msg(a.id,"w",{"question":"which region?"}))
+        apply_message(q,input_required_msg(a.id,"w",{"question":"which region?"},claim_id=a.claim_id))
         self.assertEqual(a.status,TaskStatus.INPUT_REQUIRED)
         self.assertEqual(a.input_request,{"question":"which region?"})
         self.assertEqual(q.get_worker("w")["active_count"],0)  # slot freed
@@ -646,7 +646,7 @@ class TestFullMerge(unittest.TestCase):
                 task_ledger={"plan":["p1"]},progress_ledger={"completion":30},
                 stall_count=2)
         apply_message(q,claim_msg(a.id,"w"))
-        apply_message(q,input_required_msg(a.id,"w",{"question":"q?"}))
+        apply_message(q,input_required_msg(a.id,"w",{"question":"q?"},claim_id=a.claim_id))
         store.save(q); store.close()
         q2=SQLiteStore(path).load(); t=q2.get(a.id)
         self.assertEqual(t.status,TaskStatus.INPUT_REQUIRED)
@@ -746,12 +746,12 @@ class TestCodeRabbitPR1(unittest.TestCase):
         for i,payload in enumerate(payloads):
             t=q.add(f"S{i}","p"); apply_message(q,claim_msg(t.id,"w"))
             with self.assertRaises(ResultRejected,msg=str(payload)[:40]):
-                apply_message(q,result_msg(t.id,"w",True,**payload))
+                apply_message(q,result_msg(t.id,"w",True,**payload,claim_id=t.claim_id))
             self.assertEqual(t.status,TaskStatus.RUNNING)
         # size guard still applies to the serialized payload
         t=q.add("big","p"); apply_message(q,claim_msg(t.id,"w"))
         with self.assertRaises(ResultRejected):
-            apply_message(q,result_msg(t.id,"w",True,result="x"*60000))
+            apply_message(q,result_msg(t.id,"w",True,result="x"*60000,claim_id=t.claim_id))
 
     def test_claim_without_capabilities_uses_registered_card(self):
         from coordinator import claim_msg, apply_message
@@ -780,20 +780,20 @@ class TestCodeRabbitPR1(unittest.TestCase):
         a.updated_at=_t.time()-2000
         self.assertEqual(q.detect_stalls(1),[a.id])
         self.assertTrue(a.progress_ledger["stalled"]); self.assertEqual(a.stall_count,1)
-        apply_message(q,heartbeat_msg(a.id,"w"))  # no progress payload
+        apply_message(q,heartbeat_msg(a.id,"w",claim_id=a.claim_id))  # no progress payload
         self.assertFalse(a.progress_ledger["stalled"])
         self.assertEqual(a.stall_count,1)  # cumulative count kept
         a.updated_at=_t.time()-2000
         self.assertEqual(q.detect_stalls(1),[a.id])  # detected again
         self.assertEqual(a.stall_count,2)
         # stale heartbeat from another worker changes nothing
-        apply_message(q,heartbeat_msg(a.id,"other"))
+        apply_message(q,heartbeat_msg(a.id,"other",claim_id=a.claim_id))
         self.assertTrue(a.progress_ledger["stalled"])
 
     def test_concurrent_duplicate_result_applies_once(self):
         from coordinator import claim_msg, result_msg, apply_message
         q=TaskQueue(); a=q.add("A","p"); apply_message(q,claim_msg(a.id,"w"))
-        msg=result_msg(a.id,"w",False,error="boom",idempotency_key="dup-1")
+        msg=result_msg(a.id,"w",False,error="boom",idempotency_key="dup-1",claim_id=a.claim_id)
         barrier=threading.Barrier(8)
         def send():
             barrier.wait(); apply_message(q,dict(msg))
@@ -872,7 +872,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
         from coordinator.protocol import input_required_msg
         q=TaskQueue(); a=q.add("A","p",context="bg")
         apply_message(q,claim_msg(a.id,"w"))
-        apply_message(q,input_required_msg(a.id,"w",{"question":"?"}))
+        apply_message(q,input_required_msg(a.id,"w",{"question":"?"},claim_id=a.claim_id))
         barrier=threading.Barrier(6); outcomes=[]
         def approve():
             barrier.wait()
@@ -903,7 +903,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
             # wholly absent from this save (old task state AND no key),
             # never key-without-transition.
             apply_message(q,result_msg(a.id,"w",True,result="late",
-                                       idempotency_key="res-snap"))
+                                       idempotency_key="res-snap",claim_id=a.claim_id))
             return snap
         q.snapshot=snapshot_then_apply_result
         store.save(q); store.close()
@@ -915,7 +915,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
         # the retry is not mistaken for a duplicate: it can still land
         apply_message(q2,claim_msg(a.id,"w"))
         apply_message(q2,result_msg(a.id,"w",True,result="late",
-                                    idempotency_key="res-snap"))
+                                    idempotency_key="res-snap",claim_id=t.claim_id))
         self.assertEqual(t.status,TaskStatus.DONE)
         os.unlink(path)
 
@@ -945,7 +945,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
         rejected=[e for e in q.events(task_id=b.id)
                   if e["type"]=="task_claim_rejected"]
         self.assertEqual(rejected[0]["detail"]["reason"],"max_concurrency")
-        apply_message(q,result_msg(a.id,"w",True,result="ok"))
+        apply_message(q,result_msg(a.id,"w",True,result="ok",claim_id=a.claim_id))
         apply_message(q,claim_msg(b.id,"w"))  # slot freed
         self.assertEqual(b.status,TaskStatus.RUNNING)
         # re-claiming own running task is a harmless no-op
@@ -959,9 +959,9 @@ class TestCodeRabbitPR1(unittest.TestCase):
         apply_message(q,claim_msg(a.id,"w")); q.cancel_task(a.id)
         self.assertEqual(dep.status,TaskStatus.FAILED)
         with self.assertRaises(InvalidTransition):
-            apply_message(q,result_msg(a.id,"w",True,result="late"))
+            apply_message(q,result_msg(a.id,"w",True,result="late",claim_id=a.claim_id))
         with self.assertRaises(InvalidTransition):
-            apply_message(q,input_required_msg(a.id,"w",{"question":"?"}))
+            apply_message(q,input_required_msg(a.id,"w",{"question":"?"},claim_id=a.claim_id))
         self.assertEqual(a.status,TaskStatus.CANCELED)
         self.assertEqual(dep.status,TaskStatus.FAILED)
         srv,base=self._srv(q)
@@ -976,22 +976,22 @@ class TestCodeRabbitPR1(unittest.TestCase):
         from coordinator.protocol import input_required_msg, InvalidTransition
         q=TaskQueue(); a=q.add("A","p")
         with self.assertRaises(InvalidTransition):  # never claimed
-            apply_message(q,result_msg(a.id,"w",True,result="x"))
+            apply_message(q,result_msg(a.id,"w",True,result="x",claim_id=a.claim_id))
         apply_message(q,claim_msg(a.id,"w"))
         with self.assertRaises(InvalidTransition):  # wrong worker
-            apply_message(q,result_msg(a.id,"other",True,result="x"))
+            apply_message(q,result_msg(a.id,"other",True,result="x",claim_id=a.claim_id))
         with self.assertRaises(InvalidTransition):
-            apply_message(q,input_required_msg(a.id,"other",{"question":"?"}))
+            apply_message(q,input_required_msg(a.id,"other",{"question":"?"},claim_id=a.claim_id))
         self.assertEqual((a.status,a.claimed_by),(TaskStatus.RUNNING,"w"))
         apply_message(q,result_msg(a.id,"w",True,result="ok",
-                                   idempotency_key="res-own"))
+                                   idempotency_key="res-own",claim_id=a.claim_id))
         self.assertEqual(a.status,TaskStatus.DONE)
         # already-accepted key stays an idempotent no-op on the terminal task
         apply_message(q,result_msg(a.id,"w",False,error="boom",
-                                   idempotency_key="res-own"))
+                                   idempotency_key="res-own",claim_id=a.claim_id))
         self.assertEqual((a.status,a.retries),(TaskStatus.DONE,0))
         with self.assertRaises(InvalidTransition):  # new key, terminal task
-            apply_message(q,result_msg(a.id,"w",True,result="again"))
+            apply_message(q,result_msg(a.id,"w",True,result="again",claim_id=a.claim_id))
 
     def test_orchestrator_demo_canceled_dag_exits_1_with_summary(self):
         import os, subprocess, sys
@@ -1123,7 +1123,7 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
         from coordinator.protocol import input_required_msg
         q=TaskQueue(); a=q.add("A","p"); b=q.add("B","p",depends_on=[a.id])
         apply_message(q,claim_msg(a.id,"w"))
-        apply_message(q,input_required_msg(a.id,"w",{"question":"?"}))
+        apply_message(q,input_required_msg(a.id,"w",{"question":"?"},claim_id=a.claim_id))
         counts=Dispatcher(q,lambda t:"ok-"+t.title).run_all(timeout=5)
         self.assertEqual(counts["input_required"],1)
         self.assertEqual(b.status,TaskStatus.PENDING)  # not failed
@@ -1150,7 +1150,7 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
         apply_message(q,claim_msg(a.id,""))  # anonymous claim holds nothing
         self.assertEqual(a.status,TaskStatus.PENDING)
         apply_message(q,claim_msg(a.id,"w"))
-        apply_message(q,result_msg(a.id,"w",True,result="ok"))
+        apply_message(q,result_msg(a.id,"w",True,result="ok",claim_id=a.claim_id))
         apply_message(q,claim_msg(b.id,"w"))  # parent done: claimable
         self.assertEqual((b.status,b.claimed_by),(TaskStatus.RUNNING,"w"))
 
@@ -1184,11 +1184,11 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
         q=TaskQueue(); a=q.add("A","p")
         apply_message(q,claim_msg(a.id,"w"))
         out=apply_message_outcome(q,result_msg(a.id,"w",False,error="boom",
-                                               idempotency_key="r1"))
+                                               idempotency_key="r1",claim_id=a.claim_id))
         self.assertEqual(out["snapshot"].status,TaskStatus.PENDING)
         apply_message(q,claim_msg(a.id,"w"))
         apply_message(q,result_msg(a.id,"w",True,result="ok",
-                                   idempotency_key="r2"))
+                                   idempotency_key="r2",claim_id=a.claim_id))
         # the retry handler's snapshot still says pending: no double notify
         self.assertEqual(out["snapshot"].status,TaskStatus.PENDING)
         self.assertEqual(a.status,TaskStatus.DONE)
@@ -1229,23 +1229,23 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
 
     def test_owner_token_guards_owner_routes_and_body_cap(self):
         q=TaskQueue(); a=q.add("A","p")
-        srv,base=self._srv(q,token="shared",owner_token="owner")
-        code,_=self._post(base,"/api/claim",{"worker":"w"},token="shared")
+        srv,base=self._srv(q,token="shared-token-0123456789abcdef0123",owner_token="owner-token-0123456789abcdef01234")
+        code,_=self._post(base,"/api/claim",{"worker":"w"},token="shared-token-0123456789abcdef0123")
         self.assertEqual(code,200)  # collaborator route: shared token ok
-        code,_=self._post(base,f"/api/tasks/{a.id}/cancel",{},token="shared")
+        code,_=self._post(base,f"/api/tasks/{a.id}/cancel",{},token="shared-token-0123456789abcdef0123")
         self.assertEqual(code,403)
         code,_=self._post(base,f"/api/tasks/{a.id}/ledger",
-                          {"task_ledger":{"plan":["x"]}},token="shared")
+                          {"task_ledger":{"plan":["x"]}},token="shared-token-0123456789abcdef0123")
         self.assertEqual(code,403)
         self.assertEqual(a.status,TaskStatus.RUNNING)  # untouched
-        code,_=self._post(base,f"/api/tasks/{a.id}/cancel",{},token="owner")
+        code,_=self._post(base,f"/api/tasks/{a.id}/cancel",{},token="owner-token-0123456789abcdef01234")
         self.assertEqual(code,200)
         code,_=self._post(base,"/api/tasks",
-                          {"title":"x"*(1024*1024),"prompt":"p"},token="owner")
+                          {"title":"x"*(1024*1024),"prompt":"p"},token="owner-token-0123456789abcdef01234")
         self.assertEqual(code,413)
         srv.shutdown()
 
-    def test_worker_client_413_posts_sanitized_failure(self):
+    def test_worker_client_oversized_posts_sanitized_failure(self):
         import sys; sys.path.insert(0,".")
         from worker_client import run_once, ResultSubmissionError
         q=TaskQueue(); q.add("A","p")
@@ -1254,11 +1254,14 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
         cmd=f"python3 -c \"print('{marker}'*200000)\""  # ~2.2 MB stdout
         with self.assertRaises(ResultSubmissionError) as cm:
             run_once(base,"","muse-2",cmd)
-        self.assertIn("413",str(cm.exception))
+        # output is capped while reading (256KB), so the hub's 50KB
+        # result guard (422) fires instead of a 413 body rejection;
+        # either way a sanitized failure is posted, marker never leaks
+        self.assertIn("422",str(cm.exception))
         self.assertNotIn(marker,str(cm.exception))
         t=q.all()[0]
         self.assertEqual((t.status,t.retries),(TaskStatus.PENDING,1))
-        self.assertIn("413",t.error); self.assertNotIn(marker,t.error)
+        self.assertIn("422",t.error); self.assertNotIn(marker,t.error)
         srv.shutdown()
 
     def test_worker_client_compensation_rejection_is_reported(self):
@@ -1336,11 +1339,11 @@ class TestSecurityAudit(unittest.TestCase):
             return e.code, json.loads(e.read() or b"{}"), e.headers
     def test_owner_token_least_privilege_and_claim_nonce(self):
         q = TaskQueue(); a = q.add("A", "p")
-        srv, base = self._srv(q, token="shared-token-0123456789abcdef",
-                              owner_token="owner-token-0123456789abcdef0")
+        srv, base = self._srv(q, token="shared-token-0123456789abcdef0123",
+                              owner_token="owner-token-0123456789abcdef01234")
         try:
-            shared = "shared-token-0123456789abcdef"
-            owner = "owner-token-0123456789abcdef0"
+            shared = "shared-token-0123456789abcdef0123"
+            owner = "owner-token-0123456789abcdef01234"
             # collaborator cannot inject tasks, read, or run maintenance
             self.assertEqual(self._req(base, "/api/tasks", {"title": "x"}, shared)[0], 403)
             self.assertEqual(self._req(base, "/api/tasks", None, shared)[0], 403)
@@ -1387,3 +1390,168 @@ class TestSecurityAudit(unittest.TestCase):
         store = SQLiteStore(path); store.close()
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
         os.unlink(path)
+
+
+class TestV070Identity(unittest.TestCase):
+    """v0.7: independent worker identities, forced claim in protocol,
+    scoped idempotency, CSRF/content-type, type validation."""
+    OWNER = "owner-token-0123456789abcdef01234"
+    SHARED = "shared-token-0123456789abcdef0123"
+    W2 = "worker2-token-0123456789abcdef012"
+    W3 = "worker3-token-0123456789abcdef012"
+    def _srv(self, q, **kw):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(q, **kw))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def _req(self, base, path, obj=None, token="", headers=None, raw=None):
+        import json, urllib.request, urllib.error
+        data = raw if raw is not None else (
+            json.dumps(obj).encode() if obj is not None else None)
+        req = urllib.request.Request(base + path, data=data,
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": f"Bearer {token}"} if token else {}),
+                     **(headers or {})},
+            method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = r.read()
+                return r.status, json.loads(body) if body else None
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            return e.code, json.loads(body) if body else None
+    def _identities(self):
+        return {"muse-2": {"token": self.W2, "capabilities": ["research"],
+                           "max_concurrency": 1},
+                "muse-3": self.W3}
+    def test_worker_identity_binding_and_caps_ceiling(self):
+        q = TaskQueue()
+        a = q.add("A", "p", required_capabilities=["research"])
+        b = q.add("B", "p", required_capabilities=["coding"])
+        srv, base = self._srv(q, token=self.SHARED, owner_token=self.OWNER,
+                              worker_tokens=self._identities())
+        try:
+            # legacy shared token is dead once identities are configured
+            self.assertEqual(self._req(base, "/api/claim",
+                {"worker": "muse-2"}, self.SHARED)[0], 401)
+            # cannot act as another worker, cannot read/create
+            self.assertEqual(self._req(base, "/api/claim",
+                {"worker": "muse-3"}, self.W2)[0], 403)
+            self.assertEqual(self._req(base, "/api/workers",
+                {"worker": "muse-3", "capabilities": []}, self.W2)[0], 403)
+            self.assertEqual(self._req(base, "/api/tasks", None, self.W2)[0], 403)
+            self.assertEqual(self._req(base, "/api/tasks",
+                {"title": "x"}, self.W2)[0], 403)
+            # self-declared coding cap is clamped to assigned [research]:
+            # claims A (research), never B (coding)
+            code, env = self._req(base, "/api/claim",
+                {"capabilities": ["research", "coding"],
+                 "max_concurrency": 32}, self.W2)
+            self.assertEqual((code, env["task"]["id"]), (200, a.id))
+            self.assertEqual(q.get_worker("muse-2")["capabilities"], ["research"])
+            self.assertEqual(q.get_worker("muse-2")["max_concurrency"], 1)
+            # forged result: muse-2 token naming muse-3 -> identity gate;
+            # muse-3 token with stolen claim_id -> claim check
+            code, _ = self._req(base, "/api/message",
+                {"type": "result", "task_id": a.id, "worker": "muse-3",
+                 "ok": True, "result": "forged",
+                 "claim_id": env["task"]["claim_id"]}, self.W2)
+            self.assertEqual(code, 403)
+            code, _ = self._req(base, "/api/message",
+                {"type": "result", "task_id": a.id, "worker": "muse-3",
+                 "ok": True, "result": "forged",
+                 "claim_id": env["task"]["claim_id"]}, self.W3)
+            self.assertEqual(code, 409)
+            self.assertEqual(a.status, TaskStatus.RUNNING)
+            # owner of the claim reports fine (worker omitted -> bound name)
+            code, _ = self._req(base, "/api/message",
+                {"type": "result", "task_id": a.id, "ok": True,
+                 "result": "real", "claim_id": env["task"]["claim_id"]}, self.W2)
+            self.assertEqual(code, 200)
+            self.assertEqual(a.status, TaskStatus.DONE)
+            # muse-3 (no assigned ceiling) can claim the coding task
+            code, env = self._req(base, "/api/claim",
+                {"capabilities": ["coding"]}, self.W3)
+            self.assertEqual((code, env["task"]["id"]), (200, b.id))
+        finally:
+            srv.shutdown()
+    def test_identity_config_fail_closed(self):
+        from coordinator.identity import parse_worker_tokens
+        from coordinator.web import make_handler
+        with self.assertRaises(ValueError):  # duplicate token = one identity
+            parse_worker_tokens({"a": self.W2, "b": self.W2})
+        with self.assertRaises(ValueError):  # weak
+            parse_worker_tokens({"a": "short"})
+        with self.assertRaises(ValueError):  # proto-polluting name
+            parse_worker_tokens({"__proto__": self.W2})
+        with self.assertRaises(ValueError):  # worker token == owner token
+            make_handler(TaskQueue(), owner_token=self.W2,
+                         worker_tokens={"muse-2": self.W2})
+        with self.assertRaises(ValueError):  # weak shared token
+            make_handler(TaskQueue(), token="short")
+    def test_forced_claim_and_scoped_result_idempotency(self):
+        from coordinator import claim_msg, result_msg, apply_message
+        from coordinator.protocol import InvalidTransition
+        q = TaskQueue(); q.register_worker("w", max_concurrency=4)
+        a = q.add("A", "p"); b = q.add("B", "p")
+        apply_message(q, claim_msg(a.id, "w"))
+        apply_message(q, claim_msg(b.id, "w"))
+        with self.assertRaises(InvalidTransition):  # no claim_id: rejected
+            apply_message(q, result_msg(a.id, "w", True, result="x"))
+        apply_message(q, result_msg(a.id, "w", True, result="ok",
+                      idempotency_key="same", claim_id=a.claim_id))
+        # same raw key on another task is NOT swallowed
+        apply_message(q, result_msg(b.id, "w", True, result="ok2",
+                      idempotency_key="same", claim_id=b.claim_id))
+        self.assertEqual((a.status, b.status),
+                         (TaskStatus.DONE, TaskStatus.DONE))
+        # scoped create idempotency: another creator, same key, own task
+        q2 = TaskQueue()
+        t1 = q2.add("A", "p", idempotency_key="k", created_by="owner")
+        t2 = q2.add("A", "p", idempotency_key="k", created_by="other")
+        self.assertNotEqual(t1.id, t2.id)
+        self.assertEqual(q2.add("A", "p", idempotency_key="k",
+                                created_by="owner").id, t1.id)
+    def test_csrf_content_type_and_type_validation(self):
+        q = TaskQueue()
+        srv, base = self._srv(q, owner_token=self.OWNER)
+        try:
+            # text/plain simple request (CSRF shape) refused
+            code, _ = self._req(base, "/api/tasks", raw=b'{"title":"x"}',
+                token=self.OWNER, headers={"Content-Type": "text/plain"})
+            self.assertEqual(code, 415)
+            # cross-origin browser POST refused
+            code, _ = self._req(base, "/api/tasks", {"title": "x"},
+                token=self.OWNER,
+                headers={"Origin": "https://evil.example.com"})
+            self.assertEqual(code, 403)
+            # numeric title / infinite priority / secret context refused
+            self.assertEqual(self._req(base, "/api/tasks",
+                {"title": 123}, self.OWNER)[0], 400)
+            self.assertEqual(self._req(base, "/api/tasks",
+                {"title": "x", "priority": "high"}, self.OWNER)[0], 400)
+            code, env = self._req(base, "/api/tasks",
+                {"title": "x", "priority": 10 ** 9}, self.OWNER)
+            self.assertEqual(code, 201)
+            self.assertEqual(env["task"]["priority"], 1000)  # clamped
+            self.assertEqual(self._req(base, "/api/tasks",
+                {"title": "x", "context": "api_key=abcdefgh12345678"},
+                self.OWNER)[0], 422)
+            # negative maintenance timeout refused
+            self.assertEqual(self._req(base, "/api/maintenance/stalls",
+                {"timeout_sec": -5}, self.OWNER)[0], 400)
+        finally:
+            srv.shutdown()
+    def test_child_env_has_no_hub_credentials(self):
+        import os
+        from coordinator.procutil import run_capped
+        os.environ["COORDINATOR_TOKEN"] = "should-not-leak"
+        try:
+            rc, out, _ = run_capped(
+                "python3 -c \"import os;print(os.environ.get("
+                "'COORDINATOR_TOKEN','absent'))\"", "")
+        finally:
+            del os.environ["COORDINATOR_TOKEN"]
+        self.assertEqual((rc, out.strip()), (0, "absent"))

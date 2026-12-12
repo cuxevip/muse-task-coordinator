@@ -7,9 +7,10 @@
 - CommandAdapter: run a shell command, task JSON on stdin, stdout = result.
 - HttpAdapter: POST envelope to a collaborator endpoint, expect result message JSON.
 """
-import json, subprocess, time, urllib.request
+import json, time, urllib.request
 from .protocol import task_envelope, decode
 from .netguard import check_url, urlopen
+from .procutil import run_capped
 
 class EchoAdapter:
     def __call__(self, task): return f"[{task.title}] {task.prompt}"
@@ -33,10 +34,11 @@ class CommandAdapter:
     def __init__(self, command, timeout=3600):
         self.command, self.timeout = command, timeout
     def __call__(self, task):
-        p = subprocess.run(self.command, shell=True, input=json.dumps(task_envelope(task)),
-                           capture_output=True, text=True, timeout=self.timeout)
-        if p.returncode != 0: raise RuntimeError(p.stderr.strip() or f"exit {p.returncode}")
-        return p.stdout.strip()
+        # No hub credentials in the child env; output capped while reading.
+        rc, out, err = run_capped(self.command, json.dumps(task_envelope(task)),
+                                  timeout=self.timeout)
+        if rc != 0: raise RuntimeError(err.strip()[-500:] or f"exit {rc}")
+        return out.strip()
 
 class HttpAdapter:
     def __init__(self, url, timeout=3600, headers=None, allow_http=False):

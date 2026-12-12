@@ -2,7 +2,7 @@
 
 [English](MULTI-CLAUDE.en.md) · [Worker 教程](WORKER.md) · [VPS 教程](VPS.md) · [发给 Muse 的一键部署提示词](DEPLOY-PROMPT.md) · [API](API.md) · [示例](EXAMPLES.md)
 
-无论中枢部署在 Cloudflare Worker、VPS systemd 还是 VPS Docker，聚合几个 Muse 的方法都一样：**只建一个中枢，所有 Muse 连同一个中枢地址、用同一把协作者令牌、各自取唯一名字**。中枢是任务队列与结果汇总点，不是群聊，也不共享各 Muse 的记忆；任务背景必须写进每个任务的 `context`，上游结果由领取信封的 `upstream_results` 带给下游。
+无论中枢部署在 Cloudflare Worker、VPS systemd 还是 VPS Docker，聚合几个 Muse 的方法都一样：**只建一个中枢，所有 Muse 连同一个中枢地址、各自一把独立身份令牌（`COORDINATOR_WORKER_TOKENS` 绑定名字，v0.7）、各自取唯一名字**；旧共享令牌在配置独立身份后失效，仅保留给可信协作者模式。中枢是任务队列与结果汇总点，不是群聊，也不共享各 Muse 的记忆；任务背景必须写进每个任务的 `context`，上游结果由领取信封的 `upstream_results` 带给下游。
 
 ```text
 主人 / 主 Muse（拆任务、建任务、验收汇总）

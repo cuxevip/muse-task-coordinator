@@ -2,7 +2,7 @@
 
 [中文](MULTI-MUSE.md) · [Worker guide](WORKER.en.md) · [VPS guide](VPS.en.md) · [Deploy prompts for Muse](DEPLOY-PROMPT.en.md) · [API](API.md) · [Examples](EXAMPLES.md)
 
-Whichever hub you deploy — Cloudflare Worker, VPS systemd, or VPS Docker — gathering several Muse agents works the same way: **deploy exactly one hub, point every Muse at the same hub URL with the same worker token, and give each one a unique name**. The hub is a task queue and result collection point, not a group chat, and it does not share memory between Muse agents: put the background in each task's `context`, and upstream results reach downstream tasks via `upstream_results` in the claim envelope.
+Whichever hub you deploy — Cloudflare Worker, VPS systemd, or VPS Docker — gathering several Muse agents works the same way: **deploy exactly one hub, point every Muse at the same hub URL, give each one its own identity token (`COORDINATOR_WORKER_TOKENS`, bound to its name, v0.7) and a unique name**; the legacy shared token stops working once identities are configured and remains only for trusted-collaborator mode. The hub is a task queue and result collection point, not a group chat, and it does not share memory between Muse agents: put the background in each task's `context`, and upstream results reach downstream tasks via `upstream_results` in the claim envelope.
 
 ```text
 Owner / lead Muse (splits work, creates tasks, verifies, summarizes)

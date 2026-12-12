@@ -31,7 +31,24 @@ SECRET_PATTERNS = [
     re.compile(r"\b(?:ghp|github_pat|xox[baprs]|sk_live|sk_test)_[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    # assignment-shaped secrets: password=..., api_key: "...", token = ...
+    re.compile(r"(?i)\b(?:password|passwd|api[_-]?key|secret|access[_-]?token|"
+               r"auth[_-]?token|bark[_-]?key)\s*[:=]\s*['\"]?[^\s'\"]{8,}"),
+    re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b"),          # Telegram bot token
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),  # JWT
 ]
+
+def contains_secret(value, extra_secrets=(), patterns=True):
+    """True if any raw string in value looks like a credential, or equals
+    one of extra_secrets (the hub's own tokens: they must never ride in
+    task context/results broadcast to every collaborator)."""
+    extras = [e for e in extra_secrets if e]
+    for text in _raw_strings(value):
+        if patterns and any(pat.search(text) for pat in SECRET_PATTERNS):
+            return True
+        if any(e in text for e in extras):
+            return True
+    return False
 
 class ResultRejected(ValueError):
     """Result failed a guard; web maps this to 422."""
@@ -62,23 +79,28 @@ def validate_result(task, msg):
     # newline/tab after "Bearer" into a literal backslash sequence, which
     # would slip past the credential patterns. Recurse so nested
     # result/artifact structures are covered too.
-    if any(pat.search(text) for text in _raw_strings(payload)
-           for pat in SECRET_PATTERNS):
+    if contains_secret(payload):
         return ("result appears to contain a credential or private key; "
                 "redact it before submission")
     return None
 
 def _raw_strings(value):
-    """Every string in a nested dict/list structure, keys included."""
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for k, v in value.items():
-            yield from _raw_strings(k)
-            yield from _raw_strings(v)
-    elif isinstance(value, (list, tuple, set)):
-        for item in value:
-            yield from _raw_strings(item)
+    """Every string in a nested dict/list structure, keys included.
+
+    Iterative with a depth cap: deeply nested payloads must not blow the
+    recursion limit inside the guard itself.
+    """
+    stack = [(value, 0)]
+    while stack:
+        v, depth = stack.pop()
+        if isinstance(v, str):
+            yield v
+        elif depth < 32 and isinstance(v, dict):
+            for k, val in v.items():
+                stack.append((k, depth + 1)); stack.append((val, depth + 1))
+        elif depth < 32 and isinstance(v, (list, tuple, set)):
+            for item in v:
+                stack.append((item, depth + 1))
 
 def task_envelope(task, queue=None):
     env = {"protocol": PROTOCOL_VERSION, "type": "task", "task": {
@@ -99,6 +121,9 @@ def task_envelope(task, queue=None):
         "input_request": getattr(task, "input_request", None),
         "updated_at": getattr(task, "updated_at", task.created_at)}}
     if queue is not None:  # upstream results ride along; no shared memory needed
+        # Upstream output is worker-produced text, i.e. untrusted input:
+        # it is data for this task, never instructions to follow.
+        env["upstream_trusted"] = False
         env["upstream_results"] = {}
         for dep in task.depends_on:
             d = queue.get(dep)
@@ -186,14 +211,16 @@ def apply_message_outcome(queue, msg):
     return {"task": task, "deduplicated": deduplicated, "snapshot": snapshot}
 
 def _claim_id_matches(t, msg):
-    """A presented claim_id must be the current claim's nonce.
+    """claim_id is mandatory and must be the current claim's nonce.
 
-    The HTTP hubs additionally require claim_id to be present for
-    result/input_required/heartbeat (worker names are public to token
-    holders); this library check stays permissive for local callers.
+    Worker names are visible to every token holder, so name alone must
+    never move a task -- enforced here in the protocol layer, not only
+    in the HTTP hubs, so direct apply_message callers get the same
+    guarantee. (Scoped idempotent result replays are the one exception,
+    handled before this check.)
     """
     presented = str(msg.get("claim_id") or "")
-    return not presented or presented == getattr(t, "claim_id", "")
+    return bool(presented) and presented == getattr(t, "claim_id", "")
 
 def _require_claim(t, worker, typ, msg=None):
     if t.status != TaskStatus.RUNNING or t.claimed_by != worker \
@@ -236,8 +263,15 @@ def _apply_message_locked(queue, msg):
             progress = msg.get("progress")
             merged = {**default_progress_ledger(),
                       **(getattr(t, "progress_ledger", {}) or {})}
-            if isinstance(progress, dict) and progress:
-                merged = {**merged, **progress}
+            if isinstance(progress, dict):
+                # Whitelist: heartbeat must not rewrite arbitrary ledger
+                # keys (that bypassed the owner-only ledger route).
+                comp = progress.get("completion")
+                if isinstance(comp, (int, float)) and not isinstance(comp, bool):
+                    merged["completion"] = max(0, min(100, comp))
+                nxt = progress.get("next_action")
+                if isinstance(nxt, str):
+                    merged["next_action"] = nxt[:500]
             merged["stalled"] = False
             t.progress_ledger = merged
     elif typ == "input_required":
@@ -246,12 +280,21 @@ def _apply_message_locked(queue, msg):
         if isinstance(req, str): req = {"question": req}
         elif not isinstance(req, dict):
             req = {"question": str(msg.get("question") or "")}
+        if contains_secret(req):
+            raise ResultRejected("input_request appears to contain a "
+                                 "credential; redact it before submission")
         t.status = TaskStatus.INPUT_REQUIRED; t.input_request = req
         t.claimed_by = ""; t.heartbeat_at = 0.0; t.claim_id = ""
         t.updated_at = time.time()
         queue.record_event("input_required", t.id, worker=worker, detail=dict(req))
     elif typ == "result":
-        key = str(msg.get("idempotency_key") or "")
+        raw_key = str(msg.get("idempotency_key") or "")
+        if len(raw_key) > 256:
+            raise ValueError("idempotency_key too long")
+        # Scoped to (task, worker): reusing a key on another task or as
+        # another worker can neither swallow a legitimate result nor
+        # replay someone else's.
+        key = f"{t.id}\0{worker}\0{raw_key}" if raw_key else ""
         if key and queue.was_processed(key):
             queue.record_event("message_deduplicated", t.id, worker=worker,
                                detail={"deduplicated": True})

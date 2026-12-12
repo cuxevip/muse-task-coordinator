@@ -20,7 +20,8 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
  acceptance TEXT DEFAULT '', budget TEXT DEFAULT '{}',
  task_ledger TEXT DEFAULT '{}', progress_ledger TEXT DEFAULT '{}',
  stall_count INTEGER DEFAULT 0, input_request TEXT, updated_at REAL DEFAULT 0,
- claim_id TEXT DEFAULT '', notified INTEGER DEFAULT 0)"""
+ claim_id TEXT DEFAULT '', notified INTEGER DEFAULT 0,
+ created_by TEXT DEFAULT '')"""
 WORKERS_SCHEMA = """CREATE TABLE IF NOT EXISTS workers(name TEXT PRIMARY KEY, data TEXT)"""
 EVENTS_SCHEMA = """CREATE TABLE IF NOT EXISTS events(
  seq INTEGER PRIMARY KEY, ts REAL, type TEXT, task_id TEXT, worker TEXT, detail TEXT)"""
@@ -28,7 +29,7 @@ PROCESSED_SCHEMA = """CREATE TABLE IF NOT EXISTS processed_keys(key TEXT PRIMARY
 COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
         "depends_on,context,claimed_by,heartbeat_at,priority,idempotency_key,artifacts,"
         "required_capabilities,role,expected_output,acceptance,budget,task_ledger,"
-        "progress_ledger,stall_count,input_request,updated_at,claim_id,notified")
+        "progress_ledger,stall_count,input_request,updated_at,claim_id,notified,created_by")
 NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT ''"),
             ("artifacts","TEXT DEFAULT '[]'"), ("required_capabilities","TEXT DEFAULT '[]'"),
             ("role","TEXT DEFAULT 'general'"), ("expected_output","TEXT DEFAULT ''"),
@@ -36,7 +37,8 @@ NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT '
             ("task_ledger","TEXT DEFAULT '{}'"), ("progress_ledger","TEXT DEFAULT '{}'"),
             ("stall_count","INTEGER DEFAULT 0"), ("input_request","TEXT"),
             ("updated_at","REAL DEFAULT 0"), ("claim_id","TEXT DEFAULT ''"),
-            ("notified","INTEGER DEFAULT 0"))
+            ("notified","INTEGER DEFAULT 0"),
+            ("created_by","TEXT DEFAULT ''"))
 
 def _safe_depends_on(raw):
     """Stored depends_on, repaired -> (kept_ids, dropped_count).
@@ -103,7 +105,8 @@ class SQLiteStore:
                          if getattr(t, "input_request", None) is not None else None,
                          getattr(t, "updated_at", 0.0) or t.created_at,
                          getattr(t, "claim_id", "") or "",
-                         1 if getattr(t, "notified", False) else 0))
+                         1 if getattr(t, "notified", False) else 0,
+                         getattr(t, "created_by", "") or ""))
                 for w in snap["workers"]:
                     self._db.execute("INSERT OR REPLACE INTO workers VALUES (?,?)",
                                      (w["name"], json.dumps(w, ensure_ascii=False)))
@@ -157,9 +160,11 @@ class SQLiteStore:
                      input_request=json.loads(r[24]) if r[24] else None,
                      updated_at=r[25] or r[7] or time.time(),
                      claim_id="" if resumed else (r[26] or ""),
-                     notified=bool(r[27]))
+                     notified=bool(r[27]),
+                     created_by=(r[28] or "") if len(r) > 28 else "")
             q._tasks[t.id] = t
-            if t.idempotency_key: q._idem[t.idempotency_key] = t.id
+            if t.idempotency_key:  # scoped to creator, as in queue.add
+                q._idem[f"{t.created_by}\0{t.idempotency_key}"] = t.id
         for name, data in worker_rows:
             try:
                 w=json.loads(data)
@@ -172,7 +177,7 @@ class SQLiteStore:
         q._events=[{"seq":r[0],"ts":r[1],"type":r[2],"task_id":r[3] or "",
                     "worker":r[4] or "","detail":json.loads(r[5] or "{}")} for r in ev_rows]
         q._event_seq=q._events[-1]["seq"] if q._events else 0
-        q._processed={r[0] for r in key_rows}
+        q._processed={r[0]: True for r in key_rows}
         for tid, deps, dropped in repairs:
             q.record_event("depends_on_repaired", tid,
                            detail={"kept": deps, "dropped": dropped})

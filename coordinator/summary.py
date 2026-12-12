@@ -1,4 +1,24 @@
+import re
 from .queue import TaskStatus
+
+_MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+|<>])")
+
+def md_escape(text):
+    """Escape worker-produced text for Markdown export: a result must not
+    inject links/images/raw HTML ([x](javascript:...) etc.) into the
+    exported report a human opens."""
+    return _MD_SPECIAL.sub(r"\\\1", str(text or ""))
+
+def _artifact_line(a):
+    name = md_escape(a.get("name", ""))
+    url = str(a.get("url") or "")
+    # Only http(s) becomes a link, with parens/space percent-encoded so
+    # the URL cannot break out of the link destination.
+    if url.startswith(("http://", "https://")):
+        safe = url.replace(" ", "%20").replace("(", "%28").replace(")", "%29") \
+                  .replace("<", "%3C").replace(">", "%3E")
+        return f"- 产物: [{name}]({safe})"
+    return f"- 产物: {name}" + (f" ({md_escape(url)})" if url else "")
 
 def summarize(queue):
     """Markdown summary of all task results, incl. artifact references."""
@@ -8,13 +28,13 @@ def summarize(queue):
            f"canceled={counts.get('canceled',0)}",""]
     for t in queue.all():
         mark={"done":"✅","failed":"❌","canceled":"🚫","input_required":"❓"}.get(t.status.value,"⏳")
-        lines.append(f"## {mark} {t.title} ({t.id})")
+        lines.append(f"## {mark} {md_escape(t.title)} ({t.id})")
         if t.status==TaskStatus.INPUT_REQUIRED and getattr(t,"input_request",None):
-            lines.append(f"等待输入: {t.input_request.get('question') or t.input_request}")
-        lines.append(t.result if t.status==TaskStatus.DONE else t.error or t.status.value)
+            q = t.input_request.get('question') if isinstance(t.input_request, dict) else t.input_request
+            lines.append(f"等待输入: {md_escape(q or t.input_request)}")
+        lines.append(md_escape(t.result if t.status==TaskStatus.DONE else t.error or t.status.value))
         for a in getattr(t, "artifacts", []) or []:
-            lines.append(f"- 产物: [{a['name']}]({a['url']})" if a.get("url")
-                         else f"- 产物: {a['name']}")
+            lines.append(_artifact_line(a))
         lines.append("")
     return "\n".join(lines)
 
@@ -28,6 +48,7 @@ def summary_dict(queue, version=""):
             "tasks": [{"id": t.id, "title": t.title, "status": t.status.value,
                        "claimed_by": t.claimed_by, "priority": t.priority,
                        "retries": t.retries, "result": t.result, "error": t.error,
+                       "created_by": getattr(t, "created_by", ""),
                        "required_capabilities": list(getattr(t, "required_capabilities", []) or []),
                        "artifacts": list(getattr(t, "artifacts", []) or []),
                        "role": getattr(t, "role", "general"),

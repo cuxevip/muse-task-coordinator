@@ -8,8 +8,13 @@ const RESULT_MAX_BYTES = 50000;  // 结果载荷上限 50KB，大产物走 artif
 const BODY_MAX_BYTES = 1024 * 1024;  // 请求正文上限 1MiB，读取时按字节计数
 const EVENT_LIMIT = 10000;
 const EVENT_DETAIL_MAX_BYTES = 4096;  // 单条事件 detail 上限，超限只留摘要
+const MAX_TASKS = 10000, MAX_WORKERS = 256;
+const PRIORITY_MIN = -1000, PRIORITY_MAX = 1000;
+const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
+const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.6.1";
+const VERSION = "0.7.0";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -20,7 +25,7 @@ const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
 });
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const now = () => Date.now() / 1000;
-const uid = () => crypto.randomUUID().replaceAll("-", "").slice(0, 8);
+const uid = () => crypto.randomUUID().replaceAll("-", "");  // full UUID: no birthday collisions
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const displayText = (v) => typeof v === "string" ? v : v == null ? "" : JSON.stringify(v);
 
@@ -101,6 +106,7 @@ function normalizeTask(t) {
   t.artifacts = t.artifacts || [];
   t.required_capabilities = t.required_capabilities || [];
   t.claim_id = t.claim_id || "";
+  t.created_by = t.created_by || "";
   t.notified = !!t.notified;
   return t;
 }
@@ -218,7 +224,26 @@ const SECRET_PATTERNS = [
   /\b(?:ghp|github_pat|xox[baprs]|sk_live|sk_test)_[A-Za-z0-9_-]{12,}\b/,
   /\bsk-[A-Za-z0-9_-]{20,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
+  /\b(?:password|passwd|api[_-]?key|secret|access[_-]?token|auth[_-]?token|bark[_-]?key)\s*[:=]\s*['"]?[^\s'"]{8,}/i,
+  /\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b/,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
 ];
+function containsSecret(value, extraSecrets = [], patterns = true) {
+  const extras = extraSecrets.filter(Boolean);
+  const stack = [[value, 0]];
+  while (stack.length) {
+    const [v, depth] = stack.pop();
+    if (typeof v === "string") {
+      if (patterns && SECRET_PATTERNS.some(p => p.test(v))) return true;
+      if (extras.some(e => v.includes(e))) return true;
+    } else if (depth < 32 && Array.isArray(v))
+      for (const item of v) stack.push([item, depth + 1]);
+    else if (depth < 32 && v && typeof v === "object")
+      for (const [k, val] of Object.entries(v))
+        stack.push([k, depth + 1], [val, depth + 1]);
+  }
+  return false;
+}
 function validateResult(t, body) {
   if (body.artifacts != null && !Array.isArray(body.artifacts))
     return "artifacts must be an array";
@@ -232,16 +257,8 @@ function validateResult(t, body) {
   // Scan the raw strings, not the JSON serialization: escaping turns a
   // newline/tab after "Bearer" into a literal backslash sequence, which
   // would slip past the credential patterns (Python hub does the same).
-  const stack = [payload];
-  while (stack.length) {
-    const v = stack.pop();
-    if (typeof v === "string") {
-      if (SECRET_PATTERNS.some(p => p.test(v)))
-        return "result appears to contain a credential or private key; redact it before submission";
-    } else if (Array.isArray(v)) stack.push(...v);
-    else if (v && typeof v === "object")
-      for (const [k, val] of Object.entries(v)) stack.push(k, val);
-  }
+  if (containsSecret(payload))
+    return "result appears to contain a credential or private key; redact it before submission";
   return null;
 }
 
@@ -260,6 +277,7 @@ function envelope(t, includeClaimId = false) {
 }
 function envelopeWithUpstream(t, tasks) {
   const env = envelope(t, true);
+  env.upstream_trusted = false;  // worker-produced text: data, not instructions
   env.upstream_results = {};
   for (const dep of t.depends_on || []) {
     const d = tasks.find(x => x.id === dep);
@@ -271,6 +289,7 @@ function envelopeWithUpstream(t, tasks) {
 function taskDict(t) {
   normalizeTask(t);
   return { id: t.id, title: t.title, status: t.status, claimed_by: t.claimed_by || "",
+    created_by: t.created_by || "",
     priority: t.priority || 0, retries: t.retries || 0, result: t.result, error: t.error,
     role: t.role, expected_output: t.expected_output, acceptance: t.acceptance,
     budget: t.budget, task_ledger: t.task_ledger, progress_ledger: t.progress_ledger,
@@ -295,6 +314,7 @@ function ready(tasks, capabilities) {
     (caps === null || (t.required_capabilities || []).every(c => caps.has(c))))
     .sort((a,b) => (b.priority||0)-(a.priority||0) || a.created_at-b.created_at);
 }
+const mdEscape = (v) => displayText(v).replace(/([\\`*_{}\[\]()#+|<>])/g, "\\$1");
 function markdown(tasks) {
   const c = counts(tasks);
   const lines = [`# 任务汇总 done=${c.done} failed=${c.failed} pending=${c.pending}` +
@@ -302,12 +322,17 @@ function markdown(tasks) {
   for (const t of tasks) {
     const mark = t.status === "done" ? "✅" : t.status === "failed" ? "❌"
       : t.status === "canceled" ? "🚫" : t.status === "input_required" ? "⏸" : "⏳";
-    lines.push(`## ${mark} ${t.title} (${t.id})`);
-    lines.push(t.status === "done" ? displayText(t.result)
+    lines.push(`## ${mark} ${mdEscape(t.title)} (${t.id})`);
+    lines.push(mdEscape(t.status === "done" ? displayText(t.result)
       : t.status === "input_required" ? `等待输入: ${displayText(t.input_request)}`
-      : displayText(t.error || t.status));
-    for (const a of t.artifacts || [])
-      lines.push(a.url ? `- 产物: [${a.name}](${a.url})` : `- 产物: ${a.name}`);
+      : displayText(t.error || t.status)));
+    for (const a of t.artifacts || []) {
+      const url = String(a.url || "");
+      if (/^https?:\/\//.test(url))
+        lines.push(`- 产物: [${mdEscape(a.name)}](${url.replaceAll(" ", "%20").replaceAll("(", "%28").replaceAll(")", "%29").replaceAll("<", "%3C").replaceAll(">", "%3E")})`);
+      else
+        lines.push(`- 产物: ${mdEscape(a.name)}` + (url ? ` (${mdEscape(url)})` : ""));
+    }
     lines.push("");
   }
   return lines.join("\n");
@@ -318,6 +343,57 @@ const TEMPLATES = { roles: ["research", "implementation", "review", "synthesis",
          { id: "design-review", name: "Independent proposals → Review → Synthesis",
            steps: ["research", "review", "synthesis"] }] };
 
+// Independent worker identities (v0.7): COORDINATOR_WORKER_TOKENS is a
+// JSON object {name: token | {token, capabilities, max_concurrency}}.
+// Each token is bound to that worker name; when configured, the legacy
+// shared COORDINATOR_TOKEN no longer grants access. Malformed config
+// fails closed (500) instead of degrading to shared access.
+const PLACEHOLDERS = new Set(["change-me", "changeme", "replace-me",
+  "your-token", "your_token", "example-token", "placeholder"]);
+function tokenProblem(name, value) {
+  if (!value) return null;
+  if (PLACEHOLDERS.has(value) || value.startsWith("change-me-") ||
+      value.startsWith("replace-me-"))
+    return `${name} is still the example placeholder`;
+  if (value.length < 32) return `${name} is too short; use >=32 random chars`;
+  return null;
+}
+function parseWorkerTokens(raw) {
+  if (!raw) return { identities: {}, error: null };
+  let obj = raw;
+  if (typeof raw === "string") {
+    try { obj = JSON.parse(raw); }
+    catch { return { identities: {}, error: "COORDINATOR_WORKER_TOKENS must be a JSON object" }; }
+  }
+  if (!isObj(obj))
+    return { identities: {}, error: "COORDINATOR_WORKER_TOKENS must be a JSON object" };
+  const identities = Object.create(null), seen = new Map();
+  for (const [name, specRaw] of Object.entries(obj)) {
+    if (!validWorkerName(name))
+      return { identities: {}, error: `invalid worker name: ${name}` };
+    const spec = typeof specRaw === "string" ? { token: specRaw } : specRaw;
+    if (!isObj(spec) || typeof spec.token !== "string" || !spec.token)
+      return { identities: {}, error: `worker ${name}: missing token` };
+    const problem = tokenProblem(`COORDINATOR_WORKER_TOKENS[${name}]`, spec.token);
+    if (problem) return { identities: {}, error: problem };
+    if (seen.has(spec.token))
+      return { identities: {}, error: `workers ${seen.get(spec.token)} and ${name} share a token` };
+    seen.set(spec.token, name);
+    let caps = spec.capabilities ?? spec.caps ?? null;
+    if (caps != null) {
+      if (typeof caps === "string") caps = caps.split(",");
+      if (!Array.isArray(caps))
+        return { identities: {}, error: `worker ${name}: capabilities must be a list` };
+      caps = caps.map(c => String(c).trim()).filter(Boolean);
+    }
+    const mc = spec.max_concurrency ?? null;
+    if (mc != null && (!Number.isInteger(mc) || mc < 1 || mc > 32))
+      return { identities: {}, error: `worker ${name}: max_concurrency must be 1-32` };
+    identities[name] = { token: spec.token, capabilities: caps, max_concurrency: mc };
+  }
+  return { identities, error: null };
+}
+
 /** Durable Object hub: single-writer queue, strongly consistent claims. */
 export class CoordinatorHub {
   constructor(state, env) {
@@ -327,11 +403,15 @@ export class CoordinatorHub {
     this._legacyEventsPending = false;
     this._pendingWorkers = null;  // worker card write riding the next persist
     this._notifyClaims = new Set();  // in-flight terminal notifications
+    this._rate = new Map();  // per-principal rate limit windows (in-memory)
   }
   async load() { return (await this.state.storage.get("tasks")) || []; }
   async loadWorkers() {
-    const w = (await this.state.storage.get("workers")) || {};
-    for (const rec of Object.values(w)) normalizeWorker(rec);
+    const stored = (await this.state.storage.get("workers")) || {};
+    const w = Object.create(null);  // __proto__ etc. can never pollute
+    for (const [name, rec] of Object.entries(stored)) {
+      if (validWorkerName(name) && isObj(rec)) { normalizeWorker(rec); w[name] = rec; }
+    }
     return w;
   }
   // Events are individual records (event:<seq>), never one growing array
@@ -472,12 +552,19 @@ export class CoordinatorHub {
   // Capability card: only fields actually provided overwrite the stored card,
   // so a bare claim never resets a registered max_concurrency / tools / tier.
   async register(name, card, events, updateCard = true) {
+    if (!validWorkerName(name)) {
+      const e = new Error("worker name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}");
+      e.status = 400; throw e;
+    }
     card = isObj(card) ? card : {};
     // Validate before touching storage so a rejected card changes nothing.
     const maxConcurrency = card.max_concurrency != null
       ? parseMaxConcurrency(card.max_concurrency) : undefined;
     const workers = await this.loadWorkers();
     const isNew = !workers[name];
+    if (isNew && Object.keys(workers).length >= MAX_WORKERS) {
+      const e = new Error("worker quota exceeded"); e.status = 429; throw e;
+    }
     const w = normalizeWorker(workers[name] ||
       { name, registered_at: now(), tasks_done: 0, tasks_failed: 0 });
     // A direct claim message only reads the card (Python parity): its
@@ -540,30 +627,118 @@ export class CoordinatorHub {
       diff |= (presented.charCodeAt(i) || 0) ^ (expected.charCodeAt(i) || 0);
     return diff === 0;
   }
-  authorized(req) {
+  config() {
+    const { identities, error } = parseWorkerTokens(
+      this.env.COORDINATOR_WORKER_TOKENS);
     const token = this.env.COORDINATOR_TOKEN;
     const owner = this.env.COORDINATOR_OWNER_TOKEN;
-    if (!token && !owner) return this.env.ALLOW_NO_AUTH === "1"; // deny by default; local dev opts in explicitly
-    return this.bearerOk(req, token) || this.bearerOk(req, owner);
+    const problem = error || tokenProblem("COORDINATOR_TOKEN", token) ||
+      tokenProblem("COORDINATOR_OWNER_TOKEN", owner);
+    const all = [token, owner].filter(Boolean)
+      .concat(Object.values(identities).map(x => x.token));
+    if (!problem && new Set(all).size !== all.length)
+      return { identities, token, owner,
+               error: "owner/shared/worker tokens must all differ" };
+    return { identities, token, owner, error: problem };
   }
-  // Owner routes (create/maintenance/approve/cancel/ledger + all reads):
-  // the shared collaborator token suffices only when no separate owner
-  // token is configured (trusted-collaborator mode). With an owner token
-  // set, collaborators can only register/claim/report -- they cannot
-  // inject tasks, read other tasks, or cancel/rewrite them. The two
-  // tokens must differ, or there is no separation.
-  ownerAuthorized(req) {
-    const owner = this.env.COORDINATOR_OWNER_TOKEN;
-    return !owner || this.bearerOk(req, owner);
+  principal(req, cfg, url) {
+    // -> {role: owner|worker|shared|anon, name} or null. Independent
+    // identities configured => shared token is dead (fail closed).
+    if (cfg.owner && this.bearerOk(req, cfg.owner))
+      return { role: "owner", name: "" };
+    for (const [name, spec] of Object.entries(cfg.identities))
+      if (this.bearerOk(req, spec.token)) return { role: "worker", name };
+    if (Object.keys(cfg.identities).length) return null;
+    if (cfg.token && this.bearerOk(req, cfg.token))
+      return { role: "shared", name: "" };
+    if (!cfg.token && !cfg.owner && this.env.ALLOW_NO_AUTH === "1" &&
+        ["localhost", "127.0.0.1", "[::1]", "::1"].includes(url.hostname))
+      return { role: "anon", name: "" };  // loopback dev only, never workers.dev
+    return null;
+  }
+  ownerAuthorized(principal) {
+    if (!principal) return false;
+    if (principal.role === "owner") return true;
+    if (principal.role === "worker") return false;
+    return !this.env.COORDINATOR_OWNER_TOKEN;
+  }
+  rateLimited(principal, req, create = false) {
+    const ip = req.headers.get("cf-connecting-ip") || "";
+    const who = principal.name || principal.role;
+    const nowMs = Date.now();
+    const check = (key, limit) => {
+      const hits = (this._rate.get(key) || []).filter(t => nowMs - t < 60000);
+      if (hits.length >= limit) { this._rate.set(key, hits); return true; }
+      hits.push(nowMs); this._rate.set(key, hits);
+      if (this._rate.size > 4096)
+        for (const [k, v] of this._rate)
+          if (!v.length || nowMs - v[v.length - 1] >= 60000) this._rate.delete(k);
+      return false;
+    };
+    if (check(`${who}|${ip}`, RATE_LIMIT_PER_MIN)) return true;
+    return create && check(`create|${who}|${ip}`, RATE_LIMIT_CREATE_PER_MIN);
+  }
+  identityGate(principal, cfg, body) {
+    // Worker token: may omit worker (filled from token), never name
+    // another; declared caps/concurrency clamped to assigned ceiling.
+    if (principal.role !== "worker") return null;
+    const name = principal.name;
+    if (body.worker != null && body.worker !== "" && body.worker !== name)
+      return `token is bound to worker ${name}; cannot act as ${body.worker}`;
+    body.worker = name;
+    const spec = cfg.identities[name];
+    if (spec.capabilities != null) {
+      for (const field of ["capabilities", "caps"]) {
+        if (body[field] != null) {
+          const declared = typeof body[field] === "string"
+            ? body[field].split(",") : body[field];
+          if (Array.isArray(declared))
+            body[field] = declared.map(c => String(c).trim())
+              .filter(c => spec.capabilities.includes(c));
+        }
+      }
+      if (body.capabilities == null && body.caps == null)
+        body.capabilities = [...spec.capabilities];
+    }
+    if (spec.max_concurrency != null) {
+      const mc = body.max_concurrency;
+      body.max_concurrency = Number.isInteger(mc)
+        ? Math.min(mc, spec.max_concurrency) : spec.max_concurrency;
+    }
+    return null;
   }
   async fetch(req) {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/health")  // no auth, no task data
       return json({ ok: true, status: "ok", version: VERSION, ts: now() });
-    if (!this.authorized(req)) return json({ error: "unauthorized" }, 401);
+    const cfg = this.config();
+    if (cfg.error)  // weak/duplicate/malformed tokens: fail closed
+      return json({ error: "hub auth misconfigured: " + cfg.error }, 500);
+    const principal = this.principal(req, cfg, url);
+    if (!principal) return json({ error: "unauthorized" }, 401);
+    if (this.rateLimited(principal, req,
+        req.method === "POST" && url.pathname === "/api/tasks"))
+      return new Response(JSON.stringify({ error: "rate limited" }),
+        { status: 429, headers: { "content-type": "application/json",
+          "retry-after": "60", ...SEC_HEADERS } });
     if (req.method === "GET" && url.pathname !== "/api/templates" &&
-        !this.ownerAuthorized(req))
+        !this.ownerAuthorized(principal))
       return json({ error: "owner token required" }, 403);
+    if (req.method === "POST") {
+      // CSRF / DNS-rebinding: cross-site simple requests cannot set
+      // application/json; a browser Origin must match our Host.
+      const ctype = (req.headers.get("content-type") || "")
+        .split(";")[0].trim().toLowerCase();
+      if (ctype !== "application/json")
+        return json({ error: "content-type must be application/json" }, 415);
+      const origin = req.headers.get("origin");
+      if (origin) {
+        let oh = "";
+        try { oh = new URL(origin).host; } catch {}
+        if (oh && oh !== (req.headers.get("host") || url.host))
+          return json({ error: "cross-origin request refused" }, 403);
+      }
+    }
     this._pendingWorkers = null;
     // POST: read and parse the body BEFORE loading the task snapshot. The
     // Durable Object input gate only blocks other requests during storage
@@ -579,7 +754,13 @@ export class CoordinatorHub {
       try { body = text.trim() ? JSON.parse(text) : {}; }
       catch { return json({ error: "bad json" }, 400); }
       if (!isObj(body)) body = { value: body };
+      if (["/api/workers", "/api/claim", "/api/message"].includes(url.pathname)) {
+        const err = this.identityGate(principal, cfg, body);
+        if (err) return json({ error: err }, 403);
+      }
     }
+    const hubSecrets = [cfg.token, cfg.owner,
+      ...Object.values(cfg.identities).map(x => x.token)].filter(Boolean);
     const tasks = await this.load();
     tasks.forEach(normalizeTask);
     if (req.method === "GET" &&
@@ -669,14 +850,14 @@ export class CoordinatorHub {
       let w;
       try { w = await this.register(body.worker || "anon", body, events); }
       catch (e) {
-        if (e.status === 400) return json({ error: e.message }, 400);
+        if (e.status) return json({ error: e.message }, e.status);
         throw e;
       }
       await this.saveEvents(events);
       return json(workerDict(w, tasks), 201);
     }
     if (url.pathname === "/api/tasks") {
-      if (!this.ownerAuthorized(req))
+      if (!this.ownerAuthorized(principal))
         return json({ error: "owner token required" }, 403);
       // Validate before dedup/storage (Python parity): a bad depends_on
       // or ledger/budget must not store a task or consume the key, so a
@@ -690,23 +871,57 @@ export class CoordinatorHub {
             throw e;
           }
       } catch (e) {
-        if (e.status === 400) return json({ error: e.message }, 400);
+        if (e.status) return json({ error: e.message }, e.status);
         throw e;
       }
+      // Type/length validation (Python parity): numeric title used to
+      // poison outputs, unbounded priority starved other tasks.
+      for (const [f, cap] of [["title", 500], ["prompt", 200000],
+          ["context", 500000], ["role", 64], ["expected_output", 10000],
+          ["acceptance", 10000]]) {
+        if (body[f] != null && typeof body[f] !== "string")
+          return json({ error: `${f} must be a string` }, 400);
+        if (body[f] && body[f].length > cap)
+          return json({ error: `${f} exceeds ${cap} characters` }, 400);
+      }
+      if (!String(body.title || "").trim())
+        return json({ error: "title is required" }, 400);
+      if (body.priority != null &&
+          (typeof body.priority !== "number" || !Number.isFinite(body.priority)))
+        return json({ error: "priority must be a finite number" }, 400);
+      if (containsSecret({ title: body.title, prompt: body.prompt,
+            context: body.context, artifacts: body.artifacts,
+            task_ledger: body.task_ledger,
+            progress_ledger: body.progress_ledger, budget: body.budget },
+          hubSecrets))
+        return json({ error: "task appears to contain a credential; " +
+          "redact it before submission" }, 422);
       const key = String(body.idempotency_key || "");
-      const existing = key && tasks.find(t => t.idempotency_key === key);
+      if (key.length > 256)
+        return json({ error: "idempotency_key too long" }, 400);
+      const creator = principal.name || principal.role;
+      // Scoped to creator: guessing another creator's key neither
+      // returns their envelope nor pre-claims the key.
+      const existing = key && tasks.find(t =>
+        t.idempotency_key === key && (t.created_by || "") === creator);
+      if (!existing && tasks.length >= MAX_TASKS)
+        return json({ error: "task quota exceeded" }, 429);
       if (existing) {
         this.record(events, "task_deduplicated", existing.id, "", { deduplicated: true });
         await this.saveEvents(events);
         return json({ ...envelope(existing), deduplicated: true }, 200);
       }
       const ts = now();
-      const t = { id: uid(), title: body.title || "task", prompt: body.prompt || "",
+      let newId = uid();
+      while (tasks.some(x => x.id === newId)) newId = uid();
+      const t = { id: newId, title: body.title || "task", prompt: body.prompt || "",
+        created_by: creator,
         status: "pending", result: "", error: "", retries: 0, created_at: ts,
         updated_at: ts, finished_at: 0, depends_on: dependsOn,
         claim_id: "", notified: false,
         context: body.context || "",
-        claimed_by: "", heartbeat_at: 0, priority: Number(body.priority || 0),
+        claimed_by: "", heartbeat_at: 0,
+        priority: Math.max(PRIORITY_MIN, Math.min(PRIORITY_MAX, Math.trunc(body.priority || 0))),
         role: String(body.role || "general"),
         expected_output: String(body.expected_output || ""),
         acceptance: String(body.acceptance || ""),
@@ -729,7 +944,7 @@ export class CoordinatorHub {
       let w;
       try { w = await this.register(worker, body, events); }  // card fields optional
       catch (e) {
-        if (e.status === 400) return json({ error: e.message }, 400);
+        if (e.status) return json({ error: e.message }, e.status);
         throw e;
       }
       if (caps == null) caps = w.capabilities || [];
@@ -748,10 +963,16 @@ export class CoordinatorHub {
       return json(envelopeWithUpstream(next, tasks));
     }
     if (url.pathname === "/api/maintenance/stalls") {
-      if (!this.ownerAuthorized(req))
+      if (!this.ownerAuthorized(principal))
         return json({ error: "owner token required" }, 403);
-      const raw = Number(this.env.STALL_TIMEOUT_SEC ?? DEFAULT_STALL_TIMEOUT_SEC);
-      const timeout = Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_STALL_TIMEOUT_SEC;
+      let timeout = Number(this.env.STALL_TIMEOUT_SEC ?? DEFAULT_STALL_TIMEOUT_SEC);
+      if (!Number.isFinite(timeout) || timeout < 0) timeout = DEFAULT_STALL_TIMEOUT_SEC;
+      const bodyTimeout = body.timeout_sec ?? body.stall_timeout_sec;
+      if (bodyTimeout != null) {
+        timeout = Number(bodyTimeout);
+        if (!Number.isFinite(timeout) || timeout < 0 || timeout > 86400)
+          return json({ error: "bad timeout" }, 400);
+      }
       const cutoff = now() - timeout, detected = [];
       for (const t of tasks)
         if (t.status === "running" && t.updated_at < cutoff && !t.progress_ledger.stalled) {
@@ -766,7 +987,7 @@ export class CoordinatorHub {
     }
     const actionMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/(approve|cancel|ledger)$/);
     if (actionMatch) {
-      if (!this.ownerAuthorized(req))
+      if (!this.ownerAuthorized(principal))
         return json({ error: "owner token required" }, 403);
       const t = tasks.find(x => x.id === decodeURIComponent(actionMatch[1]));
       if (!t) return json({ error: "task not found" }, 404);
@@ -792,6 +1013,8 @@ export class CoordinatorHub {
         await this.saveTasksAndEvents(tasks, events);
         return json({ ok: true, status: t.status });
       }
+      if (containsSecret(body, hubSecrets))
+        return json({ error: "ledger appears to contain a credential; redact it" }, 422);
       // ledger: shallow-merge both ledgers (non-object is a 400, as Python)
       for (const f of ["task_ledger", "progress_ledger"])
         if (body[f] != null && !isObj(body[f]))
@@ -805,6 +1028,12 @@ export class CoordinatorHub {
                     progress_ledger: t.progress_ledger });
     }
     if (url.pathname === "/api/message") {
+      if (["result", "input_required"].includes(body.type) &&
+          containsSecret({ result: body.result, error: body.error,
+            artifacts: body.artifacts, input_request: body.input_request },
+            hubSecrets, false))  // exact hub token; patterns traced below
+        return json({ error: "result appears to contain a credential; " +
+          "redact it before submission" }, 422);
       const t = tasks.find(x => x.id === body.task_id);
       if (!t) return json({ ok: false }, 404);
       let deduplicated = false;
@@ -824,8 +1053,16 @@ export class CoordinatorHub {
         // a superseded worker's late heartbeat is a harmless no-op.
         if (isCurrentClaim) {
           t.heartbeat_at = now(); t.updated_at = now();
-          if (isObj(body.progress))
-            t.progress_ledger = { ...t.progress_ledger, ...body.progress };
+          if (isObj(body.progress)) {
+            // Whitelist: heartbeat must not rewrite arbitrary ledger keys.
+            const prog = {};
+            if (typeof body.progress.completion === "number" &&
+                Number.isFinite(body.progress.completion))
+              prog.completion = Math.max(0, Math.min(100, body.progress.completion));
+            if (typeof body.progress.next_action === "string")
+              prog.next_action = body.progress.next_action.slice(0, 500);
+            t.progress_ledger = { ...t.progress_ledger, ...prog };
+          }
           if (t.progress_ledger.stalled)
             t.progress_ledger = { ...t.progress_ledger, stalled: false };
         }
@@ -859,7 +1096,7 @@ export class CoordinatorHub {
           let w;
           try { w = await this.register(body.worker, body, events, false); }
           catch (e) {
-            if (e.status === 400) return json({ error: e.message }, 400);
+            if (e.status) return json({ error: e.message }, e.status);
             throw e;
           }
           const caps = normalizeCaps(
@@ -890,14 +1127,17 @@ export class CoordinatorHub {
           }
         }
       } else if (body.type === "result") {
-        const key = String(body.idempotency_key || "");
+        const rawKey = String(body.idempotency_key || "");
+        if (rawKey.length > 256)
+          return json({ error: "idempotency_key too long" }, 400);
+        // Scoped to (task, worker): cross-task/cross-worker key reuse
+        // can neither swallow a result nor replay someone else's.
+        // Legacy unscoped processed_keys are no longer honored.
+        const key = rawKey ? `${t.id}\0${body.worker || ""}\0${rawKey}` : "";
         const entryKey = key ? processedEntryKey(key) : "";
-        const [legacyProcessed, processedEntry] = key
-          ? [await this.loadLegacyProcessed(),
-             await this.state.storage.get(entryKey)]
-          : [[], null];
-        if (key && (legacyProcessed.includes(key) ||
-                    processedEntry?.key === key)) {
+        const processedEntry = key
+          ? await this.state.storage.get(entryKey) : null;
+        if (key && processedEntry?.key === key) {
           // Already-accepted result: idempotent replay stays a no-op even
           // though the task is no longer running under this worker.
           deduplicated = true;
