@@ -8,6 +8,8 @@ Cloudflare Worker 版是协作中枢：Durable Object 单写队列保存任务�
 
 ## 0. 自动部署（推荐）
 
+不想自己操作？把 [发给 Muse 的一键部署提示词](DEPLOY-PROMPT.md) 整段复制发给 Muse，它会替你部署并验证。
+
 ### 一键按钮
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker)

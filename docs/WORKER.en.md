@@ -8,6 +8,8 @@ The Cloudflare Worker edition is the collaboration hub: a Durable Object provide
 
 ## 0. Automatic deployment (recommended)
 
+Prefer not to run commands yourself? Copy a [one-click deploy prompt for Muse](DEPLOY-PROMPT.en.md) and send it to Muse; it will deploy and verify for you.
+
 ### One-click button
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker)

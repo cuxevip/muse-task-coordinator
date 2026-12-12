@@ -1,6 +1,7 @@
 # 更新日志
 ## v0.6.1
 - Worker 自动部署：一键 Deploy to Cloudflare 按钮（子目录 `cloudflare-worker/`，`.dev.vars.example` 声明 `COORDINATOR_TOKEN`、package.json 绑定说明，Durable Object 自动开通）、GitHub Actions 工作流 `deploy-worker.yml`（测试后自动部署，缺 Cloudflare Secret 时跳过不报红）、Workers Builds 连 Git 说明；README 与 WORKER 教程中英同步。
+- 发给 Muse 的一键部署提示词：新增 `docs/DEPLOY-PROMPT.md` / `.en.md` 三段可复制提示词（Worker / VPS / 让 Muse 判断），含令牌安全边界与部署后验证要求；README 与两教程入口同步。
 - VPS 一键自动部署：新增 `deploy/bootstrap.sh`（curl 一条命令装依赖、克隆/更新源码），`deploy/install.sh` 升级为幂等自动部署（自动生成随机令牌只显示一次、已有令牌/数据库保留、启服务并健康检查，重跑即更新）；README 与 VPS 教程中英同步。
 ## v0.6.0
 - PR #1 第二轮 CodeRabbit 审查修复（16 条 inline + 架构审查，Python 与 Worker 同步）：`max_concurrency` 只收 JSON 整数（字符串 `"2"` 两端 400）；事件 detail 摘要本身限 4096 字节；Worker 凭据扫描改原始字符串（换行/制表分隔的 Bearer 不再绕过）；Worker `depends_on` 建任务前校验、旧坏记录保留有效父依赖不阻断他人；旧协作者心跳不能刷新新领取租约；直接领取补能力卡回退、依赖门控、worker 必填且不覆盖能力卡；本地 Dispatcher 结果过同一护栏（产物凭据/验收/超限）、取消后迟到结果不覆盖、等待审批的依赖链不判失败；通知按锁内快照发送、崩溃后重放补发且不重复；领取信封带 `claim_id` 防同名重领后旧尝试误动；可选 `COORDINATOR_OWNER_TOKEN` 保护 approve/cancel/ledger；`worker_client.py` 退出码 0 不再自动声明验收（命令 JSON 声明或 `--attest-acceptance`）、413 与 422 同样回传脱敏失败并核验补偿提交；Docker 轮换令牌文档改 `--force-recreate` 并验证旧令牌 401。Python 测试 66/66，Worker 测试 33/33。

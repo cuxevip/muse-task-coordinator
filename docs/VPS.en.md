@@ -25,6 +25,8 @@ python3 -m unittest discover -s tests
 
 ### One-click automatic deployment (recommended)
 
+Prefer not to run commands yourself? Copy a [one-click deploy prompt for Muse](DEPLOY-PROMPT.en.md) and send it to Muse; it will deploy and verify for you.
+
 One command as root on the VPS: installs git/python3, clones the source, generates a random token (shown once; save it in your password manager), installs and starts the systemd service, and health-checks it. Rerunning the same command updates in place; the existing token and database are kept:
 
 ```bash
