@@ -913,8 +913,8 @@ class TestCodeRabbitPR1(unittest.TestCase):
         store=SQLiteStore(path); q=TaskQueue()
         a=q.add("A","p"); apply_message(q,claim_msg(a.id,"w"))
         orig_snapshot=q.snapshot
-        def snapshot_then_apply_result():
-            snap=orig_snapshot()
+        def snapshot_then_apply_result(persisted=None):
+            snap=orig_snapshot(persisted)
             # Result lands after the snapshot, mid-save: it must be
             # wholly absent from this save (old task state AND no key),
             # never key-without-transition.
@@ -1623,7 +1623,15 @@ class TestCodeRabbitPR4(unittest.TestCase):
     pinned for Worker parity, archive over-limit roots judged
     from a precomputed closure bitset instead of quadratic
     re-walks, and partial channel acks tracked as
-    persistence_pending until a save commits."""
+    persistence_pending until a save commits.
+    Round 15 (Python #1/#5/#6): non-string idempotency keys
+    refused on create/result (queue, protocol, web) instead of
+    str()-coerced into a stored identity; store saves are
+    change-scoped (heartbeat processes only changed rows, never
+    scans/hashes the archive bodies, moves stay atomic);
+    legacy lone-surrogate capability labels keep their exact
+    identity through recovery/persistence and block claiming
+    pending owner migration instead of merging into U+FFFD."""
     OWNER = "owner-token-0123456789abcdef01234"
     SHARED = "shared-token-0123456789abcdef0123"
     W2 = "worker2-token-0123456789abcdef012"
@@ -4934,7 +4942,10 @@ class TestCodeRabbitPR4(unittest.TestCase):
         # normalized into another key): the U+FFFD keys below are
         # ordinary valid keys and replay as themselves; a
         # lone-surrogate key is refused outright -- see
-        # test_lone_surrogate_idempotency_keys_refused.
+        # test_lone_surrogate_idempotency_keys_refused. A stored
+        # legacy capability label is the round-15 exception
+        # (exact old identity, blocked pending migration); a NEW
+        # declared label still normalizes, as below.
         import json as _json, os, sqlite3, tempfile
         from coordinator import (SQLiteStore, claim_msg, result_msg,
                                  apply_message, apply_message_detailed,
@@ -5091,8 +5102,13 @@ class TestCodeRabbitPR4(unittest.TestCase):
             self.assertEqual(loaded.task_ledger["plan"], ["p\ufffd"])
             self.assertEqual(loaded.budget, {"k\ufffd": 1})
             self.assertEqual(loaded.artifacts[0]["name"], "n\ufffd")
+            # Required capabilities are the round-15 exception: a
+            # stored legacy lone-surrogate label keeps its exact
+            # old identity (blocked pending owner migration),
+            # never merged into the distinct U+FFFD label. See
+            # test_legacy_capability_label_blocked_not_merged.
             self.assertEqual(loaded.required_capabilities,
-                             ["cap\ufffd"])
+                             ["cap\ud800"])
             self.assertEqual(loaded.depends_on, ["dep\ufffd"])
             self.assertEqual(loaded.input_request,
                              {"question": "q\ufffd"})
@@ -5261,6 +5277,582 @@ class TestCodeRabbitPR4(unittest.TestCase):
             self.assertTrue(out["deduplicated"])
         finally:
             srv.shutdown(); srv.server_close()
+
+    def test_non_string_idempotency_keys_refused(self):
+        # Round 15 #1 (Python): a non-string idempotency key was
+        # str()-coerced into an identity -- ["res\ud800"] became
+        # the stored string key "res\ufffd" form, so a success
+        # result after a keyed failure returned deduplicated
+        # while the task stayed running. Create and result now
+        # refuse array/object/number/boolean keys outright
+        # (ValueError in queue/protocol, 400 on the web, before
+        # dedup/claim gates); missing/null is no key and a valid
+        # string key keeps its replay behaviour.
+        from coordinator import (claim_msg, result_msg, apply_message,
+                                 apply_message_detailed)
+        bad_keys = [["res\ud800"], ["res\ufffd"],
+                    {"key": "res\ufffd"}, 123, 0, True, False,
+                    [], {}]
+        # Queue create: every bad type refused, nothing stored,
+        # no key consumed; null/missing create distinct tasks.
+        q = TaskQueue()
+        for bad in bad_keys:
+            with self.assertRaises(ValueError):
+                q.add("A", "p", idempotency_key=bad)
+            self.assertEqual(q.all(), [])
+            self.assertIsNone(q.get_by_idempotency_key(bad))
+        first = q.add("A", "p", idempotency_key="create\ufffdkey")
+        self.assertEqual(
+            q.add("A2", "p", idempotency_key="create\ufffdkey").id,
+            first.id)
+        self.assertNotEqual(
+            q.add("B", "p", idempotency_key=None).id, first.id)
+        self.assertNotEqual(q.add("C", "p").id, first.id)
+        self.assertEqual(len(q.all()), 3)
+        # Queue key records: writing a non-string key raises,
+        # looking one up matches nothing.
+        for bad in bad_keys:
+            with self.assertRaises(ValueError):
+                q.mark_processed(bad)
+            self.assertFalse(q.was_processed(bad))
+            self.assertIsNone(q.processed_attribution(bad))
+        # Result, the opinion sequence: keyed failure under the
+        # U+FFFD string key, re-claim, success under a non-string
+        # key is refused with lease intact and nothing applied
+        # (never a deduplicated replay); corrected key applies.
+        q = TaskQueue(); task = q.add("A", "p")
+        apply_message(q, claim_msg(task.id, "w"))
+        apply_message(q, result_msg(
+            task.id, "w", False, error="boom",
+            idempotency_key="res\ufffd", claim_id=task.claim_id))
+        self.assertEqual(task.status, TaskStatus.PENDING)
+        apply_message(q, claim_msg(task.id, "w"))
+        claim_id = task.claim_id
+        for bad in bad_keys:
+            with self.assertRaises(ValueError):
+                apply_message(q, result_msg(
+                    task.id, "w", True, result="ok",
+                    idempotency_key=bad, claim_id=claim_id))
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            self.assertEqual(task.result, "")
+            self.assertEqual(task.claim_id, claim_id)
+        # Raw protocol dict (no builder) refuses identically, and
+        # a null key applies as no key at all.
+        with self.assertRaises(ValueError):
+            apply_message(q, {"type": "result", "task_id": task.id,
+                              "worker": "w", "ok": True,
+                              "result": "ok", "claim_id": claim_id,
+                              "idempotency_key": ["res\ud800"]})
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        apply_message(q, result_msg(
+            task.id, "w", True, result="ok",
+            idempotency_key="res-ok", claim_id=claim_id))
+        self.assertEqual(task.status, TaskStatus.DONE)
+        _t, dedup = apply_message_detailed(q, result_msg(
+            task.id, "w", True, result="ok",
+            idempotency_key="res-ok"))
+        self.assertTrue(dedup)
+        # Web create/result: 400 for every bad type (including a
+        # claim-less result, never the claim gate's 409 and never
+        # a dedup 200); null/missing and valid strings unchanged.
+        q = TaskQueue()
+        srv, base = self._srv(q, owner_token=self.OWNER)
+        try:
+            for bad in bad_keys:
+                code, out = self._req(
+                    base, "/api/tasks",
+                    {"title": "A", "prompt": "p",
+                     "idempotency_key": bad}, self.OWNER)
+                self.assertEqual(code, 400, repr(bad))
+                self.assertIn("must be a string", out["error"])
+            self.assertEqual(q.all(), [])
+            code, out = self._req(
+                base, "/api/tasks",
+                {"title": "A", "prompt": "p",
+                 "idempotency_key": None}, self.OWNER)
+            self.assertEqual(code, 201)
+            code, out2 = self._req(
+                base, "/api/tasks",
+                {"title": "A", "prompt": "p"}, self.OWNER)
+            self.assertEqual(code, 201)
+            self.assertNotEqual(out["task"]["id"],
+                                out2["task"]["id"])
+            code, out = self._req(
+                base, "/api/tasks",
+                {"title": "B", "prompt": "p",
+                 "idempotency_key": "web\ufffdkey"}, self.OWNER)
+            self.assertEqual(code, 201)
+            task_id = out["task"]["id"]
+            code, out = self._req(
+                base, "/api/tasks",
+                {"title": "B", "prompt": "p",
+                 "idempotency_key": "web\ufffdkey"}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertTrue(out["deduplicated"])
+            task = q.get(task_id)
+            apply_message(q, claim_msg(task.id, "w"))
+            # Keyed failure under the string key, re-claim, then
+            # the array spelling must not dedup the success away.
+            code, _out = self._req(
+                base, "/api/message",
+                {"type": "result", "task_id": task_id,
+                 "worker": "w", "ok": False, "error": "boom",
+                 "idempotency_key": "res\ufffd",
+                 "claim_id": task.claim_id}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertEqual(task.status, TaskStatus.PENDING)
+            apply_message(q, claim_msg(task.id, "w"))
+            for bad in bad_keys:
+                for extra in ({"claim_id": task.claim_id}, {}):
+                    code, out = self._req(
+                        base, "/api/message",
+                        {"type": "result", "task_id": task_id,
+                         "worker": "w", "ok": True, "result": "ok",
+                         "idempotency_key": bad, **extra},
+                        self.OWNER)
+                    self.assertEqual(code, 400, repr(bad))
+                    self.assertIn("must be a string", out["error"])
+                    self.assertEqual(task.status,
+                                     TaskStatus.RUNNING)
+            code, out = self._req(
+                base, "/api/message",
+                {"type": "result", "task_id": task_id,
+                 "worker": "w", "ok": True, "result": "ok",
+                 "idempotency_key": None,
+                 "claim_id": task.claim_id}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertFalse(out["deduplicated"])
+            self.assertEqual(task.status, TaskStatus.DONE)
+            # Key type refusal precedes the credential scan: a
+            # secret-shaped result under an array key is the
+            # key's 400, not the scan's 422.
+            code, out = self._req(
+                base, "/api/message",
+                {"type": "result", "task_id": task_id,
+                 "worker": "w", "ok": True, "result": self.SECRET,
+                 "idempotency_key": ["res\ud800"]}, self.OWNER)
+            self.assertEqual(code, 400)
+            self.assertIn("must be a string", out["error"])
+        finally:
+            srv.shutdown(); srv.server_close()
+        # ...and precedes the create owner gate: a worker token
+        # with a bad key gets the key's 400, with a valid key
+        # the owner gate's 403.
+        q = TaskQueue()
+        srv, base = self._srv(
+            q, owner_token=self.OWNER,
+            worker_tokens={"muse-2": {"token": self.W2}})
+        try:
+            code, _out = self._req(
+                base, "/api/tasks",
+                {"title": "A", "prompt": "p",
+                 "idempotency_key": ["k"]}, self.W2)
+            self.assertEqual(code, 400)
+            code, _out = self._req(
+                base, "/api/tasks",
+                {"title": "A", "prompt": "p",
+                 "idempotency_key": "k"}, self.W2)
+            self.assertEqual(code, 403)
+            self.assertEqual(q.all(), [])
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_legacy_capability_label_blocked_not_merged(self):
+        # Round 15 #6: a pre-normalization stored required label
+        # "cap\ud800" used to recover/persist as "cap\ufffd", so a
+        # collaborator whose ceiling held only the originally
+        # distinct U+FFFD spelling could claim the old task. The
+        # exact old identity now survives recovery and persistence,
+        # claiming is blocked with an explicit reason/event pending
+        # owner migration (U+FFFD ceiling, fresh lone declaration,
+        # and even a recovered exact-spelling card alike), normal
+        # labels match as before, and explicitly migrating the
+        # stored label to the U+FFFD spelling unblocks it.
+        import json as _json, os, sqlite3, tempfile
+        from coordinator import (SQLiteStore, claim_msg, apply_message,
+                                 task_envelope,
+                                 LEGACY_CAPABILITY_REASON)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "legacy.db")
+            q0 = TaskQueue()
+            legacy = q0.add("Legacy", "p")
+            normal = q0.add(
+                "Normal", "p",
+                required_capabilities=["cap\ufffd", "normal"])
+            q0.register_worker("w-fffd", ["cap\ufffd", "normal"],
+                               max_concurrency=4)
+            store = SQLiteStore(path); store.save(q0); store.close()
+            db = sqlite3.connect(path)
+            db.execute(
+                "UPDATE tasks SET required_capabilities=? WHERE id=?",
+                (_json.dumps(["cap\ud800", "normal"]), legacy.id))
+            db.execute(
+                "INSERT INTO workers VALUES (?,?)",
+                ("w-old", _json.dumps(
+                    {"name": "w-old",
+                     "capabilities": ["cap\ud800", "normal"],
+                     "max_concurrency": 4})))
+            db.commit(); db.close()
+            store = SQLiteStore(path); q = store.load()
+            task = q.get(legacy.id)
+            # Exact identity recovered, not merged; the envelope
+            # display ships sanitized (encodable) while claiming
+            # stays blocked on the exact label, below.
+            self.assertEqual(task.required_capabilities,
+                             ["cap\ud800", "normal"])
+            env = task_envelope(task, q)
+            self.assertEqual(env["task"]["required_capabilities"],
+                             ["cap\ufffd", "normal"])
+            self.assertEqual(
+                q.get_worker("w-old")["capabilities"],
+                ["cap\ud800", "normal"])
+            self.assertNotIn(legacy.id,
+                             [t.id for t in q.ready()])
+            self.assertNotIn(
+                legacy.id,
+                [t.id for t in q.ready(["cap\ufffd", "normal"])])
+            # Ordinary claim: U+FFFD worker skips the legacy task
+            # (aggregated event) and claims the normal one.
+            claimed = q.claim_next("w-fffd")
+            self.assertEqual(claimed.id, normal.id)
+            skipped = [e for e in q.events(task_id=legacy.id)
+                       if e["type"] == "task_claim_skipped"]
+            self.assertEqual(len(skipped), 1)
+            self.assertEqual(skipped[0]["detail"]["reason"],
+                             LEGACY_CAPABILITY_REASON)
+            self.assertTrue(skipped[0]["detail"]
+                            ["migration_required"])
+            # Nothing else claimable: one warned rejection event,
+            # not one per poll; task stays pending, no lease.
+            self.assertIsNone(q.claim_next("w-fffd"))
+            self.assertIsNone(q.claim_next("w-fffd"))
+            rejected = [e for e in q.events(task_id=legacy.id)
+                        if e["type"] == "task_claim_rejected"]
+            self.assertEqual(len(rejected), 1)
+            self.assertEqual(rejected[0]["detail"]["reason"],
+                             LEGACY_CAPABILITY_REASON)
+            self.assertEqual(task.status, TaskStatus.PENDING)
+            self.assertEqual(task.claim_id, "")
+            # Direct claim: explicit reason for the U+FFFD
+            # declaration, a fresh lone declaration (normalizes
+            # to U+FFFD), and the recovered exact-spelling card.
+            for worker, caps in (
+                    ("w-fffd", ["cap\ufffd", "normal"]),
+                    ("w-new", ["cap\ud800", "normal"]),
+                    ("w-old", None)):
+                _t, holds, reason = q.claim_task(
+                    legacy.id, worker, capabilities=caps)
+                self.assertFalse(holds)
+                self.assertEqual(reason, LEGACY_CAPABILITY_REASON)
+                self.assertEqual(task.status, TaskStatus.PENDING)
+            # Normal labels unchanged: the exact old card cannot
+            # claim a U+FFFD task, a fresh lone declaration
+            # (normalized to U+FFFD) can.
+            normal2 = q.add("Normal2", "p",
+                            required_capabilities=["cap\ufffd"])
+            _t, holds, reason = q.claim_task(normal2.id, "w-old")
+            self.assertFalse(holds)
+            self.assertEqual(reason, "capabilities")
+            card = q.register_worker("w-declared", ["cap\ud800"])
+            self.assertEqual(card["capabilities"], ["cap\ufffd"])
+            self.assertEqual(q.claim_next("w-declared").id,
+                             normal2.id)
+            # Persistence: a heartbeat-style save of another row
+            # leaves the exact spelling in both tables' JSON, and
+            # a reload is still blocked.
+            normal2.heartbeat_at = time.time()
+            store.save(q)
+            raw_caps = store._db.execute(
+                "SELECT required_capabilities FROM tasks "
+                "WHERE id=?", (legacy.id,)).fetchone()[0]
+            self.assertIn("\\ud800", raw_caps)
+            self.assertNotIn("cap\\ufffd", raw_caps)
+            raw_worker = store._db.execute(
+                "SELECT data FROM workers WHERE name='w-old'"
+            ).fetchone()[0]
+            self.assertIn("\\ud800", raw_worker)
+            q2 = store.load()
+            self.assertEqual(q2.get(legacy.id).required_capabilities,
+                             ["cap\ud800", "normal"])
+            self.assertEqual(
+                q2.get_worker("w-old")["capabilities"],
+                ["cap\ud800", "normal"])
+            _t, holds, reason = q2.claim_task(
+                legacy.id, "w-fffd",
+                capabilities=["cap\ufffd", "normal"])
+            self.assertFalse(holds)
+            self.assertEqual(reason, LEGACY_CAPABILITY_REASON)
+            # Archive/restore moves preserve the exact identity.
+            moved = q2.get(legacy.id)
+            moved.status = TaskStatus.DONE; moved.notified = True
+            self.assertEqual(
+                q2.archive_terminal(task_ids=[legacy.id])["archived"],
+                [legacy.id])
+            store.save(q2)
+            q3 = store.load()
+            self.assertEqual(
+                q3.get_archived(legacy.id).required_capabilities,
+                ["cap\ud800", "normal"])
+            self.assertEqual(
+                q3.unarchive_tasks([legacy.id])["restored"],
+                [legacy.id])
+            store.save(q3)
+            q4 = store.load()
+            self.assertEqual(q4.get(legacy.id).required_capabilities,
+                             ["cap\ud800", "normal"])
+            store.close()
+            # Owner migration: explicitly rewriting the stored
+            # label to the U+FFFD spelling (and reopening the
+            # task) unblocks claiming by the U+FFFD worker.
+            db = sqlite3.connect(path)
+            db.execute(
+                "UPDATE tasks SET required_capabilities=?, "
+                "status='pending', claimed_by='', claim_id='' "
+                "WHERE id=?",
+                (_json.dumps(["cap\ufffd", "normal"]), legacy.id))
+            db.commit(); db.close()
+            store = SQLiteStore(path); q5 = store.load()
+            self.assertEqual(q5.claim_next("w-fffd").id, legacy.id)
+            store.close()
+        # Dispatcher: legacy task waits pending (never run, never
+        # failed as a cycle); normal work still completes.
+        q6 = TaskQueue()
+        blocked = q6.add("Blocked", "p")
+        blocked.required_capabilities = ["cap\ud800"]
+        q6.add("Free", "p")
+        counts = Dispatcher(q6, lambda t: "ok").run_all()
+        self.assertEqual(counts["done"], 1)
+        self.assertEqual(counts["pending"], 1)
+        self.assertEqual(blocked.status, TaskStatus.PENDING)
+        # Web identity ceiling: U+FFFD ceiling + lone declaration
+        # claims the normal task, never the legacy one; the board
+        # flags the blocked task.
+        q7 = TaskQueue()
+        blocked = q7.add("Blocked", "p")
+        blocked.required_capabilities = ["cap\ud800", "normal"]
+        free = q7.add("Free", "p",
+                      required_capabilities=["cap\ufffd", "normal"])
+        srv, base = self._srv(
+            q7, owner_token=self.OWNER,
+            worker_tokens={"muse-2": {
+                "token": self.W2,
+                "capabilities": ["cap\ufffd", "normal"],
+                "max_concurrency": 4}})
+        try:
+            code, out = self._req(
+                base, "/api/claim",
+                {"worker": "muse-2",
+                 "capabilities": ["cap\ud800", "normal"]}, self.W2)
+            self.assertEqual(code, 200)
+            self.assertEqual(out["task"]["id"], free.id)
+            code, _out = self._req(
+                base, "/api/claim",
+                {"worker": "muse-2",
+                 "capabilities": ["cap\ud800", "normal"]}, self.W2)
+            self.assertEqual(code, 204)
+            self.assertEqual(blocked.status, TaskStatus.PENDING)
+            reasons = [e["detail"].get("reason")
+                       for e in q7.events(task_id=blocked.id)]
+            self.assertIn(LEGACY_CAPABILITY_REASON, reasons)
+            # Even a lease already running under this name does
+            # not hand its claim_id to a same-name successor via a
+            # refused legacy direct claim.
+            blocked.status = TaskStatus.RUNNING
+            blocked.claimed_by = "muse-2"
+            blocked.claim_id = "lease-nonce"
+            code, out = self._req(
+                base, "/api/message",
+                {"type": "claim", "task_id": blocked.id,
+                 "worker": "muse-2"}, self.W2)
+            self.assertEqual(code, 200)
+            self.assertEqual(out["status"], "running")
+            self.assertNotIn("claim_id", out)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_store_save_change_scoped_archive_not_scanned(self):
+        # Round 15 #5: every save used to deep-copy, Unicode-scan,
+        # encode and hash EVERY archived result before comparing
+        # row hashes, so a heartbeat save held the store lock for
+        # O(archive bodies) -- 10000 x 40 KiB results meant ~391
+        # MiB of text processed per heartbeat. Saves are now
+        # change-scoped: unchanged archived rows contribute only
+        # id/revision, bodies are processed on archive/restore/
+        # body update, moves stay in one transaction, and
+        # workers/events/processed keys write only when changed.
+        import os, tempfile
+        import coordinator.store as store_mod
+        from coordinator import SQLiteStore
+        from coordinator.queue import Task
+        with tempfile.TemporaryDirectory() as d:
+            store = SQLiteStore(os.path.join(d, "hub.db"))
+            q = TaskQueue()
+            archived_ids = []
+            for i in range(400):
+                task = Task(title=f"Old{i}", prompt="p",
+                            status=TaskStatus.DONE, notified=True,
+                            result="x" * 40960)
+                q._archived[task.id] = task
+                archived_ids.append(task.id)
+            active = q.add("Active", "p")
+            q.register_worker("w")
+            q.mark_processed("seed-key", active.id, "w")
+            store.save(q)  # initial full write of the archive
+            archive_bytes = 400 * 40960
+            # Count body scanning on the heartbeat save: text
+            # handed to the surrogate normalizer/sanitizer and
+            # rows hashed must stay bounded by the one changed
+            # active row, independent of archive size.
+            scanned = {"chars": 0, "rows": 0, "row_chars": 0}
+            orig_norm = store_mod.normalize_lone_surrogates
+            orig_sanitize = store_mod.sanitize_text_value
+            orig_hash = store_mod._row_hash
+            def counting_norm(text):
+                if isinstance(text, str):
+                    scanned["chars"] += len(text)
+                return orig_norm(text)
+            def counting_sanitize(value):
+                stack = [value]
+                while stack:
+                    item = stack.pop()
+                    if isinstance(item, str):
+                        scanned["chars"] += len(item)
+                    elif isinstance(item, dict):
+                        stack.extend(item.keys())
+                        stack.extend(item.values())
+                    elif isinstance(item, (list, tuple, set)):
+                        stack.extend(item)
+                return orig_sanitize(value)
+            def counting_hash(row):
+                scanned["rows"] += 1
+                scanned["row_chars"] += sum(
+                    len(v) for v in row if isinstance(v, str))
+                return orig_hash(row)
+            statements = []
+            store._db.set_trace_callback(statements.append)
+            store_mod.normalize_lone_surrogates = counting_norm
+            store_mod.sanitize_text_value = counting_sanitize
+            store_mod._row_hash = counting_hash
+            try:
+                active.heartbeat_at = time.time()
+                started = time.perf_counter()
+                store.save(q)
+                elapsed = time.perf_counter() - started
+            finally:
+                store_mod.normalize_lone_surrogates = orig_norm
+                store_mod.sanitize_text_value = orig_sanitize
+                store_mod._row_hash = orig_hash
+                store._db.set_trace_callback(None)
+            self.assertLess(scanned["chars"], archive_bytes // 100)
+            self.assertEqual(scanned["rows"], 1)  # active row only
+            self.assertLess(scanned["row_chars"],
+                            archive_bytes // 100)
+            self.assertLess(elapsed, 1.0)
+            writes = [s for s in statements
+                      if s.lstrip().upper().startswith(
+                          ("INSERT", "DELETE", "UPDATE"))]
+            self.assertEqual(
+                [s for s in writes if "archived_tasks" in s], [])
+            self.assertEqual(
+                [s for s in writes if "workers" in s
+                 or "events" in s or "processed_keys" in s], [])
+            self.assertEqual(
+                len([s for s in writes if "INTO tasks" in s]), 1)
+            # Archived body update: exactly that row is processed
+            # and written; in-place container edits are caught by
+            # the container fingerprint too.
+            statements.clear()
+            store._db.set_trace_callback(statements.append)
+            q.get_archived(archived_ids[0]).result = "y" * 40960
+            store.save(q)
+            store._db.set_trace_callback(None)
+            writes = [s for s in statements
+                      if s.lstrip().upper().startswith(
+                          ("INSERT", "DELETE", "UPDATE"))]
+            self.assertEqual(
+                len([s for s in writes
+                     if "INTO archived_tasks" in s]), 1)
+            self.assertEqual(
+                [s for s in writes if "INTO tasks" in s], [])
+            edited = q.get_archived(archived_ids[1])
+            edited.artifacts.append(
+                {"name": "ref", "url": "https://example.invalid/r"})
+            edited.required_capabilities.append("normal")
+            edited.task_ledger["plan"].append("nested-step")
+            store.save(q)
+            q2 = store.load()
+            self.assertEqual(
+                q2.get_archived(archived_ids[0]).result,
+                "y" * 40960)
+            self.assertEqual(
+                q2.get_archived(archived_ids[1]).artifacts,
+                [{"name": "ref",
+                  "url": "https://example.invalid/r"}])
+            self.assertEqual(
+                q2.get_archived(
+                    archived_ids[1]).required_capabilities,
+                ["normal"])
+            self.assertEqual(
+                q2.get_archived(archived_ids[1])
+                .task_ledger["plan"], ["nested-step"])
+            self.assertEqual(len(q2.archived()), 400)
+            # Archive/restore moves: both tables change in the
+            # same save transaction, body intact either way.
+            self.assertEqual(
+                q2.unarchive_tasks([archived_ids[2]])["restored"],
+                [archived_ids[2]])
+            store.save(q2)
+            q3 = store.load()
+            self.assertIsNotNone(q3.get(archived_ids[2]))
+            self.assertIsNone(q3.get_archived(archived_ids[2]))
+            self.assertEqual(
+                q3.archive_terminal(
+                    task_ids=[archived_ids[2]])["archived"],
+                [archived_ids[2]])
+            store.save(q3)
+            q4 = store.load()
+            self.assertIsNotNone(q4.get_archived(archived_ids[2]))
+            self.assertEqual(
+                len(q4.get_archived(archived_ids[2]).result), 40960)
+            # Events/processed keys: unchanged saves write none;
+            # a new event inserts only its own row, a new key
+            # syncs the retained window with order preserved.
+            store.save(q4)  # steady state after load repair sync
+            statements.clear()
+            store._db.set_trace_callback(statements.append)
+            q4.record_event("probe", active.id, worker="w")
+            q4.mark_processed("new-key", active.id, "w")
+            store.save(q4)
+            store._db.set_trace_callback(None)
+            writes = [s for s in statements
+                      if s.lstrip().upper().startswith(
+                          ("INSERT", "DELETE", "UPDATE"))]
+            self.assertEqual(
+                len([s for s in writes if "INTO events" in s]), 1)
+            self.assertEqual(
+                [s for s in writes if "archived_tasks" in s], [])
+            q5 = store.load()
+            self.assertIn("probe",
+                          [e["type"] for e in q5.events()])
+            self.assertEqual(list(q5._processed)[-1], "new-key")
+            self.assertTrue(q5.was_processed("seed-key"))
+            # Worker touch writes the card only.
+            store.save(q5)
+            statements.clear()
+            store._db.set_trace_callback(statements.append)
+            q5.touch_worker("w")
+            store.save(q5)
+            store._db.set_trace_callback(None)
+            writes = [s for s in statements
+                      if s.lstrip().upper().startswith(
+                          ("INSERT", "DELETE", "UPDATE"))]
+            self.assertEqual(
+                len([s for s in writes if "INTO workers" in s]), 1)
+            self.assertEqual(
+                [s for s in writes if "archived_tasks" in s
+                 or "INTO tasks" in s or "INTO events" in s
+                 or "processed_keys" in s], [])
+            store.close()
 
     def test_object_key_normalization_collision_refused(self):
         # Round 14 #7: two distinct object keys that normalize to

@@ -359,7 +359,11 @@ def result_msg(task_id, worker, ok, result="", error="", artifacts=None,
     msg = {"protocol": PROTOCOL_VERSION, "type": "result", "task_id": task_id,
            "worker": worker, "ok": bool(ok), "result": result, "error": error,
            "artifacts": list(artifacts or []),
-           "idempotency_key": idempotency_key or "", "ts": time.time()}
+           # Pass a non-string key through untouched: apply_message
+           # refuses it, instead of the builder silently coercing
+           # []/0/False into "no key".
+           "idempotency_key": idempotency_key
+           if idempotency_key is not None else "", "ts": time.time()}
     if acceptance_passed is not None: msg["acceptance_passed"] = bool(acceptance_passed)
     if claim_id: msg["claim_id"] = claim_id
     return msg
@@ -404,21 +408,28 @@ def apply_message_detailed(queue, msg, identity_limits=None,
 
 def apply_message_outcome(queue, msg, identity_limits=None,
                           notification_recovery_authorized=True):
-    """Apply a message; return {task, deduplicated, snapshot}.
+    """Apply a message; return {task, deduplicated, snapshot,
+    claim_authorized}.
 
     `snapshot` is a deep copy of the task captured inside the queue lock
     at the moment this message was applied. Notification/reporting must
     read the snapshot, not the live task: a retry result leaves the task
     pending, and a concurrent re-claim + success must not make the retry
-    handler also see (and notify) `done`.
+    handler also see (and notify) `done`. `claim_authorized` is True
+    only when THIS message was authorized to take/continue the lease
+    (a fresh claim or an idempotent replay that holds it): a refused
+    direct claim -- capability ceiling, legacy label, quota -- must
+    not hand the existing claim_id back, even to the same-name
+    current holder (Worker parity).
     """
     with queue._lock:
-        task, deduplicated = _apply_message_locked(
+        task, deduplicated, claim_authorized = _apply_message_locked(
             queue, msg, identity_limits=identity_limits,
             notification_recovery_authorized=
                 notification_recovery_authorized)
         snapshot = copy.deepcopy(task) if task is not None else None
-    return {"task": task, "deduplicated": deduplicated, "snapshot": snapshot}
+    return {"task": task, "deduplicated": deduplicated,
+            "snapshot": snapshot, "claim_authorized": claim_authorized}
 
 def _claim_id_matches(t, msg):
     """claim_id is mandatory and must be the current claim's nonce.
@@ -512,6 +523,10 @@ def _terminal_notification_recovery(queue, t, worker, raw_key="",
     """
     if not authorized:
         return False
+    if raw_key is not None and not isinstance(raw_key, str):
+        # A non-string key is refused outright (400), never a
+        # recovery replay -- not even via the marker path below.
+        return False
     if isinstance(raw_key, str) and has_lone_surrogate(raw_key):
         # A lone-surrogate key is refused outright (400), never a
         # recovery replay -- not even via the marker path below,
@@ -589,6 +604,7 @@ def _require_claim(t, worker, typ, msg=None):
 
 def _apply_message_locked(queue, msg, identity_limits=None,
                           notification_recovery_authorized=True):
+    claim_authorized=False
     if msg.get("type") == "register":
         queue.register_worker(msg.get("worker","anon"), msg.get("capabilities"),
                               tools=msg.get("tools"), model_tier=msg.get("model_tier"),
@@ -598,14 +614,14 @@ def _apply_message_locked(queue, msg, identity_limits=None,
                                   "weekly_free_quota_percent"),
                               weekly_free_quota_resets_at=msg.get(
                                   "weekly_free_quota_resets_at"))
-        return None, False
+        return None, False, False
     t = queue.get(msg.get("task_id", ""))
     if t is None:
         # No task, no new card: a message naming a nonexistent task
         # must not mint registry entries (quota exhaustion by invented
         # worker names). An existing worker's heartbeat still updates.
         queue.touch_worker(msg.get("worker",""), create=False)
-        return None, False
+        return None, False, False
     # First-seen worker on a real task gets a bare card, bounded by
     # the same MAX_WORKERS quota as explicit registration.
     touched = queue.touch_worker(msg.get("worker",""))
@@ -626,7 +642,7 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             worker=worker if isinstance(worker, str) else "",
             detail={"reason": "worker_required" if not worker
                     else "invalid_worker_name"})
-        return t, False
+        return t, False, False
     if typ == "claim" and not touched \
             and len(queue._workers) >= MAX_WORKERS \
             and not (t.status == TaskStatus.RUNNING
@@ -637,7 +653,7 @@ def _apply_message_locked(queue, msg, identity_limits=None,
         # input) from an already-claiming worker are not blocked.
         queue.record_event("task_claim_rejected", t.id, worker=worker,
                            detail={"reason": "worker_quota"})
-        return t, False
+        return t, False, False
     if typ == "claim":
         # No capabilities field -> fall back to the registered card;
         # an explicit field (even []) overrides it. Capability and
@@ -652,7 +668,7 @@ def _apply_message_locked(queue, msg, identity_limits=None,
         # (min(registered card, message value) in claim_task), not a
         # hint: the web hub stamps the identity ceiling here, and a
         # lower caller value must be honoured too.
-        t, _holds, _reason = queue.claim_task(
+        t, claim_authorized, _reason = queue.claim_task(
             t.id, worker, caps, max_concurrency=msg.get("max_concurrency"),
             weekly_free_quota_percent=msg.get("weekly_free_quota_percent"),
             weekly_free_quota_resets_at=msg.get(
@@ -700,15 +716,19 @@ def _apply_message_locked(queue, msg, identity_limits=None,
         t.updated_at = time.time()
         queue.record_event("input_required", t.id, worker=worker, detail=dict(req))
     elif typ == "result":
-        # The key is an identity, not text: refuse a lone
-        # surrogate BEFORE the dedup/legacy/recovery checks below,
-        # never normalize it into the distinct U+FFFD key -- that
-        # merged the two keys and swallowed this result as a
-        # deduplicated replay. The task, its lease and the stored
-        # key record are all untouched, so a corrected key still
-        # applies. A valid pair normalizes to its astral form.
-        raw_key = normalize_lone_surrogates(validate_idempotency_key(
-            str(msg.get("idempotency_key") or "")))
+        # The key is an identity, not text: refuse a non-string
+        # key, or a lone surrogate in it, BEFORE the dedup/legacy/
+        # recovery checks below, never coerce/normalize it into
+        # the distinct U+FFFD key -- that merged the two keys and
+        # swallowed this result as a deduplicated replay.
+        # Missing/null is no key. The task, its lease and the
+        # stored key record are all untouched, so a corrected key
+        # still applies. A valid pair normalizes to its astral
+        # form.
+        validate_idempotency_key(msg.get("idempotency_key"))
+        raw_key = normalize_lone_surrogates(
+            msg.get("idempotency_key")) \
+            if msg.get("idempotency_key") else ""
         if len(raw_key) > 256:
             raise ValueError("idempotency_key too long")
         # Scoped to (task, worker): reusing a key on another task or as
@@ -718,7 +738,7 @@ def _apply_message_locked(queue, msg, identity_limits=None,
         if key and queue.was_processed(key):
             queue.record_event("message_deduplicated", t.id, worker=worker,
                                detail={"deduplicated": True})
-            return t, True
+            return t, True, False
         if _legacy_result_verified(queue, t, worker, raw_key):
             # The bare key's own persistent record binds this task
             # and executor: migrate it to scoped form (same eviction
@@ -729,7 +749,7 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             queue.record_event("message_deduplicated", t.id, worker=worker,
                                detail={"deduplicated": True,
                                        "legacy_key_migrated": True})
-            return t, True
+            return t, True, False
         if _terminal_notification_recovery(
                 queue, t, worker, raw_key,
                 authorized=notification_recovery_authorized):
@@ -742,7 +762,7 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             queue.record_event("message_deduplicated", t.id, worker=worker,
                                detail={"deduplicated": True,
                                        "notification_recovery": True})
-            return t, True
+            return t, True, False
         _require_claim(t, worker, typ, msg)
         reason = validate_result(t, msg)
         if reason:
@@ -767,7 +787,7 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             # duplicate can never be applied twice.
             queue.record_event("message_deduplicated", t.id, worker=worker,
                                detail={"deduplicated": True})
-            return t, True
+            return t, True, False
         if merged_artifacts is not None:
             t.artifacts = merged_artifacts
         if msg.get("ok"):
@@ -795,8 +815,9 @@ def _apply_message_locked(queue, msg, identity_limits=None,
         if w and t.status in (TaskStatus.DONE, TaskStatus.FAILED):
             k="tasks_done" if t.status==TaskStatus.DONE else "tasks_failed"
             w[k]=w.get(k,0)+1
+            queue._workers_revision+=1
         if t.status == TaskStatus.FAILED:
             queue.cascade_failed(t.id)
     else:
         raise ValueError(f"unknown message type: {typ}")
-    return t, False
+    return t, False, claim_authorized

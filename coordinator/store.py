@@ -9,7 +9,7 @@ import hashlib, json, os, sqlite3, threading, time
 from .queue import (Task, TaskQueue, TaskStatus, recover_artifacts,
                     recover_capabilities, recover_capability_labels,
                     repair_depends_on, MAX_PROCESSED_KEYS,
-                    QUOTA_RESETS_AT_MAX,
+                    QUOTA_RESETS_AT_MAX, has_lone_surrogate,
                     default_task_ledger, default_progress_ledger,
                     normalize_lone_surrogates, sanitize_text_value)
 
@@ -107,6 +107,45 @@ def _delivered_channels(value):
                     channels.append(channel)
     return channels
 
+def _capability_labels_json(labels):
+    """Capability labels as stored JSON, old identity preserved.
+
+    A recovered legacy label carrying a lone surrogate is a
+    distinct identity from its U+FFFD spelling (see
+    queue.legacy_capability_labels): it must round-trip through
+    SQLite in its exact old spelling -- as a JSON \\ud800 escape,
+    which binds as plain ASCII -- never merged into U+FFFD by the
+    persistence-boundary sanitizer, or the next restart would
+    hand the task to a U+FFFD ceiling. Ordinary labels (and valid
+    surrogate pairs, one astral character) normalize as before.
+    """
+    if isinstance(labels, str):
+        labels=[labels]
+    out=[]
+    for label in labels or []:
+        if isinstance(label, str):
+            out.append(label if has_lone_surrogate(label)
+                       else normalize_lone_surrogates(label))
+        else:
+            out.append(sanitize_text_value(label))
+    return json.dumps(out)
+
+def _worker_json(worker):
+    """Worker card as stored JSON, capability identity preserved.
+
+    Same rule as _capability_labels_json for the card's
+    capabilities (a recovered exact-spelling label must not merge
+    into U+FFFD on save); every other field takes the usual
+    U+FFFD sanitizer. ensure_ascii escapes the lone surrogate
+    (and any other non-ASCII) so the row binds as ASCII and loads
+    back byte-identical in identity.
+    """
+    payload=sanitize_text_value(
+        {k: v for k, v in worker.items() if k != "capabilities"})
+    payload["capabilities"]=json.loads(_capability_labels_json(
+        worker.get("capabilities") or []))
+    return json.dumps(payload)
+
 def _safe_depends_on(raw):
     """Stored depends_on, repaired -> (kept_ids, dropped_count).
 
@@ -126,14 +165,18 @@ class SQLiteStore:
         # queue move + save (store -> queue lock order everywhere;
         # save's snapshot takes the queue lock inside this one).
         self.path = path; self._lock = threading.RLock()
-        # Hashes of the task rows this store last committed, per
-        # table ({id: hash}); None until first read from the DB.
-        # save() upserts only rows whose hash changed and deletes
-        # only ids that left the snapshot, so a heartbeat no longer
-        # rewrites the whole (unbounded) archive. Updated only
-        # after a successful commit: a rolled-back save leaves the
-        # cache describing the DB exactly as it still is.
-        self._persisted_rows = {"tasks": None, "archived_tasks": None}
+        # Last-committed state for change-scoped saves: the queue
+        # object it describes, per-table {id: (task, revision,
+        # container fingerprint, row hash)}, and workers/events/
+        # processed fingerprints. save() snapshots only records
+        # that changed against this state, so a heartbeat neither
+        # copies, scans, hashes, nor rewrites the (unbounded)
+        # archive bodies. Updated only after a successful commit:
+        # a rolled-back save leaves the cache describing the DB
+        # exactly as it still is, so the retry rewrites exactly
+        # the records that never landed. None until first
+        # commit/load prime.
+        self._persisted = None
         # Task prompts/results are plaintext in the DB: create/tighten
         # to 0600 (and sidecars) instead of inheriting a 0644 umask.
         if path != ":memory:" and not os.path.exists(path):
@@ -216,9 +259,17 @@ class SQLiteStore:
         concurrently is either fully in this save (transition + key)
         or fully in the next -- never key-without-transition, which
         would make a post-crash retry look like a duplicate.
+
+        The snapshot is change-scoped against the last committed
+        state: unchanged records (above all the unbounded archive)
+        are neither copied, body-scanned, hashed, nor rewritten --
+        a heartbeat save processes only the rows that changed.
+        A row's body is processed when it is new, modified, or
+        moved between the active/archived tables, and both sides
+        of a move land in this one transaction.
         """
         with self._lock:
-            snap = queue.snapshot()
+            snap = queue.snapshot(self._persisted)
             try:
                 # Persistence boundary, same U+FFFD rule as ingress
                 # and the envelope: even a directly-mutated task
@@ -226,6 +277,10 @@ class SQLiteStore:
                 # surrogate SQLite cannot bind -- the row lands in
                 # the normalized form the envelope ships and load
                 # reads back. Clean values pass through unchanged.
+                # The one exception is required_capabilities: a
+                # recovered legacy lone-surrogate label keeps its
+                # exact old identity in stored JSON (see
+                # _capability_labels_json), never merged to U+FFFD.
                 def _text(v):
                     return normalize_lone_surrogates(v) \
                         if isinstance(v, str) else v
@@ -244,8 +299,9 @@ class SQLiteStore:
                          _text(getattr(t, "idempotency_key", "")),
                          _json(getattr(t, "artifacts", []) or [],
                                ensure_ascii=False),
-                         _json(getattr(t, "required_capabilities", [])
-                               or []),
+                         _capability_labels_json(
+                             getattr(t, "required_capabilities", [])
+                             or []),
                          _text(getattr(t, "role", "general")
                                or "general"),
                          _text(getattr(t, "expected_output", "") or ""),
@@ -277,33 +333,54 @@ class SQLiteStore:
                 # included, in this transaction: an insert-only sync
                 # would resurrect an archived task as active on
                 # restart (and an unarchived one in both tables).
-                # Only new/modified/moved rows are written, though:
-                # the archive has no cumulative cap, so rewriting
-                # every archived row (and binding every archived id
-                # into one NOT IN (...) statement, past SQLite's
-                # variable limit) on each heartbeat save made save
-                # cost -- and eventually failure -- grow with total
-                # history. Changed rows upsert by hash comparison
-                # against the last committed state; departed ids
-                # delete one by one (difference set, never a
-                # chunked NOT IN that would delete other chunks).
-                pending_cache={}
-                for table, tasks in (("tasks", snap["tasks"]),
-                                     ("archived_tasks",
-                                      snap.get("archived") or [])):
-                    rows={_text(t.id): row(t) for t in tasks}
-                    hashes={tid: _row_hash(r) for tid, r in rows.items()}
-                    committed=self._persisted_rows[table]
-                    if committed is None:
-                        # First save through this store: read the
-                        # committed hashes once (a legacy row whose
-                        # stored JSON formatting differs rewrites
-                        # once, then matches).
+                # Only new/modified/moved rows are even built,
+                # though: the snapshot hands over changed records
+                # only, so an unchanged archived body is never
+                # scanned, encoded, or hashed on a heartbeat save
+                # (the archive has no cumulative cap; the old
+                # build-and-hash-every-row save grew with total
+                # history while holding the store lock). A changed
+                # row whose content hash still matches the committed
+                # row (a no-op assignment, a load repair that
+                # reproduced the stored form) skips the write too.
+                # Departed ids delete one by one (difference set,
+                # never a chunked NOT IN that would delete other
+                # chunks or bind every archived id past SQLite's
+                # variable limit); a move between tables is an
+                # upsert on one side plus a departed delete on the
+                # other, in this same transaction.
+                same_queue=self._persisted is not None and \
+                    self._persisted.get("queue") is queue
+                pending={"queue": queue,
+                         "workers_fingerprint":
+                             snap["workers_fingerprint"],
+                         "events_fingerprint":
+                             snap["events_fingerprint"],
+                         "processed_fingerprint":
+                             snap["processed_fingerprint"]}
+                for table, changed, all_ids, revisions in (
+                        ("tasks", snap["tasks"], snap["task_ids"],
+                         snap["task_revisions"]),
+                        ("archived_tasks", snap.get("archived") or [],
+                         snap["archived_ids"],
+                         snap["archived_revisions"])):
+                    if same_queue:
+                        committed={tid: entry[3] for tid, entry in
+                                   self._persisted[table].items()}
+                    else:
+                        # First save through this store (or a
+                        # different queue): read the committed
+                        # hashes once (a legacy row whose stored
+                        # JSON formatting differs rewrites once,
+                        # then matches).
                         committed={r[0]: _row_hash(tuple(r)) for r in
                                    self._db.execute(
                                        f"SELECT {COLS} FROM {table}")}
                     placeholders=",".join("?"*len(COLS.split(",")))
-                    for tid, r in rows.items():
+                    hashes={}
+                    for t in changed:
+                        r=row(t); tid=r[0]
+                        hashes[tid]=_row_hash(r)
                         if committed.get(tid) != hashes[tid]:
                             self._db.execute(
                                 f"INSERT OR REPLACE INTO {table}({COLS}) "
@@ -311,55 +388,74 @@ class SQLiteStore:
                     # Ids actually in the table but not in the
                     # snapshot (moved to the other table, or left
                     # by an earlier writer) delete individually.
+                    # Ids only -- no body is read for this.
                     existing={r[0] for r in self._db.execute(
                         f"SELECT id FROM {table}")}
-                    departed=sorted(existing - rows.keys())
+                    departed=sorted(
+                        existing - {_text(tid) for tid in all_ids})
                     if departed:
                         self._db.executemany(
                             f"DELETE FROM {table} WHERE id=?",
                             [(tid,) for tid in departed])
-                    pending_cache[table]=hashes
-                for w in snap["workers"]:
-                    self._db.execute("INSERT OR REPLACE INTO workers VALUES (?,?)",
-                                     (_text(w["name"]),
-                                      _json(w, ensure_ascii=False)))
-                all_evs = snap["events"]
-                for e in all_evs:
-                    self._db.execute("INSERT OR REPLACE INTO events VALUES (?,?,?,?,?,?)",
-                        (e["seq"], e["ts"], _text(e["type"]),
-                         _text(e["task_id"]), _text(e["worker"]),
-                         _json(e["detail"], ensure_ascii=False)))
-                if all_evs:
-                    self._db.execute("DELETE FROM events WHERE seq < ?", (all_evs[0]["seq"],))
-                # Exact ordered sync of the retained dedup window, in
-                # the same transaction as the task transitions: keys
-                # evicted from memory are deleted here too (an
-                # insert-only sync resurrected them on restart, and
-                # unordered storage lost which keys evict next).
-                retained=[]; seen=set()
-                for k in snap["processed"]:
-                    if k not in seen: seen.add(k); retained.append(k)
-                retained=retained[-MAX_PROCESSED_KEYS:] \
-                    if MAX_PROCESSED_KEYS > 0 else []
-                attribution=snap.get("processed_attribution") or {}
-                self._db.execute("DELETE FROM processed_keys")
-                self._db.executemany(
-                    "INSERT INTO processed_keys(key, seq, task_id, worker) "
-                    "VALUES (?,?,?,?)",
-                    [(_text(k), i,
-                      _text(attribution.get(k, ("", ""))[0]),
-                      _text(attribution.get(k, ("", ""))[1]))
-                     for i, k in enumerate(retained)])
+                    pending[table]={
+                        _text(tid): (
+                            ref, revision, fingerprint,
+                            hashes.get(_text(tid),
+                                       committed.get(_text(tid))))
+                        for tid, (ref, revision, fingerprint)
+                        in revisions.items()}
+                # Workers/events/processed keys write only when
+                # their fingerprint moved (None = unchanged): a
+                # heartbeat rewrites none of them.
+                if snap["workers"] is not None:
+                    for w in snap["workers"]:
+                        self._db.execute(
+                            "INSERT OR REPLACE INTO workers VALUES (?,?)",
+                            (_text(w["name"]), _worker_json(w)))
+                if snap["events"] is not None:
+                    for e in snap["events"]:
+                        self._db.execute(
+                            "INSERT OR REPLACE INTO events "
+                            "VALUES (?,?,?,?,?,?)",
+                            (e["seq"], e["ts"], _text(e["type"]),
+                             _text(e["task_id"]), _text(e["worker"]),
+                             _json(e["detail"], ensure_ascii=False)))
+                    if snap["events_first_seq"]:
+                        self._db.execute(
+                            "DELETE FROM events WHERE seq < ?",
+                            (snap["events_first_seq"],))
+                if snap["processed"] is not None:
+                    # Exact ordered sync of the retained dedup
+                    # window, in the same transaction as the task
+                    # transitions: keys evicted from memory are
+                    # deleted here too (an insert-only sync
+                    # resurrected them on restart, and unordered
+                    # storage lost which keys evict next).
+                    retained=[]; seen=set()
+                    for k in snap["processed"]:
+                        if k not in seen: seen.add(k); retained.append(k)
+                    retained=retained[-MAX_PROCESSED_KEYS:] \
+                        if MAX_PROCESSED_KEYS > 0 else []
+                    attribution=snap.get("processed_attribution") or {}
+                    self._db.execute("DELETE FROM processed_keys")
+                    self._db.executemany(
+                        "INSERT INTO processed_keys"
+                        "(key, seq, task_id, worker) VALUES (?,?,?,?)",
+                        [(_text(k), i,
+                          _text(attribution.get(k, ("", ""))[0]),
+                          _text(attribution.get(k, ("", ""))[1]))
+                         for i, k in enumerate(retained)])
                 self._db.commit()
-                # Only now does the hash cache describe the DB; a
-                # failed save above leaves it matching the
-                # rolled-back state, so the retry rewrites exactly
-                # the rows that never landed.
-                self._persisted_rows.update(pending_cache)
+                # Only now does the committed-state cache describe
+                # the DB; a failed save above leaves it matching
+                # the rolled-back state, so the retry rewrites
+                # exactly the records that never landed.
+                self._persisted=pending
                 # Notification completions THIS snapshot held are
                 # now committed; forget their re-save tracking. A
-                # completion that landed after the snapshot (its
-                # snapshot row still un-notified) stays tracked.
+                # completion bumps the task revision, so it is
+                # always among the snapshot's changed rows; one
+                # that landed after the snapshot stays tracked.
                 queue.mark_notifications_persisted(
                     [t.id for t in snap["tasks"]
                      + (snap.get("archived") or [])
@@ -390,14 +486,6 @@ class SQLiteStore:
                 "SELECT key, task_id, worker FROM processed_keys "
                 "ORDER BY seq, rowid").fetchall()
             worker_rows = self._db.execute("SELECT name,data FROM workers").fetchall()
-            # Prime the committed-row hash cache from what was just
-            # read: the next save then writes only rows the load
-            # repairs/resumes actually changed, not the whole
-            # archive again.
-            self._persisted_rows={
-                "tasks": {r[0]: _row_hash(tuple(r)) for r in rows},
-                "archived_tasks": {r[0]: _row_hash(tuple(r))
-                                   for r in archived_rows}}
         repairs = []
         truncations = []  # (task_id, worker, detail) legacy-limit repairs
         def build(r, archived=False):
@@ -414,8 +502,11 @@ class SQLiteStore:
             # Required capabilities likewise: they are a claim
             # gate, so every label is preserved exactly --
             # truncating/clipping them would let a worker lacking
-            # the dropped label claim the task. New requests keep
-            # the caps (queue.normalize_*).
+            # the dropped label claim the task, and a legacy
+            # lone-surrogate label keeps its exact old identity
+            # (blocked pending owner migration, never merged into
+            # U+FFFD). New requests keep the caps
+            # (queue.normalize_*).
             artifacts, _dropped = recover_artifacts(
                 json.loads(r[15] or "[]"))
             req_caps = recover_capability_labels(
@@ -477,7 +568,10 @@ class SQLiteStore:
             # would then fail every save and envelope encoding.
             # Normalize on load so the repaired row re-saves and
             # ships identically. Non-text stored junk passes
-            # through untouched, as before.
+            # through untouched, as before. Required capabilities
+            # are the exception (above): their exact old spelling
+            # is an authorization identity, preserved and blocked,
+            # and re-saves in that exact spelling.
             def _text(v):
                 return normalize_lone_surrogates(v) \
                     if isinstance(v, str) else v
@@ -551,10 +645,14 @@ class SQLiteStore:
                 # A recovered card's capabilities are the other side
                 # of the claim gate: preserve them exactly too, so a
                 # legacy worker holding all 65 labels can still claim
-                # the legacy task requiring them. Tools are purely
-                # descriptive and keep the truncating recovery.
-                w["capabilities"] = recover_capability_labels(
+                # the legacy task requiring them, and a legacy
+                # lone-surrogate label is not merged into the
+                # distinct U+FFFD label it never held. Tools are
+                # purely descriptive and keep the truncating
+                # recovery.
+                recovered_caps = recover_capability_labels(
                     w.get("capabilities"))
+                w["capabilities"] = recovered_caps
                 if w.get("tools") is not None:
                     w["tools"], tool_dropped = recover_capabilities(
                         w.get("tools"))
@@ -563,7 +661,11 @@ class SQLiteStore:
                             "field": "worker_tools",
                             "kept": len(w["tools"]),
                             "dropped": tool_dropped}))
-                w=sanitize_text_value(w); w["name"]=name
+                w=sanitize_text_value(w)
+                # Sanitizing merged the exact legacy label above
+                # into U+FFFD; restore the recovered identity.
+                w["capabilities"]=recovered_caps
+                w["name"]=name
                 q._workers[name]=w
             except Exception: pass
         q._events=[{"seq":r[0],"ts":r[1],
@@ -598,5 +700,33 @@ class SQLiteStore:
         for tid, worker, detail in truncations:
             q.record_event("legacy_limits_repaired", tid, worker=worker,
                            detail=detail)
+        # Prime the committed-state cache from what was just read.
+        # Task revisions start at the -1 sentinel: the first save
+        # rebuilds each row once and writes only those the load
+        # repairs/resumes actually changed (hash comparison), then
+        # steady-state saves process changed rows only. Workers/
+        # processed fingerprints start unset for the same one-time
+        # repair sync; the events fingerprint is the DB's own, so
+        # repair events recorded above append on that first save.
+        with self._lock:
+            self._persisted={
+                "queue": q,
+                "tasks": {
+                    t.id: (t, -1, q._container_fingerprint(t),
+                           _row_hash(tuple(r)))
+                    for t, r in ((q._tasks[r[0]], r) for r in rows
+                                 if r[0] in q._tasks)},
+                "archived_tasks": {
+                    t.id: (t, -1, q._container_fingerprint(t),
+                           _row_hash(tuple(r)))
+                    for t, r in ((q._archived[r[0]], r)
+                                 for r in archived_rows
+                                 if r[0] in q._archived)},
+                "workers_fingerprint": None,
+                "events_fingerprint": (
+                    ev_rows[0][0] if ev_rows else 0,
+                    ev_rows[-1][0] if ev_rows else 0,
+                    len(ev_rows)),
+                "processed_fingerprint": None}
         return q
     def close(self): self._db.close()

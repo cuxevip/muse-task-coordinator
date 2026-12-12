@@ -438,6 +438,30 @@ async function exportMarkdown() {{
             if path in ("/api/workers", "/api/claim", "/api/message"):
                 err = self._identity_gate(principal, body)
                 if err: return self._send(403, json.dumps({"error": err}))
+            # Idempotency-key type check before body scan, reap,
+            # dedup and every gate below (Worker parity): only a
+            # missing/null key (no dedup) or a string key may
+            # proceed on create/result. An array/object/number/
+            # boolean key must never be coerced into a dedup
+            # identity -- ["res\ud800"] would merge with a stored
+            # "res\ufffd" string key and swallow the submission.
+            # A lone-surrogate result key is likewise refused
+            # before the credential precheck.
+            if path == "/api/tasks" or (
+                    path == "/api/message"
+                    and body.get("type") == "result"):
+                raw_key = body.get("idempotency_key")
+                if raw_key is not None \
+                        and not isinstance(raw_key, str):
+                    return self._send(400, json.dumps(
+                        {"error":
+                         "idempotency_key must be a string"}))
+                if path == "/api/message" \
+                        and isinstance(raw_key, str) \
+                        and has_lone_surrogate(raw_key):
+                    return self._send(400, json.dumps(
+                        {"error": "idempotency_key must not contain "
+                                  "lone surrogates"}))
             if path != "/api/maintenance/stalls":
                 queue.reap_stale(heartbeat_timeout)
             if path == "/api/workers":
@@ -458,7 +482,18 @@ async function exportMarkdown() {{
             elif path == "/api/tasks":
                 if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
-                key = str(body.get("idempotency_key") or "")
+                # Key type first, before body scan/dedup: a
+                # non-string key (array/object/number/boolean) is
+                # refused, never coerced into a string identity
+                # that could merge with a stored U+FFFD key.
+                # Missing/null is no key; a valid string is kept.
+                raw_key = body.get("idempotency_key")
+                if raw_key is not None \
+                        and not isinstance(raw_key, str):
+                    return self._send(400, json.dumps(
+                        {"error":
+                         "idempotency_key must be a string"}))
+                key = raw_key or ""
                 # Scan the WHOLE create payload before anything is
                 # stored: every text field that can reach the task
                 # envelope broadcast to collaborators (title, prompt,
@@ -652,8 +687,19 @@ async function exportMarkdown() {{
                         return bool(claimed_by) \
                             and principal[1] == claimed_by
                     return self._owner_authorized(principal)
+                if body.get("type") == "result" \
+                        and body.get("idempotency_key") is not None \
+                        and not isinstance(
+                            body.get("idempotency_key"), str):
+                    # Refused before the claim_id gate below: a
+                    # non-string key is a 400 on both hubs, never
+                    # coerced into a dedup/recovery identity and
+                    # never the gate's 409. Missing/null is no key.
+                    return self._send(400, json.dumps(
+                        {"error":
+                         "idempotency_key must be a string"}))
                 if body.get("type") == "result" and has_lone_surrogate(
-                        str(body.get("idempotency_key") or "")):
+                        body.get("idempotency_key") or ""):
                     # Refused before the claim_id gate below: a
                     # lone-surrogate key is a 400 on both hubs,
                     # never a dedup/recovery replay and never the
@@ -787,10 +833,15 @@ async function exportMarkdown() {{
                 out = {"ok": bool(t), "deduplicated": dedup,
                        "status": snap.status.value if snap else None}
                 if body.get("type") == "claim" and snap is not None and \
+                        outcome.get("claim_authorized") and \
                         snap.status.value == "running" and \
                         valid_worker_name(body.get("worker")) and \
                         snap.claimed_by == body.get("worker"):
-                    out["claim_id"] = snap.claim_id  # only to the claimer
+                    # Only to a claim this request was authorized
+                    # to take/continue: a refused claim (ceiling,
+                    # legacy label, quota) never hands the existing
+                    # lease nonce back, even to the same-name holder.
+                    out["claim_id"] = snap.claim_id
                 self._send(200 if t else 404, json.dumps(out))
             elif path == "/api/maintenance/stalls":
                 if not self._owner_authorized(principal):

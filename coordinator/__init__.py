@@ -2,6 +2,7 @@
 from .queue import (Task, TaskQueue, TaskStatus, normalize_artifacts, merge_artifacts,
                     normalize_capabilities, normalize_depends_on,
                     normalize_lone_surrogates, sanitize_text_value,
+                    legacy_capability_labels, LEGACY_CAPABILITY_REASON,
                     UpstreamTooLarge, MAX_UPSTREAM_ENVELOPE_BYTES)
 from .dispatcher import Dispatcher
 from .summary import summarize, summary_dict
@@ -16,6 +17,7 @@ __all__ = ["Task", "TaskQueue", "TaskStatus", "Dispatcher", "summarize", "summar
            "normalize_artifacts", "merge_artifacts", "normalize_capabilities", "SQLiteStore",
            "EchoAdapter", "SubagentAdapter", "CommandAdapter", "HttpAdapter", "Notifier",
            "normalize_depends_on", "normalize_lone_surrogates",
+           "legacy_capability_labels", "LEGACY_CAPABILITY_REASON",
            "sanitize_text_value", "task_envelope", "claim_msg", "heartbeat_msg", "result_msg",
            "register_msg", "apply_message", "apply_message_detailed",
            "apply_message_outcome", "InvalidTransition",

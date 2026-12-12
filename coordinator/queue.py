@@ -81,16 +81,26 @@ def has_lone_surrogate(text):
     return False
 
 def validate_idempotency_key(key):
-    """Reject an idempotency key carrying a lone surrogate.
+    """Reject a non-string idempotency key, or one carrying a lone
+    surrogate.
 
     Unlike text fields, a key is an identity: normalizing a lone
     surrogate to U+FFFD would merge two distinct keys (the U+FFFD
     key and the lone-surrogate key) into one dedup record, silently
-    swallowing the second create/result. Both hubs therefore refuse
+    swallowing the second create/result. Coercing a non-string key
+    (array/object/number/boolean) with str() merges identities the
+    same way -- ["res\\ud800"] stringifies through the U+FFFD form
+    a stored string key may already hold -- so both hubs refuse
     such a key outright (ValueError here, 400 at the web layer)
-    instead of normalizing it. Ordinary Unicode keys -- U+FFFD
-    itself, astral characters, a valid surrogate pair spelling one
-    -- pass and keep their replay behaviour. Returns the key."""
+    instead of normalizing or coercing it. A missing/null key is
+    no key at all and passes as None; ordinary Unicode keys --
+    U+FFFD itself, astral characters, a valid surrogate pair
+    spelling one -- pass and keep their replay behaviour.
+    Returns the key unchanged."""
+    if key is None:
+        return None
+    if not isinstance(key, str):
+        raise ValueError("idempotency_key must be a string")
     if has_lone_surrogate(key):
         raise ValueError(
             "idempotency_key must not contain lone surrogates")
@@ -382,6 +392,27 @@ def recover_capabilities(caps):
     never raises on the request limits."""
     return _normalize_capabilities(caps, recover=True)
 
+LEGACY_CAPABILITY_REASON = "legacy_capability_label"
+
+def legacy_capability_labels(task_or_labels):
+    """Stored required-capability labels carrying a lone surrogate.
+
+    Such a label can only come from a pre-normalization database
+    row (new ingress normalizes a declared lone surrogate to
+    U+FFFD before storage): its identity is the exact old spelling,
+    distinct from the U+FFFD spelling. The hubs cannot honour the
+    old spelling at claim time -- a fresh declaration of it
+    normalizes to U+FFFD, and an identity ceiling is configured in
+    the normalized form -- so a task requiring one is blocked from
+    claiming (LEGACY_CAPABILITY_REASON) until the owner explicitly
+    migrates the stored label, instead of the label being silently
+    merged into U+FFFD and claimable by a U+FFFD ceiling that never
+    held the old label. Accepts a task or a label list."""
+    labels = getattr(task_or_labels, "required_capabilities",
+                     task_or_labels) or []
+    return [label for label in labels
+            if isinstance(label, str) and has_lone_surrogate(label)]
+
 def recover_capability_labels(caps):
     """Legacy gate labels -> exact deduped labels, with no cap/clip.
 
@@ -391,12 +422,21 @@ def recover_capability_labels(caps):
     hold. Preserve every stored label so an over-cap legacy task stays
     gated on all of them; new requests still go through
     normalize_capabilities and its 64-label / 128-char limits.
+
+    A stored label carrying a lone surrogate is preserved EXACTLY
+    (no strip, no U+FFFD merge): it is a distinct old identity
+    (see legacy_capability_labels), and merging it here is what
+    let a U+FFFD-only ceiling claim the old task after upgrade.
+    A valid surrogate pair is one astral character and still
+    normalizes to it; ordinary labels strip/normalize as before.
     """
     if isinstance(caps, str): caps=caps.split(",")
     if not isinstance(caps, (list, tuple, set)): return []
     out=[]; seen=set()
     for c in caps:
-        c=normalize_lone_surrogates(str(c).strip())
+        raw=str(c)
+        c=raw if has_lone_surrogate(raw) \
+            else normalize_lone_surrogates(raw.strip())
         if c and c not in seen: seen.add(c); out.append(c)
     return out
 
@@ -607,6 +647,20 @@ class Task:
     # configured channel is delivered or no longer configured.
     # Cleared by a fresh claim (that attempt owes a new notice).
     notification_delivered_channels: list = field(default_factory=list)
+    # Persistence revision: bumped on every attribute assignment
+    # (direct mutation included), so the store can tell a changed
+    # row from an untouched archived one by (identity, revision)
+    # instead of scanning/hashing every archived body on each
+    # heartbeat save. In-place container edits ride the store's
+    # container fingerprint (see TaskQueue.snapshot). Not part of
+    # the task's identity or wire form.
+    _revision: int = field(default=0, repr=False, compare=False)
+
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value)
+        if name != "_revision":
+            object.__setattr__(
+                self, "_revision", getattr(self, "_revision", 0) + 1)
 
 def _scc_units(order, edges):
     """Strongly connected components of `order` under `edges`.
@@ -690,6 +744,18 @@ class TaskQueue:
         # until complete_notification settles it, which supersedes
         # this tracking with _notification_unpersisted above.
         self._notification_channel_unpersisted={}
+        # Collection revisions for change-scoped persistence: the
+        # store rewrites workers / processed keys only when these
+        # move (a heartbeat touches neither processed keys nor,
+        # usually, events), instead of rewriting every row of
+        # every table on every save. Events need no counter: the
+        # append-only seq fingerprint identifies them.
+        self._workers_revision=0
+        self._processed_revision=0
+        # (task_id, legacy labels) already warned about by an
+        # ordinary claim scan: the blocked-legacy event fires once
+        # per affected task per process, not on every poll.
+        self._legacy_claim_warned=set()
 
     # ---- event trace (append-only) ----
     def record_event(self, type, task_id="", worker="", detail=None):
@@ -740,15 +806,15 @@ class TaskQueue:
         stopped by the terminal/claim check instead of the dedup
         record.
         """
-        # A key is an identity, never normalized into another key:
-        # a lone surrogate anywhere in it is refused (see
-        # validate_idempotency_key) instead of merging with the
-        # U+FFFD key. A valid pair still normalizes to its astral
-        # character, the form the protocol scoped it in.
-        if isinstance(key, str):
-            validate_idempotency_key(key)
-            key=normalize_lone_surrogates(key)
+        # A key is an identity, never normalized or coerced into
+        # another key: a non-string key, or a lone surrogate
+        # anywhere in it, is refused (see validate_idempotency_key)
+        # instead of merging with the U+FFFD key. A valid pair
+        # still normalizes to its astral character, the form the
+        # protocol scoped it in.
+        validate_idempotency_key(key)
         if not key: return True
+        key=normalize_lone_surrogates(key)
         task_id=normalize_lone_surrogates(task_id) \
             if isinstance(task_id, str) else task_id
         worker=normalize_lone_surrogates(worker) \
@@ -759,15 +825,17 @@ class TaskQueue:
                 if task_id and worker else None
             while len(self._processed)>MAX_PROCESSED_KEYS:
                 del self._processed[next(iter(self._processed))]
+            self._processed_revision+=1
             return True
     def was_processed(self, key):
-        # Lookup twin of mark_processed: a lone-surrogate key was
-        # never accepted, so it matches nothing -- in particular
-        # not the distinct U+FFFD key it used to normalize into.
-        if isinstance(key, str):
-            if has_lone_surrogate(key): return False
-            key=normalize_lone_surrogates(key)
-        with self._lock: return bool(key) and key in self._processed
+        # Lookup twin of mark_processed: a non-string or
+        # lone-surrogate key was never accepted, so it matches
+        # nothing -- in particular not the distinct U+FFFD key it
+        # used to normalize/coerce into.
+        if not isinstance(key, str) or not key: return False
+        if has_lone_surrogate(key): return False
+        key=normalize_lone_surrogates(key)
+        with self._lock: return key in self._processed
     def processed_attribution(self, key):
         """(task_id, worker) bound in key's own record, or None.
 
@@ -776,11 +844,11 @@ class TaskQueue:
         be migrated or used as a global dedup on separate evidence.
         A lone-surrogate key binds nothing (see was_processed).
         """
-        if isinstance(key, str):
-            if has_lone_surrogate(key): return None
-            key=normalize_lone_surrogates(key)
+        if not isinstance(key, str) or not key: return None
+        if has_lone_surrogate(key): return None
+        key=normalize_lone_surrogates(key)
         with self._lock:
-            value=self._processed.get(key) if key else None
+            value=self._processed.get(key)
             if isinstance(value, tuple) and len(value)==2 \
                     and all(isinstance(v, str) and v for v in value):
                 return value
@@ -797,18 +865,18 @@ class TaskQueue:
         surrogate in either key raises, like mark_processed: the
         rename must never land on the U+FFFD key's record.
         """
-        if isinstance(old, str):
-            validate_idempotency_key(old)
-            old=normalize_lone_surrogates(old)
-        if isinstance(new, str):
-            validate_idempotency_key(new)
-            new=normalize_lone_surrogates(new)
+        validate_idempotency_key(old)
+        validate_idempotency_key(new)
+        if not old or not new: return False
+        old=normalize_lone_surrogates(old)
+        new=normalize_lone_surrogates(new)
         with self._lock:
             if old not in self._processed or new in self._processed:
                 return False
             self._processed = {
                 (new if k == old else k): v
                 for k, v in self._processed.items()}
+            self._processed_revision+=1
             return True
 
     def add(self, title, prompt, depends_on=None, context="", priority=0,
@@ -816,13 +884,15 @@ class TaskQueue:
             role="general", expected_output="", acceptance="", budget=None,
             task_ledger=None, progress_ledger=None, stall_count=0,
             input_request=None, created_by=""):
-        # The key is an identity, not text: a lone surrogate in it
-        # is refused before any dedup lookup, never normalized
-        # into the distinct U+FFFD key (which would return that
-        # key's task and swallow this create). A valid pair still
+        # The key is an identity, not text: a non-string key, or a
+        # lone surrogate in it, is refused before any dedup lookup,
+        # never coerced/normalized into the distinct U+FFFD key
+        # (which would return that key's task and swallow this
+        # create). Missing/null is no key; a valid pair still
         # normalizes to its astral character below.
-        key=normalize_lone_surrogates(validate_idempotency_key(
-            str(idempotency_key or "")))
+        validate_idempotency_key(idempotency_key)
+        key=normalize_lone_surrogates(idempotency_key) \
+            if idempotency_key else ""
         # No length check yet: a stored legacy key may exceed the
         # current 256-char limit, and an authorized replay of that
         # exact key must return the original task (below). The
@@ -959,10 +1029,11 @@ class TaskQueue:
                                       "created_by":t.created_by})
             return t
     def get_by_idempotency_key(self, key):
-        # Lookup only: a lone-surrogate key was never accepted as
-        # a create key, so it matches nothing -- not the distinct
-        # U+FFFD key it used to normalize into (see was_processed).
-        key=str(key or "")
+        # Lookup only: a non-string or lone-surrogate key was never
+        # accepted as a create key, so it matches nothing -- not
+        # the distinct U+FFFD key it used to coerce/normalize into
+        # (see was_processed).
+        if not isinstance(key, str) or not key: return None
         if has_lone_surrogate(key): return None
         with self._lock:
             tid=self._idem.get(normalize_lone_surrogates(key))
@@ -985,11 +1056,16 @@ class TaskQueue:
 
         capabilities=None: no capability filter (dispatcher / board).
         Otherwise only tasks whose required_capabilities are all held.
+        A task requiring a legacy lone-surrogate label is never
+        ready: it is blocked pending owner migration of the label
+        (see legacy_capability_labels), on every claim path.
         """
         caps=None if capabilities is None else set(normalize_capabilities(capabilities))
         with self._lock: return self._ready_locked(caps)
-    def _ready_locked(self, caps):
+    def _ready_locked(self, caps, include_legacy=False):
         ready=[t for t in self._tasks.values() if t.status==TaskStatus.PENDING
+                and (include_legacy
+                     or not legacy_capability_labels(t))
                 and all(self._tasks.get(d) and self._tasks[d].status==TaskStatus.DONE
                         for d in (t.depends_on or []))
                 and (caps is None or set(getattr(t,"required_capabilities",[]) or [])<=caps)]
@@ -1187,6 +1263,23 @@ class TaskQueue:
             else:
                 caps=set(normalize_capabilities(capabilities))
             required=set(getattr(t,"required_capabilities",[]) or [])
+            legacy=legacy_capability_labels(t)
+            if legacy:
+                # Old lone-surrogate label identity: never merged
+                # into U+FFFD, so a U+FFFD ceiling/declaration (or
+                # even a recovered exact-spelling card) cannot
+                # claim this task until the owner migrates the
+                # stored label. Explicit reason + event, task and
+                # lease untouched -- including a same-name replay
+                # of a lease already running: the refusal must not
+                # hand the existing claim_id to a successor
+                # (Worker parity).
+                self.record_event(
+                    "task_claim_rejected",t.id,worker=worker,
+                    detail={"reason":LEGACY_CAPABILITY_REASON,
+                            "legacy_capability_labels":len(legacy),
+                            "migration_required":True})
+                return t,False,LEGACY_CAPABILITY_REASON
             if not required<=caps:
                 self.record_event("task_claim_rejected",t.id,worker=worker,
                                   detail={"required_capabilities":sorted(required)})
@@ -1261,7 +1354,13 @@ class TaskQueue:
         could otherwise take is oversize does claim_next raise
         UpstreamTooLarge (exact-metered on the first such candidate)
         before any lease is saved. Direct claim_task still refuses
-        the named oversize task itself.
+        the named oversize task itself. A task requiring a legacy
+        lone-surrogate capability label is likewise skipped (never
+        claimed by a U+FFFD ceiling/declaration, nor by a recovered
+        exact-spelling card) pending owner migration of the label,
+        with one aggregated skip event when another task is claimed
+        and one warned rejection event per affected task when
+        nothing else is claimable; it never starves later work.
         """
         if max_concurrency is not None and (
                 type(max_concurrency) is not int
@@ -1303,6 +1402,8 @@ class TaskQueue:
             # event below when nothing fits) keeps it auditable.
             first_oversize = None
             skipped_oversize = 0
+            first_legacy = None
+            skipped_legacy = 0
             # One per-parent byte cache for the whole scan: shared
             # upstream results serialize once per claim however
             # many candidates depend on them, candidates are
@@ -1310,7 +1411,27 @@ class TaskQueue:
             # itself is assembled only for the selected task
             # (by the caller, after this returns it).
             upstream_cache = {}
-            for t in self._ready_locked(caps):
+            # Legacy-labelled candidates ride the scan (capability
+            # filtering done here) so a worker who could have taken
+            # the task but for the old label spelling gets the
+            # explicit blocked event below instead of a silent
+            # no-work poll; they are never claimed.
+            for t in self._ready_locked(None, include_legacy=True):
+                required=set(
+                    getattr(t, "required_capabilities", []) or [])
+                legacy=legacy_capability_labels(t)
+                if legacy:
+                    normalized={normalize_lone_surrogates(label)
+                                for label in required}
+                    if (required<=caps or normalized<=caps) \
+                            and not self._quota_yield_reason_locked(
+                                worker, t, context):
+                        if first_legacy is None:
+                            first_legacy = t
+                        skipped_legacy += 1
+                    continue
+                if not required<=caps:
+                    continue
                 if self._quota_yield_reason_locked(worker, t, context):
                     continue
                 if self._upstream_oversize_locked(t, upstream_cache):
@@ -1327,8 +1448,34 @@ class TaskQueue:
                                 "claimed_task_id": t.id,
                                 "limit_bytes":
                                     MAX_UPSTREAM_ENVELOPE_BYTES})
+                if skipped_legacy:
+                    self.record_event(
+                        "task_claim_skipped", first_legacy.id,
+                        worker=worker,
+                        detail={"reason": LEGACY_CAPABILITY_REASON,
+                                "skipped_candidates": skipped_legacy,
+                                "claimed_task_id": t.id,
+                                "migration_required": True})
                 self._claim_locked(t,worker)
                 return t
+            if skipped_legacy:
+                # Nothing claimable, and this worker could have
+                # taken the legacy-labelled task but for the old
+                # spelling: one explicit rejection event per
+                # affected task per process (polls stay quiet
+                # after that), so the owner sees the migration
+                # blocker instead of a silent 204 forever.
+                warn_key=(first_legacy.id,
+                          tuple(sorted(
+                              legacy_capability_labels(first_legacy))))
+                if warn_key not in self._legacy_claim_warned:
+                    self._legacy_claim_warned.add(warn_key)
+                    self.record_event(
+                        "task_claim_rejected", first_legacy.id,
+                        worker=worker,
+                        detail={"reason": LEGACY_CAPABILITY_REASON,
+                                "skipped_candidates": skipped_legacy,
+                                "migration_required": True})
             if first_oversize is not None:
                 # Every candidate this worker could otherwise take
                 # is oversize: refuse explicitly (413 at the web
@@ -1347,29 +1494,188 @@ class TaskQueue:
                 self._claim_locked(first_oversize, worker)
                 return first_oversize
             return None
-    def snapshot(self):
-        """One consistent deep copy of tasks/workers/events/processed keys.
+    @staticmethod
+    def _container_fingerprint(task):
+        """Structural fingerprint of a task's container fields.
+
+        Attribute assignment bumps Task._revision, but an in-place
+        container edit (artifacts.append, ledger plan append, a
+        nested key assignment) does not. The fingerprint -- the
+        container structure with scalar/string leaves held by
+        reference -- lets persistence detect those edits by
+        identity-shortcut equality, without scanning any body
+        text. Node-capped per task so a pathological ledger
+        cannot make every heartbeat walk it whole; past the cap
+        the container's identity+length stand in. Captured under
+        the queue lock with the snapshot, so a mutation landing
+        during the save still differs from it on the next save.
+        """
+        budget=[256]
+        def walk(value, seen):
+            budget[0]-=1
+            if isinstance(value, dict):
+                if id(value) in seen:
+                    return ("cycle", id(value))
+                if budget[0]<=0:
+                    return ("dict", id(value), len(value))
+                seen=seen | {id(value)}
+                items=[]
+                for key, item in value.items():
+                    if budget[0]<=0:
+                        return ("dict-truncated", tuple(items),
+                                len(value), id(value))
+                    items.append((key, walk(item, seen)))
+                return ("dict", tuple(items))
+            if isinstance(value, (list, tuple)):
+                if id(value) in seen:
+                    return ("cycle", id(value))
+                if budget[0]<=0:
+                    return ("list", id(value), len(value))
+                seen=seen | {id(value)}
+                items=[]
+                for item in value:
+                    if budget[0]<=0:
+                        return ("list-truncated", tuple(items),
+                                len(value), id(value))
+                    items.append(walk(item, seen))
+                return ("list", tuple(items))
+            if isinstance(value, (set, frozenset)):
+                if budget[0]<=0:
+                    return ("set", id(value), len(value))
+                return ("set", frozenset(
+                    walk(item, seen) for item in value))
+            return value
+        return tuple(walk(getattr(task, name, None), frozenset())
+                     for name in ("depends_on", "artifacts",
+                                  "required_capabilities", "budget",
+                                  "task_ledger", "progress_ledger",
+                                  "input_request",
+                                  "notification_delivered_channels"))
+    def snapshot(self, persisted=None):
+        """One consistent snapshot for persistence.
 
         Persistence writes from this snapshot, so a result applied while
         a save is in flight can never persist its idempotency key
         without the task transition (or vice versa).
+
+        Without `persisted`, every task/worker/event/key is deep
+        copied, as before. With the store's last-committed state
+        for THIS queue, only changed records are copied: a task
+        whose (identity, _revision, container fingerprint) still
+        matches its committed entry contributes only its id and
+        revision -- its prompt/result bodies are neither copied,
+        scanned, nor hashed -- so a heartbeat save costs O(changed
+        rows + id sets), never O(archive bodies). Workers/events/
+        processed keys likewise come back as None when their
+        fingerprint is unchanged (events: only the appended tail
+        when they grew). Full id lists always ride along so the
+        store can sync departures/moves between the two tables in
+        the same transaction.
         """
         with self._lock:
             now=time.time()
-            return {"tasks":copy.deepcopy(list(self._tasks.values())),
-                    "archived":copy.deepcopy(list(self._archived.values())),
-                    "workers":[copy.deepcopy(self._worker_dict_locked(w,now))
-                               for w in self._workers.values()],
-                    "events":copy.deepcopy(self._events),
-                    # Insertion order is the eviction order: persistence
-                    # must restore exactly this retained window, oldest
-                    # first, or a restart would evict the wrong keys.
-                    # Attribution rides in the same snapshot so a key
-                    # and its task+worker binding persist together.
-                    "processed":list(self._processed),
-                    "processed_attribution":{
-                        k: v for k, v in self._processed.items()
-                        if isinstance(v, tuple) and len(v)==2}}
+            if persisted is not None \
+                    and persisted.get("queue") is not self:
+                persisted=None  # another queue's state proves nothing
+            def select(source, table):
+                cached=(persisted or {}).get(table) or {}
+                changed=[]; revisions={}
+                for task in source.values():
+                    revision=getattr(task, "_revision", 0)
+                    fingerprint=self._container_fingerprint(task)
+                    revisions[task.id]=(task, revision, fingerprint)
+                    entry=cached.get(task.id)
+                    if entry is None or entry[0] is not task \
+                            or entry[1]!=revision \
+                            or entry[2]!=fingerprint:
+                        changed.append(copy.deepcopy(task))
+                return changed, revisions
+            tasks, task_revisions=select(self._tasks, "tasks")
+            archived, archived_revisions=select(
+                self._archived, "archived_tasks")
+            def card_fingerprint(card):
+                # Shallow copies: a direct in-place card edit
+                # (capabilities list replaced/appended, a field
+                # assigned) differs from the committed fingerprint
+                # even where no revision bump happened.
+                return tuple(
+                    (key, tuple(value) if isinstance(value, list)
+                     else dict(value) if isinstance(value, dict)
+                     else frozenset(value)
+                     if isinstance(value, (set, frozenset))
+                     else value)
+                    for key, value in sorted(
+                        card.items(), key=lambda kv: repr(kv[0])))
+            workers_fingerprint=(
+                self._workers_revision,
+                tuple((name, card_fingerprint(card))
+                      for name, card in sorted(
+                          self._workers.items(),
+                          key=lambda kv: repr(kv[0]))))
+            if persisted is not None and persisted.get(
+                    "workers_fingerprint")==workers_fingerprint:
+                workers=None
+            else:
+                counts=self._active_counts_locked()
+                workers=[copy.deepcopy(self._worker_dict_locked(
+                    w, now, counts)) for w in self._workers.values()]
+            events_fingerprint=(
+                self._events[0]["seq"] if self._events else 0,
+                self._events[-1]["seq"] if self._events else 0,
+                len(self._events))
+            events_mode="full"
+            if persisted is not None and persisted.get(
+                    "events_fingerprint")==events_fingerprint:
+                events=None; events_mode="unchanged"
+            elif persisted is not None and persisted.get(
+                    "events_fingerprint") is not None and persisted[
+                        "events_fingerprint"][1] \
+                    <= events_fingerprint[1]:
+                # Append-only growth (plus front trim): only the
+                # new tail needs writing; the store deletes the
+                # trimmed prefix by first retained seq.
+                last=persisted["events_fingerprint"][1]
+                events=copy.deepcopy(
+                    [e for e in self._events if e["seq"]>last])
+                events_mode="append"
+            else:
+                events=copy.deepcopy(self._events)
+            processed_fingerprint=(
+                self._processed_revision, len(self._processed),
+                next(iter(self._processed), None),
+                next(reversed(self._processed), None))
+            if persisted is not None and persisted.get(
+                    "processed_fingerprint")==processed_fingerprint:
+                processed=None; attribution=None
+            else:
+                processed_keys=list(self._processed)
+                # Insertion order is the eviction order: persistence
+                # must restore exactly this retained window, oldest
+                # first, or a restart would evict the wrong keys.
+                # Attribution rides in the same snapshot so a key
+                # and its task+worker binding persist together.
+                processed=processed_keys
+                attribution={
+                    k: v for k, v in self._processed.items()
+                    if isinstance(v, tuple) and len(v)==2}
+            return {"tasks":tasks, "archived":archived,
+                    # Task ids as the tasks themselves carry them
+                    # (a directly mutated id syncs as a move, not
+                    # a duplicate row under both spellings).
+                    "task_ids":[t.id for t in self._tasks.values()],
+                    "archived_ids":[t.id for t in
+                                    self._archived.values()],
+                    "task_revisions":task_revisions,
+                    "archived_revisions":archived_revisions,
+                    "workers":workers,
+                    "workers_fingerprint":workers_fingerprint,
+                    "events":events, "events_mode":events_mode,
+                    "events_fingerprint":events_fingerprint,
+                    "events_first_seq":events_fingerprint[0] or None,
+                    "processed":processed,
+                    "processed_attribution":attribution,
+                    "processed_fingerprint":processed_fingerprint,
+                    "queue_ref":self}
 
     # ---- terminal notification (at-least-once, no duplicates) ----
     def claim_notification(self, tid):
@@ -1620,6 +1926,7 @@ class TaskQueue:
         now=time.time()
         self._apply_quota_report_locked(w, percent, resets_at, now)
         w["last_seen"]=now
+        self._workers_revision+=1
     def _quota_yield_context_locked(self, worker, identity_limits=None,
                                     counts=None):
         """Eligible yield targets for one claim, computed once.
@@ -1736,11 +2043,12 @@ class TaskQueue:
             w.update(meta=clean_meta
                      if meta is not None else w.get("meta",{}),
                      last_seen=now)
-            self._workers[name]=w; out=self._worker_dict_locked(w, now)
+            self._workers[name]=w; self._workers_revision+=1
+            out=self._worker_dict_locked(w, now)
             if is_new: self.record_event("worker_registered", worker=name,
                                          detail={"capabilities":normalize_capabilities(capabilities)})
             return out
-    def _worker_dict_locked(self, w, now=None):
+    def _worker_dict_locked(self, w, now=None, active_counts=None):
         now=now or time.time()
         out=dict(w)
         out.setdefault("capabilities",[]); out.setdefault("tools",[])
@@ -1750,8 +2058,11 @@ class TaskQueue:
         out.setdefault("weekly_free_quota_resets_at",None)
         out.setdefault("quota_reported_at",None)
         out["quota_tier"]=quota_tier(out, now)
-        out["active_count"]=sum(1 for t in self._tasks.values()
-                                if t.status==TaskStatus.RUNNING and t.claimed_by==w["name"])
+        # One shared running-count scan for a whole card list
+        # (snapshot/workers), not one scan per card.
+        if active_counts is None:
+            active_counts=self._active_counts_locked()
+        out["active_count"]=active_counts.get(w["name"], 0)
         out["online"]=now-w.get("last_seen",0)<=WORKER_ONLINE_SEC
         return out
     def get_worker(self, name):
@@ -1787,6 +2098,7 @@ class TaskQueue:
                    "tasks_done":0,"tasks_failed":0}
                 self._workers[name]=w
             w["last_seen"]=time.time()
+            self._workers_revision+=1
             return True
     def workers(self, online_sec=WORKER_ONLINE_SEC):
         """Worker cards in dispatch order: high weekly-free-quota
@@ -1796,8 +2108,9 @@ class TaskQueue:
         now=time.time()
         with self._lock:
             out=[]
+            counts=self._active_counts_locked()
             for w in self._workers.values():
-                d=self._worker_dict_locked(w, now)
+                d=self._worker_dict_locked(w, now, counts)
                 d["online"]=now-w.get("last_seen",0)<=online_sec
                 out.append(d)
             rank={"high":0,"low":1,"unknown":2,"exhausted":3}

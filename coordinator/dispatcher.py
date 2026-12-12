@@ -6,7 +6,7 @@ import threading, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 from .queue import (TaskStatus, MAX_RETRIES, TERMINAL_STATUSES,
                     merge_artifacts, normalize_lone_surrogates,
-                    sanitize_text_value)
+                    sanitize_text_value, legacy_capability_labels)
 from .protocol import validate_result
 from .notify import deliver_task_finished_detailed
 
@@ -59,6 +59,8 @@ class Dispatcher:
         with self.queue._lock:
             if task.status!=TaskStatus.PENDING:
                 return  # canceled/claimed between ready() and dispatch
+            if legacy_capability_labels(task):
+                return  # blocked pending owner label migration
             task.status=TaskStatus.RUNNING; task.heartbeat_at=time.time()
             task.updated_at=task.heartbeat_at
             task.claimed_by="dispatcher"; task.claim_id=claim_id
@@ -200,9 +202,17 @@ class Dispatcher:
                     seen.add(d)
                     if dep.status in (TaskStatus.INPUT_REQUIRED, TaskStatus.RUNNING):
                         return True
-                    if dep.status==TaskStatus.PENDING and blocked_by_wait(dep, seen):
+                    if dep.status==TaskStatus.PENDING and (
+                            legacy_capability_labels(dep)
+                            or blocked_by_wait(dep, seen)):
                         return True
                 return False
+            # A legacy-labelled task waits on owner migration,
+            # like input_required waits on the owner: leave it
+            # (and its dependents) pending, never fail it as a
+            # dependency cycle.
+            if any(legacy_capability_labels(t) for t in pending):
+                return True
             if any(blocked_by_wait(t) for t in pending):
                 return True  # waiting on owner/external worker, not dead
             for t in pending:  # dependency cycle among pending tasks
