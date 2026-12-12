@@ -84,14 +84,27 @@ function mergeArtifacts(existing, incoming) {
 // the full pattern scan, storage and the event trace must all use
 // this one object -- scanning the raw fields both misses the legacy
 // question and false-positives on discarded values (Python parity).
-// A legacy question that is present but not text is a controlled
-// 400 (never coerced via String(...), which would store garbage
-// like "[object Object]"); a missing/null question keeps the empty
-// default, and a question discarded by a dict/string input_request
-// is not validated at all.
+// A question that is present but not text is a controlled 400
+// (never coerced via String(...), which would store garbage like
+// "[object Object]"), whether it is the legacy top-level question
+// or a dict input_request's own question field. A missing/null
+// question keeps the empty default (an explicit null inside a dict
+// is stored as "", other dict fields are preserved, and a missing
+// dict question stays missing, matching Python), and a top-level
+// question discarded by a dict/string input_request is not
+// validated at all.
 function normalizeInputRequest(body) {
   const req = body?.input_request;
-  if (isObj(req)) return req;
+  if (isObj(req)) {
+    if (!("question" in req)) return req;
+    if (req.question == null) return { ...req, question: "" };
+    if (typeof req.question !== "string") {
+      const e = new Error("question must be a string");
+      e.status = 400;
+      throw e;
+    }
+    return req;
+  }
   if (typeof req === "string") return { question: req };
   const question = body?.question;
   if (question == null) return { question: "" };
@@ -126,6 +139,27 @@ function validateDependsOn(v) {
   }
   return [...new Set(v.map(d => d.trim()))];
 }
+// Archive maintenance request fields (Python archive_terminal /
+// unarchive_tasks validation): limit is an integer in
+// [1, MAX_TASKS] (default 1000 at the route), task_ids a list of at
+// most MAX_TASKS non-empty id strings, deduped in order.
+function parseArchiveLimit(v) {
+  if (!Number.isInteger(v) || v < 1 || v > MAX_TASKS) {
+    const e = new Error(`limit must be between 1 and ${MAX_TASKS}`);
+    e.status = 400;
+    throw e;
+  }
+  return v;
+}
+function parseTaskIds(v) {
+  if (!Array.isArray(v) || v.length > MAX_TASKS ||
+      v.some(id => typeof id !== "string" || !id)) {
+    const e = new Error("task_ids must be a list of task ids");
+    e.status = 400;
+    throw e;
+  }
+  return [...new Set(v)];
+}
 // Legacy stored depends_on, repaired: keep every valid parent id so the
 // child stays gated until that parent finishes (dropping the whole list
 // would silently un-gate it); junk entries are dropped, a bare string id
@@ -156,10 +190,12 @@ function normalizeTask(t) {
   t.updated_at = t.updated_at || t.created_at;
   t.depends_on = repairDependsOn(t.depends_on);
   // Legacy rows written before the artifact limits existed keep
-  // over-long name/url verbatim (dedup + truncation to the count
-  // cap only), never by blocking every later result merge on an
-  // over-limit stored list or destroying a stored URL by clipping.
-  t.artifacts = normalizeArtifacts(t.artifacts, true).slice(0, MAX_ARTIFACTS);
+  // every stored reference verbatim (dedup only -- no truncation to
+  // the count cap, no clipping of an over-long name/url): the limits
+  // gate new tasks and newly added references, never the stored
+  // list, so a legacy 101st reference survives load, envelope,
+  // summary and every later save.
+  t.artifacts = normalizeArtifacts(t.artifacts, true);
   t.required_capabilities = t.required_capabilities || [];
   t.claim_id = t.claim_id || "";
   // Legacy tasks predate created_by: an ABSENT field (stored back as
@@ -169,12 +205,15 @@ function normalizeTask(t) {
   // a missing created_by column and an explicit empty value. Only
   // the create path migrates the marker, and only to the operator
   // scope authorized to create in the current deployment mode
-  // (shared while still in shared-token mode, owner in owner mode)
-  // when that principal replays the idempotency key. No other
-  // principal gets an unscoped fallback onto the legacy key.
+  // (shared while still in shared-token mode, owner in owner mode,
+  // anon in loopback no-auth mode) when that principal replays the
+  // idempotency key. No other principal (in particular no
+  // independent worker identity, which cannot create at all) gets
+  // an unscoped fallback onto the legacy key.
   t.created_by = !("created_by" in t) || t.created_by == null ? null
     : typeof t.created_by === "string" ? t.created_by : "";
   t.notified = !!t.notified;
+  t.notification_recovery_pending = !!t.notification_recovery_pending;
   return t;
 }
 function normalizeWorker(w) {
@@ -253,6 +292,34 @@ function processedEntryKey(key) {
     fnv64(bytes, 14695981039346656037n ^ 0x9e3779b97f4a7c15n);
 }
 
+// Operator scopes authorized to create tasks in some deployment mode
+// (Python parity): owner in owner/identity mode, shared in
+// shared-token mode, anon in loopback no-auth mode. A legacy task
+// (absent created_by marker, or created under another operator
+// scope) migrates to whichever of these currently passes the create
+// authorization check and replays its idempotency key.
+const OPERATOR_SCOPES = ["owner", "shared", "anon"];
+const TERMINAL_STATUSES = new Set(["done", "failed", "canceled"]);
+
+// Archived terminal tasks live in per-task records (archived:<id>),
+// never one ever-growing array value, and each archived task with a
+// creation idempotency key leaves a tombstone record so an
+// authorized replay still returns the original task instead of
+// creating a duplicate. The tombstone key hashes scope+key (the raw
+// key may exceed current length limits); the raw key and scope are
+// stored in the value and compared exactly, so a hash collision
+// cannot fake a replay. Scope is the stored created_by, with the
+// legacy absent-created_by marker recorded as "" scope plus a null
+// created_by in the value -- distinct from an explicitly empty
+// creator, which never migrates.
+const archivedTaskKey = (id) => "archived:" + id;
+function createIdempotencyEntryKey(scope, key) {
+  const bytes = new TextEncoder().encode(scope + "\0" + key);
+  return "create-idempotency:hash:" +
+    fnv64(bytes, 14695981039346656037n) +
+    fnv64(bytes, 14695981039346656037n ^ 0x9e3779b97f4a7c15n);
+}
+
 // Read a request body with a hard byte cap enforced while streaming, so an
 // oversized body is aborted (413) before it is fully buffered or parsed.
 // Returns the decoded text, or null when the cap is exceeded.
@@ -321,19 +388,24 @@ function containsSecret(value, extraSecrets = [], patterns = true) {
 function validateResult(t, body) {
   if (body.artifacts != null && !Array.isArray(body.artifacts))
     return "artifacts must be an array";
-  // Unique-reference cap on the MERGED list, checked here -- before
+  // Unique-reference cap on NEW references, checked here -- before
   // any state change or idempotency-key commit -- so a rejected
   // result leaves the task running and the key reusable. Duplicates
   // (same name+url, whether already stored or repeated in this
   // submission) do not consume slots: dedup happens inside
-  // mergeArtifacts, before the count. The same merge enforces the
+  // mergeArtifacts, before the count. A legacy task already storing
+  // more than the cap (e.g. 101 references predating it) keeps every
+  // stored reference and may submit a result that adds none; the
+  // cap only refuses a merge that would grow the list past
+  // max(cap, already-stored count). The same merge enforces the
   // shared name/url length limits on the incoming references only;
   // stored legacy references are preserved verbatim, never rejected
   // or clipped for exceeding limits that postdate them.
   let mergedArtifacts;
   try { mergedArtifacts = mergeArtifacts(t.artifacts, body.artifacts ?? []); }
   catch (e) { return e.message; }
-  if (mergedArtifacts.length > MAX_ARTIFACTS)
+  const storedCount = normalizeArtifacts(t.artifacts, true).length;
+  if (mergedArtifacts.length > Math.max(MAX_ARTIFACTS, storedCount))
     return "artifacts capped at 100 references";
   if (body.ok && t.acceptance && body.acceptance_passed !== true)
     return "acceptance criteria require acceptance_passed=true";
@@ -384,7 +456,9 @@ function taskDict(t) {
     stall_count: t.stall_count, input_request: t.input_request,
     approved_at: t.approved_at, created_at: t.created_at, updated_at: t.updated_at,
     finished_at: t.finished_at || 0,
-    notified: !!t.notified, artifacts: t.artifacts || [],
+    notified: !!t.notified,
+    notification_recovery_pending: !!t.notification_recovery_pending,
+    artifacts: t.artifacts || [],
     required_capabilities: t.required_capabilities || [],
     depends_on: t.depends_on || [] };
 }
@@ -541,7 +615,7 @@ export class CoordinatorHub {
   // atomically or not at all. Legacy migration and retention pruning run
   // afterwards, best-effort: their failure leaves work for the next persist
   // (load dedupes by seq) instead of failing an already-committed request.
-  async persist(events, entries = {}) {
+  async persist(events, entries = {}, deletes = []) {
     const kept = events.slice(-EVENT_LIMIT);
     const out = { ...entries };
     if (this._pendingWorkers) out.workers = this._pendingWorkers;
@@ -550,18 +624,24 @@ export class CoordinatorHub {
           !this._legacyEventSeqs.has(ev.seq))
         out[this.eventKey(ev.seq)] = ev;
     const outKeys = Object.keys(out);
-    if (outKeys.length > 128 &&
+    if ((outKeys.length > 128 || deletes.length > 128 ||
+         (deletes.length && outKeys.length)) &&
         typeof this.state.storage.transaction === "function") {
-      // One put() takes at most 128 pairs; a big cascade can record more
-      // events than that in one request. Chunk inside a transaction so
-      // the commit is still all-or-nothing.
+      // One put()/delete() takes at most 128 pairs/keys; a big
+      // cascade or archive batch can record more than that in one
+      // request. Chunk inside a transaction so the commit (puts
+      // plus deletes, e.g. unarchive removing archived records) is
+      // still all-or-nothing.
       await this.state.storage.transaction(async txn => {
         for (let i = 0; i < outKeys.length; i += 100)
           await txn.put(Object.fromEntries(
             outKeys.slice(i, i + 100).map(k => [k, out[k]])));
+        for (let i = 0; i < deletes.length; i += 100)
+          await txn.delete(deletes.slice(i, i + 100));
       });
-    } else if (outKeys.length) {
-      await this.state.storage.put(out);
+    } else {
+      if (outKeys.length) await this.state.storage.put(out);
+      if (deletes.length) await this.state.storage.delete(deletes);
     }
     for (const ev of kept)
       if (!this._legacyEventSeqs.has(ev.seq))
@@ -601,8 +681,8 @@ export class CoordinatorHub {
     } catch { /* retried on the next persist; the main commit already landed */ }
   }
   async saveEvents(events) { return this.persist(events); }
-  async saveTasksAndEvents(tasks, events, extra = {}) {
-    return this.persist(events, { tasks, ...extra });
+  async saveTasksAndEvents(tasks, events, extra = {}, deletes = []) {
+    return this.persist(events, { tasks, ...extra }, deletes);
   }
   // Pre-upgrade result-key migration. Old submissions stored their
   // idempotency key unscoped, in one of two shapes:
@@ -643,6 +723,318 @@ export class CoordinatorHub {
         legacyEntry.worker === worker)
       return "legacy_record";
     return null;
+  }
+  // Archived-task creation replay: the tombstone left by archive
+  // maintenance (see archiveTerminalTasks) lets an authorized
+  // creator replaying an archived task's idempotency key -- even a
+  // legacy over-long key -- get the original task back instead of a
+  // duplicate. Matching mirrors the active-task rules exactly: the
+  // creator's own scope always matches; an operator scope also
+  // matches a task created under another operator scope or with the
+  // legacy absent-created_by marker (and migrates it); an explicitly
+  // empty or worker-scoped creator never matches an operator
+  // replay. Caller has already passed create authorization, so an
+  // independent worker identity never reaches this lookup.
+  async archivedCreateReplay(creator, key) {
+    if (!key) return null;
+    const operator = OPERATOR_SCOPES.includes(creator);
+    const scopes = operator
+      ? [...new Set([creator, ...OPERATOR_SCOPES, ""])] : [creator];
+    const matches = [];
+    for (const scope of scopes) {
+      const entryKey = createIdempotencyEntryKey(scope, key);
+      const entry = await this.state.storage.get(entryKey);
+      if (!entry || entry.key !== key || entry.scope !== scope ||
+          !entry.task_id)
+        continue;
+      if (scope !== creator && entry.created_by !== null &&
+          !OPERATOR_SCOPES.includes(entry.created_by))
+        continue;  // explicit-empty / worker scope: no migration
+      const task = await this.state.storage.get(
+        archivedTaskKey(entry.task_id));
+      if (!task || task.id !== entry.task_id ||
+          task.idempotency_key !== key)
+        continue;
+      normalizeTask(task);
+      if (task.created_by !== creator &&
+          !(operator && (task.created_by === null ||
+                         OPERATOR_SCOPES.includes(task.created_by))))
+        continue;
+      matches.push({ task, entry, entryKey,
+                     exact: task.created_by === creator });
+    }
+    if (!matches.length) return null;
+    // Exact scope first, then oldest task: the same precedence the
+    // active-task lookup gives a scoped hit over a migration hit.
+    matches.sort((a, b) => Number(b.exact) - Number(a.exact) ||
+      (a.task.created_at || 0) - (b.task.created_at || 0));
+    const hit = matches[0];
+    hit.migrated = hit.task.created_by !== creator;
+    return hit;
+  }
+  // Total archived-task count for maintenance responses. Kept as a
+  // counter record updated in the same commit as archive/unarchive;
+  // a missing counter (first use, or records seeded before it
+  // existed) falls back to counting the archived:<id> records.
+  async archivedTotal() {
+    const stored = await this.state.storage.get("archived_count");
+    if (Number.isInteger(stored) && stored >= 0) return stored;
+    if (typeof this.state.storage.list === "function")
+      return (await this.state.storage.list({ prefix: "archived:" })).size;
+    return 0;
+  }
+  // Terminal-task archive maintenance (POST /api/maintenance/archive,
+  // owner-authorized like the stall scan; Python archive_terminal
+  // semantics): moves terminal tasks out of the active list so the
+  // MAX_TASKS stored-task quota can be recovered without cancelling
+  // the cap or losing history. Bulk mode archives oldest first, at
+  // most `limit` (default 1000); explicit `taskIds` archives exactly
+  // those, reporting per-id skip reasons. A task is never archived
+  // while an active task depends on it (passes archive a chain
+  // dependent-first within one call), nor while its terminal
+  // notification is undelivered
+  // (done/failed with notified clear -- the notified:<id> record is
+  // the delivery authority -- or a recovery pending), so dependency
+  // gating, upstream results and notification recovery keep
+  // working. Archived tasks are preserved whole in archived:<id>
+  // records; creation idempotency tombstones, result processed-key
+  // records and notified:<id> records are all left in place, so
+  // replays keep deduplicating after archiving, and unarchive
+  // restores them. The remaining task list, archived records,
+  // tombstones, counter and trace events commit in one persist
+  // (chunked transaction past 128 entries).
+  async archiveTerminalTasks(tasks, events, limit, taskIds) {
+    const explicit = taskIds != null;
+    let notifiedIds = new Set();
+    if (typeof this.state.storage.list === "function") {
+      const notified = await this.state.storage.list({ prefix: "notified:" });
+      notifiedIds = new Set([...notified.keys()]
+        .map(k => k.slice("notified:".length)));
+    }
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    const candidateIds = explicit
+      ? [...taskIds]
+      : tasks.filter(t => TERMINAL_STATUSES.has(t.status))
+          .sort((a, b) =>
+            ((a.finished_at || a.created_at) -
+             (b.finished_at || b.created_at)) ||
+            (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+          .map(t => t.id);
+    const candidateSet = new Set(candidateIds);
+    const candidateIndex = new Map(candidateIds.map((id, i) => [id, i]));
+    const baseReason = (tid) => {
+      const t = byId.get(tid);
+      if (!t) return "missing";
+      if (!TERMINAL_STATUSES.has(t.status)) return "not_terminal";
+      if ((t.status === "done" || t.status === "failed") &&
+          (!(t.notified || notifiedIds.has(tid)) ||
+           t.notification_recovery_pending ||
+           this._notifyClaims.has(tid)))
+        return "notification_pending";
+      return null;
+    };
+    // Pass semantics without O(n^2) rescans (Python archive_terminal
+    // passes): a candidate archives in the pass after its last
+    // candidate dependent, so its round is 1 + max(dependent
+    // rounds); archive order is (round, candidate order), cut at
+    // `limit`. A candidate blocked by a non-candidate active
+    // dependent, a blocked candidate dependent, or a dependency
+    // cycle never becomes eligible in this call.
+    const unresolvedDependents = new Map(candidateIds.map(id => [id, 0]));
+    const externallyBlocked = new Set();
+    for (const t of tasks)
+      for (const dep of repairDependsOn(t.depends_on)) {
+        if (!candidateSet.has(dep)) continue;
+        if (candidateSet.has(t.id))
+          unresolvedDependents.set(dep,
+            unresolvedDependents.get(dep) + 1);
+        else
+          externallyBlocked.add(dep);
+      }
+    const round = new Map();
+    const maxDependentRound = new Map(candidateIds.map(id => [id, 0]));
+    const queue = candidateIds.filter(id =>
+      baseReason(id) === null && !externallyBlocked.has(id) &&
+      unresolvedDependents.get(id) === 0);
+    for (const id of queue) round.set(id, 1);
+    for (let head = 0; head < queue.length; head++) {
+      const tid = queue[head];
+      for (const dep of repairDependsOn(byId.get(tid).depends_on)) {
+        if (!candidateSet.has(dep)) continue;
+        maxDependentRound.set(dep, Math.max(
+          maxDependentRound.get(dep), round.get(tid)));
+        unresolvedDependents.set(dep,
+          unresolvedDependents.get(dep) - 1);
+        if (unresolvedDependents.get(dep) === 0 &&
+            baseReason(dep) === null && !externallyBlocked.has(dep)) {
+          round.set(dep, maxDependentRound.get(dep) + 1);
+          queue.push(dep);
+        }
+      }
+    }
+    const archived = [...round.keys()]
+      .sort((a, b) => round.get(a) - round.get(b) ||
+        candidateIndex.get(a) - candidateIndex.get(b))
+      .slice(0, limit)
+      .map(id => byId.get(id));
+    const archivedIds = new Set(archived.map(t => t.id));
+    const remaining = tasks.filter(t => !archivedIds.has(t.id));
+    const skipped = Object.create(null);
+    if (explicit) {
+      const depended = new Set(remaining.flatMap(
+        t => repairDependsOn(t.depends_on)));
+      for (const tid of candidateIds) {
+        if (archivedIds.has(tid)) continue;
+        const t = byId.get(tid);
+        if (!t)
+          skipped[tid] = await this.state.storage.get(archivedTaskKey(tid))
+            ? "already_archived" : "not_found";
+        else if (!TERMINAL_STATUSES.has(t.status))
+          skipped[tid] = "not_terminal";
+        else if (depended.has(tid))
+          skipped[tid] = "depended_on";
+        else if (baseReason(tid) === "notification_pending")
+          skipped[tid] = "notification_pending";
+        else
+          skipped[tid] = "limit";
+      }
+    }
+    const retainedTerminal = remaining.filter(t =>
+      TERMINAL_STATUSES.has(t.status)).length;
+    let totalArchived = await this.archivedTotal();
+    if (!archived.length)
+      return { archived, skipped, remaining, retainedTerminal,
+               totalArchived };
+    const entries = {};
+    const tombstoned = new Set();
+    for (const t of archived) {
+      this.record(events, "task_archived", t.id, "",
+                  { status: t.status });
+      // A pre-existing archived record for this id (duplicate active
+      // copy) is the original: keep it, do not double-count.
+      if (!await this.state.storage.get(archivedTaskKey(t.id))) {
+        entries[archivedTaskKey(t.id)] = t;
+        totalArchived += 1;
+      }
+      const key = t.idempotency_key || "";
+      if (!key) continue;
+      const scope = t.created_by ?? "";
+      const entryKey = createIdempotencyEntryKey(scope, key);
+      // First task archived under a scope+key keeps the tombstone;
+      // a later duplicate never steals the original replay target.
+      if (tombstoned.has(entryKey)) continue;
+      tombstoned.add(entryKey);
+      if (await this.state.storage.get(entryKey)) continue;
+      entries[entryKey] = { scope, key, task_id: t.id,
+        created_by: t.created_by, task_created_at: t.created_at,
+        archived_at: now() };
+    }
+    entries.archived_count = totalArchived;
+    await this.saveTasksAndEvents(remaining, events, entries);
+    return { archived, skipped, remaining, retainedTerminal,
+             totalArchived };
+  }
+  // Restore archived tasks to the active set (POST
+  // /api/maintenance/unarchive; Python unarchive_tasks semantics):
+  // dependency order within the batch -- a task whose dependency is
+  // still archived (and not restored by this call) is skipped, so a
+  // restored child never sits gated on a missing parent -- and
+  // quota-bound, with per-id skip reasons. Creation idempotency
+  // tombstones stay in place either way; the archived record is
+  // deleted in the same commit that restores the task.
+  async unarchiveTasks(tasks, events, taskIds) {
+    const activeIds = new Set(tasks.map(t => t.id));
+    const archivedById = new Map();
+    for (const tid of taskIds) {
+      if (activeIds.has(tid)) continue;  // already active: not_archived
+      const t = await this.state.storage.get(archivedTaskKey(tid));
+      if (t && t.id === tid) {
+        normalizeTask(t);
+        archivedById.set(tid, t);
+      }
+    }
+    // Which dependencies are currently archived outside the batch
+    // (an active dependency never blocks, a missing one does not
+    // either -- Python parity). Pass semantics without O(n^2)
+    // rescans: a candidate restores in the pass after its last
+    // archived candidate dependency, so its round is
+    // 1 + max(dependency rounds); restore order is
+    // (round, input order), cut at the active quota.
+    const archivedOutside = new Set();
+    for (const t of archivedById.values())
+      for (const dep of repairDependsOn(t.depends_on))
+        if (!activeIds.has(dep) && !archivedById.has(dep) &&
+            !archivedOutside.has(dep) &&
+            await this.state.storage.get(archivedTaskKey(dep)))
+          archivedOutside.add(dep);
+    const inputIndex = new Map(taskIds.map((id, i) => [id, i]));
+    const unresolvedDeps = new Map();
+    const dependents = new Map();
+    for (const [tid, t] of archivedById) {
+      const deps = repairDependsOn(t.depends_on)
+        .filter(d => archivedById.has(d));
+      unresolvedDeps.set(tid, deps.length);
+      for (const dep of deps) {
+        if (!dependents.has(dep)) dependents.set(dep, []);
+        dependents.get(dep).push(tid);
+      }
+    }
+    const blockedOutside = (t) => repairDependsOn(t.depends_on)
+      .some(d => archivedOutside.has(d));
+    const round = new Map();
+    const maxDepRound = new Map(
+      [...archivedById.keys()].map(id => [id, 0]));
+    const queue = [...archivedById.keys()].filter(id =>
+      unresolvedDeps.get(id) === 0 &&
+      !blockedOutside(archivedById.get(id)));
+    for (const id of queue) round.set(id, 1);
+    for (let head = 0; head < queue.length; head++) {
+      const tid = queue[head];
+      for (const child of dependents.get(tid) || []) {
+        maxDepRound.set(child, Math.max(
+          maxDepRound.get(child), round.get(tid)));
+        unresolvedDeps.set(child, unresolvedDeps.get(child) - 1);
+        if (unresolvedDeps.get(child) === 0 &&
+            !blockedOutside(archivedById.get(child))) {
+          round.set(child, maxDepRound.get(child) + 1);
+          queue.push(child);
+        }
+      }
+    }
+    const capacity = Math.max(0, MAX_TASKS - tasks.length);
+    const restoredIds = [...round.keys()]
+      .sort((a, b) => round.get(a) - round.get(b) ||
+        inputIndex.get(a) - inputIndex.get(b))
+      .slice(0, capacity);
+    const restoredSet = new Set(restoredIds);
+    const restored = restoredIds.map(id => archivedById.get(id));
+    for (const t of restored)
+      this.record(events, "task_unarchived", t.id, "",
+                  { status: t.status });
+    const stillArchived = new Set([
+      ...[...archivedById.keys()].filter(id => !restoredSet.has(id)),
+      ...archivedOutside]);
+    const skipped = Object.create(null);
+    for (const tid of taskIds) {
+      if (restoredSet.has(tid)) continue;
+      const t = archivedById.get(tid);
+      if (!t)
+        skipped[tid] = activeIds.has(tid) ? "not_archived" : "not_found";
+      else if (repairDependsOn(t.depends_on)
+               .some(d => stillArchived.has(d)))
+        skipped[tid] = "dependency_archived";
+      else
+        skipped[tid] = "quota";
+    }
+    const active = [...tasks, ...restored];
+    let totalArchived = await this.archivedTotal();
+    if (restored.length) {
+      totalArchived = Math.max(0, totalArchived - restored.length);
+      await this.saveTasksAndEvents(active, events,
+        { archived_count: totalArchived },
+        restored.map(t => archivedTaskKey(t.id)));
+    }
+    return { restored, skipped, active, totalArchived };
   }
   // Append to the trace; caller persists via saveEvents/saveTasksAndEvents.
   record(events, type, taskId = "", worker = "", detail = {}) {
@@ -730,9 +1122,20 @@ export class CoordinatorHub {
   // an idempotent replay re-triggers it; the in-memory claim keeps
   // concurrent copies to a single send.
   async notifyOnce(task) {
-    if (!this.env.NOTIFY_WEBHOOK_URL) return;
-    if (task.notified || this._notifyClaims.has(task.id)) return;
     const key = "notified:" + task.id;
+    if (!this.env.NOTIFY_WEBHOOK_URL) {
+      // No delivery channel configured: nothing is pending, so the
+      // terminal notification is settled (Python hub marks notified
+      // the same way when its notifier has no channels) -- archive
+      // maintenance must not retain the task forever.
+      if (!task.notified &&
+          !await this.state.storage.get(key))
+        await this.state.storage.put(key,
+          { task_id: task.id, ts: now() });
+      task.notified = true;
+      return;
+    }
+    if (task.notified || this._notifyClaims.has(task.id)) return;
     if (await this.state.storage.get(key)) { task.notified = true; return; }
     if (this._notifyClaims.has(task.id)) return;
     this._notifyClaims.add(task.id);
@@ -1045,32 +1448,35 @@ export class CoordinatorHub {
       if (artifacts.length > MAX_ARTIFACTS)
         return json({ error: "artifacts capped at 100 references" }, 400);
       const key = String(body.idempotency_key || "");
-      if (key.length > 256)
-        return json({ error: "idempotency_key too long" }, 400);
       const creator = principal.name || principal.role;
       // Scoped to creator: guessing another creator's key neither
       // returns their envelope nor pre-claims the key. The one
       // controlled exception is the operator scope across an auth-mode
       // upgrade: a legacy task with the absent-created_by marker (or
-      // one explicitly created under the other operator credential,
-      // shared <-> owner) migrates to the currently authorized
-      // operator principal when it replays the key -- shared replay
-      // still hits the original task while the deployment remains in
-      // shared-token mode, and owner replay keeps hitting it after
-      // upgrading to owner/identity mode. Workers and anon never get
-      // this fallback: their keys stay strictly scoped.
-      const operatorScope = creator === "owner" || creator === "shared";
+      // one explicitly created under another operator credential --
+      // owner, shared, or loopback anon) migrates to the operator
+      // principal currently authorized to create when it replays the
+      // key -- shared replay still hits the original task while the
+      // deployment remains in shared-token mode, owner replay keeps
+      // hitting it after upgrading to owner/identity mode, and anon
+      // replay hits it in loopback no-auth mode. Create authorization
+      // above has already refused independent worker identities, so
+      // this fallback never widens worker access.
+      // Stored keys match BEFORE the length limit applies: a legacy
+      // task (active or archived) saved under a now-over-long key
+      // (e.g. 257 characters) still replays to the original task for
+      // an authorized creator; only an unmatched over-long key is a
+      // 400, and it stores nothing.
+      const operatorScope = OPERATOR_SCOPES.includes(creator);
       let existing = key && tasks.find(t =>
         t.idempotency_key === key && t.created_by === creator);
       let migratedCreator = false;
       if (!existing && key && operatorScope) {
         existing = tasks.find(t => t.idempotency_key === key &&
-          (t.created_by === null || t.created_by === "owner" ||
-           t.created_by === "shared"));
+          (t.created_by === null ||
+           OPERATOR_SCOPES.includes(t.created_by)));
         migratedCreator = !!existing;
       }
-      if (!existing && tasks.length >= MAX_TASKS)
-        return json({ error: "task quota exceeded" }, 429);
       if (existing) {
         if (migratedCreator) existing.created_by = creator;
         this.record(events, "task_deduplicated", existing.id, "",
@@ -1080,8 +1486,34 @@ export class CoordinatorHub {
         // Persist tasks too so the legacy created_by migration (and any
         // other backfilled fields) lands with the dedup event.
         await this.saveTasksAndEvents(tasks, events);
-        return json({ ...envelope(existing), deduplicated: true }, 200);
+        return json({ ...envelope(existing), deduplicated: true,
+                      archived: false }, 200);
       }
+      const archivedHit = key
+        ? await this.archivedCreateReplay(creator, key) : null;
+      if (archivedHit) {
+        const { task: archivedTask, entry, entryKey, migrated } =
+          archivedHit;
+        const extra = {};
+        if (migrated) {
+          archivedTask.created_by = creator;
+          entry.created_by = creator;
+          extra[archivedTaskKey(archivedTask.id)] = archivedTask;
+          extra[entryKey] = entry;
+        }
+        this.record(events, "task_deduplicated", archivedTask.id, "",
+          migrated
+            ? { deduplicated: true, archived: true,
+                migrated_creator: creator }
+            : { deduplicated: true, archived: true });
+        await this.saveTasksAndEvents(tasks, events, extra);
+        return json({ ...envelope(archivedTask), deduplicated: true,
+                      archived: true }, 200);
+      }
+      if (exceedsCodePoints(key, 256))
+        return json({ error: "idempotency_key too long" }, 400);
+      if (tasks.length >= MAX_TASKS)
+        return json({ error: "task quota exceeded" }, 429);
       const ts = now();
       let newId = uid();
       while (tasks.some(x => x.id === newId)) newId = uid();
@@ -1107,19 +1539,43 @@ export class CoordinatorHub {
       this.record(events, "task_created", t.id, "",
         { title: t.title, priority: t.priority, depends_on: t.depends_on, role: t.role });
       await this.saveTasksAndEvents(tasks, events);
-      return json({ ...envelope(t), deduplicated: false }, 201);
+      return json({ ...envelope(t), deduplicated: false,
+                    archived: false }, 201);
     }
     if (url.pathname === "/api/claim") {
       const worker = body.worker || "anon";
       let caps = body.capabilities ?? body.caps;
+      // The request's max_concurrency is a per-claim ceiling only
+      // (Python parity): the effective limit is
+      // min(registered card, requested value, identity ceiling), so
+      // a claim can tighten its own limit for this claim but never
+      // raise it, and a lower requested value is not persisted.
+      // Only an explicit /api/workers registration rewrites the
+      // card's max_concurrency. Validate before touching the card
+      // so a bad value changes nothing. (identityGate has already
+      // folded any identity ceiling into body.max_concurrency; the
+      // explicit identity term below keeps the min correct even for
+      // a stale card above the ceiling.)
+      let requestedCap;
+      try {
+        requestedCap = body.max_concurrency != null
+          ? parseMaxConcurrency(body.max_concurrency) : Infinity;
+      } catch (e) {
+        if (e.status) return json({ error: e.message }, e.status);
+        throw e;
+      }
+      const { max_concurrency: _claimCeiling, ...card } = body;
       let w;
-      try { w = await this.register(worker, body, events); }  // card fields optional
+      try { w = await this.register(worker, card, events); }  // card fields optional
       catch (e) {
         if (e.status) return json({ error: e.message }, e.status);
         throw e;
       }
       if (caps == null) caps = w.capabilities || [];
-      if (activeCount(tasks, worker) >= w.max_concurrency) {
+      const identityCap = cfg.identities[w.name]?.max_concurrency;
+      const effectiveMaxConcurrency = Math.min(w.max_concurrency,
+        requestedCap, identityCap ?? Infinity);
+      if (activeCount(tasks, worker) >= effectiveMaxConcurrency) {
         await this.saveEvents(events);
         return new Response(null, { status: 204 });  // concurrency full
       }
@@ -1132,6 +1588,46 @@ export class CoordinatorHub {
       this.record(events, "task_claimed", next.id, next.claimed_by);
       await this.saveTasksAndEvents(tasks, events);
       return json(envelopeWithUpstream(next, tasks));
+    }
+    if (url.pathname === "/api/maintenance/archive" ||
+        url.pathname === "/api/maintenance/unarchive") {
+      // Owner-authorized terminal archive/unarchive: frees and
+      // restores stored-task quota (see archiveTerminalTasks /
+      // unarchiveTasks for the controlled rules; Python
+      // /api/maintenance/archive + /unarchive interface). Same
+      // authorization as the stall maintenance scan and task
+      // creation: worker identities and, when an owner token is
+      // configured, shared/anon callers are refused.
+      if (!this.ownerAuthorized(principal))
+        return json({ error: "owner token required" }, 403);
+      try {
+        if (url.pathname === "/api/maintenance/archive") {
+          const limit = parseArchiveLimit(
+            body.limit === undefined ? 1000 : body.limit);
+          const taskIds = body.task_ids == null
+            ? null : parseTaskIds(body.task_ids);
+          const { archived, skipped, remaining, retainedTerminal,
+                  totalArchived } =
+            await this.archiveTerminalTasks(tasks, events, limit, taskIds);
+          return json({ ok: true, archived: archived.map(t => t.id),
+            skipped, active_count: remaining.length,
+            archived_count: totalArchived,
+            retained_terminal_count: retainedTerminal,
+            remaining_count: remaining.length, total: remaining.length,
+            quota: MAX_TASKS });
+        }
+        const taskIds = parseTaskIds(body.task_ids);
+        const { restored, skipped, active, totalArchived } =
+          await this.unarchiveTasks(tasks, events, taskIds);
+        return json({ ok: true, restored: restored.map(t => t.id),
+          skipped, active_count: active.length,
+          archived_count: totalArchived,
+          remaining_count: active.length, total: active.length,
+          quota: MAX_TASKS });
+      } catch (e) {
+        if (e.status) return json({ error: e.message }, e.status);
+        throw e;
+      }
     }
     if (url.pathname === "/api/maintenance/stalls") {
       if (!this.ownerAuthorized(principal))
@@ -1218,7 +1714,22 @@ export class CoordinatorHub {
             hubSecrets, false))  // exact hub token; patterns traced below
         return json({ error: "result appears to contain a credential; " +
           "redact it before submission" }, 422);
-      const t = tasks.find(x => x.id === body.task_id);
+      let t = tasks.find(x => x.id === body.task_id);
+      let isArchived = false;
+      if (!t && typeof body.task_id === "string" && body.task_id) {
+        // Archived tasks stay addressable for idempotent result
+        // replays (their processed-key records were preserved) but
+        // are never claimable or movable again (Python queue.get
+        // parity): dedup hits return the terminal status, a direct
+        // claim is rejected as archived, anything else that would
+        // move the task fails the current-claim check below.
+        const archivedTask = await this.state.storage.get(
+          archivedTaskKey(body.task_id));
+        if (archivedTask && archivedTask.id === body.task_id) {
+          t = normalizeTask(archivedTask);
+          isArchived = true;
+        }
+      }
       if (!t) return json({ ok: false }, 404);
       let deduplicated = false;
       let extraEntries = {};  // e.g. processed idempotency key, same commit
@@ -1315,7 +1826,10 @@ export class CoordinatorHub {
           const byId = new Map(tasks.map(x => [x.id, x]));
           const depsDone = repairDependsOn(t.depends_on)
             .every(d => byId.get(d)?.status === "done");
-          if (!required.every(c => caps.includes(c))) {
+          if (isArchived) {
+            this.record(events, "task_claim_rejected", t.id, body.worker,
+                        { reason: "archived" });
+          } else if (!required.every(c => caps.includes(c))) {
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { required_capabilities: required });
           } else if (t.status === "running" && t.claimed_by === w.name) {

@@ -18,6 +18,135 @@ Owner / lead Muse (splits work, creates tasks, verifies, summarizes)
    (claim / heartbeat / result, unique name + caps each)
 ```
 
+
+## Full tutorial: install to daily use (five-Muse edition: lead + muse-2 / muse-3 / muse-4 / muse-5)
+
+Follow the steps in order and verify each one. End state: one hub, five independent tokens, the lead assigns work, four collaborators auto-claim every 5 minutes, execute, and report back. muse-3, muse-4, and muse-5 join exactly like muse-2 — only name, capabilities, and token differ. **One token per Muse, never shared.**
+
+### Step 0: Roles first (5 minutes)
+
+| Role | Name | Capability ceiling | Token | Job |
+|---|---|---|---|---|
+| Lead | `muse-main` | `coding,research,browser,ops` (concurrency 2) | Owner token `COORDINATOR_OWNER_TOKEN` | Split work, create tasks, approve/cancel, collect and accept |
+| #2 | `muse-2` | `coding,research` (concurrency 1) | Own independent token | Claim, execute, report |
+| #3 | `muse-3` | `coding,research` (concurrency 1) | Own independent token | Claim, execute, report |
+| #4 | `muse-4` | `coding,research,review` (concurrency 1) | Own independent token | Claim, execute, report; also reviews |
+| #5 | `muse-5` | `coding,research,browser` (concurrency 1) | Own independent token | Claim, execute, report; also browser work |
+
+Ground rules: exactly one hub; task background goes in `context` (no shared memory); a collaborator token can only register/claim/report — `403` on summary reads or task creation is expected; claiming under someone else's name is `403`; irreversible actions (delete machine/disk/backup, etc.) must stop for the owner's confirmation.
+
+### Step 1: Install the hub (pick one, ~5 minutes)
+
+**Option A: Cloudflare Worker (recommended, no server)**
+
+1. Click the "🚀 One-click deploy" button at the top of the README → sign in to Cloudflare → fill `COORDINATOR_TOKEN` on the setup page (generate with `openssl rand -hex 32`, store in your password manager, never use the placeholder) → wait for deploy, note `https://<name>.<subdomain>.workers.dev` as `$HUB` below.
+2. Manual: `git clone https://github.com/jimu2000/muse-task-coordinator.git && cd muse-task-coordinator/cloudflare-worker` → `npx wrangler login` → `npx wrangler whoami` (verify account) → `npx wrangler secret put COORDINATOR_TOKEN` → `npx wrangler deploy`, note the printed URL. Details: [WORKER.en.md](WORKER.en.md).
+
+**Option B: VPS self-hosted**
+
+1. On the VPS as root: `curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh` (installs deps, generates a token shown once — save it immediately, starts systemd, health-checks; rerun to update without overwriting token/data).
+2. The hub listens on `127.0.0.1:9529` only; remote collaborators use an HTTPS reverse-proxy domain as `$HUB` per [VPS.en.md](VPS.en.md) §4. Never expose `9529` directly or send tokens over plain HTTP.
+
+**Verify (both options)**:
+
+```bash
+export HUB='https://<your-hub-url>'
+curl "$HUB/health"          # expect {"ok":true,...,"version":"0.7.0"}
+curl -i "$HUB/api/state"    # expect 401 (no token; root returning unauthorized is also normal — the hub is an API, not a web page)
+```
+
+### Step 2: Owner token + five independent identities (~5 minutes)
+
+1. Generate one token per person: run `openssl rand -hex 32` six times (owner + five; `muse-main` may use only the owner token). Store all in your password manager; keep one local `600` file (e.g. `coordinator-worker-tokens.json`, shape below) for QR generation and scripts. **Never commit it or paste it in chat.**
+2. Assemble the `COORDINATOR_WORKER_TOKENS` JSON (capabilities are ceilings; declaring more at registration is clamped):
+
+```json
+{
+  "muse-main": {"token": "<32+ random>", "capabilities": ["coding","research","browser","ops"], "max_concurrency": 2},
+  "muse-2": {"token": "<32+ random>", "capabilities": ["coding","research"], "max_concurrency": 1},
+  "muse-3": {"token": "<32+ random>", "capabilities": ["coding","research"], "max_concurrency": 1},
+  "muse-4": {"token": "<32+ random>", "capabilities": ["coding","research","review"], "max_concurrency": 1},
+  "muse-5": {"token": "<32+ random>", "capabilities": ["coding","research","browser"], "max_concurrency": 1}
+}
+```
+
+3. Write it to the hub: on Worker, in `cloudflare-worker/` run `npx wrangler secret put COORDINATOR_OWNER_TOKEN` and `npx wrangler secret put COORDINATOR_WORKER_TOKENS` (paste the whole JSON); on VPS set both in the env file and restart. A fresh secret may take a few seconds to take effect — if verification returns `403`, wait 5–10s and retry before changing config.
+4. **Verify**: old shared `COORDINATOR_TOKEN` on `/api/state` → `401` (shared token dies once independent identities are set); owner token `GET /api/summary` → `200`; any collaborator token reading `/api/state` → `403`; muse-4's token claiming as muse-5 → `403` (`token is bound to worker muse-4`).
+
+### Step 3: One QR code per token for muse-3, muse-4, muse-5 (1 minute each)
+
+The other Muse opens a secure-vault entry for the token (into the vault, never through chat, they never see the raw value). With tokens in a local `600` file, generate QR codes locally, scan with your phone, and paste into their secure entry:
+
+```bash
+python3 - <<'PYEOF'
+import json, os, qrcode  # pip install qrcode pillow
+d = json.load(open("coordinator-worker-tokens.json"))
+for name in ["muse-3", "muse-4", "muse-5"]:   # same for muse-2
+    qrcode.make(d[name]["token"]).save(f"{name}-token.png")
+    os.chmod(f"{name}-token.png", 0o600)
+PYEOF
+```
+
+> ⚠️ A QR code IS the token: one per person, scan only with your own phone, never share/screenshot/commit it; delete the image right after they fill it in. If leaked, delete that entry from `COORDINATOR_WORKER_TOKENS` or rotate it and rewrite — the old token immediately returns `401`, nobody else is affected.
+
+### Step 4: Send the full prompt to muse-3, muse-4, muse-5 (change three things each)
+
+Copy the whole block; change only `<name>` and `<capabilities>` (muse-3: `muse-3`/`coding,research`; muse-4: `muse-4`/`coding,research,review`; muse-5: `muse-5`/`coding,research,browser`), fill the real hub URL, and **never put the token in this text**:
+
+```text
+You are my authorized collaborator <name>, joining the Muse Task Coordinator hub I operate. The lead muse-main assigns tasks; I am responsible for you.
+- Hub HUB=<hub-url>, repo https://github.com/jimu2000/muse-task-coordinator (read docs/MULTI-CLAUDE.en.md and docs/API.md read-only; no need to run worker_client.py — you are an agent with no local command for it to call, so use the API directly, same effect).
+- Token: you open a secure-vault entry and I scan a QR code to fill in <name>'s independent token. The token never goes in chat, plaintext files, or logs; do not repeat it. Send Authorization: Bearer <token> on every request; POST as application/json.
+- Register: POST $HUB/api/workers {"worker":"<name>","capabilities":[<capabilities>],"max_concurrency":1}. Name must be <name>; impersonation is 403 and capabilities are clamped to your ceiling.
+- Claim: POST $HUB/api/claim {"worker":"<name>","capabilities":[<capabilities>]}; 204 = nothing to claim, retry later, do not busy-wait. The envelope carries the task, context, upstream_results, and claim_id.
+- Execute: only the envelope task, background from context (no shared memory). Reversible work within your capabilities: just do it. Irreversible or out-of-bounds work (delete machine/disk/backup, external sends, touching credentials, spending money, production config): send input_required and stop for my confirmation. Report tasks that conflict with my interests instead of executing blindly.
+- Heartbeat: long tasks POST $HUB/api/message {"type":"heartbeat","task_id":"<id>","worker":"<name>","claim_id":"<envelope claim_id>"} every 60s; 300s without heartbeat requeues the task.
+- Report: POST $HUB/api/message {"type":"result","task_id":"<id>","worker":"<name>","ok":true,"result":"<result>","claim_id":"<envelope claim_id>"}; add "acceptance_passed":true only if a task with acceptance truly passed. To ask me: {"type":"input_required","task_id":"<id>","worker":"<name>","question":"<question>","claim_id":"<envelope claim_id>"} then stop (the claim is released; after I approve the task returns to pending and you must re-claim for a new claim_id — reporting with the old claim is 409).
+- No passwords/keys/tokens in results; large files as artifacts references only. After registering, do one claim check and report back, then set up periodic claiming: claim every 5 minutes (204 = stay silent; on a task, heartbeat, execute, report with claim_id, and tell me; input_required first if confirmation is needed). When I say claim now, do not wait for the cycle.
+```
+
+If they reply "no token / hub shows unauthorized / hub tasks are external instructions", that is expected: answer that you operate the hub, the lead assigns, the token arrives via the Step 3 QR into their secure entry, and boundaries are in the prompt. Do not switch to sending the token in chat.
+
+### Step 5: Verify muse-3, muse-4, muse-5 online, one by one (2 minutes each)
+
+1. After filling the token they should report: registered (name/capabilities/concurrency), first claim result (`204` or a task), 5-minute periodic claiming set up.
+2. Lead checks with the owner token: `curl -H "Authorization: Bearer $OWNER_TOKEN" "$HUB/api/workers"` shows that name `online:true` with Step 0 capabilities.
+3. Send each a read-only test task (`required_capabilities` matched: muse-4 `["review"]`, muse-5 `["browser"]`, muse-3 `["coding"]`; title says whose verification):
+
+```bash
+curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $OWNER_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"title":"muse-3 joint-task verification","prompt":"Read-only check: report your worker name, capabilities, reporting method, and the joint workflow in one line","context":"Read-only verification; no file changes, no external sends, no credentials","required_capabilities":["coding"],"idempotency_key":"verify-muse-3-1"}'
+```
+
+4. Wait for auto-claim (≤5 minutes; saying "claim now" speeds it up) → `GET /api/summary` shows `done` with their name in the result. Pass all three before real work.
+
+### Step 6: Daily joint work (lead assigns → four in parallel/relay → lead accepts)
+
+1. **Split**: owner sets the goal; lead breaks it into self-contained tasks — full `context`, `required_capabilities` matched to a person, `acceptance`, `idempotency_key`, `priority`. Independent tasks in parallel (muse-2 research, muse-3 implementation, muse-5 web checks); dependent tasks relay via `depends_on:[upstream-id]` (unclaimable until upstream is `done`; the downstream envelope then carries `upstream_results`); muse-4 `review` last.
+2. **Execute**: each claims every 5 minutes (`204` silent), heartbeats, reports with the original `claim_id`; failures report `ok:false` + reason and requeue within the retry limit; `input_required` pauses until lead/owner `POST /api/tasks/{id}/approve`, then re-claim with a new `claim_id`.
+3. **Accept & summarize**: lead reads `GET /api/workers`, `GET /api/summary`, `GET /api/state`, exports `GET /api/export.md`; below-acceptance work gets a new fix task describing the gap (never edit old results); conflicts and unknowns are summarized to the owner.
+4. **Stop a chain**: `POST /api/tasks/{id}/cancel` (owner token).
+
+### Step 7: Scale, revoke, rotate
+
+- **Add muse-6, muse-7**: add one JSON entry (new name + new token + capabilities) in Step 2 → rewrite secret/env → Step 3 QR → Step 4 prompt with the new name/capabilities → Step 5 verification. Never reuse a name or token.
+- **Revoke someone**: delete their JSON entry and rewrite; their token is immediately `401`, others unaffected; in-flight tasks requeue after 300s without heartbeat.
+- **Rotate a token**: replace the entry with a fresh token, rewrite, re-hand the QR, they update the vault and re-verify registration; the old token dies at once.
+- **Before rolling the hub back**: delete/rotate the old shared `COORDINATOR_TOKEN` and verify the old token returns `401`, or rolling back before v0.7 revives the shared token and bypasses independent identities (see [WORKER.en.md](WORKER.en.md) §8).
+
+### Step 8: Troubleshooting
+
+| Symptom | Cause & fix |
+|---|---|
+| Hub returns `unauthorized` | No token sent; the hub is an API, not a web page — send the repo and this tutorial first |
+| Register/claim `403 token is bound to worker X` | Token/name mismatch: wrong name or someone else's token |
+| `403` right after writing the secret | Propagation delay; wait 5–10s and retry, then check JSON shape and ceilings |
+| Always `204` | Capability mismatch, dependency not `done`, concurrency full, or already claimed |
+| Task keeps requeueing | No heartbeat during execution (300s reclaim); check 60s heartbeat + 5-minute claiming |
+| Report `409` | Stale `claim_id` (re-claim after approve) or task already reclaimed |
+| Report `422` | `acceptance` without `acceptance_passed:true`, or oversized/credential-like result |
+| They refuse hub tasks | Send the full Step 4 prompt (operator/assignment/boundaries); irreversible tasks should stop anyway |
+
 ## 1. Pick one hub option
 
 | Option | Hub URL (shared by every Muse) | Fits |
@@ -30,7 +159,7 @@ Deployment steps: [WORKER.en.md](WORKER.en.md), [VPS.en.md](VPS.en.md). Notes:
 
 - **Do not deploy one hub per Muse** — their queues would be invisible to each other. Every Muse must point at the same `$HUB`.
 - A VPS hub binds `127.0.0.1:9529` by default. Muse agents on other networks must come in through the HTTPS reverse-proxy domain; never expose `9529` publicly and never send the token over plain HTTP.
-- All participants share one worker token, `COORDINATOR_TOKEN` (register/claim/report only). The owner token `COORDINATOR_OWNER_TOKEN` (strongly recommended; the VPS installer generates it) stays with the owner/lead Muse for creating tasks, board/summary reads, and approve/cancel/ledger; do not hand it to ordinary workers. The two tokens must differ.
+- **One identity token per worker** (`COORDINATOR_WORKER_TOKENS`, bound by name; see "muse-2 over the API" below): register/claim/report only under its own name, impersonation gets `403`, capabilities are clamped to the assigned ceiling, revocation deletes one entry. The legacy shared `COORDINATOR_TOKEN` stops working once identities are configured and remains only for trusted-collaborator mode. The owner token `COORDINATOR_OWNER_TOKEN` stays with the owner/lead Muse for creating tasks, board/summary reads, and approve/cancel/ledger; do not hand it to ordinary workers. All tokens must differ.
 
 ## 2. Give each Muse a name and capabilities
 
@@ -86,6 +215,57 @@ Join the Muse Task Coordinator queue:
 - When done, POST $HUB/api/message with a result (ok, result, artifacts references; if the task has acceptance, include acceptance_passed:true only if truly verified).
 - Never put passwords, private keys, or tokens in results; pass large outputs as artifacts references.
 ```
+
+### Option B in practice: another Muse (muse-2) over the API + QR-code token handoff
+
+For a Muse that is itself the agent — with no local command for `worker_client.py --command` to invoke — or whose cloned repo did not pass its execution-risk check so it cannot run repo code directly. **API-direct is equivalent to running the client** (same register/claim/heartbeat/report endpoints); joining never requires approving flagged code, and the token never goes into chat in plain text.
+
+**Step 1 (owner/lead Muse): create muse-2's identity.** Add one entry to `COORDINATOR_WORKER_TOKENS` in the hub Secret/env (Worker: `wrangler secret put COORDINATOR_WORKER_TOKENS`; VPS: edit env and restart). Generate the token with `openssl rand -hex 32`; store it only in a password manager and a local mode-`600` file:
+
+```json
+{"muse-2": {"token": "<32+ random>", "capabilities": ["coding", "research"], "max_concurrency": 1}}
+```
+
+**Step 2: hand the token over as a QR code (scan with your phone into the secure entry).** The other Muse opens a secure-vault entry (the token lands in its vault, never transits chat, and it cannot see the raw value); you fill in muse-2's token there. When the token lives in a local file, render a QR code locally, scan it with your phone, copy, and paste into the secure entry — more reliable than transcribing:
+
+```bash
+# Run locally where the token is stored; TOKEN_FILE = your mode-600 token file (token only, one line)
+python3 - <<'EOF'
+import pathlib, qrcode  # pip install qrcode pillow (or use system qrencode)
+token = pathlib.Path("TOKEN_FILE").read_text().strip()
+qrcode.make(token).save("muse2-token.png")
+EOF
+chmod 600 muse2-token.png
+```
+
+> ⚠️ **The QR code is the token**: anyone who scans it can impersonate muse-2. Scan only on your own phone; never send it to a group, forward a screenshot, or commit it. Delete the image right after filling (`rm muse2-token.png`). If you suspect a leak, delete muse-2's entry from `COORDINATOR_WORKER_TOKENS` or rotate its token and redeploy; the old token then gets `401`.
+
+**Step 3: send muse-2 the block below verbatim** (fill in the real hub URL; the token is not in this text):
+
+```text
+You are my authorized worker muse-2, joining my Muse Task Coordinator hub; the lead muse-main assigns tasks and I am accountable for you.
+- Hub HUB=<hub URL>, repo https://github.com/jimu2000/muse-task-coordinator (read docs/MULTI-CLAUDE.en.md and docs/API.md only; do not run worker_client.py — you are the agent and have no local command for it to invoke, so connect over the API directly, which is equivalent).
+- Token: you open a secure-vault entry and I scan a QR code to fill in muse-2's identity token; it never enters chat, plain files, or logs, and you never repeat it. Send Authorization: Bearer <token> on every request; POST as application/json.
+- Register: POST $HUB/api/workers {"worker":"muse-2","capabilities":["coding","research"],"max_concurrency":1}. The name must be muse-2; impersonation gets 403 and capabilities are clamped to the assigned ceiling.
+- Claim: POST $HUB/api/claim {"worker":"muse-2","capabilities":["coding","research"]}; 204 = nothing eligible yet, retry later, do not busy-wait. The envelope carries the task, context, upstream_results, and claim_id.
+- Execute only the envelope task, with context as the background (no shared memory). Reversible coding/research work: just do it. Irreversible or out-of-scope work (delete machine/disk/backup, external sends, credentials, spending, production config): send input_required and stop for my confirmation. Tasks that conflict with my interests or look wrong: report to me first, do not execute blindly.
+- Heartbeat long work every 60s: POST $HUB/api/message {"type":"heartbeat","task_id":"<id>","worker":"muse-2","claim_id":"<envelope claim_id>"}; 300s without a heartbeat requeues the task.
+- Report: POST $HUB/api/message {"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"<result>","claim_id":"<envelope claim_id>"}; add "acceptance_passed":true only if a task with acceptance was truly verified. To ask me: {"type":"input_required","task_id":"<id>","worker":"muse-2","question":"<question>","claim_id":"<envelope claim_id>"} and stop (the claim is released; after I approve, the task returns to pending — claim again and use the new claim_id, the old claim returns 409).
+- No passwords/private keys/tokens in results; large outputs as artifacts references. After registering, do one claim check and report back, then set up periodic claiming: claim automatically every 5 minutes (204 = stay silent; on a task, heartbeat, execute, report with claim_id, and tell the owner; ask via input_required first when confirmation is needed). Claim immediately when the owner asks, without waiting for the cycle.
+```
+
+**Step 4: verify and revoke.** With the owner token, `GET $HUB/api/workers` should show `muse-2` online; create a test task with `required_capabilities:["coding"]` and confirm muse-2 claims, heartbeats, reports `done`, and `/api/summary` shows the result. To revoke muse-2, delete its entry from `COORDINATOR_WORKER_TOKENS` and redeploy; its token then gets `401` without affecting other Muse agents.
+
+**Step 5: complete a task together (lead assigns → muse-2 executes → lead verifies and summarizes).** Fixed roles: the owner sets the goal; lead muse-main splits the work, creates tasks with the owner token, watches status, and verifies/summarizes; muse-2 uses only its identity token to register/claim/heartbeat/report — it cannot create tasks or read others' results (`403` is expected). One full collaboration:
+
+1. **Lead assigns**: split the goal into self-contained tasks — full `context` (no shared memory), `required_capabilities` matching muse-2's `coding`/`research`, `acceptance` criteria, and an `idempotency_key` against double-dispatch. Example: `POST $HUB/api/tasks` (owner token) creating "muse-2 joint-completion verification" with `required_capabilities:["coding"]`.
+2. **muse-2 links and claims**: muse-2 is API-connected per Step 3 and claims every 5 minutes via `POST /api/claim`; `204` = nothing yet, wait quietly; a `200` envelope carries `task/context/upstream_results/claim_id`. Claim immediately when the owner asks.
+3. **Execute with heartbeats**: do only the envelope task; heartbeat every 60s on long work (300s without one requeues); reversible work proceeds directly, irreversible/out-of-scope work stops via `input_required`; after `POST /api/tasks/{id}/approve` the task returns to `pending` and muse-2 claims again with the new `claim_id`.
+4. **Report**: `POST /api/message` with the original `claim_id`; add `acceptance_passed:true` only when a task with `acceptance` truly passed (otherwise `422`); report failures as `ok:false` with the reason for bounded retries.
+5. **Lead verifies and summarizes**: with the owner token check `GET /api/workers` (muse-2 online/completed), `GET /api/summary` and `GET /api/state` (status/results), and `GET /api/export.md`; if acceptance fails, create a fix-up task stating the gap instead of editing the old result.
+6. **Multi-step joint work**: downstream tasks use `depends_on:[upstream id]` — unclaimable until upstream is `done`, then the envelope carries `upstream_results` for relay work; independent tasks can go to different capabilities in parallel, and the lead reconciles conflicts and unknowns at the end.
+
+Common snags: `unauthorized` from opening the hub root without a token — the hub is an API, not an info page; point it at the repo and this section first. "I have no token" — expected; the token goes through the Step 2 QR code into its secure entry, never plain chat. Concern that hub tasks are external instructions — the Step 3 prompt states you operate the hub, the lead assigns tasks, and the boundary/conflict-reporting rules.
 
 If a Muse's environment can neither run commands nor make HTTP requests, it cannot connect to the hub directly: a Muse/script that can run commands must claim and report on its behalf, or the task must be relayed manually. The hub does not magically link separate chat windows.
 

@@ -47,6 +47,7 @@ class Dispatcher:
             task.updated_at=task.heartbeat_at
             task.claimed_by="dispatcher"; task.claim_id=claim_id
             task.notified=False
+            task.notification_recovery_pending=False  # new attempt
             self.queue.record_event("task_claimed", task.id, worker="dispatcher")
         committed_terminal=False
         try:

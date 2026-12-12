@@ -67,13 +67,14 @@ def _normalize_artifacts(artifacts, recover=False, preserve_lengths=False):
 
     The 100 cap applies AFTER dedup: merging two lists whose union
     dedupes to <=100 is fine however many duplicates ride along.
-    recover=True is the legacy-DB path: data written before these
-    request limits existed must not block startup, so over-cap
-    entries are truncated (count reported to the caller) and
-    over-long name/url are preserved in full instead of clipped or
-    raising. preserve_lengths=True is the merge path for already
-    stored references: lengths are preserved, but the count cap
-    still raises (the union cap is enforced by the caller).
+    recover=True is the legacy-DB path: references stored before
+    these request limits existed are preserved COMPLETE -- every
+    deduped entry, over-long name/url in full, nothing truncated
+    or clipped (a clipped URL is a broken link, and silently
+    dropping the 101st stored reference loses data the task
+    already produced). The cap binds only NEW references: a fresh
+    create (normalize_artifacts) and additions in merge_artifacts.
+    preserve_lengths=True keeps stored lengths on the merge path.
     """
     if artifacts is not None and not isinstance(artifacts, (list, tuple)):
         if recover: return [], 0
@@ -87,10 +88,8 @@ def _normalize_artifacts(artifacts, recover=False, preserve_lengths=False):
         key=(entry["name"],entry["url"])
         if key in seen: continue
         seen.add(key); out.append(entry)
-    if len(out) > MAX_ARTIFACTS:
-        if not recover:
-            raise ValueError("artifacts capped at 100 references")
-        return out[:MAX_ARTIFACTS], len(out) - MAX_ARTIFACTS
+    if len(out) > MAX_ARTIFACTS and not recover:
+        raise ValueError("artifacts capped at 100 references")
     return out, 0
 
 def normalize_artifacts(artifacts):
@@ -103,24 +102,30 @@ def normalize_artifacts(artifacts):
 
 def recover_artifacts(artifacts):
     """Legacy stored artifacts -> (kept, dropped_count); never raises
-    on the request limits and never clips a stored name/url -- the
-    length limits apply to new references only (see
-    _normalize_artifacts). Over-cap entries still truncate."""
+    on the request limits, never clips a stored name/url and never
+    truncates the list -- all stored references (101+) survive
+    complete; the limits apply to new references only."""
     return _normalize_artifacts(artifacts, recover=True)
 
 def merge_artifacts(existing, new):
-    """Stored references + new references -> deduped union, cap 100.
+    """Stored references + new references -> deduped union.
 
     Length limits apply only to NEW references: a stored legacy
     name/url over the current limits is preserved in full, while
     every incoming reference is length-validated (Worker parity)
-    before dedup against the stored set. Dedup runs before the
-    cap: existing+new may exceed 100 raw entries while the deduped
-    union is within the cap.
+    before dedup against the stored set. The 100 cap binds growth,
+    not the stored set: the union may not exceed
+    max(100, already-stored count), so a legacy task holding 101
+    references can still submit a result that adds none (or only
+    duplicates), while adding a 102nd -- or a 101st to a task at
+    the cap -- is refused.
     """
     if new is not None and not isinstance(new, (list, tuple)):
         raise ValueError("artifacts must be an array")
-    out, _ = _normalize_artifacts(existing, preserve_lengths=True)
+    if existing is not None and not isinstance(existing, (list, tuple)):
+        raise ValueError("artifacts must be an array")
+    out, _ = _normalize_artifacts(existing, recover=True)
+    allowed=max(MAX_ARTIFACTS, len(out))
     seen={(e["name"], e["url"]) for e in out}
     for item in new or []:
         entry=_artifact_entry(item)
@@ -129,7 +134,7 @@ def merge_artifacts(existing, new):
         key=(entry["name"], entry["url"])
         if key in seen: continue
         seen.add(key); out.append(entry)
-    if len(out) > MAX_ARTIFACTS:
+    if len(out) > allowed:
         raise ValueError("artifacts capped at 100 references")
     return out
 
@@ -268,11 +273,27 @@ class Task:
     # worker identity (workers cannot create tasks).
     created_by_legacy: bool = False
     notified: bool = False  # terminal notification delivered (at-least-once)
+    # Pending terminal-notification recovery, SEPARATE from
+    # created_by_legacy: set when a pre-identity terminal task is
+    # recovered with its notification undelivered, so the executor's
+    # claim_id-less result replay can still deliver it exactly once.
+    # A create-key replay migrating created_by clears only the
+    # legacy marker, never this one; only complete_notification
+    # (delivery confirmed) clears it. A fresh claim also clears it:
+    # that attempt's notification is a new one.
+    notification_recovery_pending: bool = False
 
 class TaskQueue:
     """Thread-safe task queue with dependency gating, event trace, dedup."""
     def __init__(self):
         self._tasks={}; self._workers={}; self._lock=threading.RLock()
+        # Archived terminal tasks (see archive_terminal): out of the
+        # active quota/board/claim paths, but retained complete --
+        # with their create-idempotency records -- and restorable
+        # via unarchive_tasks. get() still finds them so dedup and
+        # result replays keep working; all()/counts()/ready() and
+        # the MAX_TASKS quota count active tasks only.
+        self._archived={}
         self._events=[]; self._event_seq=0
         self._idem={}          # scoped create idempotency_key -> task_id
         # Result keys, insertion-ordered for eviction. Value is the
@@ -368,7 +389,11 @@ class TaskQueue:
             task_ledger=None, progress_ledger=None, stall_count=0,
             input_request=None, created_by=""):
         key=str(idempotency_key or "")
-        if len(key) > 256: raise ValueError("idempotency_key too long")
+        # No length check yet: a stored legacy key may exceed the
+        # current 256-char limit, and an authorized replay of that
+        # exact key must return the original task (below). The
+        # limit binds only a key that matches nothing stored --
+        # i.e. a genuinely new key -- which is refused there.
         # Type/length validation before storing anything: a numeric title
         # used to poison the board (html.escape 500 forever), priority
         # 1e999 crashed, unbounded priority starved every other task.
@@ -420,10 +445,19 @@ class TaskQueue:
         scoped = f"{creator}\0{key}" if key else ""
         with self._lock:
             if scoped:
+                # Match a stored key FIRST (active or archived --
+                # archiving preserves the idempotency record, so a
+                # replay still returns the original instead of
+                # creating a duplicate), however long that stored
+                # legacy key is. Authorization is unchanged: the
+                # match is scoped to this creator, or the controlled
+                # operator-scope migration; anyone else matches
+                # nothing and falls through to the new-key limit.
                 existing=self.get_by_idempotency_key(scoped)
                 migrated=False
                 if existing is None and creator in ("owner", "shared", "anon"):
-                    for cand in self._tasks.values():
+                    for cand in list(self._tasks.values()) \
+                            + list(self._archived.values()):
                         if cand.idempotency_key == key and (
                                 getattr(cand, "created_by_legacy", False)
                                 or cand.created_by in ("owner", "shared", "anon")):
@@ -435,6 +469,9 @@ class TaskQueue:
                             del self._idem[old_scope]
                         existing.created_by=creator
                         existing.created_by_legacy=False
+                        # notification_recovery_pending is NOT
+                        # cleared here: creator migration must not
+                        # lose an undelivered terminal notification.
                         self._idem[scoped]=existing.id
                     self.record_event(
                         "task_deduplicated", existing.id,
@@ -442,6 +479,7 @@ class TaskQueue:
                                 **({"migrated_creator":creator}
                                    if migrated else {})})
                     return existing
+            if len(key) > 256: raise ValueError("idempotency_key too long")
             if len(self._tasks) >= MAX_TASKS:
                 raise ValueError("task quota exceeded")
             t=Task(title=title,prompt=prompt or "",**fields)
@@ -458,11 +496,20 @@ class TaskQueue:
     def get_by_idempotency_key(self, key):
         with self._lock:
             tid=self._idem.get(str(key or ""))
-            return self._tasks.get(tid) if tid else None
+            if not tid: return None
+            return self._tasks.get(tid) or self._archived.get(tid)
     def get(self, tid):
-        with self._lock: return self._tasks.get(tid)
+        """Active or archived task by id (archived tasks stay
+        addressable for dedup/replay; claim/board paths exclude
+        them -- see archive_terminal)."""
+        with self._lock:
+            return self._tasks.get(tid) or self._archived.get(tid)
+    def get_archived(self, tid):
+        with self._lock: return self._archived.get(tid)
     def all(self):
         with self._lock: return list(self._tasks.values())
+    def archived(self):
+        with self._lock: return list(self._archived.values())
     def ready(self, capabilities=None):
         """Pending tasks whose dependencies are done.
 
@@ -492,6 +539,7 @@ class TaskQueue:
     def _claim_locked(self, t, worker):
         t.status=TaskStatus.RUNNING; t.claimed_by=worker
         t.claim_id=uuid.uuid4().hex; t.notified=False
+        t.notification_recovery_pending=False  # new attempt, new notice
         t.heartbeat_at=t.updated_at=time.time()
         if isinstance(getattr(t,"progress_ledger",None),dict):
             t.progress_ledger={**default_progress_ledger(),
@@ -518,7 +566,14 @@ class TaskQueue:
             raise ValueError("max_concurrency must be between 1 and 32")
         with self._lock:
             t=self._tasks.get(tid)
-            if t is None: return None,False,None
+            if t is None:
+                archived=self._archived.get(tid)
+                if archived is not None:  # retained, never claimable
+                    self.record_event("task_claim_rejected",tid,
+                                      worker=worker if isinstance(worker,str) else "",
+                                      detail={"reason":"archived"})
+                    return archived,False,"archived"
+                return None,False,None
             if not worker:
                 self.record_event("task_claim_rejected",t.id,
                                   detail={"reason":"worker_required"})
@@ -609,6 +664,7 @@ class TaskQueue:
         with self._lock:
             now=time.time()
             return {"tasks":copy.deepcopy(list(self._tasks.values())),
+                    "archived":copy.deepcopy(list(self._archived.values())),
                     "workers":[copy.deepcopy(self._worker_dict_locked(w,now))
                                for w in self._workers.values()],
                     "events":copy.deepcopy(self._events),
@@ -641,9 +697,14 @@ class TaskQueue:
             self._notification_claims.add(tid)
             return copy.deepcopy(t)
     def complete_notification(self, tid):
+        """Delivery confirmed: set `notified` and clear the pending
+        recovery marker -- the ONLY place that marker clears
+        (besides a fresh claim starting a new attempt)."""
         with self._lock:
             t=self._tasks.get(tid)
-            if t is not None: t.notified=True
+            if t is not None:
+                t.notified=True
+                t.notification_recovery_pending=False
             self._notification_claims.discard(tid)
     def release_notification(self, tid):
         with self._lock: self._notification_claims.discard(tid)
@@ -734,6 +795,131 @@ class TaskQueue:
                 out.append(d)
             return out
     # ---- owner / maintenance operations ----
+    def archive_terminal(self, limit=None, task_ids=None):
+        """Archive terminal tasks out of the active quota.
+
+        The MAX_TASKS quota counts ACTIVE tasks; without a way to
+        retire finished work a hub at quota could never create
+        again. Archiving is the controlled, recoverable exit:
+        only terminal tasks (done/failed/canceled) move, oldest
+        first, at most `limit` per call (or exactly `task_ids`
+        when given). A task is NEVER archived while an active
+        task depends on it (dependency gating and upstream
+        results need it in place; archive the dependent first),
+        nor while its terminal notification is undelivered
+        (done/failed with notified clear or a recovery pending --
+        delivery must not be stranded by archiving). Archived
+        tasks are retained complete (persisted in their own
+        table), their create-idempotency records stay live so a
+        replay still returns the original task instead of
+        duplicating it, processed result keys are untouched, and
+        unarchive_tasks restores them. Returns
+        {"archived":[ids], "skipped":{id:reason}}; in bulk mode
+        (no task_ids) ineligible tasks are simply passed over.
+        """
+        if limit is None:
+            limit=min(1000, MAX_TASKS)
+        if type(limit) is not int or not 1<=limit<=MAX_TASKS:
+            raise ValueError(f"limit must be between 1 and {MAX_TASKS}")
+        explicit=task_ids is not None
+        if explicit:
+            if not isinstance(task_ids,(list,tuple)) \
+                    or len(task_ids)>MAX_TASKS \
+                    or any(not isinstance(t,str) or not t for t in task_ids):
+                raise ValueError("task_ids must be a list of task ids")
+            task_ids=list(dict.fromkeys(task_ids))
+        with self._lock:
+            if explicit:
+                remaining=list(task_ids)
+            else:
+                remaining=[t.id for t in sorted(
+                    (t for t in self._tasks.values()
+                     if t.status in TERMINAL_STATUSES),
+                    key=lambda t:(t.finished_at or t.created_at,t.id))]
+            def depended_ids():
+                return {d for x in self._tasks.values()
+                        for d in (x.depends_on or [])}
+            def reason(tid, depended):
+                t=self._tasks.get(tid)
+                if t is None:
+                    return "already_archived" if tid in self._archived \
+                        else "not_found"
+                if t.status not in TERMINAL_STATUSES:
+                    return "not_terminal"
+                if tid in depended:
+                    return "depended_on"
+                if t.status in (TaskStatus.DONE,TaskStatus.FAILED) and (
+                        not getattr(t,"notified",False)
+                        or getattr(t,"notification_recovery_pending",False)
+                        or tid in self._notification_claims):
+                    return "notification_pending"
+                return None
+            archived=[]
+            # Passes: archiving a terminal dependent frees its
+            # parent in the same call, while a parent still
+            # depended on by a remaining active task stays put.
+            progress=True
+            while progress and remaining and len(archived)<limit:
+                progress=False
+                depended=depended_ids()
+                for tid in list(remaining):
+                    if len(archived)>=limit: break
+                    if reason(tid, depended) is not None: continue
+                    t=self._tasks.pop(tid); self._archived[tid]=t
+                    archived.append(tid); remaining.remove(tid)
+                    progress=True
+                    self.record_event("task_archived",tid,
+                                      detail={"status":t.status.value})
+            skipped={}
+            if explicit:
+                depended=depended_ids()
+                for tid in remaining:
+                    skipped[tid]=reason(tid, depended) or "limit"
+            return {"archived":archived,"skipped":skipped}
+    def unarchive_tasks(self, task_ids):
+        """Restore archived tasks to the active set (quota-bound).
+
+        Restores in dependency order within the batch: a task
+        whose dependency is still archived (and not restored by
+        this call) is skipped, so a restored child never sits
+        gated on a missing parent. When the active quota is full
+        the remainder is skipped with reason "quota" -- archive
+        something else first. Idempotency records never moved, so
+        nothing needs re-indexing either way.
+        """
+        if not isinstance(task_ids,(list,tuple)) \
+                or len(task_ids)>MAX_TASKS \
+                or any(not isinstance(t,str) or not t for t in task_ids):
+            raise ValueError("task_ids must be a list of task ids")
+        task_ids=list(dict.fromkeys(task_ids))
+        with self._lock:
+            restored=[]; remaining=list(task_ids)
+            progress=True
+            while progress and remaining:
+                progress=False
+                for tid in list(remaining):
+                    t=self._archived.get(tid)
+                    if t is None or len(self._tasks)>=MAX_TASKS:
+                        continue
+                    if any(d in self._archived
+                           for d in (t.depends_on or [])):
+                        continue
+                    del self._archived[tid]; self._tasks[tid]=t
+                    restored.append(tid); remaining.remove(tid)
+                    progress=True
+                    self.record_event("task_unarchived",tid,
+                                      detail={"status":t.status.value})
+            skipped={}
+            for tid in remaining:
+                if tid not in self._archived:
+                    skipped[tid]="not_archived" if tid in self._tasks \
+                        else "not_found"
+                elif any(d in self._archived
+                         for d in (self._archived[tid].depends_on or [])):
+                    skipped[tid]="dependency_archived"
+                else:
+                    skipped[tid]="quota"
+            return {"restored":restored,"skipped":skipped}
     def cascade_failed(self, parent_id, reason="failed"):
         """Fail non-terminal dependents of a failed/canceled task, recursively."""
         now=time.time(); failed=[]

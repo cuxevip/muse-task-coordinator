@@ -21,6 +21,13 @@ POST /api/tasks/{id}/cancel   non-terminal -> canceled, dependents fail
 POST /api/tasks/{id}/ledger   merge task_ledger / progress_ledger
 GET  /api/templates role templates + SOPs
 POST /api/maintenance/stalls  mark running tasks past the stall timeout
+POST /api/maintenance/archive   owner-only: archive terminal tasks out of
+                    the active MAX_TASKS quota ({"limit":n} oldest first,
+                    or {"task_ids":[..]}); depended-on and
+                    notification-pending tasks are never archived,
+                    idempotency records stay live, creation works again
+POST /api/maintenance/unarchive owner-only: restore archived tasks
+                    ({"task_ids":[..]}), quota- and dependency-bound
 
 Auth (v0.7 independent identities): COORDINATOR_WORKER_TOKENS maps each
 worker name to its own token (see coordinator/identity.py); that token
@@ -96,6 +103,8 @@ def _task_dict(t):
             "input_request": getattr(t, "input_request", None),
             "created_at": t.created_at, "finished_at": t.finished_at,
             "notified": bool(getattr(t, "notified", False)),
+            "notification_recovery_pending": bool(
+                getattr(t, "notification_recovery_pending", False)),
             "updated_at": getattr(t, "updated_at", t.created_at)}
 
 RATE_LIMIT_PER_MIN = 1200       # per principal+IP; worker poll is ~12/min
@@ -222,17 +231,32 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             spec = identities[name]
             ceiling = spec.get("capabilities")
             if ceiling is not None:
-                for field in ("capabilities", "caps"):
-                    if body.get(field) is not None:
-                        declared = body[field]
-                        if isinstance(declared, str):
-                            declared = declared.split(",")
-                        if isinstance(declared, (list, tuple)):
-                            body[field] = [c for c in
-                                           (str(x).strip() for x in declared)
-                                           if c in ceiling]
-                if body.get("capabilities") is None and body.get("caps") is None:
+                # capabilities/caps are ONE declaration (protocol
+                # precedence: a non-null capabilities wins, caps is
+                # the alias): resolve it once, filter it to the
+                # ceiling, and stamp the filtered list back as
+                # capabilities so the claim path passes exactly
+                # that to the claim. An explicit empty list stays
+                # empty -- it must never fall back to the ceiling
+                # or to a previously registered card. Only a wholly
+                # absent declaration takes the ceiling itself.
+                declared = body.get("capabilities")
+                if declared is None:
+                    declared = body.get("caps")
+                if declared is None:
                     body["capabilities"] = list(ceiling)
+                else:
+                    if isinstance(declared, str):
+                        declared = declared.split(",")
+                    if isinstance(declared, (list, tuple)):
+                        declared = [c for c in
+                                    (str(x).strip() for x in declared)
+                                    if c in ceiling]
+                    # A non-list declaration is left as-is for the
+                    # claim/register validation to refuse (400),
+                    # never silently replaced by the ceiling/card.
+                    body["capabilities"] = declared
+                body.pop("caps", None)
             cap_mc = spec.get("max_concurrency")
             if cap_mc is not None:
                 mc = body.get("max_concurrency")
@@ -374,7 +398,10 @@ async function exportMarkdown() {{
                     # key migrated to this creator in queue.add is a
                     # deduplication too, and must report 200.
                     with queue._lock:
-                        before_ids = set(queue._tasks)
+                        # Archived originals count too: their
+                        # idempotency record stays live, so a replay
+                        # is a deduplication (200), not a creation.
+                        before_ids = set(queue._tasks) | set(queue._archived)
                         t = queue.add(body.get("title", "task"), body.get("prompt", ""),
                                       depends_on=body.get("depends_on"), context=body.get("context", ""),
                                       priority=body.get("priority", 0),
@@ -394,13 +421,24 @@ async function exportMarkdown() {{
                     return self._send(code, json.dumps({"error": str(e)}))
                 persist()
                 env = task_envelope(t); env["deduplicated"] = dedup
+                env["archived"] = queue.get_archived(t.id) is not None
                 # The claim nonce belongs only to the claiming worker;
                 # a deduplicated create must not leak a live claim_id.
                 env["task"]["claim_id"] = ""
                 self._send(200 if dedup else 201, json.dumps(env, ensure_ascii=False))
             elif path == "/api/claim":
                 worker = body.get("worker", "anon")
-                caps = body.get("capabilities", body.get("caps"))
+                # capabilities/caps unified, same precedence as the
+                # protocol claim and the identity gate: non-null
+                # capabilities wins, caps is its alias, an explicit
+                # empty list is a real declaration (never a fallback
+                # to the registered card), and only both-absent
+                # (None) means "use the card". The identity gate
+                # has already stamped the ceiling-filtered list
+                # into capabilities for worker identities.
+                caps = body.get("capabilities")
+                if caps is None:
+                    caps = body.get("caps")
                 # The request's max_concurrency (already folded with
                 # any identity ceiling by _identity_gate) is a
                 # per-claim ceiling, never a card update: writing it
@@ -543,6 +581,33 @@ async function exportMarkdown() {{
                 detected = queue.detect_stalls(timeout)
                 persist()
                 self._send(200, json.dumps({"ok": True, "detected": detected}))
+            elif path in ("/api/maintenance/archive",
+                          "/api/maintenance/unarchive"):
+                # Owner-only maintenance: archiving retires terminal
+                # tasks out of the active MAX_TASKS quota so creation
+                # recovers at quota; unarchive restores them. The
+                # queue enforces the controlled rules (terminal
+                # only, never depended-on or notification-pending,
+                # idempotency records preserved, quota-bound
+                # restore) -- see queue.archive_terminal.
+                if not self._owner_authorized(principal):
+                    return self._send(403, '{"error":"owner token required"}')
+                try:
+                    if path.endswith("/archive"):
+                        result = queue.archive_terminal(
+                            limit=body.get("limit"),
+                            task_ids=body.get("task_ids"))
+                    else:
+                        result = queue.unarchive_tasks(
+                            body.get("task_ids"))
+                except (ValueError, TypeError) as e:
+                    return self._send(400, json.dumps({"error": str(e)}))
+                persist()
+                self._send(200, json.dumps(
+                    {"ok": True, **result,
+                     "active_count": len(queue.all()),
+                     "archived_count": len(queue.archived())},
+                    ensure_ascii=False))
             elif path.startswith("/api/tasks/") and path.rsplit("/", 1)[-1] in \
                     ("approve", "cancel", "ledger"):
                 parts = path.strip("/").split("/")

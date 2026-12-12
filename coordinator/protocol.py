@@ -298,7 +298,11 @@ def _terminal_notification_recovery(queue, t, worker, raw_key=""):
     notification on the executor's replay without borrowing a
     global bare key for dedup and without migrating (stealing) a
     key that may belong to another task. "Old" is evidenced by the
-    task's absent-created_by legacy marker, or by the replay
+    task's notification_recovery_pending marker -- deliberately
+    SEPARATE from created_by_legacy, so a create-key replay that
+    migrates the creator (clearing the legacy marker) cannot lose
+    the pending notification; only confirmed delivery
+    (complete_notification) clears it -- or by the replay
     presenting a bare-format key still in the processed set (a
     pre-scoping record; DBs an interim version already stamped
     have no marker left). A fresh terminal task meets neither and
@@ -312,7 +316,7 @@ def _terminal_notification_recovery(queue, t, worker, raw_key=""):
             or t.claimed_by != worker \
             or getattr(t, "notified", False):
         return False
-    if getattr(t, "created_by_legacy", False):
+    if getattr(t, "notification_recovery_pending", False):
         return True
     return bool(raw_key) and isinstance(raw_key, str) \
         and len(raw_key) <= 256 and "\0" not in raw_key \
@@ -541,6 +545,7 @@ def _apply_message_locked(queue, msg):
         t.finished_at = t.updated_at = time.time()
         if t.status == TaskStatus.PENDING:  # retry: free the worker slot
             t.claimed_by = ""; t.heartbeat_at = 0.0; t.claim_id = ""
+            t.notification_recovery_pending = False
         queue.record_event(ev, t.id, worker=worker,
                            detail={"retries": t.retries, "error": t.error,
                                    "artifacts": len(getattr(t, "artifacts", []) or [])})

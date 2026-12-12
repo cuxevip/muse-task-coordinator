@@ -20,6 +20,8 @@
 | POST | `/api/workers` | 注册/更新协作者，201 |
 | POST | `/api/claim` | 原子领取最高优先级就绪任务；无可领任务返回 204 |
 | POST | `/api/message` | 协议消息：`heartbeat` / `result`（见下） |
+| POST | `/api/maintenance/archive` | 主人专用：终态任务归档出活跃配额（见下） |
+| POST | `/api/maintenance/unarchive` | 主人专用：恢复已归档任务（见下） |
 
 ## 建任务 `POST /api/tasks`
 
@@ -44,8 +46,8 @@
 - `depends_on` 必须是已有任务 id 的字符串列表（非列表/非字符串项返回 400 且不占用幂等键）；依赖全部 `done` 后任务才可领取，按 id 直接领取（`{"type":"claim"}`）同样受依赖门控。依赖失败/取消会级联标记（含 `input_required` 的下游）。
 - `priority` 整数，大的先领；同级按创建时间 FIFO。
 - `required_capabilities`：领取者能力必须全部覆盖（别名 `caps` 亦可）；不满足的任务不会被领走。
-- `idempotency_key`：同键重复建任务只生效一次，返回原任务信封 + `deduplicated:true`（HTTP 200）。编排脚本重跑安全。
-- `artifacts`：`[{name,url}]` 产物引用（也接受字符串或 `ref`/`path` 别名），大结果外置、只传引用。
+- `idempotency_key`：同键重复建任务只生效一次，返回原任务信封 + `deduplicated:true`（HTTP 200）。编排脚本重跑安全。新键上限 256 字符；已存的超长旧键（如 257 字符）先匹配后限长——授权重放仍返回原任务，未匹配的超长新键返回 400（鉴权与凭据扫描不因此绕过）。
+- `artifacts`：`[{name,url}]` 产物引用（也接受字符串或 `ref`/`path` 别名），大结果外置、只传引用。新建/新增引用上限 100；旧任务已存的 101 条引用完整保留，不增加引用的结果（无产物或仅重复已存引用）可正常提交，新增第 102 条被拒（422）。
 - 返回任务信封：`{protocol:1, type:"task", task:{id,title,prompt,depends_on,created_at,context,priority,idempotency_key,required_capabilities,artifacts,status,role,expected_output,acceptance,budget,task_ledger,progress_ledger}, deduplicated}`。
 
 ## 协作者 `POST /api/workers` / `GET /api/workers`
@@ -64,7 +66,7 @@
 
 - 返回 200 + 任务信封，额外带 `upstream_results`：`{依赖id: {title,result,artifacts}}`，协作者无需共享记忆即可接续上游。
 - 无就绪且能力齐备的任务返回 204（空体），轮询即可。
-- 不传 `capabilities` 时沿用已注册能力。领取即置 `running` 并记录心跳时间。
+- `capabilities` 与别名 `caps` 是同一声明（非空 `capabilities` 优先，`caps` 为别名）：显式空列表 `[]` 是真实声明，绝不回退已注册能力卡或身份上限；两者都不传才沿用已注册能力。独立身份下声明先钳制到分配上限，过滤后的能力即领取所用能力。领取即置 `running` 并记录心跳时间。
 
 ## 消息 `POST /api/message`
 
@@ -89,6 +91,18 @@
 - 失败自动重试：`MAX_RETRIES=2`，即首次失败后最多再试 2 次（共 3 次尝试），超限置 `failed`；依赖它的任务级联失败。
 - `result` 只放结论与证据摘要，大产物走 `artifacts` 引用，不要把凭据/私钥写进结果或产物。任务顶层 `acceptance` 非空时，成功结果须带 `acceptance_passed:true`（确已通过验收才声明），否则返回 422。
 
+`input_required` 的 `question`（含旧式顶层 `question` 与 `input_request.question`）必须为字符串：数字/布尔/数组/对象返回 400 且保留领取租约（任务仍 `running`、同一 `claim_id` 可修正重交）；`null`/缺失存为空字符串 `""`。
+
+## 维护：终态归档（配额恢复）
+
+活跃任务配额 `MAX_TASKS=10000` 只计未归档任务；到配额时建任务返回 429。主人专用维护接口可把终态任务归档出活跃集，归档后即可再建新任务：
+
+- `POST /api/maintenance/archive`：`{"limit":1000}` 按完成时间从旧到新批量归档（默认 1000，上限 10000），或 `{"task_ids":[...]}` 精确归档。仅 `done`/`failed`/`canceled` 可归档；被活跃任务依赖的任务永不归档（先归档下游，同一批量内会自动先下游后父任务）；终态通知未送达（`done`/`failed` 且 `notified` 未确认或待恢复通知标记未清）的任务不归档。返回 `{ok,archived:[id],skipped:{id:reason},active_count,archived_count}`，`reason` 为 `not_found`/`already_archived`/`not_terminal`/`depended_on`/`notification_pending`/`limit`；协作者令牌返回 403，参数非法 400。
+- 归档任务完整保留（独立表持久化，不进看板/计数/领取），创建幂等记录保持有效：同键重放仍返回原任务（200 + `deduplicated:true` + `archived:true`），不占活跃配额、不产生重复任务；结果幂等键不受影响。
+- `POST /api/maintenance/unarchive`：`{"task_ids":[...]}` 恢复归档任务，受活跃配额与依赖约束（依赖仍归档且不在本批恢复内则 `dependency_archived` 跳过，配额满则 `quota` 跳过），返回 `{ok,restored:[id],skipped:{id:reason},active_count,archived_count}`。
+
+待恢复通知标记 `notification_recovery_pending` 与旧任务 `created_by` 遗留标记相互独立：创建重放迁移创建者不清该标记，通知确认送达后才清除。
+
 ## 状态与事件
 
 任务状态只有四种：`pending` → `running` → `done` / `failed`（失败未超重试上限回 `pending`；心跳超过 `HEARTBEAT_TIMEOUT_SEC` 默认 300 秒无更新，`running` 自动回 `pending` 重派）。
@@ -101,4 +115,4 @@
 
 ## English summary
 
-Both hubs (Python stdlib `coordinator/server.py` and Cloudflare Worker) expose the same API. With `COORDINATOR_TOKEN` set, every route except `GET /health` requires `Authorization: Bearer <token>` (401 otherwise). Optional `COORDINATOR_OWNER_TOKEN` (must differ from the worker token, >=32 random chars): task creation, maintenance, approve/cancel/ledger, the board and all read routes then require the owner token (worker token gets 403 and can only register/claim/report — it cannot inject tasks or read other tasks); unset means trusted-collaborator mode. Independent identities (v0.7, recommended): `COORDINATOR_WORKER_TOKENS` JSON maps each worker name to its own token (optional capability ceiling / max_concurrency); a token can only register/claim/report as its bound worker (impersonation 403, declared capabilities clamped), the shared token stops working once identities are configured, and revoking one worker deletes only its entry. Weak/placeholder/duplicate tokens fail closed on both hubs. POST requires `application/json` (415 otherwise) and same-host Origin; per-principal rate limits return 429; idempotency keys are scoped by creator (create) and (task, worker) (result); upstream results carry `upstream_trusted:false`. No token at all denies by default (`ALLOW_NO_AUTH=1` is loopback-dev only). Bodies over 1 MiB get 413. `depends_on` must be a list of task-id strings (400 otherwise, idempotency key not consumed) and gates direct claim messages too; `max_concurrency` must be a JSON integer 1-32. Claim envelopes carry `claim_id`; heartbeat/result/input_required must echo it (409 otherwise, idempotent result replays excepted), and it is never exposed in list/read outputs. Create tasks with `POST /api/tasks` (`title`, `prompt`, self-contained `context`, `depends_on`, `priority`, `required_capabilities`, `artifacts`, `idempotency_key`, plus top-level `role`/`expected_output`/`acceptance`/`budget`/ledgers — acceptance criteria belong in top-level `acceptance`, not only in `context`, or the result guardrail stays off; duplicates return 200 + `deduplicated:true`). Register workers via `POST /api/workers`, claim atomically via `POST /api/claim` (200 + envelope with `upstream_results`, or 204 when nothing eligible is ready), and post `heartbeat`/`result` messages to `POST /api/message`. Statuses: `pending`/`running`/`done`/`failed`/`input_required`/`canceled`; failures retry up to `MAX_RETRIES=2`, stale heartbeats (300s) requeue. Status: `/api/tasks`, `/api/summary`, `/api/state`, `/api/events`, `/api/export.md`, board at `/`. v0.6 adds role/expected_output/acceptance/budget, dual ledgers, capability cards with max_concurrency, approve/cancel/ledger/templates/stalls endpoints, and result guardrails (acceptance_passed, 50KB cap, credential-pattern rejection, HTTP 422).
+Both hubs (Python stdlib `coordinator/server.py` and Cloudflare Worker) expose the same API. With `COORDINATOR_TOKEN` set, every route except `GET /health` requires `Authorization: Bearer <token>` (401 otherwise). Optional `COORDINATOR_OWNER_TOKEN` (must differ from the worker token, >=32 random chars): task creation, maintenance, approve/cancel/ledger, the board and all read routes then require the owner token (worker token gets 403 and can only register/claim/report — it cannot inject tasks or read other tasks); unset means trusted-collaborator mode. Independent identities (v0.7, recommended): `COORDINATOR_WORKER_TOKENS` JSON maps each worker name to its own token (optional capability ceiling / max_concurrency); a token can only register/claim/report as its bound worker (impersonation 403, declared capabilities clamped), the shared token stops working once identities are configured, and revoking one worker deletes only its entry. Weak/placeholder/duplicate tokens fail closed on both hubs. POST requires `application/json` (415 otherwise) and same-host Origin; per-principal rate limits return 429; idempotency keys are scoped by creator (create) and (task, worker) (result); upstream results carry `upstream_trusted:false`. No token at all denies by default (`ALLOW_NO_AUTH=1` is loopback-dev only). Bodies over 1 MiB get 413. `depends_on` must be a list of task-id strings (400 otherwise, idempotency key not consumed) and gates direct claim messages too; `max_concurrency` must be a JSON integer 1-32. Claim envelopes carry `claim_id`; heartbeat/result/input_required must echo it (409 otherwise, idempotent result replays excepted), and it is never exposed in list/read outputs. Create tasks with `POST /api/tasks` (`title`, `prompt`, self-contained `context`, `depends_on`, `priority`, `required_capabilities`, `artifacts`, `idempotency_key`, plus top-level `role`/`expected_output`/`acceptance`/`budget`/ledgers — acceptance criteria belong in top-level `acceptance`, not only in `context`, or the result guardrail stays off; duplicates return 200 + `deduplicated:true`). Register workers via `POST /api/workers`, claim atomically via `POST /api/claim` (200 + envelope with `upstream_results`, or 204 when nothing eligible is ready), and post `heartbeat`/`result` messages to `POST /api/message`. Statuses: `pending`/`running`/`done`/`failed`/`input_required`/`canceled`; failures retry up to `MAX_RETRIES=2`, stale heartbeats (300s) requeue. Status: `/api/tasks`, `/api/summary`, `/api/state`, `/api/events`, `/api/export.md`, board at `/`. v0.6 adds role/expected_output/acceptance/budget, dual ledgers, capability cards with max_concurrency, approve/cancel/ledger/templates/stalls endpoints, and result guardrails (acceptance_passed, 50KB cap, credential-pattern rejection, HTTP 422). Maintenance archive: the 10000-task quota counts active tasks only; owner-only `POST /api/maintenance/archive` (`{"limit":n}` oldest-terminal-first or `{"task_ids":[...]}`) retires terminal tasks that no active task depends on and whose terminal notification is delivered, preserving them complete with live create-idempotency records (replay returns the original, `archived:true`), so creation recovers at quota; `POST /api/maintenance/unarchive` restores them quota- and dependency-bound. Stored over-long create keys match before the 256-char new-key limit; legacy tasks keep all 101+ artifact references (the 100 cap binds only new/added references); claim `capabilities`/`caps` are one declaration and an explicit `[]` never falls back to the card.

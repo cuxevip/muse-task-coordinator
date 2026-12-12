@@ -22,7 +22,13 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
  task_ledger TEXT DEFAULT '{}', progress_ledger TEXT DEFAULT '{}',
  stall_count INTEGER DEFAULT 0, input_request TEXT, updated_at REAL DEFAULT 0,
  claim_id TEXT DEFAULT '', notified INTEGER DEFAULT 0,
- created_by TEXT DEFAULT '')"""
+ created_by TEXT DEFAULT '',
+ notification_recovery_pending INTEGER DEFAULT 0)"""
+# Archived terminal tasks: same columns, own table, out of the
+# active quota but retained complete and restorable (queue.
+# archive_terminal). Create-idempotency records are rebuilt from
+# BOTH tables on load, so archiving never loses a dedup record.
+ARCHIVED_SCHEMA = SCHEMA.replace("tasks(", "archived_tasks(", 1)
 WORKERS_SCHEMA = """CREATE TABLE IF NOT EXISTS workers(name TEXT PRIMARY KEY, data TEXT)"""
 EVENTS_SCHEMA = """CREATE TABLE IF NOT EXISTS events(
  seq INTEGER PRIMARY KEY, ts REAL, type TEXT, task_id TEXT, worker TEXT, detail TEXT)"""
@@ -32,7 +38,8 @@ PROCESSED_SCHEMA = """CREATE TABLE IF NOT EXISTS processed_keys(
 COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
         "depends_on,context,claimed_by,heartbeat_at,priority,idempotency_key,artifacts,"
         "required_capabilities,role,expected_output,acceptance,budget,task_ledger,"
-        "progress_ledger,stall_count,input_request,updated_at,claim_id,notified,created_by")
+        "progress_ledger,stall_count,input_request,updated_at,claim_id,notified,created_by,"
+        "notification_recovery_pending")
 NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT ''"),
             ("artifacts","TEXT DEFAULT '[]'"), ("required_capabilities","TEXT DEFAULT '[]'"),
             ("role","TEXT DEFAULT 'general'"), ("expected_output","TEXT DEFAULT ''"),
@@ -45,7 +52,10 @@ NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT '
             # leaves existing rows NULL, the legacy marker (see
             # __init__); a DEFAULT '' would erase the distinction
             # from an explicitly empty creator.
-            ("created_by","TEXT"))
+            ("created_by","TEXT"),
+            # Pending-notification recovery marker, separate from
+            # the created_by legacy marker (see queue.Task).
+            ("notification_recovery_pending","INTEGER DEFAULT 0"))
 
 def _safe_depends_on(raw):
     """Stored depends_on, repaired -> (kept_ids, dropped_count).
@@ -81,11 +91,10 @@ class SQLiteStore:
         # column missing and race the ALTER.
         self._db.execute("BEGIN IMMEDIATE")
         try:
-            self._db.execute(SCHEMA); self._db.execute(WORKERS_SCHEMA)
+            self._db.execute(SCHEMA); self._db.execute(ARCHIVED_SCHEMA)
+            self._db.execute(WORKERS_SCHEMA)
             self._db.execute(EVENTS_SCHEMA)
             self._db.execute(PROCESSED_SCHEMA)
-            cols=[r[1] for r in self._db.execute(
-                "PRAGMA table_info(tasks)")]
             # Pre-identity rows keep the legacy marker: created_by
             # is added WITHOUT a default, so existing rows read back
             # NULL -- distinct from an explicitly empty creator (""),
@@ -98,10 +107,26 @@ class SQLiteStore:
             # currently authorized operator replays the key (see
             # queue.add). Stamping "owner" at open would duplicate
             # the task on a shared-mode replay.
-            for col, ddl in NEW_COLS:
-                if col not in cols:
-                    self._db.execute(
-                        f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+            for table in ("tasks", "archived_tasks"):
+                cols=[r[1] for r in self._db.execute(
+                    f"PRAGMA table_info({table})")]
+                for col, ddl in NEW_COLS:
+                    if col not in cols:
+                        self._db.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+                # Backfill the SEPARATE pending-notification marker
+                # for pre-identity terminal rows whose notification
+                # was never delivered. It must survive a later
+                # create-key replay migrating created_by (which
+                # clears only the legacy marker); confirmed delivery
+                # sets notified=1 and clears it in the same save,
+                # so this backfill never resurrects a delivered one.
+                self._db.execute(
+                    f"UPDATE {table} SET "
+                    "notification_recovery_pending=1 "
+                    "WHERE created_by IS NULL "
+                    "AND status IN ('done','failed') "
+                    "AND COALESCE(notified,0)=0")
             # Processed-key order is the eviction order; legacy tables
             # have no seq column, so backfill it from insertion rowid.
             # task_id/worker are the attribution bound in the same
@@ -134,10 +159,8 @@ class SQLiteStore:
         with self._lock:
             snap = queue.snapshot()
             try:
-                for t in snap["tasks"]:
-                    self._db.execute(
-                        f"INSERT OR REPLACE INTO tasks({COLS}) VALUES ({','.join('?'*len(COLS.split(',')))})",
-                        (t.id, t.title, t.prompt, t.status.value, t.result, t.error, t.retries,
+                def row(t):
+                    return (t.id, t.title, t.prompt, t.status.value, t.result, t.error, t.retries,
                          t.created_at, t.finished_at, json.dumps(t.depends_on),
                          getattr(t, "context", ""), getattr(t, "claimed_by", ""),
                          getattr(t, "heartbeat_at", 0.0), getattr(t, "priority", 0),
@@ -161,7 +184,28 @@ class SQLiteStore:
                          # scope; an explicitly empty creator stays "".
                          None if getattr(t, "created_by_legacy", False)
                          and not getattr(t, "created_by", "")
-                         else getattr(t, "created_by", "") or ""))
+                         else getattr(t, "created_by", "") or "",
+                         1 if getattr(t, "notification_recovery_pending",
+                                      False) else 0)
+                # Active and archived sets sync EXACTLY, deletions
+                # included, in this transaction: an insert-only sync
+                # would resurrect an archived task as active on
+                # restart (and an unarchived one in both tables).
+                for table, tasks in (("tasks", snap["tasks"]),
+                                     ("archived_tasks",
+                                      snap.get("archived") or [])):
+                    ids=[t.id for t in tasks]
+                    for t in tasks:
+                        self._db.execute(
+                            f"INSERT OR REPLACE INTO {table}({COLS}) "
+                            f"VALUES ({','.join('?'*len(COLS.split(',')))})",
+                            row(t))
+                    if ids:
+                        self._db.execute(
+                            f"DELETE FROM {table} WHERE id NOT IN "
+                            f"({','.join('?'*len(ids))})", ids)
+                    else:
+                        self._db.execute(f"DELETE FROM {table}")
                 for w in snap["workers"]:
                     self._db.execute("INSERT OR REPLACE INTO workers VALUES (?,?)",
                                      (w["name"], json.dumps(w, ensure_ascii=False)))
@@ -200,6 +244,8 @@ class SQLiteStore:
         q = TaskQueue()
         with self._lock:
             rows = self._db.execute(f"SELECT {COLS} FROM tasks ORDER BY created_at").fetchall()
+            archived_rows = self._db.execute(
+                f"SELECT {COLS} FROM archived_tasks ORDER BY created_at").fetchall()
             ev_rows = self._db.execute(
                 "SELECT seq,ts,type,task_id,worker,detail FROM events ORDER BY seq").fetchall()
             key_rows = self._db.execute(
@@ -208,26 +254,24 @@ class SQLiteStore:
             worker_rows = self._db.execute("SELECT name,data FROM workers").fetchall()
         repairs = []
         truncations = []  # (task_id, worker, detail) legacy-limit repairs
-        for r in rows:
+        def build(r, archived=False):
             status = TaskStatus(r[3])
-            resumed = bool(resume and status == TaskStatus.RUNNING)
+            resumed = bool(resume and not archived
+                           and status == TaskStatus.RUNNING)
             if resumed: status = TaskStatus.PENDING
             deps, dropped = _safe_depends_on(r[9])
             if dropped: repairs.append((r[0], deps, dropped))
             # Recovery, not a new request: rows written before the
-            # 100-artifact request cap existed must load (truncated
-            # to the cap, excess counted) instead of crashing startup
-            # on limits they predated. Required capabilities are the
-            # exception: they are a claim gate, so every label is
-            # preserved exactly -- truncating/clipping them would let
-            # a worker lacking the dropped label claim the task. New
-            # requests keep the 64-label cap (queue.normalize_*).
-            artifacts, art_dropped = recover_artifacts(
+            # 100-artifact request cap existed load COMPLETE --
+            # every stored reference (101+) and over-long name/url
+            # preserved; the cap binds only new creates/additions.
+            # Required capabilities likewise: they are a claim
+            # gate, so every label is preserved exactly --
+            # truncating/clipping them would let a worker lacking
+            # the dropped label claim the task. New requests keep
+            # the caps (queue.normalize_*).
+            artifacts, _dropped = recover_artifacts(
                 json.loads(r[15] or "[]"))
-            if art_dropped:
-                truncations.append((r[0], "", {
-                    "field": "artifacts", "kept": len(artifacts),
-                    "dropped": art_dropped}))
             req_caps = recover_capability_labels(
                 json.loads(r[16] or "[]"))
             # created_by round-trips exactly as stored: NULL is the
@@ -240,6 +284,18 @@ class SQLiteStore:
             created_by_legacy = raw_created_by is None
             created_by = raw_created_by \
                 if isinstance(raw_created_by, str) else ""
+            # Pending-notification marker: stored column, or derived
+            # for a pre-identity terminal row still undelivered
+            # (the migration backfills the column too). Separate
+            # from created_by_legacy: migrating the creator on a
+            # create replay must not clear it; only confirmed
+            # delivery (notified=1, marker cleared in that save)
+            # closes the recovery window.
+            notified = bool(r[27])
+            recovery_pending = bool(
+                (len(r) > 29 and r[29])
+                or (created_by_legacy and not notified
+                    and status in (TaskStatus.DONE, TaskStatus.FAILED)))
             t = Task(title=r[1], prompt=r[2], id=r[0], status=status, result=r[4] or "",
                      error=r[5] or "", retries=r[6] or 0, created_at=r[7] or time.time(),
                      finished_at=r[8] or 0.0, depends_on=deps,
@@ -260,17 +316,28 @@ class SQLiteStore:
                      input_request=json.loads(r[24]) if r[24] else None,
                      updated_at=r[25] or r[7] or time.time(),
                      claim_id="" if resumed else (r[26] or ""),
-                     notified=bool(r[27]),
+                     notified=notified,
                      created_by=created_by,
-                     created_by_legacy=created_by_legacy)
+                     created_by_legacy=created_by_legacy,
+                     notification_recovery_pending=recovery_pending)
+            return t
+        for r in rows:
+            t = build(r)
             q._tasks[t.id] = t
-            if t.idempotency_key and not created_by_legacy:
-                # Scoped to creator, as in queue.add. A legacy-marker
-                # task is deliberately not indexed under the empty
-                # scope: an explicit-empty creator must not dedup
-                # against it, and operator migration scans for the
-                # marker instead.
-                q._idem[f"{t.created_by}\0{t.idempotency_key}"] = t.id
+        for r in archived_rows:
+            t = build(r, archived=True)
+            if t.id not in q._tasks:  # active row wins a corrupt dup
+                q._archived[t.id] = t
+        for t in list(q._tasks.values()) + list(q._archived.values()):
+            if t.idempotency_key and not t.created_by_legacy:
+                # Scoped to creator, as in queue.add, rebuilt from
+                # BOTH tables: archiving preserves the dedup record.
+                # A legacy-marker task is deliberately not indexed
+                # under the empty scope: an explicit-empty creator
+                # must not dedup against it, and operator migration
+                # scans for the marker instead.
+                q._idem.setdefault(
+                    f"{t.created_by}\0{t.idempotency_key}", t.id)
         for name, data in worker_rows:
             try:
                 w=json.loads(data)

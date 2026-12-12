@@ -1146,17 +1146,37 @@ test("legacy task without created_by migrates to owner idempotency scope", async
   assert.equal(store.get("tasks")[0].created_by, "owner");
   const list = await (await get(h, "/api/tasks", owner)).json();
   assert.equal(list.tasks[0].created_by, "owner");
-  // no unscoped fallback for other principals: an anon creator with the
-  // same key gets its own new task, not the legacy envelope
+  // loopback anon is an operator scope too (Python parity): in
+  // no-auth mode the anon replay migrates the legacy task instead
+  // of creating a second executable copy
   const store2 = new Map([["tasks", [legacyTask()]]]);
   const h2 = new CoordinatorHub(makeState(store2), { ALLOW_NO_AUTH: "1" });
   h2.store = store2;
-  const other = await post(h2, "/api/tasks",
-    { title: "mine", prompt: "p", idempotency_key: "legacy-k" });
-  assert.equal(other.status, 201);
-  const created = await other.json();
-  assert.equal(created.deduplicated, false);
-  assert.notEqual(created.task.id, "old1");
+  const anonReplay = await post(h2, "/api/tasks",
+    { title: "old again", prompt: "p", idempotency_key: "legacy-k" });
+  assert.equal(anonReplay.status, 200);
+  const anonReplayed = await anonReplay.json();
+  assert.equal(anonReplayed.deduplicated, true);
+  assert.equal(anonReplayed.task.id, "old1");
+  assert.equal(store2.get("tasks").length, 1);
+  assert.equal(store2.get("tasks")[0].created_by, "anon");
+  // but an independent worker identity still cannot create or
+  // migrate the legacy key: creation stays owner-authorized
+  const W2 = "worker2-token-0123456789abcdef012";
+  const store3 = new Map([["tasks", [legacyTask()]]]);
+  const h3 = new CoordinatorHub(makeState(store3),
+    { COORDINATOR_OWNER_TOKEN: OWNER,
+      COORDINATOR_WORKER_TOKENS: JSON.stringify({ "muse-2": W2 }) });
+  h3.store = store3;
+  const w2 = { authorization: `Bearer ${W2}` };
+  assert.equal((await post(h3, "/api/tasks",
+    { title: "mine", prompt: "p", idempotency_key: "legacy-k" },
+    w2)).status, 403);
+  assert.equal((await post(h3, "/api/tasks",
+    { title: "mine", prompt: "p", idempotency_key: "fresh-k" },
+    w2)).status, 403);
+  assert.equal(store3.get("tasks").length, 1);
+  assert.equal("created_by" in store3.get("tasks")[0], false);
 });
 
 test("task creation credential scan covers every envelope field", async () => {
@@ -1825,4 +1845,649 @@ test("raw key spelling a full scoped key is not legacy evidence", async () => {
   }
   // no migration marker was minted for the spelled key
   assert.equal([...h2.store.values()].some(v => v?.migrated_from), false);
+});
+
+test("dict input_request.question validated like Python", async () => {
+  const h = hub();
+  await post(h, "/api/workers", { worker: "w", max_concurrency: 32 });
+  const claimed = async (title) => {
+    const a = await (await post(h, "/api/tasks",
+      { title, prompt: "p" })).json();
+    await post(h, "/api/claim", { worker: "w" });
+    return a.task.id;
+  };
+  const stored = async (id) => (await (await get(h, "/api/tasks")).json())
+    .tasks.find(t => t.id === id);
+  const ask = (id, extra) => post(h, "/api/message",
+    { type: "input_required", task_id: id, worker: "w", ...extra });
+
+  // numeric/bool/object/array dict questions: controlled 400, the
+  // lease stays with the current claim for a clean resubmission
+  const id = await claimed("dict-bad-question");
+  for (const question of [123, 0, true, false, { text: "?" }, ["?"]]) {
+    const bad = await ask(id, { input_request: { question } });
+    assert.equal(bad.status, 400, JSON.stringify(question));
+    assert.match((await bad.json()).error, /question must be a string/);
+    const t = await stored(id);
+    assert.equal(t.status, "running");
+    assert.equal(t.claimed_by, "w");
+    assert.equal(t.input_request, null);
+  }
+  // explicit null stores "", other dict fields are preserved, and
+  // the discarded top-level question is not validated
+  const nul = await ask(id, {
+    input_request: { question: null, detail: "region", options: ["a"] },
+    question: 123 });
+  assert.equal(nul.status, 200);
+  assert.deepEqual((await stored(id)).input_request,
+    { question: "", detail: "region", options: ["a"] });
+  // a missing dict question stays missing (Python parity), top-level
+  // question still ignored
+  const id2 = await claimed("dict-no-question");
+  assert.equal((await ask(id2, {
+    input_request: { detail: "x" }, question: 123 })).status, 200);
+  assert.deepEqual((await stored(id2)).input_request, { detail: "x" });
+  // a string dict question plus other fields stores verbatim
+  const id3 = await claimed("dict-string-question");
+  assert.equal((await ask(id3, {
+    input_request: { question: "which?", detail: "y" },
+    question: { bad: 1 } })).status, 200);
+  assert.deepEqual((await stored(id3)).input_request,
+    { question: "which?", detail: "y" });
+});
+
+test("stored over-long create key replays before the length limit", async () => {
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const key257 = "k".repeat(257);
+  const seed = (env, extra) => {
+    const task = { id: "old1", title: "old", prompt: "p",
+      status: "pending", result: "", error: "", retries: 0,
+      created_at: 1000, finished_at: 0, depends_on: [], context: "",
+      claimed_by: "", heartbeat_at: 0, priority: 0,
+      idempotency_key: key257, artifacts: [],
+      required_capabilities: [], ...extra };
+    const store = new Map([["tasks", [task]]]);
+    const h = new CoordinatorHub(makeState(store), env);
+    h.store = store;
+    return h;
+  };
+  const replay = (h, headers) => post(h, "/api/tasks",
+    { title: "old again", prompt: "p", idempotency_key: key257 }, headers);
+
+  // exact-scope legacy key: authorized replay returns the original
+  let h = seed({ COORDINATOR_OWNER_TOKEN: OWNER }, { created_by: "owner" });
+  let res = await replay(h, owner);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "old1");
+  assert.equal(h.store.get("tasks").length, 1);
+  // legacy absent-created_by key migrates to loopback anon
+  h = seed({ ALLOW_NO_AUTH: "1" }, {});
+  res = await replay(h);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).deduplicated, true);
+  assert.equal(h.store.get("tasks")[0].created_by, "anon");
+  // anon-created key migrates to owner across the auth-mode change
+  h = seed({ COORDINATOR_OWNER_TOKEN: OWNER }, { created_by: "anon" });
+  res = await replay(h, owner);
+  assert.equal(res.status, 200);
+  assert.equal(h.store.get("tasks")[0].created_by, "owner");
+  // explicit-empty and worker-scoped creators never match an
+  // operator replay, so the over-long key is simply unmatched: 400,
+  // nothing stored
+  for (const createdBy of ["", "muse-2"]) {
+    h = seed({ COORDINATOR_OWNER_TOKEN: OWNER }, { created_by: createdBy });
+    res = await replay(h, owner);
+    assert.equal(res.status, 400, JSON.stringify(createdBy));
+    assert.match((await res.json()).error, /idempotency_key too long/);
+    assert.equal(h.store.get("tasks").length, 1);
+  }
+  // unmatched over-long key: 400 and no task; the 256 boundary and
+  // code-point counting (200 non-BMP chars) still create
+  h = hub({ COORDINATOR_OWNER_TOKEN: OWNER });
+  res = await replay(h, owner);
+  assert.equal(res.status, 400);
+  assert.equal((await (await get(h, "/api/tasks", owner)).json())
+    .tasks.length, 0);
+  assert.equal((await post(h, "/api/tasks", { title: "A", prompt: "p",
+    idempotency_key: "k".repeat(256) }, owner)).status, 201);
+  assert.equal((await post(h, "/api/tasks", { title: "B", prompt: "p",
+    idempotency_key: "\u{1F600}".repeat(200) }, owner)).status, 201);
+  assert.equal((await post(h, "/api/tasks", { title: "C", prompt: "p",
+    idempotency_key: "\u{1F600}".repeat(257) }, owner)).status, 400);
+});
+
+test("terminal archive maintenance retains dependencies and idempotency", async () => {
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const SHARED = "shared-token-0123456789abcdef0123";
+  const W2 = "worker2-token-0123456789abcdef012";
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const shared = { authorization: `Bearer ${SHARED}` };
+  const w2 = { authorization: `Bearer ${W2}` };
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
+    context: "", claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "owner", notified: true };
+  const store = new Map([
+    ["tasks", [
+      { ...base, id: "a", status: "done", idempotency_key: "archive-a" },
+      { ...base, id: "b", status: "done", depends_on: ["a"] },
+      { ...base, id: "c", status: "pending", depends_on: ["b"],
+        finished_at: 0 },
+      { ...base, id: "d", status: "canceled", notified: false },
+      { ...base, id: "e", status: "done", notified: false },
+      { ...base, id: "f", status: "failed", notified: false },
+      { ...base, id: "g", status: "running", claimed_by: "w",
+        heartbeat_at: Date.now() / 1000, finished_at: 0 },
+      { ...base, id: "h", status: "input_required", finished_at: 0 },
+    ]],
+    ["notified:f", { task_id: "f", ts: 2000 }],
+    ["processed:res-f", { key: "res-f", task_id: "f", worker: "w" }],
+  ]);
+  const h = new CoordinatorHub(makeState(store),
+    { COORDINATOR_TOKEN: SHARED, COORDINATOR_OWNER_TOKEN: OWNER,
+      COORDINATOR_WORKER_TOKENS: JSON.stringify({ "muse-2": W2 }),
+      NOTIFY_WEBHOOK_URL: "https://example.com/hook" });
+  h.store = store;
+
+  // owner-authorized only: the shared token is dead in identity
+  // mode (401) and independent worker identities are refused
+  // (403); nothing moves either way
+  assert.equal((await post(h, "/api/maintenance/archive", {},
+    shared)).status, 401);
+  assert.equal((await post(h, "/api/maintenance/archive", {},
+    w2)).status, 403);
+  assert.equal(store.get("tasks").length, 8);
+
+  // a/b retained (c depends on b, b depends on a), e retained for
+  // undelivered terminal notification, f archived (notified record
+  // settles it), d archived, g/h non-terminal stay
+  const first = await post(h, "/api/maintenance/archive", {}, owner);
+  assert.equal(first.status, 200);
+  const firstJson = await first.json();
+  assert.equal(firstJson.ok, true);
+  assert.deepEqual(firstJson.archived, ["d", "f"]);
+  assert.deepEqual(firstJson.skipped, {});
+  assert.equal(firstJson.active_count, 6);
+  assert.equal(firstJson.archived_count, 2);
+  assert.equal(firstJson.retained_terminal_count, 3);
+  assert.equal(firstJson.remaining_count, 6);
+  assert.equal(firstJson.quota, 10000);
+  assert.deepEqual(store.get("tasks").map(t => t.id),
+    ["a", "b", "c", "e", "g", "h"]);
+  assert.equal(store.get("archived:d").status, "canceled");
+  assert.equal(store.get("archived:f").status, "failed");
+  // result idempotency and notification records are preserved
+  assert.deepEqual(store.get("processed:res-f"),
+    { key: "res-f", task_id: "f", worker: "w" });
+  assert.deepEqual(store.get("notified:f"), { task_id: "f", ts: 2000 });
+  const evs = await (await get(h,
+    "/api/events?type=task_archived", owner)).json();
+  assert.deepEqual(evs.events.map(e => e.task_id), ["d", "f"]);
+
+  // cancel the dependent: one bulk call archives the whole chain
+  // dependent-first in passes (Python parity), e still waits for
+  // its notification
+  assert.equal((await post(h, "/api/tasks/c/cancel", {},
+    owner)).status, 200);
+  const second = await (await post(h, "/api/maintenance/archive", {},
+    owner)).json();
+  assert.deepEqual(second.archived, ["c", "b", "a"]);
+  assert.equal(second.archived_count, 5);
+  assert.equal(second.retained_terminal_count, 1);
+  assert.deepEqual(store.get("tasks").map(t => t.id), ["e", "g", "h"]);
+
+  // archived creation replay returns the original, no duplicate;
+  // unauthorized principals never reach the tombstone lookup
+  const replay = await post(h, "/api/tasks",
+    { title: "again", prompt: "p", idempotency_key: "archive-a" }, owner);
+  assert.equal(replay.status, 200);
+  const replayJson = await replay.json();
+  assert.equal(replayJson.deduplicated, true);
+  assert.equal(replayJson.archived, true);
+  assert.equal(replayJson.task.id, "a");
+  assert.equal(store.get("tasks").length, 3);
+  assert.equal((await post(h, "/api/tasks",
+    { title: "again", prompt: "p", idempotency_key: "archive-a" },
+    shared)).status, 401);
+  assert.equal((await post(h, "/api/tasks",
+    { title: "again", prompt: "p", idempotency_key: "archive-a" },
+    w2)).status, 403);
+
+  // once e's notification settles it archives too; a no-op archive
+  // reports an empty list
+  store.get("tasks").find(t => t.id === "e").notified = true;
+  const third = await (await post(h, "/api/maintenance/archive", {},
+    owner)).json();
+  assert.deepEqual(third.archived, ["e"]);
+  const noop = await (await post(h, "/api/maintenance/archive", {},
+    owner)).json();
+  assert.deepEqual(noop.archived, []);
+  assert.equal(noop.archived_count, 6);
+  assert.equal(noop.active_count, 2);
+
+  // shared-token mode with an owner token configured (no worker
+  // identities): shared is authenticated but not owner-authorized
+  const sharedStore = new Map([["tasks", [
+    { ...base, id: "s1", status: "done" }]]]);
+  const hs = new CoordinatorHub(makeState(sharedStore),
+    { COORDINATOR_TOKEN: SHARED, COORDINATOR_OWNER_TOKEN: OWNER });
+  hs.store = sharedStore;
+  assert.equal((await post(hs, "/api/maintenance/archive", {},
+    shared)).status, 403);
+  assert.equal(sharedStore.get("tasks").length, 1);
+  assert.equal((await post(hs, "/api/maintenance/archive", {},
+    owner)).status, 200);
+  assert.equal(sharedStore.get("tasks").length, 0);
+
+  // legacy absent-created_by archived task migrates on anon replay;
+  // explicit-empty and worker-scoped archived creators never match
+  // an operator replay (a fresh task is created instead)
+  const legacyStore = new Map([["tasks", [
+    { ...base, id: "old", status: "done", created_by: undefined,
+      idempotency_key: "legacy-archive-k" },
+    { ...base, id: "empty", status: "done", created_by: "",
+      idempotency_key: "empty-archive-k" },
+    { ...base, id: "worker", status: "done", created_by: "muse-2",
+      idempotency_key: "worker-archive-k" },
+  ]]]);
+  delete legacyStore.get("tasks")[0].created_by;
+  const h2 = new CoordinatorHub(makeState(legacyStore),
+    { ALLOW_NO_AUTH: "1" });
+  h2.store = legacyStore;
+  const arch = await (await post(h2, "/api/maintenance/archive",
+    {})).json();
+  // bulk order is oldest first, id tiebreak (Python parity)
+  assert.deepEqual(arch.archived, ["empty", "old", "worker"]);
+  const legacyReplay = await post(h2, "/api/tasks",
+    { title: "again", prompt: "p",
+      idempotency_key: "legacy-archive-k" });
+  assert.equal(legacyReplay.status, 200);
+  assert.equal((await legacyReplay.json()).task.id, "old");
+  assert.equal(legacyStore.get("archived:old").created_by, "anon");
+  for (const key of ["empty-archive-k", "worker-archive-k"]) {
+    const fresh = await post(h2, "/api/tasks",
+      { title: "mine", prompt: "p", idempotency_key: key });
+    assert.equal(fresh.status, 201, key);
+    assert.equal((await fresh.json()).deduplicated, false);
+  }
+});
+
+test("archive recovers the 10000 task quota", async () => {
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const key257 = "k".repeat(257);
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
+    context: "", claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "owner", notified: true, status: "done" };
+  const tasks = [
+    { ...base, id: "parent" },
+    { ...base, id: "child", status: "pending", depends_on: ["parent"],
+      finished_at: 0 },
+    { ...base, id: "keyed", idempotency_key: key257 },
+    ...Array.from({ length: 9997 }, (_, i) =>
+      ({ ...base, id: `filler-${i}`, created_at: 1000 + i })),
+  ];
+  assert.equal(tasks.length, 10000);
+  const store = new Map([["tasks", tasks]]);
+  const h = new CoordinatorHub(makeState(store),
+    { COORDINATOR_OWNER_TOKEN: OWNER });
+  h.store = store;
+
+  // quota full: new work is refused, stored-key replay still works
+  assert.equal((await post(h, "/api/tasks",
+    { title: "new", prompt: "p", idempotency_key: "fresh" },
+    owner)).status, 429);
+  // archive frees the quota; the depended-on parent and its pending
+  // child are retained (explicit limit past the 1000 default)
+  const arch = await (await post(h, "/api/maintenance/archive",
+    { limit: 10000 }, owner)).json();
+  assert.equal(arch.archived.length, 9998);
+  assert.equal(arch.archived_count, 9998);
+  assert.equal(arch.active_count, 2);
+  assert.equal(arch.retained_terminal_count, 1);
+  assert.equal(arch.remaining_count, 2);
+  assert.deepEqual(store.get("tasks").map(t => t.id),
+    ["parent", "child"]);
+  // archived over-long key still replays to the original task
+  const replay = await post(h, "/api/tasks",
+    { title: "again", prompt: "p", idempotency_key: key257 }, owner);
+  assert.equal(replay.status, 200);
+  const replayJson = await replay.json();
+  assert.equal(replayJson.task.id, "keyed");
+  assert.equal(replayJson.archived, true);
+  assert.equal(store.get("tasks").length, 2);
+  // and new work fits again
+  assert.equal((await post(h, "/api/tasks",
+    { title: "new", prompt: "p", idempotency_key: "fresh" },
+    owner)).status, 201);
+  assert.equal(store.get("tasks").length, 3);
+  // unarchive restores the keyed task; replay then hits the active
+  // original with archived:false
+  const unarch = await (await post(h, "/api/maintenance/unarchive",
+    { task_ids: ["keyed"] }, owner)).json();
+  assert.deepEqual(unarch.restored, ["keyed"]);
+  assert.deepEqual(unarch.skipped, {});
+  assert.equal(unarch.active_count, 4);
+  assert.equal(unarch.archived_count, 9997);
+  assert.equal(store.has("archived:keyed"), false);
+  const replay2 = await (await post(h, "/api/tasks",
+    { title: "again", prompt: "p", idempotency_key: key257 },
+    owner)).json();
+  assert.equal(replay2.task.id, "keyed");
+  assert.equal(replay2.deduplicated, true);
+  assert.equal(replay2.archived, false);
+  assert.equal(store.get("tasks").length, 4);
+});
+
+test("legacy task keeps all 101 artifacts; cap gates only additions", async () => {
+  const arts = (n, start = 0) => Array.from({ length: n }, (_, i) =>
+    ({ name: `a${start + i}`, url: `https://example.com/${start + i}` }));
+  const base = { title: "old", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 0, depends_on: [],
+    context: "", claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", required_capabilities: [],
+    created_by: "owner" };
+  const store = new Map([["tasks", [
+    { ...base, id: "run1", status: "running", claimed_by: "w",
+      heartbeat_at: Date.now() / 1000, claim_id: "claim-1",
+      artifacts: arts(101) },
+    { ...base, id: "run2", status: "running", claimed_by: "w",
+      heartbeat_at: Date.now() / 1000, claim_id: "claim-2",
+      artifacts: arts(101) },
+    { ...base, id: "parent", status: "done", finished_at: 2000,
+      artifacts: arts(101) },
+    { ...base, id: "child", status: "pending", depends_on: ["parent"],
+      artifacts: [] },
+  ]]]);
+  const h = new CoordinatorHub(makeState(store), { ALLOW_NO_AUTH: "1" });
+  h.store = store;
+
+  // load/list/summary preserve the 101st reference verbatim
+  let list = await (await get(h, "/api/tasks")).json();
+  for (const id of ["run1", "run2", "parent"]) {
+    const t = list.tasks.find(x => x.id === id);
+    assert.equal(t.artifacts.length, 101, id);
+    assert.deepEqual(t.artifacts[100],
+      { name: "a100", url: "https://example.com/100" });
+  }
+  const summary = await (await get(h, "/api/summary")).json();
+  assert.match(summary.markdown, /a100/);
+  // archive retains the depended-on parent with its artifacts intact
+  const arch = await (await post(h, "/api/maintenance/archive",
+    {})).json();
+  assert.deepEqual(arch.archived, []);
+  assert.equal(arch.retained_terminal_count, 1);
+  list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks.find(x => x.id === "parent")
+    .artifacts.length, 101);
+
+  // a result adding no new reference (duplicate only) succeeds and
+  // keeps all 101
+  const dup = await post(h, "/api/message", { type: "result",
+    task_id: "run1", worker: "w", claim_id: "claim-1", ok: true,
+    result: "done", artifacts: [arts(1, 100)[0]],
+    idempotency_key: "res-101" });
+  assert.equal(dup.status, 200);
+  list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks.find(x => x.id === "run1")
+    .artifacts.length, 101);
+
+  // a result adding one new reference past the stored count is
+  // refused (task running, key reusable); the same key then
+  // succeeds with no additions
+  const grow = await post(h, "/api/message", { type: "result",
+    task_id: "run2", worker: "w", claim_id: "claim-2", ok: true,
+    result: "done", artifacts: arts(1, 101),
+    idempotency_key: "res-grow" });
+  assert.equal(grow.status, 422);
+  assert.match((await grow.json()).error, /capped at 100/);
+  list = await (await get(h, "/api/tasks")).json();
+  const run2 = list.tasks.find(x => x.id === "run2");
+  assert.equal(run2.status, "running");
+  assert.equal(run2.artifacts.length, 101);
+  const noAdd = await post(h, "/api/message", { type: "result",
+    task_id: "run2", worker: "w", claim_id: "claim-2", ok: true,
+    result: "done", idempotency_key: "res-grow" });
+  assert.equal(noAdd.status, 200);
+  assert.equal((await noAdd.json()).deduplicated, false);
+
+  // upstream envelope carries all 101 parent references
+  const claim = await (await post(h, "/api/claim",
+    { worker: "w2" })).json();
+  assert.equal(claim.task.id, "child");
+  assert.equal(claim.upstream_results.parent.artifacts.length, 101);
+  assert.deepEqual(claim.upstream_results.parent.artifacts[100],
+    { name: "a100", url: "https://example.com/100" });
+
+  // creating a NEW task with 101 unique references is still capped
+  assert.equal((await post(h, "/api/tasks", { title: "new",
+    prompt: "p", artifacts: arts(101) })).status, 400);
+});
+
+test("claim max_concurrency is a per-request ceiling, card untouched", async () => {
+  const h = hub();
+  for (let i = 0; i < 8; i++)
+    await post(h, "/api/tasks", { title: `T${i}`, prompt: "p" });
+  const card = async (name) =>
+    (await (await get(h, "/api/workers")).json())
+      .workers.find(w => w.name === name);
+
+  // card 1 + one lease + request 2: still full, card stays 1;
+  // explicit /api/workers update to 2 admits the second lease
+  await post(h, "/api/workers", { worker: "solo", max_concurrency: 1 });
+  assert.equal((await post(h, "/api/claim",
+    { worker: "solo", max_concurrency: 2 })).status, 200);
+  assert.equal((await post(h, "/api/claim",
+    { worker: "solo", max_concurrency: 2 })).status, 204);
+  assert.equal((await card("solo")).max_concurrency, 1);
+  assert.equal((await card("solo")).active_count, 1);
+  assert.equal((await post(h, "/api/workers",
+    { worker: "solo", max_concurrency: 2 })).status, 201);
+  assert.equal((await post(h, "/api/claim",
+    { worker: "solo" })).status, 200);
+  assert.equal((await card("solo")).max_concurrency, 2);
+
+  // card 4 + request 1: the lower request binds this claim only;
+  // the next bare claim uses the card again, card never rewritten
+  await post(h, "/api/workers", { worker: "duo", max_concurrency: 4 });
+  assert.equal((await post(h, "/api/claim",
+    { worker: "duo", max_concurrency: 1 })).status, 200);
+  assert.equal((await post(h, "/api/claim",
+    { worker: "duo", max_concurrency: 1 })).status, 204);
+  assert.equal((await card("duo")).max_concurrency, 4);
+  assert.equal((await post(h, "/api/claim",
+    { worker: "duo" })).status, 200);
+  assert.equal((await card("duo")).max_concurrency, 4);
+
+  // a first claim cannot raise a fresh card: request 4 on a new
+  // worker still admits one lease until /api/workers sets the card
+  assert.equal((await post(h, "/api/claim",
+    { worker: "newbie", max_concurrency: 4 })).status, 200);
+  assert.equal((await post(h, "/api/claim",
+    { worker: "newbie", max_concurrency: 4 })).status, 204);
+  assert.equal((await card("newbie")).max_concurrency, 1);
+  await post(h, "/api/workers", { worker: "newbie", max_concurrency: 4 });
+  assert.equal((await post(h, "/api/claim",
+    { worker: "newbie" })).status, 200);
+
+  // invalid request values are 400 and change no card
+  for (const bad of [1.5, "2", 0, 33]) {
+    assert.equal((await post(h, "/api/claim",
+      { worker: "bad", max_concurrency: bad })).status, 400,
+      JSON.stringify(bad));
+  }
+  assert.equal(await card("bad"), undefined);
+  assert.equal((await card("solo")).max_concurrency, 2);
+
+  // identity ceiling participates in the min: card 4, identity 2,
+  // request 4 admits two; request 1 binds below both
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const W2 = "worker2-token-0123456789abcdef012";
+  const h2 = hub({ COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({
+      "muse-2": { token: W2, max_concurrency: 2 } }) });
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const w2 = { authorization: `Bearer ${W2}` };
+  for (let i = 0; i < 3; i++)
+    await post(h2, "/api/tasks", { title: `I${i}`, prompt: "p" }, owner);
+  await post(h2, "/api/workers",
+    { worker: "muse-2", max_concurrency: 4 }, owner);
+  assert.equal((await post(h2, "/api/claim",
+    { max_concurrency: 4 }, w2)).status, 200);
+  assert.equal((await post(h2, "/api/claim",
+    { max_concurrency: 1 }, w2)).status, 204);
+  assert.equal((await post(h2, "/api/claim",
+    { max_concurrency: 4 }, w2)).status, 200);
+  assert.equal((await post(h2, "/api/claim",
+    { max_concurrency: 4 }, w2)).status, 204);
+  const muse2 = (await (await get(h2, "/api/workers", owner)).json())
+    .workers.find(w => w.name === "muse-2");
+  assert.equal(muse2.max_concurrency, 4);
+  assert.equal(muse2.active_count, 2);
+});
+
+test("explicit archive/unarchive skip reasons and validation", async () => {
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
+    context: "", claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "owner", notified: true };
+  const store = new Map([["tasks", [
+    { ...base, id: "a", status: "done" },
+    { ...base, id: "b", status: "done", depends_on: ["a"] },
+    { ...base, id: "c", status: "pending", depends_on: ["b"],
+      finished_at: 0 },
+    { ...base, id: "d", status: "canceled", notified: false },
+    { ...base, id: "e", status: "done", notified: false },
+    { ...base, id: "f", status: "running", claimed_by: "w",
+      heartbeat_at: Date.now() / 1000, finished_at: 0 },
+  ]]]);
+  const h = new CoordinatorHub(makeState(store),
+    { COORDINATOR_OWNER_TOKEN: OWNER });
+  h.store = store;
+  const archive = (body) =>
+    post(h, "/api/maintenance/archive", body, owner);
+  const unarchive = (body) =>
+    post(h, "/api/maintenance/unarchive", body, owner);
+
+  // request validation matches Python (400, nothing moves)
+  for (const body of [{ limit: 0 }, { limit: 10001 }, { limit: "2" },
+      { limit: 1.5 }, { limit: null }, { task_ids: "a" },
+      { task_ids: [""] }, { task_ids: [1] }]) {
+    assert.equal((await archive(body)).status, 400,
+      JSON.stringify(body));
+  }
+  for (const body of [{}, { task_ids: null }, { task_ids: "a" }]) {
+    assert.equal((await unarchive(body)).status, 400,
+      JSON.stringify(body));
+  }
+  assert.equal(store.get("tasks").length, 6);
+
+  // explicit ids: per-id skip reasons, duplicates deduped
+  let res = await (await archive(
+    { task_ids: ["missing", "a", "b", "c", "e", "d", "d"] })).json();
+  assert.deepEqual(res.archived, ["d"]);
+  assert.deepEqual(res.skipped, { missing: "not_found",
+    a: "depended_on", b: "depended_on", c: "not_terminal",
+    e: "notification_pending" });
+  assert.equal(res.active_count, 5);
+  assert.equal(res.archived_count, 1);
+  res = await (await archive({ task_ids: ["d"] })).json();
+  assert.deepEqual(res.archived, []);
+  assert.deepEqual(res.skipped, { d: "already_archived" });
+
+  // bulk limit binds eligible tasks only, oldest first
+  await post(h, "/api/tasks/c/cancel", {}, owner);
+  res = await (await archive({ limit: 1 })).json();
+  assert.deepEqual(res.archived, ["c"]);
+  res = await (await archive({ task_ids: ["b", "a"], limit: 1 })).json();
+  assert.deepEqual(res.archived, ["b"]);
+  assert.deepEqual(res.skipped, { a: "limit" });
+  res = await (await archive({ task_ids: ["a"] })).json();
+  assert.deepEqual(res.archived, ["a"]);
+  assert.equal(res.archived_count, 4);
+  assert.deepEqual(store.get("tasks").map(t => t.id), ["e", "f"]);
+
+  // unarchive: dependency-archived skips, batch restores in
+  // dependency order regardless of input order
+  res = await (await unarchive({ task_ids: ["b"] })).json();
+  assert.deepEqual(res.restored, []);
+  assert.deepEqual(res.skipped, { b: "dependency_archived" });
+  res = await (await unarchive({ task_ids: ["c", "b", "a"] })).json();
+  assert.deepEqual(res.restored, ["a", "b", "c"]);
+  assert.deepEqual(res.skipped, {});
+  assert.equal(res.active_count, 5);
+  assert.equal(res.archived_count, 1);
+  assert.equal(store.has("archived:a"), false);
+  res = await (await unarchive(
+    { task_ids: ["d", "missing", "a"] })).json();
+  assert.deepEqual(res.restored, ["d"]);
+  assert.deepEqual(res.skipped,
+    { missing: "not_found", a: "not_archived" });
+  assert.equal(res.archived_count, 0);
+  res = await (await unarchive({ task_ids: [] })).json();
+  assert.deepEqual(res.restored, []);
+  assert.deepEqual(res.skipped, {});
+
+  // archived result replay deduplicates via the preserved
+  // processed record; direct claim on an archived task is rejected
+  const h2 = hub();
+  const t = await (await post(h2, "/api/tasks",
+    { title: "A", prompt: "p" })).json();
+  await post(h2, "/api/claim", { worker: "w" });
+  const result = { type: "result", task_id: t.task.id, worker: "w",
+    ok: true, result: "done", idempotency_key: "res-arch" };
+  assert.equal((await post(h2, "/api/message", result)).status, 200);
+  // no webhook configured: the terminal notification is settled
+  // (notified record written), so archive does not retain it
+  const doneList = await (await get(h2, "/api/tasks")).json();
+  assert.equal(doneList.tasks[0].notified, true);
+  const arch2 = await (await post(h2, "/api/maintenance/archive",
+    { task_ids: [t.task.id] })).json();
+  assert.deepEqual(arch2.archived, [t.task.id]);
+  const replay = await post(h2, "/api/message", result);
+  assert.equal(replay.status, 200);
+  const replayJson = await replay.json();
+  assert.equal(replayJson.deduplicated, true);
+  assert.equal(replayJson.status, "done");
+  const direct = await (await post(h2, "/api/message",
+    { type: "claim", task_id: t.task.id, worker: "w" })).json();
+  assert.equal(direct.status, "done");
+  assert.equal("claim_id" in direct, false);
+  const evs = await (await get(h2,
+    "/api/events?type=task_claim_rejected")).json();
+  assert.equal(evs.events.at(-1).detail.reason, "archived");
+});
+
+test("unarchive is quota-bound", async () => {
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 0, depends_on: [],
+    context: "", claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "owner", notified: true, status: "pending" };
+  const store = new Map([
+    ["tasks", Array.from({ length: 10000 }, (_, i) =>
+      ({ ...base, id: `active-${i}` }))],
+    ["archived:old", { ...base, id: "old", status: "done",
+      finished_at: 2000 }],
+    ["archived_count", 1],
+  ]);
+  const h = new CoordinatorHub(makeState(store),
+    { COORDINATOR_OWNER_TOKEN: OWNER });
+  h.store = store;
+  const res = await (await post(h, "/api/maintenance/unarchive",
+    { task_ids: ["old"] }, owner)).json();
+  assert.deepEqual(res.restored, []);
+  assert.deepEqual(res.skipped, { old: "quota" });
+  assert.equal(res.active_count, 10000);
+  assert.equal(res.archived_count, 1);
+  assert.equal(store.has("archived:old"), true);
 });
