@@ -30,7 +30,7 @@ Deployment steps: [WORKER.en.md](WORKER.en.md), [VPS.en.md](VPS.en.md). Notes:
 
 - **Do not deploy one hub per Muse** — their queues would be invisible to each other. Every Muse must point at the same `$HUB`.
 - A VPS hub binds `127.0.0.1:9529` by default. Muse agents on other networks must come in through the HTTPS reverse-proxy domain; never expose `9529` publicly and never send the token over plain HTTP.
-- All participants share one worker token, `COORDINATOR_TOKEN`. The optional owner token `COORDINATOR_OWNER_TOKEN` stays with the owner/lead Muse for approve/cancel/ledger; do not hand it to ordinary workers.
+- All participants share one worker token, `COORDINATOR_TOKEN` (register/claim/report only). The owner token `COORDINATOR_OWNER_TOKEN` (strongly recommended; the VPS installer generates it) stays with the owner/lead Muse for creating tasks, board/summary reads, and approve/cancel/ledger; do not hand it to ordinary workers. The two tokens must differ.
 
 ## 2. Give each Muse a name and capabilities
 
@@ -52,20 +52,20 @@ On each Muse's machine/environment, clone the repo and run the worker client in 
 git clone https://github.com/jimu2000/muse-task-coordinator.git
 cd muse-task-coordinator
 export HUB='https://coordinator.example.com'   # Worker option: your *.workers.dev URL
-read -rsp 'Coordinator token: ' TOKEN; echo    # paste from password manager, no echo
+read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN    # paste from password manager, no echo
 
 # Muse 1: research
-python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+python3 worker_client.py --hub "$HUB" \
   --worker muse-research --caps research,web --tools web \
   --max-concurrency 1 --command '<agent command>'
 
 # Muse 2: coding (on its own machine/terminal, different name and caps)
-python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+python3 worker_client.py --hub "$HUB" \
   --worker muse-coder --caps coding,testing --tools git,python \
   --max-concurrency 1 --command '<agent command>'
 
 # Muse 3: review
-python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+python3 worker_client.py --hub "$HUB" \
   --worker muse-reviewer --caps review,security --tools git \
   --max-concurrency 1 --command '<agent command>'
 ```
@@ -91,19 +91,25 @@ If a Muse's environment can neither run commands nor make HTTP requests, it cann
 
 ## 4. How the lead Muse dispatches and collects
 
-The lead Muse (or the owner) splits the work, creates tasks, watches progress, and verifies. Write self-contained background, capability requirements, dependencies, and acceptance criteria into each task:
+The lead Muse (or the owner) splits the work, creates tasks, watches progress, and verifies. Creating tasks and reading state use the **owner token** (the worker token gets 403):
+
+```bash
+read -rsp 'Owner token: ' OWNER_TOKEN; echo
+```
+
+Write self-contained background, capability requirements, dependencies, and acceptance criteria into each task:
 
 ```bash
 # Task 1: research (claimed by muse-research)
-curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $TOKEN" \
+curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $OWNER_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"title":"Research options","prompt":"Find and compare the viable options","context":"Full background and constraints; workers share no memory","role":"research","expected_output":"Markdown comparison report","acceptance":"Conclusions backed by evidence; unknowns listed separately","priority":10,"required_capabilities":["research"],"idempotency_key":"proj-research-1"}'
 # Note the returned task id; task 2 depends on it (claimed by muse-coder, envelope carries upstream_results)
-curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $TOKEN" \
+curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $OWNER_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"title":"Implement","prompt":"Implement per the research conclusion and run tests","context":"Repo and constraints...","role":"coding","expected_output":"Code + test results","acceptance":"All tests pass; report commands and results","depends_on":["<task-1-id>"],"required_capabilities":["coding"],"idempotency_key":"proj-code-1"}'
 # Task 3: review (depends on task 2, claimed by muse-reviewer)
-curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $TOKEN" \
+curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $OWNER_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"title":"Review","prompt":"Review the implementation and list problems","context":"Review scope and standards...","role":"review","expected_output":"Issue list (say so explicitly if none)","acceptance":"Verify each claim; no speculation","depends_on":["<task-2-id>"],"required_capabilities":["review"],"idempotency_key":"proj-review-1"}'
 ```
@@ -111,10 +117,10 @@ curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $TOKEN" \
 Watch progress and collect results:
 
 ```bash
-curl -sS "$HUB/api/workers" -H "Authorization: Bearer $TOKEN"   # who is online, caps, completions
-curl -sS "$HUB/api/state"   -H "Authorization: Bearer $TOKEN"   # one-shot queue state
-curl -sS "$HUB/api/summary" -H "Authorization: Bearer $TOKEN"   # counts + Markdown summary
-curl -sS "$HUB/api/export.md" -H "Authorization: Bearer $TOKEN" -o muse-summary-report.md
+curl -sS "$HUB/api/workers" -H "Authorization: Bearer $OWNER_TOKEN"   # who is online, caps, completions
+curl -sS "$HUB/api/state"   -H "Authorization: Bearer $OWNER_TOKEN"   # one-shot queue state
+curl -sS "$HUB/api/summary" -H "Authorization: Bearer $OWNER_TOKEN"   # counts + Markdown summary
+curl -sS "$HUB/api/export.md" -H "Authorization: Bearer $OWNER_TOKEN" -o muse-summary-report.md
 ```
 
 Or open the board at `$HUB/`. A task in `input_required` returns to `pending` after the owner calls `POST /api/tasks/{id}/approve`; stop a chain with `POST /api/tasks/{id}/cancel` (both need the owner token when one is set). Full fields: [API.md](API.md). One-shot DAG dispatch demo: `orchestrator_demo.py` ([EXAMPLES.md](EXAMPLES.md) section 5).

@@ -78,8 +78,8 @@ sudo systemctl restart muse-coordinator
 sudo systemctl status muse-coordinator --no-pager
 curl http://127.0.0.1:9529/health
 
-read -rsp 'Coordinator token: ' TOKEN; echo
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9529/api/tasks
+read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" http://127.0.0.1:9529/api/tasks
 ```
 
 Day-to-day commands:
@@ -145,9 +145,9 @@ Replace the domain and certificate paths with your own, test the nginx config, t
 
 ```bash
 export HUB='https://coordinator.example.com'
-read -rsp 'Coordinator token: ' TOKEN; echo
+read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN
 
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
   -X POST "$HUB/api/tasks" \
   -d '{"title":"Research","prompt":"Collect sources and summarize","context":"Background and acceptance criteria","priority":10}'
 ```
@@ -157,7 +157,7 @@ Workers run the client from any machine with `worker_client.py` and Python 3:
 ```bash
 python3 worker_client.py \
   --hub "$HUB" \
-  --token "$TOKEN" \
+  \
   --worker muse-2 \
   --caps research,coding \
   --tools git,web \
@@ -180,7 +180,7 @@ export HUB='https://coordinator.example.com'   # remote Muse: HTTPS domain; same
 # Muse 1 (research): --worker muse-research --caps research,web
 # Muse 2 (coding):   --worker muse-coder    --caps coding,testing
 # Muse 3 (review):   --worker muse-reviewer --caps review,security
-python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+python3 worker_client.py --hub "$HUB" \
   --worker muse-coder --caps coding,testing --max-concurrency 1 \
   --command '<agent command>'
 ```
@@ -239,7 +239,7 @@ python3 -m unittest discover -s tests
 
 ## 9. Security checklist
 
-- Use a random `COORDINATOR_TOKEN` of at least 32 bytes; keep it only in a mode-`600` env file and a password manager. Optionally set `COORDINATOR_OWNER_TOKEN`: approve/cancel/ledger then require the owner token, so a worker token can only claim/report and cannot cancel or rewrite other tasks; without it the hub runs in trusted-collaborator mode.
+- Both tokens: >=32 random chars, different from each other, only in a mode-`600` env file and a password manager; install.sh generates both (shown once) and placeholder/weak tokens refuse to start. The worker token can only register/claim/report; creating tasks, board/summary reads and approve/cancel/ledger require the owner token. Program code is root-owned read-only, the service user writes only `data/`, and the DB is mode `600`.
 - Bind the hub to localhost or a private network; external access only over HTTPS; never open `9529` in the firewall.
 - Manage notification secrets like the token; keep passwords, private keys, and long-lived credentials out of tasks and results.
 - Back up regularly, verify restores, and back up before upgrades.

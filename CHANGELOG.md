@@ -1,5 +1,6 @@
 # 更新日志
 ## v0.6.1
+- 安全审计全链加固：主人令牌最小权限（设主人令牌后协作者只能注册/领取/回传，不能注入任务/读他人上下文/改写任务）；`claim_id` 回传必填且不在列表/事件中泄露（幂等键同）；无令牌默认拒绝、占位/弱/相同令牌拒绝启动；令牌常数时间比较、响应安全头、看板不存令牌到 localStorage；worker_client 令牌走环境变量、强制 HTTPS（回环除外）、拒绝重定向；通知/适配器外发同样校验；VPS 代码 root 只读+`data/` 状态目录隔离、双令牌自动生成、数据库 600、systemd/Docker 沙箱收紧；bootstrap 校验远程/属主并可锁定 commit；Actions 密钥只进部署步骤、checkout 不持久化凭据。
 - 安全默认：两端中枢未设置任何令牌时 API 一律 401（`/health` 除外），本地开发须显式 `ALLOW_NO_AUTH=1` 才放行。
 - README 中英双语徽章（版本/许可证/Python/Cloudflare Worker/Stars/问题/讨论评论/最后提交）与讨论评论入口；GitHub Discussions 评论已打开。
 - 多 Muse 聚合教程：新增 `docs/MULTI-MUSE.md` / `.en.md`（一个中枢、同一地址同一令牌、唯一名字与能力、主 Muse 拆活汇总、只能发消息的 Muse 的 API 加入提示词、验证清单与排障）；Worker / VPS（systemd+Docker）/ 一键部署提示词三个方案与 README、部署总览均补「怎么把几个 Muse 聚在一起」说明，中英同步。

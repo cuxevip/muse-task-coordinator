@@ -85,7 +85,6 @@ def task_envelope(task, queue=None):
         "id": task.id, "title": task.title, "prompt": task.prompt,
         "depends_on": list(task.depends_on), "created_at": task.created_at,
         "context": getattr(task, "context", ""), "priority": getattr(task, "priority", 0),
-        "idempotency_key": getattr(task, "idempotency_key", ""),
         "required_capabilities": list(getattr(task, "required_capabilities", []) or []),
         "artifacts": list(getattr(task, "artifacts", []) or []),
         "status": task.status.value,
@@ -189,10 +188,9 @@ def apply_message_outcome(queue, msg):
 def _claim_id_matches(t, msg):
     """A presented claim_id must be the current claim's nonce.
 
-    Messages without claim_id stay accepted for older clients (worker
-    name + running status still required); clients that echo the
-    envelope claim_id -- worker_client does -- get stale-attempt
-    protection even when the same worker name re-claims the task.
+    The HTTP hubs additionally require claim_id to be present for
+    result/input_required/heartbeat (worker names are public to token
+    holders); this library check stays permissive for local callers.
     """
     presented = str(msg.get("claim_id") or "")
     return not presented or presented == getattr(t, "claim_id", "")
@@ -256,7 +254,7 @@ def _apply_message_locked(queue, msg):
         key = str(msg.get("idempotency_key") or "")
         if key and queue.was_processed(key):
             queue.record_event("message_deduplicated", t.id, worker=worker,
-                               detail={"idempotency_key": key})
+                               detail={"deduplicated": True})
             return t, True
         _require_claim(t, worker, typ, msg)
         reason = validate_result(t, msg)
@@ -268,7 +266,7 @@ def _apply_message_locked(queue, msg):
             # Unreachable under the queue lock; kept as a hard guard so a
             # duplicate can never be applied twice.
             queue.record_event("message_deduplicated", t.id, worker=worker,
-                               detail={"idempotency_key": key})
+                               detail={"deduplicated": True})
             return t, True
         if msg.get("artifacts"):
             t.artifacts = merge_artifacts(getattr(t, "artifacts", []), msg["artifacts"])

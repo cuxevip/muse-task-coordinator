@@ -70,26 +70,43 @@ jobs:
     defaults:
       run:
         working-directory: cloudflare-worker
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      COORDINATOR_TOKEN: ${{ secrets.COORDINATOR_TOKEN }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Test
         run: npm test
       - name: Deploy (skips when Cloudflare secrets are not configured)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          COORDINATOR_TOKEN: ${{ secrets.COORDINATOR_TOKEN }}
+          COORDINATOR_OWNER_TOKEN: ${{ secrets.COORDINATOR_OWNER_TOKEN }}
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; skipping deploy. See docs/WORKER.md."
             exit 0
           fi
-          npx --yes wrangler@4 deploy
-          if [ -n "$COORDINATOR_TOKEN" ]; then
-            printf '%s' "$COORDINATOR_TOKEN" | npx --yes wrangler@4 secret put COORDINATOR_TOKEN
+          # Secrets ride the deploy itself (no window where new code
+          # runs with a stale/missing token); file is 600 + removed.
+          secrets_file=""
+          if [ -n "$COORDINATOR_TOKEN" ] || [ -n "$COORDINATOR_OWNER_TOKEN" ]; then
+            secrets_file="$(mktemp)"
+            chmod 600 "$secrets_file"
+            [ -z "$COORDINATOR_TOKEN" ] || printf 'COORDINATOR_TOKEN=%s
+' "$COORDINATOR_TOKEN" >> "$secrets_file"
+            [ -z "$COORDINATOR_OWNER_TOKEN" ] || printf 'COORDINATOR_OWNER_TOKEN=%s
+' "$COORDINATOR_OWNER_TOKEN" >> "$secrets_file"
+          fi
+          if [ -n "$secrets_file" ]; then
+            npx --yes wrangler@4 deploy --secrets-file "$secrets_file"
+            rm -f "$secrets_file"
+          else
+            echo "::notice::COORDINATOR_TOKEN secret not set; deploying code only, existing Worker secrets kept."
+            npx --yes wrangler@4 deploy
           fi
 ```
 
@@ -180,11 +197,11 @@ The hub posts to it when a task completes or ultimately fails. The receiver shou
 ```bash
 export HUB='https://muse-task-coordinator.<your-subdomain>.workers.dev'
 # Read it from your password manager; do not hard-code it in scripts or the repo
-read -rsp 'Coordinator token: ' TOKEN; echo
+read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN
 
 curl "$HUB/health"
-curl -H "Authorization: Bearer $TOKEN" "$HUB/api/tasks"
-curl -H "Authorization: Bearer $TOKEN" "$HUB/api/state"
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" "$HUB/api/tasks"
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" "$HUB/api/state"
 ```
 
 Expected results:
@@ -200,7 +217,7 @@ The browser board is at `$HUB/`. Treat it as sensitive as the API: do not expose
 Workers do not share memory, so put all required background in `context`:
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
   -X POST "$HUB/api/tasks" \
   -d '{"title":"Research","prompt":"Collect sources and summarize","context":"Background and acceptance criteria","priority":10}'
 ```
@@ -208,7 +225,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 Claim work:
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
   -X POST "$HUB/api/claim" \
   -d '{"worker":"muse-2","capabilities":["research"]}'
 ```
@@ -216,9 +233,9 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 A `204` response means no eligible task is available or the worker is at its concurrency limit. After a successful claim, keep the task `id` and post the result:
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
   -X POST "$HUB/api/message" \
-  -d '{"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"Done","acceptance_passed":true}'
+  -d '{"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"Done","acceptance_passed":true,"claim_id":"<claim_id from claim envelope>"}'
 ```
 
 Send heartbeats during long work; by default, a running task with no heartbeat for 300 seconds is requeued. See [API.md](API.md) for all fields, states, and errors.
@@ -231,7 +248,7 @@ From the repository root, `worker_client.py` registers a capability card, claims
 cd ..
 python3 worker_client.py \
   --hub "$HUB" \
-  --token "$TOKEN" \
+  \
   --worker muse-2 \
   --caps research,coding \
   --tools git,web \
@@ -254,7 +271,7 @@ export HUB='https://muse-task-coordinator.<your-subdomain>.workers.dev'
 # Muse 1 (research): --worker muse-research --caps research,web
 # Muse 2 (coding):   --worker muse-coder    --caps coding,testing
 # Muse 3 (review):   --worker muse-reviewer --caps review,security
-python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+python3 worker_client.py --hub "$HUB" \
   --worker muse-coder --caps coding,testing --max-concurrency 1 \
   --command '<agent command>'
 ```
@@ -280,7 +297,7 @@ curl "$HUB/health"
 
 - `npm test` uses Node's built-in test runner and does not require deployment.
 - To roll back, select a previous healthy version in the Worker's version history in the Cloudflare dashboard, or check out the old commit and run `npx wrangler deploy` again. Rolling back code does not roll back Durable Object data; check compatibility before data-shape changes.
-- To rotate the token, run `npx wrangler secret put COORDINATOR_TOKEN` with a new value, then update every worker. The old token stops working once the new Secret takes effect, so allow a short cutover window; verify the old token then gets `401` on `/api/tasks`. Optionally set `COORDINATOR_OWNER_TOKEN` via `npx wrangler secret put COORDINATOR_OWNER_TOKEN`: approve/cancel/ledger then require the owner token, so a worker token cannot cancel or rewrite other tasks.
+- To rotate the token, run `npx wrangler secret put COORDINATOR_TOKEN` with a new value, then update every worker. The old token stops working once the new Secret takes effect, so allow a short cutover window; verify the old token then gets `401` on `/api/tasks`. Strongly recommended: also set `COORDINATOR_OWNER_TOKEN` via `npx wrangler secret put COORDINATOR_OWNER_TOKEN` (different from the worker token, >=32 random chars): creating tasks, board/summary reads and approve/cancel/ledger then require the owner token, and a worker token can only register/claim/report — it cannot inject tasks or read other tasks' context.
 - Use `npx wrangler tail` for logs. Never log tokens, credentials from tasks, or full sensitive results.
 
 ## 9. Troubleshooting

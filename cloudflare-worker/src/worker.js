@@ -11,8 +11,12 @@ const EVENT_DETAIL_MAX_BYTES = 4096;  // 单条事件 detail 上限，超限只�
 // ===== 配置区结束 =====
 const VERSION = "0.6.1";
 
+const SEC_HEADERS = { "cache-control": "no-store",
+  "x-content-type-options": "nosniff", "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer" };
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
-  status, headers: { "content-type": "application/json; charset=utf-8" },
+  status, headers: { "content-type": "application/json; charset=utf-8",
+                     ...SEC_HEADERS },
 });
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const now = () => Date.now() / 1000;
@@ -241,7 +245,7 @@ function validateResult(t, body) {
   return null;
 }
 
-function envelope(t) {
+function envelope(t, includeClaimId = false) {
   normalizeTask(t);
   return { protocol: 1, type: "task", task: {
     id: t.id, title: t.title, prompt: t.prompt, depends_on: t.depends_on,
@@ -250,12 +254,12 @@ function envelope(t) {
     role: t.role, expected_output: t.expected_output, acceptance: t.acceptance,
     budget: t.budget, task_ledger: t.task_ledger, progress_ledger: t.progress_ledger,
     stall_count: t.stall_count, input_request: t.input_request,
-    idempotency_key: t.idempotency_key || "", artifacts: t.artifacts || [],
-    claim_id: t.claim_id || "",
+    artifacts: t.artifacts || [],
+    claim_id: includeClaimId ? (t.claim_id || "") : "",
     required_capabilities: t.required_capabilities || [] } };
 }
 function envelopeWithUpstream(t, tasks) {
-  const env = envelope(t);
+  const env = envelope(t, true);
   env.upstream_results = {};
   for (const dep of t.depends_on || []) {
     const d = tasks.find(x => x.id === dep);
@@ -273,8 +277,7 @@ function taskDict(t) {
     stall_count: t.stall_count, input_request: t.input_request,
     approved_at: t.approved_at, created_at: t.created_at, updated_at: t.updated_at,
     finished_at: t.finished_at || 0,
-    claim_id: t.claim_id || "", notified: !!t.notified,
-    idempotency_key: t.idempotency_key || "", artifacts: t.artifacts || [],
+    notified: !!t.notified, artifacts: t.artifacts || [],
     required_capabilities: t.required_capabilities || [],
     depends_on: t.depends_on || [] };
 }
@@ -526,25 +529,41 @@ export class CoordinatorHub {
       this._notifyClaims.delete(task.id);
     }
   }
+  bearerOk(req, expected) {
+    const auth = req.headers.get("authorization") || "";
+    if (!expected || !auth.startsWith("Bearer ")) return false;
+    const presented = auth.slice(7);
+    // Constant-time compare (length folded in, no early exit).
+    let diff = presented.length ^ expected.length;
+    const n = Math.max(presented.length, expected.length);
+    for (let i = 0; i < n; i++)
+      diff |= (presented.charCodeAt(i) || 0) ^ (expected.charCodeAt(i) || 0);
+    return diff === 0;
+  }
   authorized(req) {
     const token = this.env.COORDINATOR_TOKEN;
     const owner = this.env.COORDINATOR_OWNER_TOKEN;
     if (!token && !owner) return this.env.ALLOW_NO_AUTH === "1"; // deny by default; local dev opts in explicitly
-    const auth = req.headers.get("authorization");
-    return (!!token && auth === `Bearer ${token}`) ||
-      (!!owner && auth === `Bearer ${owner}`);
+    return this.bearerOk(req, token) || this.bearerOk(req, owner);
   }
-  // Owner routes (approve/cancel/ledger): the shared collaborator token
-  // suffices only when no separate owner token is configured.
+  // Owner routes (create/maintenance/approve/cancel/ledger + all reads):
+  // the shared collaborator token suffices only when no separate owner
+  // token is configured (trusted-collaborator mode). With an owner token
+  // set, collaborators can only register/claim/report -- they cannot
+  // inject tasks, read other tasks, or cancel/rewrite them. The two
+  // tokens must differ, or there is no separation.
   ownerAuthorized(req) {
     const owner = this.env.COORDINATOR_OWNER_TOKEN;
-    return !owner || req.headers.get("authorization") === `Bearer ${owner}`;
+    return !owner || this.bearerOk(req, owner);
   }
   async fetch(req) {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/health")  // no auth, no task data
       return json({ ok: true, status: "ok", version: VERSION, ts: now() });
     if (!this.authorized(req)) return json({ error: "unauthorized" }, 401);
+    if (req.method === "GET" && url.pathname !== "/api/templates" &&
+        !this.ownerAuthorized(req))
+      return json({ error: "owner token required" }, 403);
     this._pendingWorkers = null;
     // POST: read and parse the body BEFORE loading the task snapshot. The
     // Durable Object input gate only blocks other requests during storage
@@ -609,7 +628,7 @@ export class CoordinatorHub {
         events: events.slice(-100) });
     }
     if (req.method === "GET" && url.pathname === "/api/export.md") {
-      return new Response(markdown(tasks), { headers: {
+      return new Response(markdown(tasks), { headers: { ...SEC_HEADERS,
         "content-type": "text/markdown; charset=utf-8",
         "content-disposition": 'attachment; filename="muse-summary-report.md"' } });
     }
@@ -636,14 +655,14 @@ export class CoordinatorHub {
         `<p><button onclick="exportMarkdown()">导出汇总报告</button></p>` +
         `<table border=1 cellspacing=0 cellpadding=6><tr><th>任务<th>状态<th>执行者<th>结果/产物${rows}</table>` +
         `<h2>事件 Trace</h2><pre>${esc(evs)}</pre><pre id="summary">${esc(markdown(tasks))}</pre>` +
+        // Export from the rendered summary; never store the bearer
+        // token in localStorage, where any XSS could steal it.
         `<script>async function exportMarkdown(){let md=document.getElementById("summary").textContent;` +
-        `try{const token=localStorage.getItem("muse_token")||"";` +
-        `const res=await fetch("/api/export.md",{headers:token?{Authorization:"Bearer "+token}:{}});` +
-        `if(res.ok)md=await res.text();}catch(e){}` +
         `const a=document.createElement("a");` +
         `a.href=URL.createObjectURL(new Blob([md],{type:"text/markdown;charset=utf-8"}));` +
         `a.download="muse-summary-report.md";a.click();}</script>`,
-        { headers: { "content-type": "text/html; charset=utf-8" } });
+        { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
+          "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'" } });
     }
     if (req.method !== "POST") return json({ error: "not found" }, 404);
     if (url.pathname === "/api/workers") {
@@ -657,6 +676,8 @@ export class CoordinatorHub {
       return json(workerDict(w, tasks), 201);
     }
     if (url.pathname === "/api/tasks") {
+      if (!this.ownerAuthorized(req))
+        return json({ error: "owner token required" }, 403);
       // Validate before dedup/storage (Python parity): a bad depends_on
       // or ledger/budget must not store a task or consume the key, so a
       // corrected retry with the same key can still create it.
@@ -675,7 +696,7 @@ export class CoordinatorHub {
       const key = String(body.idempotency_key || "");
       const existing = key && tasks.find(t => t.idempotency_key === key);
       if (existing) {
-        this.record(events, "task_deduplicated", existing.id, "", { idempotency_key: key });
+        this.record(events, "task_deduplicated", existing.id, "", { deduplicated: true });
         await this.saveEvents(events);
         return json({ ...envelope(existing), deduplicated: true }, 200);
       }
@@ -698,8 +719,7 @@ export class CoordinatorHub {
           body.required_capabilities ?? body.caps) };
       tasks.push(t);
       this.record(events, "task_created", t.id, "",
-        { title: t.title, priority: t.priority, depends_on: t.depends_on, role: t.role,
-          ...(key ? { idempotency_key: key } : {}) });
+        { title: t.title, priority: t.priority, depends_on: t.depends_on, role: t.role });
       await this.saveTasksAndEvents(tasks, events);
       return json({ ...envelope(t), deduplicated: false }, 201);
     }
@@ -728,6 +748,8 @@ export class CoordinatorHub {
       return json(envelopeWithUpstream(next, tasks));
     }
     if (url.pathname === "/api/maintenance/stalls") {
+      if (!this.ownerAuthorized(req))
+        return json({ error: "owner token required" }, 403);
       const raw = Number(this.env.STALL_TIMEOUT_SEC ?? DEFAULT_STALL_TIMEOUT_SEC);
       const timeout = Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_STALL_TIMEOUT_SEC;
       const cutoff = now() - timeout, detected = [];
@@ -789,10 +811,12 @@ export class CoordinatorHub {
       let extraEntries = {};  // e.g. processed idempotency key, same commit
       // Only the current claim may move a running task: a late message from
       // a superseded/canceled claim must not reopen or finish the task.
-      // A presented claim_id must match the current claim's nonce, so a
-      // stale attempt cannot move a task re-claimed by the same worker
-      // name; messages without claim_id keep the name+status check.
-      const claimIdOk = !body.claim_id || body.claim_id === t.claim_id;
+      // claim_id must match the current claim's nonce, so a stale
+      // attempt cannot move a task re-claimed by the same worker name.
+      // The per-claim nonce is required: worker names are visible to
+      // every token holder, so name alone must not forge results.
+      // (Idempotent result replays are handled before this check.)
+      const claimIdOk = !!body.claim_id && body.claim_id === t.claim_id;
       const isCurrentClaim = t.status === "running" && !!body.worker &&
         body.worker === t.claimed_by && claimIdOk;
       if (body.type === "heartbeat") {
@@ -878,7 +902,7 @@ export class CoordinatorHub {
           // though the task is no longer running under this worker.
           deduplicated = true;
           this.record(events, "message_deduplicated", t.id, body.worker || "",
-                      { idempotency_key: key });
+                      { deduplicated: true });
         } else if (!isCurrentClaim) {
           // Late result (canceled / requeued / another worker's claim):
           // reject without consuming the idempotency key or touching the
@@ -936,7 +960,11 @@ export class CoordinatorHub {
       if (body.type === "result" &&
           (t.status === "done" || t.status === "failed"))
         await this.notifyOnce(t);
-      return json({ ok: true, deduplicated, status: t.status });
+      const out = { ok: true, deduplicated, status: t.status };
+      if (body.type === "claim" && t.status === "running" &&
+          t.claimed_by === body.worker)
+        out.claim_id = t.claim_id;  // only to the claimer
+      return json(out);
     }
     return json({ error: "not found" }, 404);
   }

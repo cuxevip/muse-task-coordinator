@@ -51,7 +51,7 @@ curl http://127.0.0.1:9529/health
 几个 Muse 聚合做任务的方法（三种部署通用）：一个中枢、同一地址、同一把令牌、各自唯一名字与能力，主 Muse 拆活汇总；完整教程见 [MULTI-MUSE.md](MULTI-MUSE.md) / [MULTI-CLAUDE.en.md](MULTI-CLAUDE.en.md)。
 
 ```bash
-python3 worker_client.py --hub https://coordinator.example.com --token <token> \
+COORDINATOR_TOKEN=<token> python3 worker_client.py --hub https://coordinator.example.com \
   --worker muse-2 --caps research,coding --command '<agent 命令>' [--once]
 ```
 

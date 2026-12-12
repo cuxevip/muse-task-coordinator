@@ -9,6 +9,7 @@
 """
 import json, subprocess, time, urllib.request
 from .protocol import task_envelope, decode
+from .netguard import check_url, urlopen
 
 class EchoAdapter:
     def __call__(self, task): return f"[{task.title}] {task.prompt}"
@@ -38,13 +39,14 @@ class CommandAdapter:
         return p.stdout.strip()
 
 class HttpAdapter:
-    def __init__(self, url, timeout=3600, headers=None):
+    def __init__(self, url, timeout=3600, headers=None, allow_http=False):
+        check_url(url, allow_http)  # task envelope must not go plaintext
         self.url, self.timeout, self.headers = url, timeout, headers or {}
     def __call__(self, task):
         req = urllib.request.Request(self.url, data=json.dumps(task_envelope(task)).encode(),
             headers={"Content-Type": "application/json", **self.headers})
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            msg = decode(r.read().decode())
+        with urlopen(req, timeout=self.timeout) as r:
+            msg = decode(r.read(1024 * 1024).decode())
         if not msg.get("ok"): raise RuntimeError(msg.get("error", "remote worker failed"))
         if msg.get("artifacts") or "acceptance_passed" in msg:
             # Dispatcher re-checks the result guardrails (credentials in

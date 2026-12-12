@@ -45,7 +45,7 @@ curl -X POST localhost:9529/api/message -d '{"type":"result","task_id":"<id>","w
 - Cloudflare Worker 手动：`cloudflare-worker/`（wrangler deploy + secret 令牌，完整步骤见 [docs/WORKER.md](docs/WORKER.md)）
 - VPS：`sudo sh deploy/install.sh`（systemd 托管，完整步骤见 [docs/VPS.md](docs/VPS.md)）；或 Docker：`cd deploy && cp muse-coordinator.env.example .env && chmod 600 .env`（先收紧权限再改令牌，改完 `docker compose up -d --build`；标准库镜像，SQLite 命名卷）
 - 备份：`sh deploy/backup_sqlite.sh`（SQLite 在线备份，默认保留 14 天）；完整部署/备份/安全清单见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
-- 协作者：`python3 worker_client.py --hub <中枢地址> --token <令牌> --worker muse-2 --caps research,coding --command '<agent 命令>'`
+- 协作者：`COORDINATOR_TOKEN=<令牌> python3 worker_client.py --hub <https中枢地址> --worker muse-2 --caps research,coding --command '<agent 命令>'`（令牌走环境变量不进命令行；中枢须 HTTPS）
 - 编排演示：`MUSE_HUB_URL=<中枢地址> COORDINATOR_TOKEN=<令牌> python3 orchestrator_demo.py [--wait]`（DAG 下发，幂等可重跑）
 
 ## 快速开始

@@ -2,8 +2,11 @@
 """Collaborator client: claim tasks from a hub (VPS or Cloudflare Worker),
 run a command with the task envelope on stdin, post the result back.
 
-  python3 worker_client.py --hub https://hub.example.com --token T \
+  COORDINATOR_TOKEN=... python3 worker_client.py --hub https://hub.example.com \
       --worker muse-2 --caps research,coding --command 'my-agent-runner' [--once]
+Token comes from COORDINATOR_TOKEN env (preferred; --token argv is visible
+in ps/history). Hub must be https (http only for loopback / --allow-http);
+redirects are refused so the token never leaks to another host.
 --caps declares capabilities; only tasks whose required_capabilities are
 all held are claimed. The capability card (--tools, --model-tier,
 --cost-level, --max-concurrency 1-32) is registered with the hub, which
@@ -26,15 +29,34 @@ retries/fails explicitly instead of looping forever on the same
 rejected output after lease expiry. Heartbeat/result echo the claim_id
 from the envelope, so a stale attempt cannot move a re-claimed task.
 """
-import argparse, json, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
+import argparse, json, os, subprocess, sys, threading, time, urllib.parse, urllib.request, urllib.error, uuid
 
-def call(hub, token, path, obj):
+LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+def check_hub_url(hub, allow_http=False):
+    """Bearer token + task context must not travel in plaintext."""
+    p = urllib.parse.urlparse(hub or "")
+    if p.scheme == "https" and p.hostname:
+        return hub
+    if p.scheme == "http" and p.hostname and (allow_http or p.hostname in LOOPBACK):
+        return hub
+    raise ValueError(f"refusing plaintext hub URL {hub!r}: use https:// "
+                     "(http only for loopback, or pass --allow-http)")
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # urllib would resend Authorization to the redirect target.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HubError(f"hub redirected to {newurl!r}; refusing to follow "
+                       "with the bearer token")
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+def call(hub, token, path, obj, allow_http=False):
+    check_hub_url(hub, allow_http)
     req = urllib.request.Request(hub.rstrip("/") + path,
         data=json.dumps(obj).encode(),
         headers={"Content-Type": "application/json", "User-Agent": "muse-task-coordinator/0.5",
                  **({"Authorization": f"Bearer {token}"} if token else {})})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with _OPENER.open(req, timeout=30) as r:
             body = r.read()
             return r.status, json.loads(body) if body else None
     except urllib.error.HTTPError as e:
@@ -62,15 +84,17 @@ def _concurrency(value):
     return n
 
 def register_worker(hub, token, worker, capabilities=None, tools=None,
-                    model_tier="unknown", cost_level="unknown", max_concurrency=1):
+                    model_tier="unknown", cost_level="unknown", max_concurrency=1,
+                    allow_http=False):
     """Register the worker capability card; returns (status, body)."""
     return call(hub, token, "/api/workers",
                 {"worker": worker, "capabilities": list(capabilities or []),
                  "tools": list(tools or []), "model_tier": model_tier,
-                 "cost_level": cost_level, "max_concurrency": max_concurrency})
+                 "cost_level": cost_level, "max_concurrency": max_concurrency},
+                allow_http=allow_http)
 
 def run_once(hub, token, worker, command, capabilities=None,
-             attest_acceptance=False):
+             attest_acceptance=False, allow_http=False):
     """Claim and run one task.
 
     True: result accepted by the hub. False: no task available.
@@ -78,7 +102,8 @@ def run_once(hub, token, worker, command, capabilities=None,
     HubError if the claim itself fails -- neither is reported as success.
     """
     code, env = call(hub, token, "/api/claim",
-                     {"worker": worker, "capabilities": list(capabilities or [])})
+                     {"worker": worker, "capabilities": list(capabilities or [])},
+                     allow_http=allow_http)
     if code == 204:
         return False
     if code != 200 or not env or "task" not in env:
@@ -91,7 +116,8 @@ def run_once(hub, token, worker, command, capabilities=None,
             try:
                 call(hub, token, "/api/message",
                      {"type":"heartbeat","task_id":tid,"worker":worker,
-                      **({"claim_id":claim_id} if claim_id else {})})
+                      **({"claim_id":claim_id} if claim_id else {})},
+                     allow_http=allow_http)
             except Exception:
                 pass  # a missed ping must not kill the worker thread
     threading.Thread(target=beat, daemon=True).start()
@@ -120,7 +146,7 @@ def run_once(hub, token, worker, command, capabilities=None,
          "worker": worker, "ok": ok, "result": result, "error": error,
          "artifacts": artifacts, "acceptance_passed": acceptance_passed,
          **({"claim_id": claim_id} if claim_id else {}),
-         "idempotency_key": uuid.uuid4().hex})
+         "idempotency_key": uuid.uuid4().hex}, allow_http=allow_http)
     if code == 200 and not (isinstance(body, dict) and body.get("ok") is False):
         return True
     reason = _hub_reason(code, body)
@@ -140,7 +166,7 @@ def run_once(hub, token, worker, command, capabilities=None,
                  "error": reason[:500], "artifacts": [],
                  "acceptance_passed": False,
                  **({"claim_id": claim_id} if claim_id else {}),
-                 "idempotency_key": uuid.uuid4().hex})
+                 "idempotency_key": uuid.uuid4().hex}, allow_http=allow_http)
             if code2 != 200 or (isinstance(body2, dict)
                                 and body2.get("ok") is False):
                 reason += (f"; sanitized failure submission also rejected "
@@ -151,7 +177,13 @@ def run_once(hub, token, worker, command, capabilities=None,
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--hub", required=True); ap.add_argument("--token", default="")
+    ap.add_argument("--hub", required=True)
+    ap.add_argument("--token", default=os.environ.get("COORDINATOR_TOKEN", ""),
+                    help="bearer token; prefer COORDINATOR_TOKEN env var "
+                         "(argv is visible in ps/history)")
+    ap.add_argument("--allow-http", action="store_true",
+                    help="allow plaintext http hub (token sent unencrypted; "
+                         "trusted LAN only)")
     ap.add_argument("--worker", default="muse-worker")
     ap.add_argument("--caps", default="",
                     help="capability labels, comma separated, e.g. research,coding")
@@ -170,12 +202,16 @@ def main():
                          "acceptance_passed=true")
     ap.add_argument("--once", action="store_true"); ap.add_argument("--interval", type=float, default=5)
     a = ap.parse_args()
+    try:
+        check_hub_url(a.hub, a.allow_http)
+    except ValueError as e:
+        print(str(e), file=sys.stderr); return 2
     caps = [c.strip() for c in a.caps.split(",") if c.strip()]
     tools = [t.strip() for t in a.tools.split(",") if t.strip()]
     try:
         code, body = register_worker(a.hub, a.token, a.worker, caps, tools=tools,
                         model_tier=a.model_tier, cost_level=a.cost_level,
-                        max_concurrency=a.max_concurrency)
+                        max_concurrency=a.max_concurrency, allow_http=a.allow_http)
     except Exception as e:
         print(f"worker registration failed: {e}", file=sys.stderr)
         return 1
@@ -186,7 +222,7 @@ def main():
     while True:
         try:
             worked = run_once(a.hub, a.token, a.worker, a.command, caps,
-                              attest_acceptance=a.attest_acceptance)
+                              attest_acceptance=a.attest_acceptance, allow_http=a.allow_http)
         except HubError as e:
             # Rejected result / failed claim: say why (hub reason only,
             # no raw output), exit non-zero for --once, keep polling

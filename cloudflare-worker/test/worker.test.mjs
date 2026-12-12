@@ -51,9 +51,30 @@ function hub(env = {}) {
   h.store = store;
   return h;
 }
-const post = (h, path, body, headers = {}) => h.fetch(new Request("https://hub" + path, {
-  method: "POST", headers: { "content-type": "application/json", ...headers },
-  body: JSON.stringify(body) }));
+const claimIds = new WeakMap();  // hub -> Map(task_id -> claim_id)
+async function post(h, path, body, headers = {}) {
+  if (path === "/api/message" && body && !body.claim_id &&
+      ["result", "input_required", "heartbeat"].includes(body.type)) {
+    const cid = claimIds.get(h)?.get(body.task_id);
+    if (cid) body = { ...body, claim_id: cid };
+  }
+  const res = await h.fetch(new Request("https://hub" + path, {
+    method: "POST", headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(body) }));
+  if ((path === "/api/claim" || (path === "/api/message" && body?.type === "claim")) &&
+      res.status === 200) {
+    try {
+      const data = await res.clone().json();
+      const tid = data.task?.id || body.task_id;
+      const cid = data.task?.claim_id || data.claim_id;
+      if (tid && cid) {
+        if (!claimIds.has(h)) claimIds.set(h, new Map());
+        claimIds.get(h).set(tid, cid);
+      }
+    } catch {}
+  }
+  return res;
+}
 
 test("queue claim result dependency flow", async () => {
   const h = hub();
@@ -177,7 +198,7 @@ test("caps claim, state, export.md, upstream_results", async () => {
   assert.match(board, /导出汇总报告/); assert.match(board, /exportMarkdown/);
 });
 
-const get = (h, path) => h.fetch(new Request("https://hub" + path));
+const get = (h, path, headers = {}) => h.fetch(new Request("https://hub" + path, { headers }));
 
 test("task contract fields, defaults, templates", async () => {
   const h = hub();
@@ -837,8 +858,11 @@ test("owner token guards approve/cancel/ledger", async () => {
                   COORDINATOR_OWNER_TOKEN: "owner" });
   const shared = { authorization: "Bearer shared" };
   const owner = { authorization: "Bearer owner" };
+  assert.equal((await post(h, "/api/tasks",
+    { title: "A", prompt: "p" }, shared)).status, 403);  // no task injection
+  assert.equal((await get(h, "/api/tasks", shared)).status, 403);  // no reads
   const a = await (await post(h, "/api/tasks",
-    { title: "A", prompt: "p" }, shared)).json();
+    { title: "A", prompt: "p" }, owner)).json();
   assert.equal((await post(h, "/api/claim", { worker: "w" }, shared)).status, 200);
   assert.equal((await post(h, `/api/tasks/${a.task.id}/cancel`, {}, shared)).status, 403);
   assert.equal((await post(h, `/api/tasks/${a.task.id}/ledger`,
@@ -882,4 +906,35 @@ test("no token denied by default; ALLOW_NO_AUTH opts in", async () => {
   assert.equal((await get(denied, "/health")).status, 200);
   const open = hub({});
   assert.equal((await get(open, "/api/tasks")).status, 200);
+});
+
+test("security: owner least privilege, claim nonce required, headers", async () => {
+  const h = hub({ COORDINATOR_TOKEN: "shared-token-0123456789abcdef",
+                  COORDINATOR_OWNER_TOKEN: "owner-token-0123456789abcdef0" });
+  const shared = { authorization: "Bearer shared-token-0123456789abcdef" };
+  const owner = { authorization: "Bearer owner-token-0123456789abcdef0" };
+  assert.equal((await post(h, "/api/tasks", { title: "inject" }, shared)).status, 403);
+  assert.equal((await get(h, "/api/tasks", shared)).status, 403);
+  assert.equal((await get(h, "/", shared)).status, 403);
+  assert.equal((await post(h, "/api/maintenance/stalls", {}, shared)).status, 403);
+  const a = await (await post(h, "/api/tasks",
+    { title: "A", prompt: "p", idempotency_key: "k-secret" }, owner)).json();
+  assert.equal(a.task.claim_id, "");
+  const claim = await (await post(h, "/api/claim", { worker: "w" }, shared)).json();
+  assert.ok(claim.task.claim_id);
+  const listRes = await get(h, "/api/tasks", owner);
+  assert.equal(listRes.headers.get("cache-control"), "no-store");
+  const list = await listRes.json();
+  assert.ok(!("claim_id" in list.tasks[0]));
+  assert.ok(!("idempotency_key" in list.tasks[0]));
+  // forged result without the nonce (raw fetch: helper would auto-fill)
+  const forged = await h.fetch(new Request("https://hub/api/message", {
+    method: "POST", headers: { "content-type": "application/json", ...shared },
+    body: JSON.stringify({ type: "result", task_id: a.task.id,
+      worker: "w", ok: true, result: "forged" }) }));
+  assert.equal(forged.status, 409);
+  const real = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "real",
+    claim_id: claim.task.claim_id }, shared);
+  assert.equal(real.status, 200);
 });

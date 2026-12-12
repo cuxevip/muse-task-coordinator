@@ -1,0 +1,14 @@
+.git
+.github
+.env
+deploy/.env
+*.env
+!*.env.example
+.dev.vars
+cloudflare-worker/.dev.vars
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+backups/
+__pycache__/

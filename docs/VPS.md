@@ -76,8 +76,8 @@ sudo systemctl restart muse-coordinator
 sudo systemctl status muse-coordinator --no-pager
 curl http://127.0.0.1:9529/health
 
-read -rsp 'Coordinator token: ' TOKEN; echo
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9529/api/tasks
+read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" http://127.0.0.1:9529/api/tasks
 ```
 
 常用运维命令：
@@ -143,9 +143,9 @@ server {
 
 ```bash
 export HUB='https://coordinator.example.com'
-read -rsp 'Coordinator token: ' TOKEN; echo
+read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN
 
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
   -X POST "$HUB/api/tasks" \
   -d '{"title":"调研","prompt":"查资料并汇总","context":"任务背景与验收标准","priority":10}'
 ```
@@ -155,7 +155,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 ```bash
 python3 worker_client.py \
   --hub "$HUB" \
-  --token "$TOKEN" \
+  \
   --worker muse-2 \
   --caps research,coding \
   --tools git,web \
@@ -178,7 +178,7 @@ export HUB='https://coordinator.example.com'   # 外网 Muse 用 HTTPS 域名；
 # Muse 1（调研机）：--worker muse-research --caps research,web
 # Muse 2（编码机）：--worker muse-coder    --caps coding,testing
 # Muse 3（审查机）：--worker muse-reviewer --caps review,security
-python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+python3 worker_client.py --hub "$HUB" \
   --worker muse-coder --caps coding,testing --max-concurrency 1 \
   --command '<agent 命令>'
 ```
@@ -237,7 +237,7 @@ python3 -m unittest discover -s tests
 
 ## 9. 安全清单
 
-- `COORDINATOR_TOKEN` 至少 32 字节随机值，只放 `600` 的 env 文件与密码管理器。可选再设 `COORDINATOR_OWNER_TOKEN`：设置后 approve/cancel/ledger 必须用主人令牌，协作者令牌只能领取/回传，不能取消或改写他人任务；不设置则为可信协作者模式。
+- 两把令牌都至少 32 字符随机、互不相同，只放 `600` 的 env 文件与密码管理器；install.sh 自动生成双令牌并只显示一次，占位符/弱令牌拒绝启动。协作者令牌只能注册/领取/回传；建任务、看板/汇总、approve/cancel/ledger 必须用主人令牌。程序代码归 root 只读、服务用户只写 `data/`，数据库 `600`。
 - 中枢只绑本机或内网，对外一律 HTTPS；防火墙不开放 `9529`。
 - 通知密钥与令牌同等管理；任务与结果中不放密码、私钥或长期凭据。
 - 定期备份并验证可恢复；升级前先备份。

@@ -7,3 +7,12 @@ config.py
 cloudflare-worker/.dev.vars
 .env
 deploy/.env
+*.db-wal
+*.db-shm
+*.db-journal
+muse-coordinator.env
+*.env
+!*.env.example
+*.pem
+*.key
+backups/

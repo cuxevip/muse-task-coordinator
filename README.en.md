@@ -43,7 +43,7 @@ Deploy exactly one hub (Worker or VPS); every Muse connects to the same hub URL,
 - Cloudflare Worker manual: `cloudflare-worker/` (wrangler deploy + secret token; full guide in [docs/WORKER.en.md](docs/WORKER.en.md))
 - VPS: `sudo sh deploy/install.sh` (systemd; full guide in [docs/VPS.en.md](docs/VPS.en.md)); or Docker: `cd deploy && cp muse-coordinator.env.example .env && chmod 600 .env` (chmod before writing the token; then edit `.env` and run `docker compose up -d --build`; stdlib-only image, SQLite named volume)
 - Backup: `sh deploy/backup_sqlite.sh` (SQLite online backup, 14-day retention); full deployment/backup/security guide in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
-- Collaborator: `python3 worker_client.py --hub <hub> --token <token> --worker muse-2 --caps research,coding --command '<agent command>'`
+- Collaborator: `COORDINATOR_TOKEN=<token> python3 worker_client.py --hub <https-hub> --worker muse-2 --caps research,coding --command '<agent command>'` (token via env, not argv; hub must be HTTPS)
 - Orchestrator demo: `MUSE_HUB_URL=<hub> COORDINATOR_TOKEN=<token> python3 orchestrator_demo.py [--wait]` (idempotent DAG, safe to rerun)
 
 ## Quick start

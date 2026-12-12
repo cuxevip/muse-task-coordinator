@@ -11,11 +11,20 @@ EnvironmentFile=/etc/muse-coordinator.env
 ExecStart=/usr/bin/python3 -m coordinator.server
 Restart=on-failure
 RestartSec=3
-# 加固
+UMask=0077
+# 加固：代码只读（root 所有），只写 data/ 状态目录
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/opt/muse-task-coordinator
+ReadWritePaths=/opt/muse-task-coordinator/data
 PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+LockPersonality=true
+RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target

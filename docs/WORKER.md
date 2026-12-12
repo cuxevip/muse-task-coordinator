@@ -70,26 +70,43 @@ jobs:
     defaults:
       run:
         working-directory: cloudflare-worker
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      COORDINATOR_TOKEN: ${{ secrets.COORDINATOR_TOKEN }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Test
         run: npm test
       - name: Deploy (skips when Cloudflare secrets are not configured)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          COORDINATOR_TOKEN: ${{ secrets.COORDINATOR_TOKEN }}
+          COORDINATOR_OWNER_TOKEN: ${{ secrets.COORDINATOR_OWNER_TOKEN }}
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; skipping deploy. See docs/WORKER.md."
             exit 0
           fi
-          npx --yes wrangler@4 deploy
-          if [ -n "$COORDINATOR_TOKEN" ]; then
-            printf '%s' "$COORDINATOR_TOKEN" | npx --yes wrangler@4 secret put COORDINATOR_TOKEN
+          # Secrets ride the deploy itself (no window where new code
+          # runs with a stale/missing token); file is 600 + removed.
+          secrets_file=""
+          if [ -n "$COORDINATOR_TOKEN" ] || [ -n "$COORDINATOR_OWNER_TOKEN" ]; then
+            secrets_file="$(mktemp)"
+            chmod 600 "$secrets_file"
+            [ -z "$COORDINATOR_TOKEN" ] || printf 'COORDINATOR_TOKEN=%s
+' "$COORDINATOR_TOKEN" >> "$secrets_file"
+            [ -z "$COORDINATOR_OWNER_TOKEN" ] || printf 'COORDINATOR_OWNER_TOKEN=%s
+' "$COORDINATOR_OWNER_TOKEN" >> "$secrets_file"
+          fi
+          if [ -n "$secrets_file" ]; then
+            npx --yes wrangler@4 deploy --secrets-file "$secrets_file"
+            rm -f "$secrets_file"
+          else
+            echo "::notice::COORDINATOR_TOKEN secret not set; deploying code only, existing Worker secrets kept."
+            npx --yes wrangler@4 deploy
           fi
 ```
 
@@ -180,11 +197,11 @@ npx wrangler secret put NOTIFY_WEBHOOK_URL
 ```bash
 export HUB='https://muse-task-coordinator.<your-subdomain>.workers.dev'
 # 从密码管理器读取，不要把真实令牌写进脚本或仓库
-read -rsp 'Coordinator token: ' TOKEN; echo
+read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN
 
 curl "$HUB/health"
-curl -H "Authorization: Bearer $TOKEN" "$HUB/api/tasks"
-curl -H "Authorization: Bearer $TOKEN" "$HUB/api/state"
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" "$HUB/api/tasks"
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" "$HUB/api/state"
 ```
 
 预期：
@@ -200,7 +217,7 @@ curl -H "Authorization: Bearer $TOKEN" "$HUB/api/state"
 创建任务时把背景写进 `context`，因为协作者之间不共享记忆：
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
   -X POST "$HUB/api/tasks" \
   -d '{"title":"调研","prompt":"查资料并汇总","context":"任务背景与验收标准","priority":10}'
 ```
@@ -208,7 +225,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 领取任务：
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
   -X POST "$HUB/api/claim" \
   -d '{"worker":"muse-2","capabilities":["research"]}'
 ```
@@ -216,9 +233,9 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 无可领取任务或协作者并发已满时可能返回 `204`。领取成功后保存返回的任务 `id`，回传结果：
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
   -X POST "$HUB/api/message" \
-  -d '{"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"完成说明","acceptance_passed":true}'
+  -d '{"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"完成说明","acceptance_passed":true,"claim_id":"<claim_id from claim envelope>"}'
 ```
 
 长任务应定期发心跳；默认 300 秒无心跳的运行任务会被回收重派。完整字段、状态与错误码见 [API.md](API.md)。
@@ -231,7 +248,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 cd ..
 python3 worker_client.py \
   --hub "$HUB" \
-  --token "$TOKEN" \
+  \
   --worker muse-2 \
   --caps research,coding \
   --tools git,web \
@@ -254,7 +271,7 @@ export HUB='https://muse-task-coordinator.<your-subdomain>.workers.dev'
 # Muse 1（调研机）：--worker muse-research --caps research,web
 # Muse 2（编码机）：--worker muse-coder    --caps coding,testing
 # Muse 3（审查机）：--worker muse-reviewer --caps review,security
-python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+python3 worker_client.py --hub "$HUB" \
   --worker muse-coder --caps coding,testing --max-concurrency 1 \
   --command '<agent 命令>'
 ```
@@ -280,7 +297,7 @@ curl "$HUB/health"
 
 - 本地测试：`npm test` 使用 Node 内置测试运行器，不需要先部署。
 - 需要回滚时，在 Cloudflare 控制台的 Worker 版本记录中选择上一个正常版本，或检出旧提交后重新 `npx wrangler deploy`。回滚代码不会自动回滚 Durable Object 数据，涉及数据结构变更时先确认兼容性。
-- 轮换令牌：再次运行 `npx wrangler secret put COORDINATOR_TOKEN` 写入新令牌，然后逐个更新协作者；旧令牌在新 Secret 生效后失效，切换时预留短暂停机窗口。轮换后用旧令牌请求 `/api/tasks` 验证返回 `401`。可选 `npx wrangler secret put COORDINATOR_OWNER_TOKEN`：设置后 approve/cancel/ledger 必须用主人令牌，协作者令牌不能取消或改写他人任务。
+- 轮换令牌：再次运行 `npx wrangler secret put COORDINATOR_TOKEN` 写入新令牌，然后逐个更新协作者；旧令牌在新 Secret 生效后失效，切换时预留短暂停机窗口。轮换后用旧令牌请求 `/api/tasks` 验证返回 `401`。强烈建议再设主人令牌 `npx wrangler secret put COORDINATOR_OWNER_TOKEN`（与协作者令牌不同、>=32 字符随机）：设置后建任务、看板/汇总读取、approve/cancel/ledger 必须用主人令牌，协作者令牌只能注册/领取/回传，不能注入任务或读他人上下文。
 - 查看日志可用 `npx wrangler tail`；日志中不要打印令牌、任务中的凭据或完整敏感结果。
 
 ## 9. 常见问题

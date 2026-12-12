@@ -29,7 +29,7 @@
 
 - **不要每个 Muse 各部署一个中枢**，那样任务互不可见；几个 Muse 必须指向同一个 `$HUB`。
 - VPS 中枢默认只监听 `127.0.0.1:9529`。外网的 Muse 必须经 HTTPS 反代域名接入，不要把 `9529` 直接开放公网，也不要用明文 HTTP 传令牌。
-- 协作者令牌 `COORDINATOR_TOKEN` 所有参与者共用一把；可选的主人令牌 `COORDINATOR_OWNER_TOKEN` 只给主人/主 Muse，用于 approve/cancel/ledger，不要发给普通协作者。
+- 协作者令牌 `COORDINATOR_TOKEN` 所有参与者共用一把，只能注册/领取/回传；主人令牌 `COORDINATOR_OWNER_TOKEN`（强烈建议设置，VPS 安装自动生成）只给主人/主 Muse，用于建任务、看板/汇总读取、approve/cancel/ledger，不要发给普通协作者。两把令牌必须不同。
 
 ## 2. 给每个 Muse 分名字与能力
 
@@ -51,20 +51,20 @@
 git clone https://github.com/jimu2000/muse-task-coordinator.git
 cd muse-task-coordinator
 export HUB='https://coordinator.example.com'   # Worker 方案换成 *.workers.dev 地址
-read -rsp 'Coordinator token: ' TOKEN; echo    # 从密码管理器粘贴，不回显
+read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN    # 从密码管理器粘贴，不回显
 
 # Muse 1：调研
-python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+python3 worker_client.py --hub "$HUB" \
   --worker muse-research --caps research,web --tools web \
   --max-concurrency 1 --command '<agent 命令>'
 
 # Muse 2：编码（在它自己的机器/终端运行，名字与能力不同）
-python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+python3 worker_client.py --hub "$HUB" \
   --worker muse-coder --caps coding,testing --tools git,python \
   --max-concurrency 1 --command '<agent 命令>'
 
 # Muse 3：审查
-python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+python3 worker_client.py --hub "$HUB" \
   --worker muse-reviewer --caps review,security --tools git \
   --max-concurrency 1 --command '<agent 命令>'
 ```
@@ -90,19 +90,25 @@ python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
 
 ## 4. 主 Muse 怎么派活与汇总
 
-主 Muse（或主人）负责拆分、建任务、盯进度、验收。建任务时写清自带背景、能力要求、依赖与验收标准：
+主 Muse（或主人）负责拆分、建任务、盯进度、验收。建任务与读状态用**主人令牌**（协作者令牌会被 403）：
+
+```bash
+read -rsp 'Owner token: ' OWNER_TOKEN; echo
+```
+
+建任务时写清自带背景、能力要求、依赖与验收标准：
 
 ```bash
 # 任务 1：调研（muse-research 领）
-curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $TOKEN" \
+curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $OWNER_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"title":"调研方案","prompt":"查清可选方案并比较","context":"背景与约束写全，协作者无共享记忆","role":"research","expected_output":"Markdown 对比报告","acceptance":"结论有证据，未知项单列","priority":10,"required_capabilities":["research"],"idempotency_key":"proj-research-1"}'
 # 记下返回的任务 id；任务 2 依赖它（muse-coder 领，领取时自动带 upstream_results）
-curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $TOKEN" \
+curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $OWNER_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"title":"实现","prompt":"按调研结论实现并跑测试","context":"仓库与约束……","role":"coding","expected_output":"代码 + 测试结果","acceptance":"测试全过并报告命令与结果","depends_on":["<任务1的id>"],"required_capabilities":["coding"],"idempotency_key":"proj-code-1"}'
 # 任务 3：审查（依赖任务 2，muse-reviewer 领）
-curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $TOKEN" \
+curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $OWNER_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"title":"审查","prompt":"审查实现并指出问题","context":"审查范围与标准……","role":"review","expected_output":"问题清单（无问题也要明说）","acceptance":"逐条核实，不臆测","depends_on":["<任务2的id>"],"required_capabilities":["review"],"idempotency_key":"proj-review-1"}'
 ```
@@ -110,10 +116,10 @@ curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $TOKEN" \
 盯进度与收结果：
 
 ```bash
-curl -sS "$HUB/api/workers" -H "Authorization: Bearer $TOKEN"   # 谁在线、能力、完成数
-curl -sS "$HUB/api/state"   -H "Authorization: Bearer $TOKEN"   # 队列一站式状态
-curl -sS "$HUB/api/summary" -H "Authorization: Bearer $TOKEN"   # 计数 + Markdown 汇总
-curl -sS "$HUB/api/export.md" -H "Authorization: Bearer $TOKEN" -o muse-summary-report.md
+curl -sS "$HUB/api/workers" -H "Authorization: Bearer $OWNER_TOKEN"   # 谁在线、能力、完成数
+curl -sS "$HUB/api/state"   -H "Authorization: Bearer $OWNER_TOKEN"   # 队列一站式状态
+curl -sS "$HUB/api/summary" -H "Authorization: Bearer $OWNER_TOKEN"   # 计数 + Markdown 汇总
+curl -sS "$HUB/api/export.md" -H "Authorization: Bearer $OWNER_TOKEN" -o muse-summary-report.md
 ```
 
 也可以打开看板 `$HUB/` 看队列。任务在 `input_required` 时主人 `POST /api/tasks/{id}/approve` 后回到 pending 待重新领取；要停掉某条链用 `POST /api/tasks/{id}/cancel`（设了主人令牌时这两者须用主人令牌）。完整字段见 [API.md](API.md)，DAG 一键下发演示见 `orchestrator_demo.py`（[EXAMPLES.md](EXAMPLES.md) 第 5 节）。

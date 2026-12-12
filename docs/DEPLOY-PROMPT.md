@@ -14,7 +14,7 @@
 1. 优先一键按钮方案；若你能操作浏览器，打开 README 里的 Deploy to Cloudflare 按钮，按设置页提示完成。否则克隆仓库，在 cloudflare-worker/ 里用 wrangler 部署。
 2. 令牌：用 openssl rand -hex 32 生成 COORDINATOR_TOKEN，先提醒我通过安全方式把令牌存入密码管理器，再只写入 Cloudflare Secret（wrangler secret put 或一键部署设置页）；不要把令牌贴进聊天、不要提交进仓库，不要在回报里复述令牌。
 3. 部署后验证：curl 中枢 /health 正常，带令牌 /api/tasks 返回 JSON，不带令牌返回 401。
-4. 回报：中枢地址、Worker 名称、验证结果，以及协作者接入命令 worker_client.py --hub <地址> --token <令牌> --worker muse-2 --caps research,coding --command '<agent 命令>'（令牌处用占位符）。
+4. 回报：中枢地址、Worker 名称、验证结果，以及协作者接入命令 COORDINATOR_TOKEN=<令牌> worker_client.py --hub <地址> --worker muse-2 --caps research,coding --command '<agent 命令>'（令牌处用占位符）。
 5. 顺便说明以后如何自动更新：GitHub Actions（docs/WORKER.md 第 0 节，配 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID 两个 Secret）或 Workers Builds 连 Git，二选一帮我配好；配不了就把缺的步骤列清楚。
 6. 说明怎么把几个 Muse 聚到这个中枢：所有 Muse 连同一个 workers.dev 地址、共用同一把令牌（令牌经密码管理器/安全渠道分发，不贴聊天），各自唯一 --worker 名字（如 muse-research/muse-coder/muse-reviewer）与 --caps 跑 worker_client.py；给我每个协作者的接入命令模板（令牌占位符）和一条测试任务验证方法，并指向 docs/MULTI-MUSE.md。
 遇到需要我登录 Cloudflare 或点确认的步骤，停下来告诉我点哪里，不要绕过登录或把凭据发到第三方。
