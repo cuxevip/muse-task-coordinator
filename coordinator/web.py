@@ -50,7 +50,7 @@ POST requires application/json and a same-host Origin when present
 (CSRF/DNS-rebinding guard for no-auth/reverse-proxy deployments);
 per-principal rate limits return 429. Bodies over 1 MiB get 413.
 """
-import hmac, html, json, threading, time
+import contextlib, hmac, html, json, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from . import __version__
@@ -59,6 +59,7 @@ from .protocol import (task_envelope, apply_message_outcome,
                        normalize_input_request, is_legacy_result_replay,
                        is_terminal_notification_recovery)
 from .identity import parse_worker_tokens, check_token_strength, valid_worker_name
+from .notify import deliver_task_finished
 
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
 from .queue import STALL_TIMEOUT_SEC
@@ -548,16 +549,31 @@ async function exportMarkdown() {{
                 # deduplicated replay also notifies when the terminal
                 # notification was never delivered (crash before notify);
                 # claim_notification keeps concurrent copies to one send.
-                if t and notifier and body.get("type") == "result" and snap \
+                if t and body.get("type") == "result" and snap \
                         and snap.status.value in ("done", "failed"):
                     notify_snap = queue.claim_notification(t.id)
                     if notify_snap is not None:
-                        try:
-                            notifier.task_finished(notify_snap)
-                        except Exception:
-                            queue.release_notification(t.id)
-                            raise
-                        queue.complete_notification(t.id)
+                        if not notifier:
+                            # No channel configured: nothing pending,
+                            # settle so archiving is not blocked
+                            # forever (Worker parity).
+                            queue.complete_notification(t.id)
+                        else:
+                            try:
+                                delivered = deliver_task_finished(
+                                    notifier, notify_snap)
+                            except Exception:
+                                queue.fail_notification(t.id)
+                                persist()
+                                raise
+                            if delivered:
+                                queue.complete_notification(t.id)
+                            else:
+                                # Configured channel(s) failed (empty
+                                # sent list): do NOT mark delivered;
+                                # the task stays notification-pending
+                                # and an executor replay re-sends.
+                                queue.fail_notification(t.id)
                         persist()
                 out = {"ok": bool(t), "deduplicated": dedup,
                        "status": snap.status.value if snap else None}
@@ -592,22 +608,54 @@ async function exportMarkdown() {{
                 # restore) -- see queue.archive_terminal.
                 if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
-                try:
-                    if path.endswith("/archive"):
-                        result = queue.archive_terminal(
-                            limit=body.get("limit"),
-                            task_ids=body.get("task_ids"))
-                    else:
-                        result = queue.unarchive_tasks(
-                            body.get("task_ids"))
-                except (ValueError, TypeError) as e:
-                    return self._send(400, json.dumps({"error": str(e)}))
-                persist()
+                # Move + persist are one atomic step under the queue
+                # lock (persist re-enters it via the snapshot; it is
+                # an RLock): the counts in `result` are captured in
+                # the same critical section as the move, and if the
+                # write fails the in-memory move and its events are
+                # rolled back exactly -- the task stays where it
+                # was, so a retry after the disk recovers performs
+                # (and reports) the move instead of finding it
+                # already done in memory but absent on disk. A
+                # repeat after a SUCCESSFUL persist still reports
+                # already_archived / not_archived as before. Lock
+                # order is store -> queue, as in every persist()
+                # (store lock, then snapshot's queue lock): taking
+                # the queue lock first here could deadlock against
+                # a concurrent heartbeat save.
+                with contextlib.ExitStack() as stack:
+                    store_lock = getattr(store, "_lock", None) \
+                        if store else None
+                    if store_lock is not None:
+                        stack.enter_context(store_lock)
+                    stack.enter_context(queue._lock)
+                    before_tasks = dict(queue._tasks)
+                    before_archived = dict(queue._archived)
+                    before_events = list(queue._events)
+                    before_seq = queue._event_seq
+                    try:
+                        if path.endswith("/archive"):
+                            result = queue.archive_terminal(
+                                limit=body.get("limit"),
+                                task_ids=body.get("task_ids"))
+                        else:
+                            result = queue.unarchive_tasks(
+                                body.get("task_ids"))
+                    except (ValueError, TypeError) as e:
+                        return self._send(400,
+                                          json.dumps({"error": str(e)}))
+                    try:
+                        persist()
+                    except Exception:
+                        queue._tasks = before_tasks
+                        queue._archived = before_archived
+                        queue._events = before_events
+                        queue._event_seq = before_seq
+                        return self._send(
+                            500, '{"error":"persistence failed; '
+                                 'no tasks were moved"}')
                 self._send(200, json.dumps(
-                    {"ok": True, **result,
-                     "active_count": len(queue.all()),
-                     "archived_count": len(queue.archived())},
-                    ensure_ascii=False))
+                    {"ok": True, **result}, ensure_ascii=False))
             elif path.startswith("/api/tasks/") and path.rsplit("/", 1)[-1] in \
                     ("approve", "cancel", "ledger"):
                 parts = path.strip("/").split("/")

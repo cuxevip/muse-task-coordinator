@@ -1593,7 +1593,12 @@ class TestCodeRabbitPR4(unittest.TestCase):
     stores "", stored over-long create key matched before the
     new-key limit, recoverable terminal archive at the task quota,
     101 legacy artifacts preserved complete, ordinary-claim
-    capabilities/caps unified under the identity gate."""
+    capabilities/caps unified under the identity gate.
+    Round 6: failed notification never marked delivered (unconfigured
+    settles), unarchive quota order by dependency round, cascade
+    failures archivable, create depending on archived refused,
+    store heartbeat does not rewrite the archive / no giant NOT IN,
+    web archive persist-failure rollback + same-snapshot counts."""
     OWNER = "owner-token-0123456789abcdef01234"
     SHARED = "shared-token-0123456789abcdef0123"
     W2 = "worker2-token-0123456789abcdef012"
@@ -3496,3 +3501,458 @@ class TestCodeRabbitPR4(unittest.TestCase):
             scenario({"worker": "muse-2"}, self.SHARED, research,
                      card=["research"]),
             (200, "R"))  # both absent: registered card
+
+    def test_failed_notification_not_marked_delivered_and_recovers(self):
+        from coordinator import Notifier
+        from coordinator.notify import deliver_task_finished
+        q = TaskQueue(); t = q.add("T", "p"); t.status = TaskStatus.DONE
+        # nothing configured: empty sent list is settled, not failed
+        self.assertEqual(Notifier().task_finished_detailed(t),
+                         {"configured": [], "sent": [], "failed": []})
+        self.assertTrue(deliver_task_finished(Notifier(), t))
+        # configured channel failing: empty sent list is a failure
+        def boom(url, payload, headers=None):
+            raise OSError("503")
+        bad = Notifier(webhook_url="https://example.com/hook", sender=boom)
+        self.assertEqual(bad.task_finished(t), [])
+        self.assertEqual(bad.task_finished_detailed(t)["failed"],
+                         ["webhook"])
+        self.assertFalse(deliver_task_finished(bad, t))
+        # partial failure is not confirmed either
+        def partial(url, payload, headers=None):
+            if "example.com" in url:
+                raise OSError("503")
+        mixed = Notifier(bark_key="k", webhook_url="https://example.com/h",
+                         sender=partial)
+        outcome = mixed.task_finished_detailed(t)
+        self.assertEqual((outcome["sent"], outcome["failed"]),
+                         (["bark"], ["webhook"]))
+        self.assertFalse(deliver_task_finished(mixed, t))
+        # a custom notifier returning an empty sent list: failure
+        class Empty:
+            def task_finished(self, task):
+                return []
+        self.assertFalse(deliver_task_finished(Empty(), t))
+
+        # web flow: failing webhook -> done but un-notified,
+        # archive refused, executor replay re-sends once it works
+        state = {"fail": True, "attempts": 0}
+        def sender(url, payload, headers=None):
+            state["attempts"] += 1
+            if state["fail"]:
+                raise OSError("503")
+        q = TaskQueue()
+        srv, base = self._srv(q, owner_token=self.OWNER, notifier=Notifier(
+            webhook_url="https://example.com/hook", sender=sender))
+        try:
+            code, env = self._req(base, "/api/tasks",
+                                  {"title": "A", "prompt": "p"}, self.OWNER)
+            self.assertEqual(code, 201)
+            tid = env["task"]["id"]
+            code, env = self._req(base, "/api/claim", {"worker": "w"},
+                                  self.OWNER)
+            self.assertEqual(code, 200)
+            msg = {"type": "result", "task_id": tid, "worker": "w",
+                   "ok": True, "result": "ok", "idempotency_key": "r1",
+                   "claim_id": env["task"]["claim_id"]}
+            code, out = self._req(base, "/api/message", msg, self.OWNER)
+            self.assertEqual((code, out["status"]), (200, "done"))
+            task = q.get(tid)
+            self.assertFalse(task.notified)  # failure != delivered
+            self.assertTrue(task.notification_recovery_pending)
+            code, out = self._req(base, "/api/maintenance/archive",
+                                  {"task_ids": [tid]}, self.OWNER)
+            self.assertEqual(out["skipped"][tid], "notification_pending")
+            # keyed replay while still failing: re-attempts, still
+            # un-notified (the old code recorded delivery here)
+            replay = {k: v for k, v in msg.items() if k != "claim_id"}
+            code, out = self._req(base, "/api/message", replay, self.OWNER)
+            self.assertEqual((code, out["deduplicated"]), (200, True))
+            self.assertEqual(state["attempts"], 2)
+            self.assertFalse(task.notified)
+            # channel recovers: claim_id-less, key-less executor
+            # replay recovers delivery via the recovery marker
+            state["fail"] = False
+            code, out = self._req(base, "/api/message",
+                                  {"type": "result", "task_id": tid,
+                                   "worker": "w", "ok": True,
+                                   "result": "ok"}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertTrue(task.notified)
+            self.assertFalse(task.notification_recovery_pending)
+            code, out = self._req(base, "/api/maintenance/archive",
+                                  {"task_ids": [tid]}, self.OWNER)
+            self.assertEqual(out["archived"], [tid])
+        finally:
+            srv.shutdown(); srv.server_close()
+        # unconfigured notifier and no notifier at all both settle:
+        # archivable straight after the result
+        for notifier in (Notifier(), None):
+            q = TaskQueue()
+            srv, base = self._srv(q, owner_token=self.OWNER,
+                                  notifier=notifier)
+            try:
+                code, env = self._req(base, "/api/tasks",
+                                      {"title": "A", "prompt": "p"},
+                                      self.OWNER)
+                tid = env["task"]["id"]
+                code, env = self._req(base, "/api/claim", {"worker": "w"},
+                                      self.OWNER)
+                code, out = self._req(base, "/api/message",
+                    {"type": "result", "task_id": tid, "worker": "w",
+                     "ok": True, "result": "ok",
+                     "claim_id": env["task"]["claim_id"]}, self.OWNER)
+                self.assertEqual(code, 200)
+                self.assertTrue(q.get(tid).notified, notifier)
+                code, out = self._req(base, "/api/maintenance/archive",
+                                      {"task_ids": [tid]}, self.OWNER)
+                self.assertEqual(out["archived"], [tid], notifier)
+            finally:
+                srv.shutdown(); srv.server_close()
+        # dispatcher: same rule
+        q = TaskQueue(); a = q.add("A", "p")
+        Dispatcher(q, lambda task: "ok", notifier=bad).run_all()
+        self.assertEqual(a.status, TaskStatus.DONE)
+        self.assertFalse(a.notified)
+        self.assertTrue(a.notification_recovery_pending)
+        q = TaskQueue(); a = q.add("A", "p")
+        Dispatcher(q, lambda task: "ok").run_all()
+        self.assertTrue(a.notified)  # no channel: settled
+
+    def test_unarchive_quota_order_by_dependency_round(self):
+        import coordinator.queue as queue_mod
+        # [A, B, C], B depends on A, two slots: the shared rule
+        # restores round 1 (A, C) and quota-skips B -- both hubs
+        q = TaskQueue()
+        a = q.add("A", "p"); b = q.add("B", "p", depends_on=[a.id])
+        c = q.add("C", "p")
+        for task in (a, b, c):
+            task.status = TaskStatus.DONE; task.notified = True
+        q.archive_terminal()
+        self.assertEqual(len(q.archived()), 3)
+        q.add("F1", "p"); q.add("F2", "p")
+        old_max = queue_mod.MAX_TASKS
+        queue_mod.MAX_TASKS = 4  # exactly two free slots
+        try:
+            out = q.unarchive_tasks([a.id, b.id, c.id])
+        finally:
+            queue_mod.MAX_TASKS = old_max
+        self.assertEqual(out["restored"], [a.id, c.id])
+        self.assertEqual(out["skipped"], {b.id: "quota"})
+        self.assertEqual((out["active_count"], out["archived_count"]),
+                         (4, 1))
+        # deeper chain: D depends on B; three slots restore
+        # A, C (round 1) then B (round 2), D quota-skipped
+        q = TaskQueue()
+        a = q.add("A", "p"); b = q.add("B", "p", depends_on=[a.id])
+        c = q.add("C", "p"); d = q.add("D", "p", depends_on=[b.id])
+        for task in (a, b, c, d):
+            task.status = TaskStatus.DONE; task.notified = True
+        q.archive_terminal()
+        q.add("F1", "p")
+        queue_mod.MAX_TASKS = 4  # three free slots
+        try:
+            out = q.unarchive_tasks([a.id, b.id, c.id, d.id])
+        finally:
+            queue_mod.MAX_TASKS = old_max
+        self.assertEqual(out["restored"], [a.id, c.id, b.id])
+        self.assertEqual(out["skipped"], {d.id: "quota"})
+
+    def test_cascade_failed_archivable_undelivered_still_blocked(self):
+        from coordinator import SQLiteStore
+        q = TaskQueue()
+        a = q.add("A", "p"); b = q.add("B", "p", depends_on=[a.id])
+        c = q.add("C", "p", depends_on=[b.id])
+        q.cancel_task(a.id, reason="owner stop")
+        self.assertEqual((b.status, c.status),
+                         (TaskStatus.FAILED, TaskStatus.FAILED))
+        # explicitly no notification owed: settled, archivable,
+        # and no longer blocking the parent either
+        self.assertTrue(b.notified and c.notified)
+        self.assertFalse(b.notification_recovery_pending)
+        out = q.archive_terminal(task_ids=[a.id, b.id, c.id])
+        self.assertEqual(set(out["archived"]), {a.id, b.id, c.id})
+        self.assertEqual(out["skipped"], {})
+        # genuinely undelivered executor notifications still block
+        q = TaskQueue()
+        done = q.add("Done", "p"); done.status = TaskStatus.DONE
+        done.claimed_by = "w"  # notified clear
+        failed = q.add("Failed", "p"); failed.status = TaskStatus.FAILED
+        failed.claimed_by = "w"; failed.error = "boom"
+        out = q.archive_terminal(task_ids=[done.id, failed.id])
+        self.assertEqual(out["archived"], [])
+        self.assertEqual(out["skipped"],
+                         {done.id: "notification_pending",
+                          failed.id: "notification_pending"})
+        # stored pre-fix cascade row settles on load; a stored
+        # executor failure (claimed_by kept) does not
+        store = SQLiteStore(":memory:")
+        q = TaskQueue()
+        old = q.add("OldCascade", "p"); old.status = TaskStatus.FAILED
+        old.error = "dependency abc canceled"; old.claimed_by = ""
+        old.notified = False
+        exec_failed = q.add("ExecFailed", "p")
+        exec_failed.status = TaskStatus.FAILED
+        exec_failed.error = "dependency abc canceled"
+        exec_failed.claimed_by = "w"; exec_failed.notified = False
+        store.save(q)
+        q2 = store.load()
+        self.assertTrue(q2.get(old.id).notified)
+        self.assertEqual(q2.archive_terminal(
+            task_ids=[old.id])["archived"], [old.id])
+        self.assertFalse(q2.get(exec_failed.id).notified)
+        self.assertEqual(q2.archive_terminal(
+            task_ids=[exec_failed.id])["skipped"],
+            {exec_failed.id: "notification_pending"})
+        store.close()
+        # dispatcher deadlocks (missing dep / cycle) settle too
+        q = TaskQueue(); orphan = q.add("Orphan", "p",
+                                        depends_on=["missing"])
+        Dispatcher(q, lambda task: "ok").run_all()
+        self.assertEqual(orphan.status, TaskStatus.FAILED)
+        self.assertTrue(orphan.notified)
+        q = TaskQueue()
+        y = q.add("Y", "p"); x = q.add("X", "p", depends_on=[y.id])
+        y.depends_on = [x.id]
+        Dispatcher(q, lambda task: "ok").run_all()
+        self.assertEqual((x.status, y.status),
+                         (TaskStatus.FAILED, TaskStatus.FAILED))
+        self.assertTrue(x.notified and y.notified)
+        self.assertEqual(set(q.archive_terminal()["archived"]),
+                         {x.id, y.id})
+
+    def test_create_depending_on_archived_refused_until_restored(self):
+        q = TaskQueue()
+        a = q.add("A", "p", idempotency_key="a-k", created_by="owner")
+        a.status = TaskStatus.DONE; a.notified = True
+        q.archive_terminal(task_ids=[a.id])
+        # create replay of the archived original still dedups
+        self.assertEqual(q.add("A", "p", idempotency_key="a-k",
+                               created_by="owner").id, a.id)
+        # new dependent on the archived parent: refused, with the
+        # remedy named; nothing stored, key not consumed
+        with self.assertRaises(ValueError) as ctx:
+            q.add("B", "p", depends_on=[a.id], idempotency_key="b-k",
+                  created_by="owner")
+        self.assertIn("archived", str(ctx.exception))
+        self.assertIn("restore", str(ctx.exception))
+        self.assertEqual(len(q.all()), 0)
+        q.unarchive_tasks([a.id])
+        b = q.add("B", "p", depends_on=[a.id], idempotency_key="b-k",
+                  created_by="owner")
+        self.assertEqual(b.status, TaskStatus.PENDING)
+        self.assertEqual(q.claim_next("w").id, b.id)  # gate satisfied
+        # web: 400 with the same remedy, 201 after restore
+        q = TaskQueue()
+        a = q.add("A", "p"); a.status = TaskStatus.DONE; a.notified = True
+        q.archive_terminal(task_ids=[a.id])
+        srv, base = self._srv(q, owner_token=self.OWNER)
+        try:
+            code, out = self._req(base, "/api/tasks",
+                {"title": "B", "prompt": "p", "depends_on": [a.id]},
+                self.OWNER)
+            self.assertEqual(code, 400)
+            self.assertIn("archived", out["error"])
+            self.assertIn("restore", out["error"])
+            self.assertEqual(len(q.all()), 0)
+            code, out = self._req(base, "/api/maintenance/unarchive",
+                                  {"task_ids": [a.id]}, self.OWNER)
+            self.assertEqual(out["restored"], [a.id])
+            code, env = self._req(base, "/api/tasks",
+                {"title": "B", "prompt": "p", "depends_on": [a.id]},
+                self.OWNER)
+            self.assertEqual(code, 201)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_store_heartbeat_skips_archive_and_no_giant_sql(self):
+        import os, sqlite3, tempfile
+        from coordinator import SQLiteStore
+        from coordinator.queue import Task
+        path = tempfile.mktemp(suffix=".db")
+        try:
+            store = SQLiteStore(path)
+            if hasattr(store._db, "setlimit"):
+                # far below the archive size: one NOT IN (all ids)
+                # statement would now fail outright
+                store._db.setlimit(
+                    sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 100)
+            q = TaskQueue()
+            archived_ids = []
+            for i in range(30):
+                task = q.add(f"Old{i}", "p")
+                task.status = TaskStatus.DONE; task.notified = True
+                task.result = "x" * 4000
+                archived_ids.append(task.id)
+            q.archive_terminal(limit=30)
+            active = q.add("Active", "p")
+            q.register_worker("w")
+            store.save(q)
+            statements = []
+            store._db.set_trace_callback(statements.append)
+            # heartbeat-only save: active task + worker move on,
+            # the archive must not be rewritten at all
+            active.heartbeat_at = time.time()
+            q.touch_worker("w")
+            store.save(q)
+            archived_writes = [s for s in statements
+                               if "archived_tasks" in s
+                               and not s.lstrip().upper().startswith(
+                                   "SELECT")]
+            self.assertEqual(archived_writes, [])
+            self.assertFalse(any("NOT IN" in s.upper()
+                                 for s in statements))
+            # one modified archived row: exactly one upsert
+            statements.clear()
+            q.get_archived(archived_ids[0]).created_by = "owner"
+            store.save(q)
+            inserts = [s for s in statements
+                       if "INSERT" in s.upper()
+                       and "archived_tasks" in s]
+            self.assertEqual(len(inserts), 1)
+            # moves persist both ways in the same transaction
+            statements.clear()
+            q.unarchive_tasks([archived_ids[1]])
+            store.save(q)
+            q2 = store.load()
+            self.assertIsNotNone(q2.get(archived_ids[1]))
+            self.assertIsNone(q2.get_archived(archived_ids[1]))
+            self.assertEqual(len(q2.archived()), 29)
+            q.archive_terminal(task_ids=[archived_ids[1]])
+            store.save(q)
+            q2 = store.load()
+            self.assertIsNotNone(q2.get_archived(archived_ids[1]))
+            self.assertEqual(len(q2.archived()), 30)
+            # archive far past the variable limit: saves and
+            # difference-set deletes keep working
+            for i in range(1500):
+                task = Task(title=f"Bulk{i}", prompt="p",
+                            status=TaskStatus.DONE, notified=True,
+                            result="y" * 200)
+                q._archived[task.id] = task
+            statements.clear()
+            store.save(q)   # 1530 archived ids, limit is 100 vars
+            store.save(q)   # heartbeat again: still no archive writes
+            archived_writes = [s for s in statements
+                               if "archived_tasks" in s
+                               and not s.lstrip().upper().startswith(
+                                   "SELECT")]
+            # first save inserts the 1500 new rows; second adds none
+            self.assertEqual(len(archived_writes), 1500)
+            self.assertFalse(any("NOT IN" in s.upper()
+                                 for s in statements))
+            bulk_ids = [tid for tid in q._archived
+                        if tid not in archived_ids]
+            for tid in bulk_ids[:750]:
+                del q._archived[tid]
+            store.save(q)
+            q2 = store.load()
+            self.assertEqual(len(q2.archived()), 30 + 750)
+            store._db.set_trace_callback(None)
+            store.close()
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_web_archive_persist_failure_rolls_back_counts_snapshot(self):
+        class FlakyStore:
+            def __init__(self):
+                self.fail_next = False
+                self.saves = 0
+            def save(self, queue):
+                self.saves += 1
+                if self.fail_next:
+                    self.fail_next = False
+                    raise OSError("disk full")
+        q = TaskQueue()
+        a = q.add("A", "p"); a.status = TaskStatus.DONE; a.notified = True
+        store = FlakyStore()
+        srv, base = self._srv(q, owner_token=self.OWNER, store=store)
+        # counts must come from the move's critical section, not
+        # separate all()/archived() reads after it
+        reads = []
+        real_all, real_archived = q.all, q.archived
+        q.all = lambda: reads.append("all") or real_all()
+        q.archived = lambda: reads.append("archived") or real_archived()
+        try:
+            store.fail_next = True
+            code, out = self._req(base, "/api/maintenance/archive",
+                                  {"task_ids": [a.id]}, self.OWNER)
+            self.assertEqual(code, 500)
+            # memory move rolled back exactly: still active, no
+            # archive event recorded
+            self.assertIsNone(q.get_archived(a.id))
+            self.assertIn(a.id, {t.id for t in real_all()})
+            self.assertEqual([e for e in q.events(task_id=a.id)
+                              if e["type"] == "task_archived"], [])
+            # retry after recovery performs AND reports the move
+            code, out = self._req(base, "/api/maintenance/archive",
+                                  {"task_ids": [a.id]}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertEqual(out["archived"], [a.id])
+            self.assertEqual((out["active_count"], out["archived_count"]),
+                             (0, 1))
+            # repeat after success: already_archived, same counts
+            code, out = self._req(base, "/api/maintenance/archive",
+                                  {"task_ids": [a.id]}, self.OWNER)
+            self.assertEqual(out["archived"], [])
+            self.assertEqual(out["skipped"], {a.id: "already_archived"})
+            self.assertEqual((out["active_count"], out["archived_count"]),
+                             (0, 1))
+            # unarchive failure rolls back the same way
+            store.fail_next = True
+            code, out = self._req(base, "/api/maintenance/unarchive",
+                                  {"task_ids": [a.id]}, self.OWNER)
+            self.assertEqual(code, 500)
+            self.assertIsNotNone(q.get_archived(a.id))
+            self.assertEqual([e for e in q.events(task_id=a.id)
+                              if e["type"] == "task_unarchived"], [])
+            code, out = self._req(base, "/api/maintenance/unarchive",
+                                  {"task_ids": [a.id]}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertEqual(out["restored"], [a.id])
+            self.assertEqual((out["active_count"], out["archived_count"]),
+                             (1, 0))
+            self.assertEqual(reads, [])  # no post-move list reads
+        finally:
+            del q.all, q.archived
+            srv.shutdown(); srv.server_close()
+
+    def test_store_failed_save_rolls_back_archive_move_and_cache(self):
+        import os, sqlite3, tempfile
+        from coordinator import SQLiteStore
+        path = tempfile.mktemp(suffix=".db")
+        try:
+            store = SQLiteStore(path)
+            q = TaskQueue()
+            a = q.add("A", "p"); a.status = TaskStatus.DONE
+            a.notified = True
+            store.save(q)
+            # fail the save AFTER the archive move is written, at
+            # the workers upsert: the whole transaction (move
+            # included) must roll back, and the hash cache must
+            # still describe the rolled-back DB so the retry
+            # writes the move instead of believing it landed
+            store._db.execute(
+                "CREATE TRIGGER fail_workers BEFORE INSERT ON workers "
+                "BEGIN SELECT RAISE(ABORT, 'boom'); END")
+            q.register_worker("w")
+            q.archive_terminal(task_ids=[a.id])
+            with self.assertRaises(sqlite3.Error):
+                store.save(q)
+            # verify via a separate store so this store's hash
+            # cache is exactly what the retry below exercises
+            verify = SQLiteStore(path)
+            q2 = verify.load()
+            self.assertIsNone(q2.get_archived(a.id))  # move not on disk
+            self.assertIn(a.id, {t.id for t in q2.all()})
+            verify.close()
+            store._db.execute("DROP TRIGGER fail_workers")
+            store.save(q)  # retry: move + worker land together
+            q2 = store.load()
+            self.assertIsNotNone(q2.get_archived(a.id))
+            self.assertEqual([w["name"] for w in q2.workers()], ["w"])
+            store.close()
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)

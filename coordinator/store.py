@@ -5,7 +5,7 @@ ledgers, stall/input state), workers (capability cards), the append-only
 event trace, and processed message keys, so dedup survives restarts.
 Older databases gain the new columns automatically on open.
 """
-import json, os, sqlite3, threading, time
+import hashlib, json, os, sqlite3, threading, time
 from .queue import (Task, TaskQueue, TaskStatus, recover_artifacts,
                     recover_capabilities, recover_capability_labels,
                     repair_depends_on, MAX_PROCESSED_KEYS,
@@ -57,6 +57,24 @@ NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT '
             # the created_by legacy marker (see queue.Task).
             ("notification_recovery_pending","INTEGER DEFAULT 0"))
 
+def _row_hash(row):
+    """Content hash of one stored task row (tuple in COLS order).
+
+    Lets save() tell an unchanged archived row from a new/modified/
+    moved one without binding its (potentially 40 KiB) fields into
+    SQLite again on every heartbeat.
+    """
+    h=hashlib.sha256()
+    for value in row:
+        if value is None:
+            h.update(b"n;")
+        elif isinstance(value, str):
+            data=value.encode("utf-8", "surrogatepass")
+            h.update(b"s%d:" % len(data)); h.update(data); h.update(b";")
+        else:
+            h.update(b"v%r;" % (value,))
+    return h.digest()
+
 def _safe_depends_on(raw):
     """Stored depends_on, repaired -> (kept_ids, dropped_count).
 
@@ -72,7 +90,18 @@ def _safe_depends_on(raw):
 
 class SQLiteStore:
     def __init__(self, path="coordinator.db"):
-        self.path = path; self._lock = threading.Lock()
+        # RLock: the web archive path holds this lock across the
+        # queue move + save (store -> queue lock order everywhere;
+        # save's snapshot takes the queue lock inside this one).
+        self.path = path; self._lock = threading.RLock()
+        # Hashes of the task rows this store last committed, per
+        # table ({id: hash}); None until first read from the DB.
+        # save() upserts only rows whose hash changed and deletes
+        # only ids that left the snapshot, so a heartbeat no longer
+        # rewrites the whole (unbounded) archive. Updated only
+        # after a successful commit: a rolled-back save leaves the
+        # cache describing the DB exactly as it still is.
+        self._persisted_rows = {"tasks": None, "archived_tasks": None}
         # Task prompts/results are plaintext in the DB: create/tighten
         # to 0600 (and sidecars) instead of inheriting a 0644 umask.
         if path != ":memory:" and not os.path.exists(path):
@@ -191,21 +220,48 @@ class SQLiteStore:
                 # included, in this transaction: an insert-only sync
                 # would resurrect an archived task as active on
                 # restart (and an unarchived one in both tables).
+                # Only new/modified/moved rows are written, though:
+                # the archive has no cumulative cap, so rewriting
+                # every archived row (and binding every archived id
+                # into one NOT IN (...) statement, past SQLite's
+                # variable limit) on each heartbeat save made save
+                # cost -- and eventually failure -- grow with total
+                # history. Changed rows upsert by hash comparison
+                # against the last committed state; departed ids
+                # delete one by one (difference set, never a
+                # chunked NOT IN that would delete other chunks).
+                pending_cache={}
                 for table, tasks in (("tasks", snap["tasks"]),
                                      ("archived_tasks",
                                       snap.get("archived") or [])):
-                    ids=[t.id for t in tasks]
-                    for t in tasks:
-                        self._db.execute(
-                            f"INSERT OR REPLACE INTO {table}({COLS}) "
-                            f"VALUES ({','.join('?'*len(COLS.split(',')))})",
-                            row(t))
-                    if ids:
-                        self._db.execute(
-                            f"DELETE FROM {table} WHERE id NOT IN "
-                            f"({','.join('?'*len(ids))})", ids)
-                    else:
-                        self._db.execute(f"DELETE FROM {table}")
+                    rows={t.id: row(t) for t in tasks}
+                    hashes={tid: _row_hash(r) for tid, r in rows.items()}
+                    committed=self._persisted_rows[table]
+                    if committed is None:
+                        # First save through this store: read the
+                        # committed hashes once (a legacy row whose
+                        # stored JSON formatting differs rewrites
+                        # once, then matches).
+                        committed={r[0]: _row_hash(tuple(r)) for r in
+                                   self._db.execute(
+                                       f"SELECT {COLS} FROM {table}")}
+                    placeholders=",".join("?"*len(COLS.split(",")))
+                    for tid, r in rows.items():
+                        if committed.get(tid) != hashes[tid]:
+                            self._db.execute(
+                                f"INSERT OR REPLACE INTO {table}({COLS}) "
+                                f"VALUES ({placeholders})", r)
+                    # Ids actually in the table but not in the
+                    # snapshot (moved to the other table, or left
+                    # by an earlier writer) delete individually.
+                    existing={r[0] for r in self._db.execute(
+                        f"SELECT id FROM {table}")}
+                    departed=sorted(existing - rows.keys())
+                    if departed:
+                        self._db.executemany(
+                            f"DELETE FROM {table} WHERE id=?",
+                            [(tid,) for tid in departed])
+                    pending_cache[table]=hashes
                 for w in snap["workers"]:
                     self._db.execute("INSERT OR REPLACE INTO workers VALUES (?,?)",
                                      (w["name"], json.dumps(w, ensure_ascii=False)))
@@ -236,6 +292,11 @@ class SQLiteStore:
                       attribution.get(k, ("", ""))[1])
                      for i, k in enumerate(retained)])
                 self._db.commit()
+                # Only now does the hash cache describe the DB; a
+                # failed save above leaves it matching the
+                # rolled-back state, so the retry rewrites exactly
+                # the rows that never landed.
+                self._persisted_rows.update(pending_cache)
             except Exception:
                 self._db.rollback()
                 raise
@@ -252,6 +313,14 @@ class SQLiteStore:
                 "SELECT key, task_id, worker FROM processed_keys "
                 "ORDER BY seq, rowid").fetchall()
             worker_rows = self._db.execute("SELECT name,data FROM workers").fetchall()
+            # Prime the committed-row hash cache from what was just
+            # read: the next save then writes only rows the load
+            # repairs/resumes actually changed, not the whole
+            # archive again.
+            self._persisted_rows={
+                "tasks": {r[0]: _row_hash(tuple(r)) for r in rows},
+                "archived_tasks": {r[0]: _row_hash(tuple(r))
+                                   for r in archived_rows}}
         repairs = []
         truncations = []  # (task_id, worker, detail) legacy-limit repairs
         def build(r, archived=False):
@@ -296,6 +365,23 @@ class SQLiteStore:
                 (len(r) > 29 and r[29])
                 or (created_by_legacy and not notified
                     and status in (TaskStatus.DONE, TaskStatus.FAILED)))
+            # Rows cascade-failed before that transition settled
+            # its notification: failed, no executor left
+            # (claimed_by cleared by the cascade -- an executor
+            # result failure keeps its worker), dependency error.
+            # No notification was ever owed or can be replayed, so
+            # settle it here instead of leaving it unarchivable
+            # (and blocking its parent) forever. A genuinely
+            # undelivered executor notification keeps claimed_by
+            # and stays pending/restricted.
+            if status == TaskStatus.FAILED and not notified \
+                    and not (r[11] or "") \
+                    and isinstance(r[5], str) and (
+                        r[5].startswith("dependency ")
+                        or r[5] in ("dependency failed",
+                                    "dependency cycle")):
+                notified = True
+                recovery_pending = False
             t = Task(title=r[1], prompt=r[2], id=r[0], status=status, result=r[4] or "",
                      error=r[5] or "", retries=r[6] or 0, created_at=r[7] or time.time(),
                      finished_at=r[8] or 0.0, depends_on=deps,

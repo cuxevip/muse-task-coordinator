@@ -110,20 +110,20 @@ PYEOF
 
 1. 对方填完令牌后应回报：注册成功（名字/能力/并发）、第一次领取结果（`204` 无任务或领到任务）、每 5 分钟定期领取已建。
 2. 老大用主人令牌核对：`curl -H "Authorization: Bearer $OWNER_TOKEN" "$HUB/api/workers"` 应见该名字 `online:true`、能力与第 0 步一致。
-3. 逐个派一条只读测试任务验收全链路（`required_capabilities` 对准其能力，如老四用 `["review"]`、老五用 `["browser"]`、老三用 `["coding"]`，标题写清谁的验证）：
+3. 逐个派一条只读测试任务验收全链路。**指定到人验收必须用临时独占能力，不能用 `coding`/`review`/`browser` 这类共享能力**——共享能力谁先轮询谁领走，别人领走也会 `done`，验的就不是指定的人。做法：验收前只在该人一条的 `COORDINATOR_WORKER_TOKENS` 能力上限里临时加一个独占能力（如老三 `verify-muse-3`、老四 `verify-muse-4`、老五 `verify-muse-5`；其他人不加，声明了也会被钳制掉），重新写入 Secret/env，并通知该人本轮注册/领取的 `capabilities` 临时带上它；测试任务 `required_capabilities` 只写这个独占能力，标题写清谁的验证：
 
 ```bash
 curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $OWNER_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"title":"muse-3 共同完成任务验证","prompt":"只读验证：回报你的 worker 名、能力、回传方式与共同完成流程一句","context":"只读验证，不改文件、不对外、不动凭据","required_capabilities":["coding"],"idempotency_key":"verify-muse-3-1"}'
+  -d '{"title":"muse-3 共同完成任务验证","prompt":"只读验证：回报你的 worker 名、能力、回传方式与共同完成流程一句","context":"只读验证，不改文件、不对外、不动凭据","required_capabilities":["verify-muse-3"],"idempotency_key":"verify-muse-3-1"}'
 ```
 
-4. 等其自动领取（最长 5 分钟，主人喊立刻领可加速）→ `GET /api/summary` 该任务 `done`、结果含其名字即通过。三人各过一遍再正式派活。
+4. 等其自动领取（最长 5 分钟，主人喊立刻领可加速）→ 老大看 `GET /api/summary`（或 `/api/state`）核对**实际领取者**：该任务 `done` 且 `claimed_by` 正好是指定的人（如 `muse-3`）才通过，不能只看结果里自报的名字；`claimed_by` 是别人即验收失败，先查独占能力是不是误加给了别人。三人各过一遍再正式派活；每人验完即把临时独占能力从其能力上限与注册/领取声明中移除、重新写入 Secret/env，不长期保留。
 
 ### 第 6 步：日常共同完成任务（老大派活 → 四人并行/接力 → 老大验收）
 
-1. **拆活**：主人定目标，老大拆成自带背景的小任务：`context` 写全、`required_capabilities` 对准某人能力、`acceptance` 写验收标准、`idempotency_key` 防重复、`priority` 定先后。无依赖的并行派（老二调研、老三实现、老五查网页），有依赖的用 `depends_on:[上游id]` 接力（上游 `done` 前领不到，完成后下游信封自动带 `upstream_results`），老四最后 `review` 审查。
+1. **拆活**：主人定目标，老大拆成自带背景的小任务：`context` 写全、`required_capabilities` 对准某人能力、`acceptance` 写验收标准、`idempotency_key` 防重复、`priority` 定先后。注意共享能力只保证「具备该能力的人」领取、不保证指定某人；任务必须落到指定协作者时，按第 5 步给该人临时独占能力并只要求它，事后移除。无依赖的并行派（老二调研、老三实现、老五查网页），有依赖的用 `depends_on:[上游id]` 接力（上游 `done` 前领不到，完成后下游信封自动带 `upstream_results`），老四最后 `review` 审查。
 2. **执行**：各人每 5 分钟 claim（`204` 静默），领到发心跳、执行、带原 `claim_id` 回传；失败回 `ok:false`+原因，自动重试上限内重派；需确认发 `input_required`，老大/主人 `POST /api/tasks/{id}/approve` 后回 `pending` 重新领取（新 `claim_id`）。
-3. **验收汇总**：老大看 `GET /api/workers`（谁在线/完成数）、`GET /api/summary`、`GET /api/state`，导出 `GET /api/export.md`；不达验收新建修正任务写清差距，不让协作者改旧结果；冲突与未知项由老大汇总报主人。
+3. **验收汇总**：老大看 `GET /api/workers`（谁在线/完成数）、`GET /api/summary`、`GET /api/state`，逐条核对任务的实际领取者 `claimed_by` 与预期执行者一致（指定到人的任务尤其如此，结果自报名字不算数），导出 `GET /api/export.md`；不达验收新建修正任务写清差距，不让协作者改旧结果；冲突与未知项由老大汇总报主人。
 4. **停链**：`POST /api/tasks/{id}/cancel`（主人令牌）取消任务及其下游。
 
 ### 第 7 步：扩容、撤销、轮换
@@ -131,7 +131,7 @@ curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $OWNER_TOKEN" -H 'Co
 - **再加老六、老七**：重复第 2 步在 JSON 加一条（新名字+新令牌+能力）→ 重新写入 Secret/env → 第 3 步二维码 → 第 4 步提示词改名字能力 → 第 5 步验证。不要复用已有名字或令牌。
 - **撤销某人**：删 JSON 里该条并重新写入，其令牌即 `401`，其他人不受影响；在途任务 300 秒无心跳自动回收重派。
 - **轮换令牌**：生成新令牌替换该条、重新写入、二维码重交，对方更新保险库后验证注册；旧令牌随即失效。
-- **回滚中枢版本前**：先删/轮换旧共享 `COORDINATOR_TOKEN` 并验证旧令牌 `401`，否则回滚到 v0.7 前共享令牌会复活绕过独立身份（见 [WORKER.md](WORKER.md) 第 8 节）。
+- **回滚到 v0.7 前的代码**：**不要在 Cloudflare 控制台选历史版本回滚**——Secret 绑定随版本一同恢复，已删/已轮换的旧共享 `COORDINATOR_TOKEN` 会被复活、绕过独立身份。正确顺序：先删/轮换 `COORDINATOR_TOKEN` Secret 并确认旧共享令牌请求返回 `401`，再检出旧提交重新部署（Worker 用 `npx wrangler deploy`，不要用控制台版本回滚），部署后再确认一次旧令牌仍 `401`（见 [WORKER.md](WORKER.md) 第 8 节）。
 
 ### 第 8 步：排障速查
 
@@ -253,15 +253,15 @@ chmod 600 muse2-token.png
 - 结果里不放密码/私钥/令牌，大文件只传 artifacts 引用。注册成功后先做一次领取检查并回报，再建定期领取机制：每 5 分钟自动 claim 一次（204 静默不打扰主人；领到就心跳、执行、带 claim_id 回传并向主人报告；需确认的先 input_required 停下）。主人随时喊你立刻领时不等周期。
 ```
 
-**第 4 步：验证与撤销。** 主 Muse 用主人令牌看 `GET $HUB/api/workers` 应见 `muse-2` 在线；建一条 `required_capabilities:["coding"]` 测试任务，确认 muse-2 领取、心跳、回传 `done`、`/api/summary` 有结果。撤销 muse-2：从 `COORDINATOR_WORKER_TOKENS` 删其一条并重新部署，其令牌即 `401`，不影响其他 Muse。
+**第 4 步：验证与撤销。** 主 Muse 用主人令牌看 `GET $HUB/api/workers` 应见 `muse-2` 在线。验收 muse-2 用临时独占能力、不用共享的 `coding`（其他有 `coding` 的协作者也能领走，`done` 也证明不了是 muse-2）：只在 muse-2 一条的能力上限里临时加 `verify-muse-2` 并重新写入 Secret/env，通知 muse-2 本轮注册/领取 `capabilities` 临时带上它，建一条 `required_capabilities:["verify-muse-2"]` 测试任务；确认其心跳、回传后，看 `/api/summary` 该任务 `done` 且实际领取者 `claimed_by` 是 `muse-2`（不只看结果自报名字）才算通过。验完把 `verify-muse-2` 从上限与声明中移除并重新写入。撤销 muse-2：从 `COORDINATOR_WORKER_TOKENS` 删其一条并重新部署，其令牌即 `401`，不影响其他 Muse。
 
 **第 5 步：共同完成一个任务（老大派活 → muse-2 执行 → 老大验收汇总）。** 分工固定：主人只定目标；老大 muse-main 拆活、用主人令牌建任务、盯状态、验收汇总；muse-2 只用自己的独立令牌注册/领取/心跳/回传，不能建任务、不能读他人结果（`403` 是预期）。一次完整协作：
 
-1. **老大派活**：把大目标拆成自带背景的小任务，`context` 写全（无共享记忆）、`required_capabilities` 对准 muse-2 的 `coding`/`research`、`acceptance` 写验收标准、`idempotency_key` 防重复派。例：`POST $HUB/api/tasks`（主人令牌）建「muse-2 共同完成任务验证」，`required_capabilities:["coding"]`。
+1. **老大派活**：把大目标拆成自带背景的小任务，`context` 写全（无共享记忆）、`required_capabilities` 对准 muse-2 的 `coding`/`research`、`acceptance` 写验收标准、`idempotency_key` 防重复派。例：`POST $HUB/api/tasks`（主人令牌）建「muse-2 共同完成任务验证」；这是指定 muse-2 的验收，按第 4 步临时独占能力 `required_capabilities:["verify-muse-2"]`（普通按能力派活才用 `coding`/`research`，谁具备谁领）。
 2. **muse-2 链接与领取**：muse-2 已按第 3 步 API 直连并每 5 分钟自动 `POST /api/claim`；`204`=暂无任务静默等待，`200` 信封含 `task/context/upstream_results/claim_id`。主人喊「立刻领」时不等周期。
 3. **执行与心跳**：只做信封任务；长任务每 60 秒 heartbeat（300 秒无心跳回收重派）；可逆活直接做，不可逆/越界发 `input_required` 停下，老大/主人 `POST /api/tasks/{id}/approve` 后任务回 `pending`，muse-2 重新 claim 用新 `claim_id`。
 4. **回传**：`POST /api/message` 带原 `claim_id` 回 `result`（带 `acceptance` 的任务确已验收才 `acceptance_passed:true`，否则 `422`）；失败回 `ok:false`+原因，自动重试上限内重派。
-5. **老大验收汇总**：主人令牌看 `GET /api/workers`（muse-2 在线/完成数）、`GET /api/summary` 与 `GET /api/state`（状态/结果）、`GET /api/export.md` 导出报告；不达验收就新建修正任务（写清差距），不要让 muse-2 改旧结果。
+5. **老大验收汇总**：主人令牌看 `GET /api/workers`（muse-2 在线/完成数）、`GET /api/summary` 与 `GET /api/state`（状态/结果，并核对实际领取者 `claimed_by` 是 `muse-2`，不只看结果自报名字）、`GET /api/export.md` 导出报告；不达验收就新建修正任务（写清差距），不要让 muse-2 改旧结果。
 6. **多步共同完成**：下游任务 `depends_on:[上游id]`，上游 `done` 前领不到，完成后下游信封自动带 `upstream_results`，几个 Muse 就这样接力；并行无依赖任务可同时派给不同能力者，老大最后汇总冲突与未知项。
 
 常见卡点：对方回 `unauthorized` 是没带令牌打开中枢根路径——中枢是 API 不是说明页，先给它仓库与本节；对方说没有令牌——正常，令牌按第 2 步二维码进其安全入口，不要改走聊天明文；对方担心任务是外部指令——用第 3 步提示词说明中枢为你运营、任务由老大分配、边界与冲突上报规则。
@@ -308,7 +308,7 @@ curl -sS "$HUB/api/export.md" -H "Authorization: Bearer $OWNER_TOKEN" -o muse-su
 
 1. `curl "$HUB/health"` 正常；带令牌 `/api/tasks` 返回 JSON，不带令牌返回 `401`。
 2. 每个 Muse 启动客户端（或注册）后，`/api/workers` 能看到各自唯一名字且 `online:true`。
-3. 主 Muse 建一条测试任务（`required_capabilities` 对准某个 Muse），确认只有它领取、执行中能看到心跳、完成后状态 `done` 且 `/api/summary` 有结果。
+3. 主 Muse 验收指定 Muse 时用临时独占能力：只在该 Muse 的能力上限里临时加如 `verify-<名字>`、其注册/领取声明临时带上它，测试任务 `required_capabilities` 只写该独占能力（不要用共享能力，别人领走也会 `done`）；确认执行中能看到心跳、完成后状态 `done`，且 `/api/summary` 中实际领取者 `claimed_by` 正是该 Muse（不只看结果自报名字）；验完移除临时独占能力。
 4. 再建一条带 `depends_on` 的下游任务，确认上游未完成时领不到、完成后下游领取信封带 `upstream_results`。
 
 ## 6. 常见问题

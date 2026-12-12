@@ -6,6 +6,13 @@ import { CoordinatorHub } from "../src/worker.js";
 // (like the real thing, so unsaved mutations never leak into the store),
 // put() accepts an entries object, list/delete work by prefix/key list.
 // store.failPutWhen(entries) may be set to make matching puts throw.
+// Like the real SQLite-backed Durable Object, one key+value pair may
+// not exceed 2 MB: put() measures the JSON UTF-8 byte size of every
+// single value (plus its key) and throws past the limit, so a commit
+// that would store an over-limit active set fails here too.
+const DO_KEY_VALUE_MAX_BYTES = 2000000;
+const storedPairBytes = (key, value) => new TextEncoder()
+  .encode(key + JSON.stringify(value)).length;
 function makeState(store) {
   return { storage: {
     get: async k => Array.isArray(k)
@@ -16,6 +23,10 @@ function makeState(store) {
       const entries = typeof k === "object" ? k : { [k]: v };
       if (Object.keys(entries).length > 128)
         throw new RangeError("put supports up to 128 pairs");
+      for (const [key, value] of Object.entries(entries))
+        if (storedPairBytes(key, value) > DO_KEY_VALUE_MAX_BYTES)
+          throw new RangeError(
+            `key+value for ${key} exceeds the 2 MB Durable Object limit`);
       if (store.failPutWhen && store.failPutWhen(entries))
         throw new Error("injected storage failure");
       for (const [key, value] of Object.entries(entries))
@@ -2377,8 +2388,10 @@ test("explicit archive/unarchive skip reasons and validation", async () => {
     post(h, "/api/maintenance/unarchive", body, owner);
 
   // request validation matches Python (400, nothing moves)
+  // limit: 0 / fraction / string are rejected; null is Python
+  // None, i.e. omitted (default) -- covered by its own test below
   for (const body of [{ limit: 0 }, { limit: 10001 }, { limit: "2" },
-      { limit: 1.5 }, { limit: null }, { task_ids: "a" },
+      { limit: 1.5 }, { task_ids: "a" },
       { task_ids: [""] }, { task_ids: [1] }]) {
     assert.equal((await archive(body)).status, 400,
       JSON.stringify(body));
@@ -2490,4 +2503,328 @@ test("unarchive is quota-bound", async () => {
   assert.equal(res.active_count, 10000);
   assert.equal(res.archived_count, 1);
   assert.equal(store.has("archived:old"), true);
+});
+
+test("archive limit null is omitted (default 1000); 0/fraction/string rejected", async () => {
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, depends_on: [], context: "",
+    claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "anon", notified: false, status: "canceled" };
+  const seed = () => new Map([["tasks",
+    Array.from({ length: 1005 }, (_, i) =>
+      ({ ...base, id: `t-${i}`, finished_at: 2000 + i }))]]);
+  for (const body of [{}, { limit: null }]) {
+    const store = seed();
+    const h = new CoordinatorHub(makeState(store),
+      { ALLOW_NO_AUTH: "1" });
+    h.store = store;
+    for (const bad of [{ limit: 0 }, { limit: 1.5 }, { limit: "2" }])
+      assert.equal((await post(h, "/api/maintenance/archive", bad))
+        .status, 400, JSON.stringify(bad));
+    assert.equal(store.get("tasks").length, 1005);
+    const res = await (await post(h, "/api/maintenance/archive",
+      body)).json();
+    // omitted and null take the same 1000 default, oldest first
+    assert.equal(res.archived.length, 1000, JSON.stringify(body));
+    assert.equal(res.archived[0], "t-0");
+    assert.equal(res.archived.at(-1), "t-999");
+    assert.equal(res.active_count, 5);
+  }
+});
+
+test("notification send failure stays recoverable; unconfigured settles", async () => {
+  const h = hub({ NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  let attempts = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    attempts++;
+    if (attempts === 1) return new Response("busy", { status: 503 });
+    if (attempts === 2) throw new Error("network down");
+    return new Response("ok");
+  };
+  try {
+    const a = await (await post(h, "/api/tasks",
+      { title: "A", prompt: "p" })).json();
+    await post(h, "/api/claim", { worker: "w" });
+    const msg = { type: "result", task_id: a.task.id, worker: "w",
+      ok: true, result: "done", idempotency_key: "notify-fail-1" };
+    // 503: not delivery -- no notified record, flag clear, and
+    // archive retains the task instead of stranding the notice
+    assert.equal((await post(h, "/api/message", msg)).status, 200);
+    assert.equal(attempts, 1);
+    assert.equal(h.store.has("notified:" + a.task.id), false);
+    let list = await (await get(h, "/api/tasks")).json();
+    assert.equal(list.tasks[0].notified, false);
+    let arch = await (await post(h, "/api/maintenance/archive",
+      { task_ids: [a.task.id] })).json();
+    assert.deepEqual(arch.archived, []);
+    assert.deepEqual(arch.skipped,
+      { [a.task.id]: "notification_pending" });
+    // network failure on replay: still undelivered, still retained
+    await post(h, "/api/message", msg);
+    assert.equal(attempts, 2);
+    assert.equal(h.store.has("notified:" + a.task.id), false);
+    arch = await (await post(h, "/api/maintenance/archive",
+      { task_ids: [a.task.id] })).json();
+    assert.deepEqual(arch.skipped,
+      { [a.task.id]: "notification_pending" });
+    // recovery: the next replay delivers, records, and only then
+    // does the task become archivable; no duplicate send after
+    await post(h, "/api/message", msg);
+    assert.equal(attempts, 3);
+    assert.equal(h.store.has("notified:" + a.task.id), true);
+    list = await (await get(h, "/api/tasks")).json();
+    assert.equal(list.tasks[0].notified, true);
+    await post(h, "/api/message", msg);
+    assert.equal(attempts, 3);
+    arch = await (await post(h, "/api/maintenance/archive",
+      { task_ids: [a.task.id] })).json();
+    assert.deepEqual(arch.archived, [a.task.id]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  // no channel configured: nothing is pending, the terminal task
+  // settles as notified and archives immediately
+  const h2 = hub();
+  const b = await (await post(h2, "/api/tasks",
+    { title: "B", prompt: "p" })).json();
+  await post(h2, "/api/claim", { worker: "w" });
+  await post(h2, "/api/message", { type: "result", task_id: b.task.id,
+    worker: "w", ok: true, result: "done",
+    idempotency_key: "notify-none-1" });
+  assert.equal(h2.store.has("notified:" + b.task.id), true);
+  const arch2 = await (await post(h2, "/api/maintenance/archive",
+    { task_ids: [b.task.id] })).json();
+  assert.deepEqual(arch2.archived, [b.task.id]);
+  // a failed send is recoverable even without an idempotency
+  // key: the executor's replay re-sends (payload never applied),
+  // another worker's replay does not
+  const h3 = hub({ NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  let attempts3 = 0;
+  globalThis.fetch = async () => {
+    attempts3++;
+    return attempts3 === 1
+      ? new Response("busy", { status: 503 }) : new Response("ok");
+  };
+  try {
+    const c = await (await post(h3, "/api/tasks",
+      { title: "C", prompt: "p" })).json();
+    await post(h3, "/api/claim", { worker: "w" });
+    await post(h3, "/api/message", { type: "result",
+      task_id: c.task.id, worker: "w", ok: true, result: "done" });
+    assert.equal(attempts3, 1);
+    assert.equal(h3.store.has("notified:" + c.task.id), false);
+    assert.equal(
+      h3.store.has("notification-recovery:" + c.task.id), true);
+    const wrong = await post(h3, "/api/message", { type: "result",
+      task_id: c.task.id, worker: "other", claim_id: "stale",
+      ok: true, result: "done" });
+    assert.equal(wrong.status, 409);
+    assert.equal(attempts3, 1);
+    const replay = await post(h3, "/api/message", { type: "result",
+      task_id: c.task.id, worker: "w", claim_id: "stale",
+      ok: false, error: "must not apply" });
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).deduplicated, true);
+    assert.equal(attempts3, 2);
+    assert.equal(h3.store.has("notified:" + c.task.id), true);
+    assert.equal(
+      h3.store.has("notification-recovery:" + c.task.id), false);
+    const list3 = await (await get(h3, "/api/tasks")).json();
+    assert.equal(list3.tasks[0].status, "done");
+    assert.equal(list3.tasks[0].result, "done");
+    const arch3 = await (await post(h3, "/api/maintenance/archive",
+      { task_ids: [c.task.id] })).json();
+    assert.deepEqual(arch3.archived, [c.task.id]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("cascade-failed dependents archive as notification-settled", async () => {
+  // parent's own notification fails (503): it stays retained,
+  // while the cascade-failed child/grandchild -- which never ran
+  // and are owed no notification -- are settled (notified flag
+  // set, no delivery record) and archive freely
+  const h = hub({ NOTIFY_WEBHOOK_URL: "https://notify.example/hook",
+    MAX_RETRIES: "0" });
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response("busy", { status: 503 });
+  try {
+    const parent = await (await post(h, "/api/tasks",
+      { title: "P", prompt: "p" })).json();
+    const child = await (await post(h, "/api/tasks",
+      { title: "C", prompt: "p", depends_on: [parent.task.id] })).json();
+    const grand = await (await post(h, "/api/tasks",
+      { title: "G", prompt: "p", depends_on: [child.task.id] })).json();
+    await post(h, "/api/claim", { worker: "w" });
+    await post(h, "/api/message", { type: "result",
+      task_id: parent.task.id, worker: "w", ok: false,
+      error: "boom", idempotency_key: "cascade-1" });
+    const stored = h.store.get("tasks");
+    for (const id of [child.task.id, grand.task.id]) {
+      const t = stored.find(x => x.id === id);
+      assert.equal(t.status, "failed");
+      assert.equal(t.cascade_failed, true);
+      assert.equal(t.notified, true);
+      assert.equal(t.notification_recovery_pending, false);
+      assert.equal(h.store.has("notified:" + id), false);
+    }
+    const arch = await (await post(h, "/api/maintenance/archive",
+      { task_ids: [grand.task.id, child.task.id,
+                   parent.task.id] })).json();
+    assert.deepEqual(arch.archived, [grand.task.id, child.task.id]);
+    assert.deepEqual(arch.skipped,
+      { [parent.task.id]: "notification_pending" });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  // legacy cascade failure (no marker field; dependency_failed
+  // event is the evidence) archives too, while a directly failed
+  // task with an undelivered notification -- and a cascade task
+  // with an explicit recovery pending -- stay retained
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
+    context: "", claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "anon", notified: false, status: "failed" };
+  const store = new Map([
+    ["tasks", [
+      { ...base, id: "legacy", error: "dependency x failed" },
+      { ...base, id: "direct", error: "boom" },
+      { ...base, id: "pending", cascade_failed: true,
+        notification_recovery_pending: true,
+        error: "dependency x failed" },
+      // delivered (notified record) but the stored snapshot still
+      // carries the recovery flag: settled wins, it archives
+      { ...base, id: "settled",
+        notification_recovery_pending: true, error: "boom" },
+    ]],
+    ["notified:settled", { task_id: "settled", ts: 2000 }],
+    ["events", [{ seq: 1, ts: 2000, type: "dependency_failed",
+      task_id: "legacy", worker: "", detail: { dependency: "x" } }]],
+  ]);
+  const h2 = new CoordinatorHub(makeState(store),
+    { ALLOW_NO_AUTH: "1",
+      NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  h2.store = store;
+  const arch2 = await (await post(h2, "/api/maintenance/archive",
+    { task_ids: ["legacy", "direct", "pending", "settled"] })).json();
+  assert.deepEqual(arch2.archived, ["legacy", "settled"]);
+  assert.deepEqual(arch2.skipped, { direct: "notification_pending",
+    pending: "notification_pending" });
+});
+
+test("unarchive order matches Python rounds: A, B depends on A, C", async () => {
+  // Two restore slots (here the byte budget admits exactly two of
+  // the three; the count quota binds the same selection loop):
+  // the shared two-hub rule is dependency-depth rounds, so A and
+  // C (round 1) restore and B (round 2, depends on A) is skipped
+  // -- never A then the newly-unblocked B ahead of C.
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
+    claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "anon", notified: true, status: "done" };
+  const store = new Map([
+    ["tasks", [{ ...base, id: "active", status: "pending",
+      finished_at: 0, context: "x".repeat(700000) }]],
+    ["archived:a", { ...base, id: "a",
+      context: "x".repeat(600000) }],
+    ["archived:b", { ...base, id: "b", depends_on: ["a"],
+      context: "x".repeat(600000) }],
+    ["archived:c", { ...base, id: "c",
+      context: "x".repeat(600000) }],
+    ["archived_count", 3],
+  ]);
+  const h = new CoordinatorHub(makeState(store),
+    { ALLOW_NO_AUTH: "1" });
+  h.store = store;
+  const res = await (await post(h, "/api/maintenance/unarchive",
+    { task_ids: ["a", "b", "c"] })).json();
+  assert.deepEqual(res.restored, ["a", "c"]);
+  assert.deepEqual(res.skipped, { b: "storage_limit" });
+  assert.equal(store.has("archived:b"), true);
+  assert.ok(storedPairBytes("tasks", store.get("tasks")) <=
+    DO_KEY_VALUE_MAX_BYTES);
+});
+
+test("unarchive never commits an over-limit active set", async () => {
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
+    claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "anon", notified: true, status: "done" };
+  const store = new Map([
+    ["tasks", [{ ...base, id: "active", status: "pending",
+      finished_at: 0, context: "x".repeat(1800000) }]],
+    // big alone would push the single "tasks" value past 2 MB
+    ["archived:big", { ...base, id: "big",
+      context: "x".repeat(300000) }],
+    ["archived:small", { ...base, id: "small", context: "" }],
+    ["archived:child", { ...base, id: "child",
+      depends_on: ["big"], context: "" }],
+    ["archived_count", 3],
+  ]);
+  const h = new CoordinatorHub(makeState(store),
+    { ALLOW_NO_AUTH: "1" });
+  h.store = store;
+  const res = await (await post(h, "/api/maintenance/unarchive",
+    { task_ids: ["big", "small", "child"] })).json();
+  // big is left archived with an explicit reason, its dependent
+  // stays gated on it, and the small independent task still fits
+  assert.deepEqual(res.restored, ["small"]);
+  assert.deepEqual(res.skipped, { big: "storage_limit",
+    child: "dependency_archived" });
+  assert.equal(res.archived_count, 2);
+  assert.equal(store.has("archived:big"), true);
+  assert.equal(store.has("archived:child"), true);
+  assert.deepEqual(store.get("tasks").map(t => t.id),
+    ["active", "small"]);
+  assert.ok(storedPairBytes("tasks", store.get("tasks")) <=
+    DO_KEY_VALUE_MAX_BYTES);
+  // every stored pair respects the single-value limit the double
+  // enforces on put()
+  for (const [key, value] of store)
+    assert.ok(storedPairBytes(key, value) <= DO_KEY_VALUE_MAX_BYTES,
+      key);
+});
+
+test("creating a dependent of an archived parent is refused", async () => {
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
+    context: "", claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "anon", notified: true, status: "done" };
+  const store = new Map([
+    ["archived:parent", { ...base, id: "parent" }],
+    ["archived_count", 1],
+  ]);
+  const h = new CoordinatorHub(makeState(store),
+    { ALLOW_NO_AUTH: "1" });
+  h.store = store;
+  const body = { title: "child", prompt: "p",
+    depends_on: ["parent"], idempotency_key: "child-1" };
+  const refused = await post(h, "/api/tasks", body);
+  assert.equal(refused.status, 400);
+  const refusedJson = await refused.json();
+  assert.match(refusedJson.error, /archived/);
+  assert.match(refusedJson.error, /unarchive/);
+  assert.equal(refusedJson.archived_dependency, "parent");
+  // nothing stored, key not consumed
+  assert.equal((store.get("tasks") || []).length, 0);
+  // restore the parent, then the same key creates the child
+  const unarch = await (await post(h, "/api/maintenance/unarchive",
+    { task_ids: ["parent"] })).json();
+  assert.deepEqual(unarch.restored, ["parent"]);
+  const created = await post(h, "/api/tasks", body);
+  assert.equal(created.status, 201);
+  const createdJson = await created.json();
+  assert.equal(createdJson.deduplicated, false);
+  assert.deepEqual(createdJson.task.depends_on, ["parent"]);
+  // a merely missing dependency is unchanged (still allowed)
+  const missing = await post(h, "/api/tasks",
+    { title: "orphan", prompt: "p", depends_on: ["missing"] });
+  assert.equal(missing.status, 201);
 });

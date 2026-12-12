@@ -9,6 +9,14 @@ const BODY_MAX_BYTES = 1024 * 1024;  // 请求正文上限 1MiB，读取时按�
 const EVENT_LIMIT = 10000;
 const EVENT_DETAIL_MAX_BYTES = 4096;  // 单条事件 detail 上限，超限只留摘要
 const MAX_TASKS = 10000, MAX_WORKERS = 256;
+// SQLite-backed Durable Objects cap one key+value pair at 2 MB. The
+// active task list is a single "tasks" value, so unarchive must
+// budget the serialized active set against this before committing
+// (JSON UTF-8 bytes are the storable-size estimate; the key counts).
+const DO_KEY_VALUE_MAX_BYTES = 2000000;
+const ACTIVE_TASKS_MAX_BYTES = DO_KEY_VALUE_MAX_BYTES - "tasks".length;
+const serializedBytes = (v) =>
+  new TextEncoder().encode(JSON.stringify(v)).length;
 const MAX_ARTIFACTS = 100;  // unique artifact references per task (after dedup)
 const MAX_ARTIFACT_NAME = 500, MAX_ARTIFACT_URL = 4096;
 const PRIORITY_MIN = -1000, PRIORITY_MAX = 1000;
@@ -141,9 +149,12 @@ function validateDependsOn(v) {
 }
 // Archive maintenance request fields (Python archive_terminal /
 // unarchive_tasks validation): limit is an integer in
-// [1, MAX_TASKS] (default 1000 at the route), task_ids a list of at
-// most MAX_TASKS non-empty id strings, deduped in order.
+// [1, MAX_TASKS]; omitted and explicit null are the same Python
+// None and take the 1000 default, while 0, fractions and strings
+// are rejected. task_ids a list of at most MAX_TASKS non-empty id
+// strings, deduped in order.
 function parseArchiveLimit(v) {
+  if (v == null) return Math.min(1000, MAX_TASKS);
   if (!Number.isInteger(v) || v < 1 || v > MAX_TASKS) {
     const e = new Error(`limit must be between 1 and ${MAX_TASKS}`);
     e.status = 400;
@@ -214,6 +225,12 @@ function normalizeTask(t) {
     : typeof t.created_by === "string" ? t.created_by : "";
   t.notified = !!t.notified;
   t.notification_recovery_pending = !!t.notification_recovery_pending;
+  // Cascade-failed dependents never ran and are owed no terminal
+  // notification; cascade() settles them as notified. This
+  // marker (or, for legacy rows predating it, the
+  // dependency_failed event) lets archive tell them from a
+  // directly failed task whose notification is undelivered.
+  t.cascade_failed = !!t.cascade_failed;
   return t;
 }
 function normalizeWorker(w) {
@@ -794,10 +811,15 @@ export class CoordinatorHub {
   // dependent-first within one call), nor while its terminal
   // notification is undelivered
   // (done/failed with notified clear -- the notified:<id> record is
-  // the delivery authority -- or a recovery pending), so dependency
-  // gating, upstream results and notification recovery keep
-  // working. Archived tasks are preserved whole in archived:<id>
-  // records; creation idempotency tombstones, result processed-key
+  // the delivery authority -- or a recovery pending), so
+  // dependency gating, upstream results and notification
+  // recovery keep working. Cascade-failed dependents are the
+  // exception: they never ran, no notification is sent for them,
+  // and requiring the marker would retain them forever; an
+  // explicit recovery-pending marker or an in-flight
+  // notification still blocks them. Archived tasks are preserved
+  // whole in archived:<id> records; creation idempotency
+  // tombstones, result processed-key
   // records and notified:<id> records are all left in place, so
   // replays keep deduplicating after archiving, and unarchive
   // restores them. The remaining task list, archived records,
@@ -822,15 +844,32 @@ export class CoordinatorHub {
           .map(t => t.id);
     const candidateSet = new Set(candidateIds);
     const candidateIndex = new Map(candidateIds.map((id, i) => [id, i]));
+    // Legacy cascade failures predate the cascade_failed marker;
+    // their dependency_failed trace event is the evidence. A
+    // directly failed task has no such event, so an undelivered
+    // notification still retains it.
+    const cascadeFailedIds = new Set(events
+      .filter(ev => ev.type === "dependency_failed")
+      .map(ev => ev.task_id));
     const baseReason = (tid) => {
       const t = byId.get(tid);
       if (!t) return "missing";
       if (!TERMINAL_STATUSES.has(t.status)) return "not_terminal";
-      if ((t.status === "done" || t.status === "failed") &&
-          (!(t.notified || notifiedIds.has(tid)) ||
-           t.notification_recovery_pending ||
-           this._notifyClaims.has(tid)))
-        return "notification_pending";
+      if (t.status === "done" || t.status === "failed") {
+        const cascadeFailed = t.status === "failed" &&
+          (t.cascade_failed || cascadeFailedIds.has(tid));
+        // Settled = notified flag or the notified:<id> delivery
+        // record. A recovery-pending flag left in the stored
+        // snapshot from before delivery does not unsettle it
+        // (delivery is recorded outside the tasks snapshot, so
+        // the flag there can lag); it only blocks while the
+        // notification is genuinely undelivered.
+        const settled = t.notified || notifiedIds.has(tid);
+        if ((!settled && !cascadeFailed) ||
+            (t.notification_recovery_pending && !settled) ||
+            this._notifyClaims.has(tid))
+          return "notification_pending";
+      }
       return null;
     };
     // Pass semantics without O(n^2) rescans (Python archive_terminal
@@ -939,8 +978,10 @@ export class CoordinatorHub {
   // dependency order within the batch -- a task whose dependency is
   // still archived (and not restored by this call) is skipped, so a
   // restored child never sits gated on a missing parent -- and
-  // quota-bound, with per-id skip reasons. Creation idempotency
-  // tombstones stay in place either way; the archived record is
+  // bound by both the active-task quota and the storable byte
+  // size of the single active-set value, with per-id skip
+  // reasons. Creation idempotency tombstones stay in place
+  // either way; the archived record is
   // deleted in the same commit that restores the task.
   async unarchiveTasks(tasks, events, taskIds) {
     const activeIds = new Set(tasks.map(t => t.id));
@@ -955,11 +996,7 @@ export class CoordinatorHub {
     }
     // Which dependencies are currently archived outside the batch
     // (an active dependency never blocks, a missing one does not
-    // either -- Python parity). Pass semantics without O(n^2)
-    // rescans: a candidate restores in the pass after its last
-    // archived candidate dependency, so its round is
-    // 1 + max(dependency rounds); restore order is
-    // (round, input order), cut at the active quota.
+    // either -- Python parity).
     const archivedOutside = new Set();
     for (const t of archivedById.values())
       for (const dep of repairDependsOn(t.depends_on))
@@ -968,6 +1005,17 @@ export class CoordinatorHub {
             await this.state.storage.get(archivedTaskKey(dep)))
           archivedOutside.add(dep);
     const inputIndex = new Map(taskIds.map((id, i) => [id, i]));
+    // Restore order is the shared two-hub rule (Python
+    // unarchive_tasks parity): rounds by dependency depth within
+    // the batch -- a task is eligible in the round after its last
+    // archived batch dependency, round 1 when it has none -- and
+    // input order within a round, cut at the quota/byte budget.
+    // So with two slots and task_ids [A, B, C] where B depends on
+    // A, both hubs restore A and C (round 1) and skip B, never A
+    // then the newly-unblocked B ahead of C. Rounds are computed
+    // in topological order without O(n^2) rescans; candidates
+    // blocked by an archived dependency outside the batch, or in
+    // a cycle, never queue.
     const unresolvedDeps = new Map();
     const dependents = new Map();
     for (const [tid, t] of archivedById) {
@@ -981,32 +1029,64 @@ export class CoordinatorHub {
     }
     const blockedOutside = (t) => repairDependsOn(t.depends_on)
       .some(d => archivedOutside.has(d));
-    const round = new Map();
-    const maxDepRound = new Map(
-      [...archivedById.keys()].map(id => [id, 0]));
+    const round = new Map(
+      [...archivedById.keys()].map(id => [id, 1]));
     const queue = [...archivedById.keys()].filter(id =>
       unresolvedDeps.get(id) === 0 &&
       !blockedOutside(archivedById.get(id)));
-    for (const id of queue) round.set(id, 1);
+    const queued = new Set(queue);
     for (let head = 0; head < queue.length; head++) {
       const tid = queue[head];
       for (const child of dependents.get(tid) || []) {
-        maxDepRound.set(child, Math.max(
-          maxDepRound.get(child), round.get(tid)));
+        round.set(child, Math.max(round.get(child),
+          round.get(tid) + 1));
         unresolvedDeps.set(child, unresolvedDeps.get(child) - 1);
         if (unresolvedDeps.get(child) === 0 &&
             !blockedOutside(archivedById.get(child))) {
-          round.set(child, maxDepRound.get(child) + 1);
+          queued.add(child);
           queue.push(child);
         }
       }
     }
-    const capacity = Math.max(0, MAX_TASKS - tasks.length);
-    const restoredIds = [...round.keys()]
+    const restoreOrder = [...queued]
       .sort((a, b) => round.get(a) - round.get(b) ||
-        inputIndex.get(a) - inputIndex.get(b))
-      .slice(0, capacity);
-    const restoredSet = new Set(restoredIds);
+        inputIndex.get(a) - inputIndex.get(b));
+    // Selection in restore order, bounded by BOTH the active-task
+    // count quota and the storable size of the single "tasks"
+    // value: restoring must never commit an active set past the
+    // Durable Object key+value limit, so the serialized byte
+    // budget is checked here, before any write. A candidate that
+    // does not fit the byte budget is skipped with reason
+    // "storage_limit" (a later, smaller independent candidate may
+    // still fit); one whose batch dependency was not restored is
+    // "dependency_archived"; count-quota exhaustion is "quota".
+    const capacity = Math.max(0, MAX_TASKS - tasks.length);
+    let activeBytes = serializedBytes(tasks);
+    const restoredIds = [];
+    const restoredSet = new Set();
+    const skipReason = new Map();
+    for (const tid of restoreOrder) {
+      const t = archivedById.get(tid);
+      const batchDeps = repairDependsOn(t.depends_on)
+        .filter(d => archivedById.has(d));
+      if (!batchDeps.every(d => restoredSet.has(d))) {
+        skipReason.set(tid, "dependency_archived");
+        continue;
+      }
+      if (restoredIds.length >= capacity) {
+        skipReason.set(tid, "quota");
+        continue;
+      }
+      const addedBytes = serializedBytes(t) +
+        (tasks.length + restoredIds.length > 0 ? 1 : 0);  // comma
+      if (activeBytes + addedBytes > ACTIVE_TASKS_MAX_BYTES) {
+        skipReason.set(tid, "storage_limit");
+        continue;
+      }
+      activeBytes += addedBytes;
+      restoredIds.push(tid);
+      restoredSet.add(tid);
+    }
     const restored = restoredIds.map(id => archivedById.get(id));
     for (const t of restored)
       this.record(events, "task_unarchived", t.id, "",
@@ -1020,6 +1100,8 @@ export class CoordinatorHub {
       const t = archivedById.get(tid);
       if (!t)
         skipped[tid] = activeIds.has(tid) ? "not_archived" : "not_found";
+      else if (skipReason.has(tid))
+        skipped[tid] = skipReason.get(tid);
       else if (repairDependsOn(t.depends_on)
                .some(d => stillArchived.has(d)))
         skipped[tid] = "dependency_archived";
@@ -1062,10 +1144,18 @@ export class CoordinatorHub {
       if ((t.status === "pending" || t.status === "input_required") &&
           repairDependsOn(t.depends_on).includes(parentId)) {
         t.status = "failed"; t.error = `dependency ${parentId} failed`;
+        t.cascade_failed = true;
+        // No executor, no notification owed: settled as notified
+        // (the same state as a hub with no channel configured),
+        // so archive maintenance can retire it instead of reading
+        // it as notification-pending forever (Python parity).
+        t.notified = true;
+        t.notification_recovery_pending = false;
         t.finished_at = now(); t.updated_at = now();
         t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
         t.input_request = null;
-        this.record(events, "dependency_failed", t.id, "", { dependency: parentId });
+        this.record(events, "dependency_failed", t.id, "",
+          { dependency: parentId, notification: "not_required" });
         this.cascade(tasks, events, t.id);
       }
   }
@@ -1109,17 +1199,28 @@ export class CoordinatorHub {
                                      { capabilities: w.capabilities });
     return w;
   }
+  // True only when the webhook accepted the notification (2xx).
+  // A non-2xx response (e.g. 503) or a network failure is NOT
+  // delivery: the caller must leave the task un-notified so an
+  // idempotent replay can recover it and archive keeps retaining
+  // it. Notification failure never fails the result itself.
   async notify(task) {
-    const url = this.env.NOTIFY_WEBHOOK_URL; if (!url) return;
-    try { await fetch(url, { method: "POST", headers: {"content-type":"application/json"},
-      body: JSON.stringify({ event: task.status === "done" ? "task_done" : "task_failed",
-        task_id: task.id, title: task.title,
-        body: displayText(task.result || task.error || "").slice(0,500) }) }); } catch {}
+    const url = this.env.NOTIFY_WEBHOOK_URL; if (!url) return false;
+    try {
+      const res = await fetch(url, { method: "POST",
+        headers: {"content-type":"application/json"},
+        body: JSON.stringify({
+          event: task.status === "done" ? "task_done" : "task_failed",
+          task_id: task.id, title: task.title,
+          body: displayText(task.result || task.error || "").slice(0,500) }) });
+      return !!res?.ok;
+    } catch { return false; }
   }
   // At-least-once terminal notification without duplicates: delivery is
-  // recorded in a notified:<task_id> record AFTER notify() runs, so a
-  // crash between the result commit and delivery leaves no record and
-  // an idempotent replay re-triggers it; the in-memory claim keeps
+  // recorded in a notified:<task_id> record only AFTER notify()
+  // confirms acceptance, so a crash -- or a failed send -- between
+  // the result commit and delivery leaves no record and an
+  // idempotent replay re-triggers it; the in-memory claim keeps
   // concurrent copies to a single send.
   async notifyOnce(task) {
     const key = "notified:" + task.id;
@@ -1133,6 +1234,10 @@ export class CoordinatorHub {
         await this.state.storage.put(key,
           { task_id: task.id, ts: now() });
       task.notified = true;
+      task.notification_recovery_pending = false;
+      if (typeof this.state.storage.delete === "function")
+        await this.state.storage.delete(
+          "notification-recovery:" + task.id);
       return;
     }
     if (task.notified || this._notifyClaims.has(task.id)) return;
@@ -1140,9 +1245,25 @@ export class CoordinatorHub {
     if (this._notifyClaims.has(task.id)) return;
     this._notifyClaims.add(task.id);
     try {
-      await this.notify(task);
+      if (!await this.notify(task)) {
+        // Undelivered: write no notified record and keep the flag
+        // clear, so archive maintenance retains the task; leave a
+        // recovery record (outside the tasks snapshot, so no
+        // stale overwrite) so the executor's replay -- keyed or
+        // not -- re-triggers delivery.
+        task.notified = false;
+        task.notification_recovery_pending = true;
+        await this.state.storage.put(
+          "notification-recovery:" + task.id,
+          { task_id: task.id, ts: now() });
+        return;
+      }
       task.notified = true;
+      task.notification_recovery_pending = false;
       await this.state.storage.put(key, { task_id: task.id, ts: now() });
+      if (typeof this.state.storage.delete === "function")
+        await this.state.storage.delete(
+          "notification-recovery:" + task.id);
     } finally {
       this._notifyClaims.delete(task.id);
     }
@@ -1301,8 +1422,13 @@ export class CoordinatorHub {
       // notified:<id> records are the delivery authority (written after
       // notify, outside the tasks snapshot); reflect them in outputs.
       const notified = await this.state.storage.list({ prefix: "notified:" });
-      for (const t of tasks)
+      const recovery = await this.state.storage.list(
+        { prefix: "notification-recovery:" });
+      for (const t of tasks) {
         if (notified.has("notified:" + t.id)) t.notified = true;
+        if (!t.notified && recovery.has("notification-recovery:" + t.id))
+          t.notification_recovery_pending = true;
+      }
     }
     const events = await this.loadEvents();
     // Stall maintenance must see running tasks before heartbeat reap
@@ -1512,6 +1638,23 @@ export class CoordinatorHub {
       }
       if (exceedsCodePoints(key, 256))
         return json({ error: "idempotency_key too long" }, 400);
+      // A dependency on an archived task can never be claimed
+      // (claim paths search the active set only), so accepting it
+      // would strand the new task pending until someone happens
+      // to restore the parent. Refuse up front -- before the task
+      // or its idempotency key is stored, so the corrected retry
+      // after restoring works -- and say how to fix it. (A replay
+      // above still returns the original task; only new creation
+      // is refused. Python parity, message included.)
+      for (const dep of dependsOn) {
+        const archivedParent = await this.state.storage.get(
+          archivedTaskKey(dep));
+        if (archivedParent && archivedParent.id === dep)
+          return json({ error: `depends_on references archived ` +
+            `task ${dep}; restore it first (unarchive) before ` +
+            "creating a dependent task",
+            archived_dependency: dep }, 400);
+      }
       if (tasks.length >= MAX_TASKS)
         return json({ error: "task quota exceeded" }, 429);
       const ts = now();
@@ -1521,7 +1664,7 @@ export class CoordinatorHub {
         created_by: creator,
         status: "pending", result: "", error: "", retries: 0, created_at: ts,
         updated_at: ts, finished_at: 0, depends_on: dependsOn,
-        claim_id: "", notified: false,
+        claim_id: "", notified: false, cascade_failed: false,
         context: body.context || "",
         claimed_by: "", heartbeat_at: 0,
         priority: Math.max(PRIORITY_MIN, Math.min(PRIORITY_MAX, Math.trunc(body.priority || 0))),
@@ -1583,6 +1726,7 @@ export class CoordinatorHub {
       if (!next) { await this.saveEvents(events); return new Response(null, { status: 204 }); }
       next.status = "running"; next.claimed_by = worker;
       next.claim_id = crypto.randomUUID(); next.notified = false;
+      next.cascade_failed = false;
       next.heartbeat_at = now(); next.updated_at = now();
       next.progress_ledger = { ...next.progress_ledger, stalled: false };
       this.record(events, "task_claimed", next.id, next.claimed_by);
@@ -1602,8 +1746,8 @@ export class CoordinatorHub {
         return json({ error: "owner token required" }, 403);
       try {
         if (url.pathname === "/api/maintenance/archive") {
-          const limit = parseArchiveLimit(
-            body.limit === undefined ? 1000 : body.limit);
+          // limit omitted or null: Python None -> default 1000
+          const limit = parseArchiveLimit(body.limit);
           const taskIds = body.task_ids == null
             ? null : parseTaskIds(body.task_ids);
           const { archived, skipped, remaining, retainedTerminal,
@@ -1846,6 +1990,7 @@ export class CoordinatorHub {
           } else {
             t.status = "running"; t.claimed_by = w.name;
             t.claim_id = crypto.randomUUID(); t.notified = false;
+            t.cascade_failed = false;
             t.heartbeat_at = now(); t.updated_at = now();
             t.progress_ledger = { ...t.progress_ledger, stalled: false };
             this.record(events, "task_claimed", t.id, t.claimed_by);
@@ -1866,7 +2011,32 @@ export class CoordinatorHub {
         const legacyRecovery = key && processedEntry?.key !== key
           ? await this.legacyResultRecovery(t, body, rawKey)
           : null;
-        if (key && (processedEntry?.key === key || legacyRecovery)) {
+        // Undelivered terminal notification recovery, independent
+        // of any idempotency key (Python parity): a done/failed
+        // task whose notification is evidenced undelivered -- the
+        // stored recovery-pending marker, or the recovery record
+        // a failed send leaves -- and whose executor replays a
+        // result re-triggers delivery only; the payload is never
+        // applied and no key is consumed or migrated. This keeps
+        // a failed send (503/network) recoverable even when the
+        // original result carried no key to replay, while a
+        // legacy terminal task with no such evidence keeps the
+        // usual 409 (claimed_by alone proves nothing).
+        const notificationRecovery =
+          (t.status === "done" || t.status === "failed") &&
+          !t.notified && !!body.worker &&
+          body.worker === t.claimed_by &&
+          !await this.state.storage.get("notified:" + t.id) &&
+          (t.notification_recovery_pending ||
+           await this.state.storage.get(
+             "notification-recovery:" + t.id));
+        if (notificationRecovery &&
+            !(key && (processedEntry?.key === key || legacyRecovery))) {
+          deduplicated = true;
+          this.record(events, "message_deduplicated", t.id,
+            body.worker || "",
+            { deduplicated: true, notification_recovery: true });
+        } else if (key && (processedEntry?.key === key || legacyRecovery)) {
           // Already-accepted result: idempotent replay stays a no-op even
           // though the task is no longer running under this worker.
           // A verified legacy replay also migrates its key to the

@@ -6,6 +6,7 @@ import threading, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 from .queue import TaskStatus, MAX_RETRIES, TERMINAL_STATUSES, merge_artifacts
 from .protocol import validate_result
+from .notify import deliver_task_finished
 
 class Dispatcher:
     """Dispatch ready tasks to worker callables in parallel.
@@ -103,15 +104,28 @@ class Dispatcher:
                 committed_terminal=task.status==TaskStatus.FAILED
         finally:
             if self.store: self.store.save(self.queue)
-            if committed_terminal and self.notifier:
+            if committed_terminal:
                 snap=self.queue.claim_notification(task.id)
                 if snap is not None:
-                    try:
-                        self.notifier.task_finished(snap)
-                    except Exception:
-                        self.queue.release_notification(task.id)
-                        raise
-                    self.queue.complete_notification(task.id)
+                    if not self.notifier:
+                        # No channel configured: nothing is pending,
+                        # settle it so archive maintenance is not
+                        # blocked forever (Worker parity).
+                        self.queue.complete_notification(task.id)
+                    else:
+                        try:
+                            delivered=deliver_task_finished(
+                                self.notifier, snap)
+                        except Exception:
+                            self.queue.fail_notification(task.id)
+                            if self.store: self.store.save(self.queue)
+                            raise
+                        if delivered:
+                            self.queue.complete_notification(task.id)
+                        else:
+                            # Configured channel(s) failed: never
+                            # record delivery; stay recoverable.
+                            self.queue.fail_notification(task.id)
                     if self.store: self.store.save(self.queue)
     def _resolve_blocked(self):
         """Pending tasks exist but none is ready and nothing is running
@@ -136,8 +150,13 @@ class Dispatcher:
                     t.status=TaskStatus.FAILED; t.error="dependency failed"
                     t.finished_at=t.updated_at=time.time()
                     t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
+                    # No executor, no notification owed (cascade
+                    # rule in queue.cascade_failed): settled, so
+                    # archive maintenance can retire it.
+                    t.notified=True; t.notification_recovery_pending=False
                     self.queue.record_event("task_failed", t.id,
-                        detail={"error":"dependency failed"})
+                        detail={"error":"dependency failed",
+                                "notification":"not_required"})
                 for t in doomed:
                     self.queue.cascade_failed(t.id)
                 return False  # re-evaluate: more may now be doomed/ready
@@ -157,8 +176,11 @@ class Dispatcher:
             for t in pending:  # dependency cycle among pending tasks
                 t.status=TaskStatus.FAILED; t.error="dependency cycle"
                 t.finished_at=t.updated_at=time.time()
+                t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
+                t.notified=True; t.notification_recovery_pending=False
                 self.queue.record_event("task_failed", t.id,
-                    detail={"error":"dependency cycle"})
+                    detail={"error":"dependency cycle",
+                            "notification":"not_required"})
             return True
     def run_all(self, timeout=3600):
         """Run until no pending/running tasks remain. Returns counts.

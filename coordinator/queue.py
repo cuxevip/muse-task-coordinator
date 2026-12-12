@@ -272,7 +272,10 @@ class Task:
     # never indexed under the empty scope and never migrates for a
     # worker identity (workers cannot create tasks).
     created_by_legacy: bool = False
-    notified: bool = False  # terminal notification delivered (at-least-once)
+    notified: bool = False  # terminal notification settled: delivered
+    # (at-least-once), no channel configured, or none owed (cascade
+    # failure). Clear on a done/failed task means genuinely
+    # undelivered and recoverable -- archive maintenance refuses it.
     # Pending terminal-notification recovery, SEPARATE from
     # created_by_legacy: set when a pre-identity terminal task is
     # recovered with its notification undelivered, so the executor's
@@ -480,6 +483,21 @@ class TaskQueue:
                                    if migrated else {})})
                     return existing
             if len(key) > 256: raise ValueError("idempotency_key too long")
+            # A dependency on an archived task can never be claimed
+            # (claim paths search the active set only), so accepting
+            # it would strand the new task pending until someone
+            # happens to restore the parent. Refuse up front --
+            # before the task or its idempotency key is stored, so
+            # the corrected retry after restoring works -- and say
+            # how to fix it. (A replay above still returns the
+            # original task; only new creation is refused. Worker
+            # parity.)
+            for dep in deps:
+                if dep in self._archived:
+                    raise ValueError(
+                        f"depends_on references archived task {dep}; "
+                        "restore it first (unarchive) before creating "
+                        "a dependent task")
             if len(self._tasks) >= MAX_TASKS:
                 raise ValueError("task quota exceeded")
             t=Task(title=title,prompt=prompt or "",**fields)
@@ -708,6 +726,22 @@ class TaskQueue:
             self._notification_claims.discard(tid)
     def release_notification(self, tid):
         with self._lock: self._notification_claims.discard(tid)
+    def fail_notification(self, tid):
+        """Delivery attempted and failed: release the claim and keep
+        the task recoverable -- `notified` stays clear (archive
+        maintenance keeps refusing it) and the recovery marker is
+        set, so the executor's replay (even claim_id-less, without
+        a key) re-triggers delivery instead of the failure being
+        recorded as delivered. Only complete_notification settles
+        it. Worker parity: a failed send writes no notified record.
+        """
+        with self._lock:
+            t=self._tasks.get(tid)
+            if t is not None and t.status in (TaskStatus.DONE,
+                                              TaskStatus.FAILED) \
+                    and not getattr(t, "notified", False):
+                t.notification_recovery_pending=True
+            self._notification_claims.discard(tid)
 
     # ---- collaborator registry ----
     def register_worker(self, name, capabilities=None, meta=None, tools=None,
@@ -855,27 +889,59 @@ class TaskQueue:
                     return "notification_pending"
                 return None
             archived=[]
+            def move(tid):
+                t=self._tasks.pop(tid); self._archived[tid]=t
+                archived.append(tid); remaining.remove(tid)
+                self.record_event("task_archived",tid,
+                                  detail={"status":t.status.value})
             # Passes: archiving a terminal dependent frees its
             # parent in the same call, while a parent still
             # depended on by a remaining active task stays put.
-            progress=True
-            while progress and remaining and len(archived)<limit:
+            while remaining and len(archived)<limit:
                 progress=False
                 depended=depended_ids()
                 for tid in list(remaining):
                     if len(archived)>=limit: break
                     if reason(tid, depended) is not None: continue
-                    t=self._tasks.pop(tid); self._archived[tid]=t
-                    archived.append(tid); remaining.remove(tid)
-                    progress=True
-                    self.record_event("task_archived",tid,
-                                      detail={"status":t.status.value})
+                    move(tid); progress=True
+                if progress or len(archived)>=limit: continue
+                # No pass progress: a terminal dependency cycle
+                # (dispatcher cycle-failures depend on each other)
+                # would deadlock the passes forever. Archive a
+                # closed set instead: candidates otherwise eligible
+                # whose every active dependent is also in the set,
+                # pruned until closed. A candidate depended on by
+                # anything outside the set (pending task, explicit
+                # non-candidate, notification-pending terminal)
+                # prunes itself and, transitively, its parents.
+                dependents={}
+                for x in self._tasks.values():
+                    for dep in (x.depends_on or []):
+                        dependents.setdefault(dep, set()).add(x.id)
+                closed={tid for tid in remaining
+                        if reason(tid, set()) is None}
+                changed=True
+                while changed:
+                    changed=False
+                    for tid in list(closed):
+                        if not dependents.get(tid, set()) <= closed:
+                            closed.discard(tid); changed=True
+                if not closed: break
+                for tid in list(remaining):
+                    if len(archived)>=limit: break
+                    if tid in closed: move(tid)
             skipped={}
             if explicit:
                 depended=depended_ids()
                 for tid in remaining:
                     skipped[tid]=reason(tid, depended) or "limit"
-            return {"archived":archived,"skipped":skipped}
+            # Counts captured in this same critical section as the
+            # move, so a response built from them can never mix a
+            # pre-move active count with a post-restore archived
+            # count (or vice versa).
+            return {"archived":archived,"skipped":skipped,
+                    "active_count":len(self._tasks),
+                    "archived_count":len(self._archived)}
     def unarchive_tasks(self, task_ids):
         """Restore archived tasks to the active set (quota-bound).
 
@@ -886,6 +952,15 @@ class TaskQueue:
         the remainder is skipped with reason "quota" -- archive
         something else first. Idempotency records never moved, so
         nothing needs re-indexing either way.
+
+        Selection order is the shared two-hub rule (Worker parity):
+        rounds by dependency depth within the batch -- a task is
+        eligible in the round after its last archived batch
+        dependency, round 1 when it has none -- and input order
+        within a round, cut at the quota. So with two slots and
+        task_ids [A, B, C] where B depends on A, both hubs restore
+        A and C (round 1) and skip B for quota, never A then the
+        newly-unblocked B ahead of C.
         """
         if not isinstance(task_ids,(list,tuple)) \
                 or len(task_ids)>MAX_TASKS \
@@ -894,19 +969,22 @@ class TaskQueue:
         task_ids=list(dict.fromkeys(task_ids))
         with self._lock:
             restored=[]; remaining=list(task_ids)
-            progress=True
-            while progress and remaining:
-                progress=False
-                for tid in list(remaining):
-                    t=self._archived.get(tid)
-                    if t is None or len(self._tasks)>=MAX_TASKS:
-                        continue
-                    if any(d in self._archived
-                           for d in (t.depends_on or [])):
-                        continue
-                    del self._archived[tid]; self._tasks[tid]=t
+            # One round per pass: eligibility is judged against the
+            # archived set as the round STARTS, so a dependency
+            # restored this round unblocks its dependents only in
+            # the next round (the depth rule above), while input
+            # order is preserved within the round.
+            while remaining and len(self._tasks)<MAX_TASKS:
+                eligible=[tid for tid in remaining
+                          if tid in self._archived
+                          and not any(d in self._archived
+                                      for d in (self._archived[tid]
+                                                .depends_on or []))]
+                if not eligible: break
+                for tid in eligible:
+                    if len(self._tasks)>=MAX_TASKS: break
+                    t=self._archived.pop(tid); self._tasks[tid]=t
                     restored.append(tid); remaining.remove(tid)
-                    progress=True
                     self.record_event("task_unarchived",tid,
                                       detail={"status":t.status.value})
             skipped={}
@@ -919,9 +997,24 @@ class TaskQueue:
                     skipped[tid]="dependency_archived"
                 else:
                     skipped[tid]="quota"
-            return {"restored":restored,"skipped":skipped}
+            # Same-critical-section counts (see archive_terminal).
+            return {"restored":restored,"skipped":skipped,
+                    "active_count":len(self._tasks),
+                    "archived_count":len(self._archived)}
     def cascade_failed(self, parent_id, reason="failed"):
-        """Fail non-terminal dependents of a failed/canceled task, recursively."""
+        """Fail non-terminal dependents of a failed/canceled task, recursively.
+
+        A cascade failure produces no terminal notification and has
+        no executor who could replay one, so it is explicitly
+        settled as "no notification owed" (`notified` set, recovery
+        marker clear -- the same settled state as a hub with no
+        notification channel configured). Without this the task
+        would read as notification-pending forever: unarchivable
+        itself, and blocking its parent's archive as a dependent.
+        A task with a genuinely undelivered notification (executor
+        result, notified clear) is untouched and stays restricted.
+        Worker parity.
+        """
         now=time.time(); failed=[]
         with self._lock:
             queue=[parent_id]
@@ -934,10 +1027,13 @@ class TaskQueue:
                         t.finished_at=now; t.updated_at=now
                         t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
                         t.input_request=None
+                        t.notified=True  # no notification owed (above)
+                        t.notification_recovery_pending=False
                         failed.append((t.id,pid)); queue.append(t.id)
             for tid,pid in failed:
                 self.record_event("dependency_failed", tid,
-                                  detail={"dependency":pid,"reason":reason})
+                                  detail={"dependency":pid,"reason":reason,
+                                          "notification":"not_required"})
             return [tid for tid,_ in failed]
     def approve_task(self, tid, response=None):
         """input_required -> pending, owner response appended to context.

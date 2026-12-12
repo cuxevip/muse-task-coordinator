@@ -276,7 +276,7 @@ python3 worker_client.py --hub "$HUB" \
   --command '<agent 命令>'
 ```
 
-主 Muse 用 `POST /api/tasks` 拆任务下发（写全 `context`、`required_capabilities`、`depends_on`、`acceptance`），各 Muse 按能力领取、心跳、回传，主 Muse 看 `/api/workers`、`/api/state`、`/api/summary` 汇总验收。只能发消息、不能常驻进程的 Muse 用 API 加入的提示词、聚合验证清单与排障见 [MULTI-MUSE.md](MULTI-MUSE.md)。
+主 Muse 用 `POST /api/tasks` 拆任务下发（写全 `context`、`required_capabilities`、`depends_on`、`acceptance`），各 Muse 按能力领取、心跳、回传，主 Muse 看 `/api/workers`、`/api/state`、`/api/summary` 汇总验收。验收指定协作者（或任务必须落到指定的人）时不要用共享能力——谁具备谁能领走；只在该人能力上限里临时加独占能力（如 `verify-<名字>`）、其注册/领取声明临时带上它，任务 `required_capabilities` 只写该独占能力，汇总时核对实际领取者 `claimed_by` 正是指定的人（不只看结果自报名字），验完移除临时独占能力。只能发消息、不能常驻进程的 Muse 用 API 加入的提示词、聚合验证清单与排障见 [MULTI-MUSE.md](MULTI-MUSE.md)。
 
 编排演示：
 
@@ -296,8 +296,8 @@ curl "$HUB/health"
 ```
 
 - 本地测试：`npm test` 使用 Node 内置测试运行器，不需要先部署。
-- 需要回滚时，在 Cloudflare 控制台的 Worker 版本记录中选择上一个正常版本，或检出旧提交后重新 `npx wrangler deploy`。回滚代码不会自动回滚 Durable Object 数据，涉及数据结构变更时先确认兼容性。
-- **回滚到独立身份（v0.7）之前的基线前，先让旧共享凭据失效**：旧代码不认识 `COORDINATOR_WORKER_TOKENS`，只要 `COORDINATOR_TOKEN` Secret 还在，旧共享令牌就会在回滚后重新生效、绕过独立身份。回滚前先删除该 Secret（`npx wrangler secret delete COORDINATOR_TOKEN`）或轮换成一个未分发的新随机值，并确认旧共享令牌请求返回 `401` 后再回滚；不要把旧共享令牌重新发给协作者。
+- 需要回滚时先确认目标版本与数据兼容性：回滚代码不会自动回滚 Durable Object 数据，涉及数据结构变更时先确认兼容性。
+- **回滚到独立身份（v0.7）之前的代码：不要在 Cloudflare 控制台的 Worker 版本记录中选择历史版本**。Secret 绑定随版本一同恢复，选历史版本会把已删除/已轮换的旧共享 `COORDINATOR_TOKEN` 一并复活；旧代码又不认识 `COORDINATOR_WORKER_TOKENS`，复活的共享令牌会绕过独立身份。正确顺序：①先让旧共享凭据失效——删除该 Secret（`npx wrangler secret delete COORDINATOR_TOKEN`）或轮换成一个未分发的新随机值；②确认旧共享令牌请求返回 `401`；③检出旧提交后重新 `npx wrangler deploy` 部署（不要用控制台版本回滚）；④部署后再确认一次旧共享令牌仍返回 `401`。不要把旧共享令牌重新发给协作者。
 - **新版作用域幂等键在旧代码下的终态重放限制**：新版结果键按（任务、执行者、原始键）作用域存储，旧代码只认未作用域的裸键，无法识别新版记录；回滚后重放新版已提交的终态结果可能返回 `409`、不去重，不要依赖重放来恢复状态，先查任务当前状态与事件记录再决定是否人工处理。
 - **通知补发/重复风险**：回滚不回滚数据，新旧版本的已通知标记可能互不识别；终态任务在回滚后重放或恢复时可能补发通知，也可能重复发送（至少一次语义）。回滚窗口内先暂停或让下游按任务 ID 去重，并预期可能收到重复通知，不要把重复通知当作新任务执行。
 - 轮换令牌：再次运行 `npx wrangler secret put COORDINATOR_TOKEN` 写入新令牌，然后逐个更新协作者；旧令牌在新 Secret 生效后失效，切换时预留短暂停机窗口。轮换后用旧令牌请求 `/api/tasks` 验证返回 `401`。强烈建议再设主人令牌 `npx wrangler secret put COORDINATOR_OWNER_TOKEN`（与协作者令牌不同、>=32 字符随机）：设置后建任务、看板/汇总读取、approve/cancel/ledger 必须用主人令牌，协作者令牌只能注册/领取/回传，不能注入任务或读他人上下文。**独立身份（v0.7，推荐）**：`npx wrangler secret put COORDINATOR_WORKER_TOKENS` 写入 JSON `{"muse-2":{"token":"<>=32随机>","capabilities":["research"]}}`，每把令牌绑定 worker 名与能力上限，冒名 403；配置后共享 `COORDINATOR_TOKEN` 立即失效，每个 Muse 改用自己的令牌（`COORDINATOR_TOKEN=<自己的令牌> worker_client.py --worker muse-2 ...`），撤销只删一条。
