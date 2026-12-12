@@ -278,7 +278,37 @@ class UpstreamTooLarge(ValueError):
     construction, so a task whose dependencies' results total more
     than MAX_UPSTREAM_ENVELOPE_BYTES stays pending with no claim_id
     minted instead of being leased and then failing to encode.
+
+    Carries the structured fields both hubs report (Worker parity):
+    `code` is always "upstream_too_large", `upstream_limit_bytes` is
+    MAX_UPSTREAM_ENVELOPE_BYTES, and `upstream_bytes` is the EXACT
+    compact-JSON byte total of the upstream_results object -- the
+    metering below never stops early on a path that reports it, so
+    it is never a partial lower bound dressed up as the total. It
+    is None only when a caller constructs the error without a
+    measured size (the web layer then reports null, never a guess).
     """
+    code = "upstream_too_large"
+    def __init__(self, upstream_bytes=None,
+                 upstream_limit_bytes=MAX_UPSTREAM_ENVELOPE_BYTES,
+                 message=None):
+        if isinstance(upstream_bytes, str) and message is None:
+            # Legacy construction UpstreamTooLarge("...message...").
+            message, upstream_bytes = upstream_bytes, None
+        self.upstream_bytes = upstream_bytes
+        self.upstream_limit_bytes = upstream_limit_bytes
+        if message is None:
+            measured = (f"serialize to {upstream_bytes} bytes, "
+                        if upstream_bytes is not None else "")
+            message = ("upstream_too_large: upstream results "
+                       + measured
+                       + f"exceeding the {upstream_limit_bytes} byte "
+                         "(4 MiB) claim limit; the task stays pending "
+                         "and no lease was saved -- split it or "
+                         "recreate it with fewer dependencies / "
+                         "smaller upstream results (large output "
+                         "belongs in artifacts)")
+        super().__init__(message)
 
 def upstream_result_entry(task):
     """One upstream_results entry, shared by the envelope builder and
@@ -286,17 +316,21 @@ def upstream_result_entry(task):
     return {"title": task.title, "result": task.result,
             "artifacts": list(getattr(task, "artifacts", []) or [])}
 
-def check_upstream_envelope_size(upstream_results):
-    """Byte size of upstream_results as compact JSON, or raise
-    UpstreamTooLarge past MAX_UPSTREAM_ENVELOPE_BYTES.
+def _upstream_envelope_bytes(upstream_results, stop_over_cap=False):
+    """Compact-JSON byte size of the upstream_results object.
 
-    The measure is the upstream_results object serialized with
-    ensure_ascii=False and compact separators -- the JSON.stringify
-    byte count the Worker hub uses for the same cap. Entries are
-    serialized one at a time and counting stops as soon as the cap
-    is passed, so checking a huge dependency set never materializes
-    the whole upstream serialization (each result is itself capped
-    at 50 KB on submission).
+    The measure is ensure_ascii=False with compact separators --
+    the JSON.stringify byte count the Worker hub uses for the same
+    cap. Entries are serialized one at a time, so metering never
+    materializes the whole upstream serialization at once (each
+    result is itself capped at 50 KB on submission).
+
+    stop_over_cap=True is an internal probe for claim_next's skip
+    scan: it returns as soon as the running total passes the cap,
+    so the value is then only a lower bound proving "oversize" and
+    must never be reported as upstream_bytes. Every reporting path
+    meters in full (stop_over_cap=False), matching the Worker's
+    exact upstream_bytes.
     """
     total = 2  # the enclosing {}
     for index, (dep, entry) in enumerate(upstream_results.items()):
@@ -306,12 +340,17 @@ def check_upstream_envelope_size(upstream_results):
             + 1 \
             + len(json.dumps(entry, ensure_ascii=False,
                              separators=(",", ":")).encode("utf-8"))
-        if total > MAX_UPSTREAM_ENVELOPE_BYTES:
-            raise UpstreamTooLarge(
-                "upstream_too_large: upstream results exceed "
-                f"{MAX_UPSTREAM_ENVELOPE_BYTES} bytes in the claim "
-                "envelope; split the dependency set or move large "
-                "output to artifacts")
+        if stop_over_cap and total > MAX_UPSTREAM_ENVELOPE_BYTES:
+            return total
+    return total
+
+def check_upstream_envelope_size(upstream_results):
+    """Exact byte size of upstream_results as compact JSON, or raise
+    UpstreamTooLarge (carrying that exact total) past
+    MAX_UPSTREAM_ENVELOPE_BYTES."""
+    total = _upstream_envelope_bytes(upstream_results)
+    if total > MAX_UPSTREAM_ENVELOPE_BYTES:
+        raise UpstreamTooLarge(total)
     return total
 
 def repair_depends_on(value):
@@ -762,12 +801,25 @@ class TaskQueue:
             check_upstream_envelope_size({
                 dep: upstream_result_entry(self._tasks[dep])
                 for dep in (t.depends_on or []) if dep in self._tasks})
-        except UpstreamTooLarge:
+        except UpstreamTooLarge as e:
             self.record_event(
                 "task_claim_rejected", t.id, worker=worker,
                 detail={"reason": "upstream_too_large",
+                        "upstream_bytes": e.upstream_bytes,
                         "limit_bytes": MAX_UPSTREAM_ENVELOPE_BYTES})
             raise
+    def _upstream_oversize_locked(self, t):
+        """True when t's upstream envelope exceeds the cap.
+
+        Early-stopping probe for claim_next's skip scan: it proves
+        oversize without metering (or reporting) the full total of
+        every skipped candidate on every poll. No event and no
+        lease: a skipped candidate stays pending exactly as found.
+        """
+        return _upstream_envelope_bytes({
+            dep: upstream_result_entry(self._tasks[dep])
+            for dep in (t.depends_on or []) if dep in self._tasks},
+            stop_over_cap=True) > MAX_UPSTREAM_ENVELOPE_BYTES
     def rollback_claim(self, tid, worker, claim_id):
         """Undo exactly the lease (tid, worker, claim_id) -> pending.
 
@@ -918,9 +970,16 @@ class TaskQueue:
         uses the registered card limit alone. The card itself is
         never rewritten here -- only register_worker changes it.
         identity_limits is the current identity configuration quota
-        yielding may defer to (see claim_task). Selecting a task
+        yielding may defer to (see claim_task). A ready candidate
         whose upstream envelope exceeds MAX_UPSTREAM_ENVELOPE_BYTES
-        raises UpstreamTooLarge before any lease is saved.
+        is SKIPPED (stays pending, no lease, no per-poll event) and
+        the scan continues in the original ready order to the first
+        claimable task, so one oversize task cannot starve every
+        later task behind it; only when every candidate this worker
+        could otherwise take is oversize does claim_next raise
+        UpstreamTooLarge (exact-metered on the first such candidate)
+        before any lease is saved. Direct claim_task still refuses
+        the named oversize task itself.
         """
         if max_concurrency is not None and (
                 type(max_concurrency) is not int
@@ -951,15 +1010,49 @@ class TaskQueue:
             # Quota-first dispatch: skip tasks a fresh high-quota
             # collaborator can take (they poll within minutes), but
             # still claim tasks only this worker is eligible for.
+            # Oversize-upstream candidates are skipped the same way
+            # (Worker parity): the scan keeps the original ready
+            # order and takes the first candidate that fits, so a
+            # stuck oversize task never blocks later ready work.
+            # Skipping records no lease and no per-candidate event --
+            # polling workers would otherwise flood the trace with
+            # the same rejection every few seconds; one aggregated
+            # event per claim that skipped anything (and the 413
+            # event below when nothing fits) keeps it auditable.
+            first_oversize = None
+            skipped_oversize = 0
             for t in self._ready_locked(caps):
-                if not self._quota_yield_reason_locked(worker, t, context):
-                    # Same pre-lease capacity gate as claim_task:
-                    # the selected task's upstream envelope must fit
-                    # before any lease is saved (UpstreamTooLarge,
-                    # task stays pending, no claim_id minted).
-                    self._check_upstream_locked(t, worker)
-                    self._claim_locked(t,worker)
-                    return t
+                if self._quota_yield_reason_locked(worker, t, context):
+                    continue
+                if self._upstream_oversize_locked(t):
+                    if first_oversize is None:
+                        first_oversize = t
+                    skipped_oversize += 1
+                    continue
+                if skipped_oversize:
+                    self.record_event(
+                        "task_claim_skipped", first_oversize.id,
+                        worker=worker,
+                        detail={"reason": "upstream_too_large",
+                                "skipped_candidates": skipped_oversize,
+                                "claimed_task_id": t.id,
+                                "limit_bytes":
+                                    MAX_UPSTREAM_ENVELOPE_BYTES})
+                self._claim_locked(t,worker)
+                return t
+            if first_oversize is not None:
+                # Every candidate this worker could otherwise take
+                # is oversize: refuse explicitly (413 at the web
+                # hub) instead of a silent 204, exact-metering the
+                # first such candidate for the structured response.
+                # _check_upstream_locked records the rejection event
+                # and raises before any lease is saved.
+                self._check_upstream_locked(first_oversize, worker)
+                # Unreachable under the lock (the probe just proved
+                # oversize); if it ever fit, claim it rather than
+                # dropping a claimable task on the floor.
+                self._claim_locked(first_oversize, worker)
+                return first_oversize
             return None
     def snapshot(self):
         """One consistent deep copy of tasks/workers/events/processed keys.

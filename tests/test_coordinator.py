@@ -2516,12 +2516,14 @@ class TestCodeRabbitPR4(unittest.TestCase):
                                   owner_token=self.OWNER,
                                   notifier=Notifier())
             try:
-                def replay(worker, key, task_id="old-done", **extra):
+                def replay(worker, key, task_id="old-done",
+                           token=None, **extra):
                     return self._req(base, "/api/message",
                         {"type": "result", "task_id": task_id,
                          "worker": worker, "ok": True,
                          "result": "replayed-result",
-                         "idempotency_key": key, **extra}, self.SHARED)
+                         "idempotency_key": key, **extra},
+                        token or self.SHARED)
                 # wrong worker: the unattributed bare key is not a
                 # global dedup, does not waive claim_id, and does
                 # not recover someone else's notification
@@ -2546,14 +2548,27 @@ class TestCodeRabbitPR4(unittest.TestCase):
                 self.assertTrue(q.was_processed("res-legacy"))
                 self.assertEqual(notified, [(other.id, "done",
                                              "replayed-result")])
-                # Executor replay of the unattributed legacy
-                # terminal state, no claim_id: the undelivered
-                # notification recovers independently -- stored
-                # result kept, payload not applied -- WITHOUT
-                # borrowing the global bare key for dedup and
-                # without migrating it (it may be another task's
-                # record; separate facts never bind it here).
-                code, out = replay("w1", "res-legacy")
+                # A shared collaborator naming the executor does
+                # NOT recover it while a separate owner token
+                # exists (round-12 architecture #2): the name
+                # proves nothing, delivery stays pending.
+                code, _ = replay("w1", "res-legacy")
+                self.assertEqual(code, 409)
+                self.assertEqual(
+                    [n for n in notified if n[0] == "old-done"], [])
+                self.assertTrue(
+                    q.get("old-done").notification_recovery_pending)
+                # Owner replay of the unattributed legacy terminal
+                # state, no claim_id: the undelivered notification
+                # recovers independently -- stored result kept,
+                # payload not applied -- WITHOUT borrowing the
+                # global bare key for dedup and without migrating
+                # it (it may be another task's record; separate
+                # facts never bind it here). Legacy migration
+                # recovery itself is unharmed; only the presenting
+                # principal is now authorized.
+                code, out = replay("w1", "res-legacy",
+                                   token=self.OWNER)
                 self.assertEqual(code, 200)
                 self.assertTrue(out["deduplicated"])
                 self.assertEqual(out["status"], "done")
@@ -2573,7 +2588,8 @@ class TestCodeRabbitPR4(unittest.TestCase):
                 # no same-record evidence binds the bare key, so it
                 # is a plain late result again -- 409, no resend,
                 # key still untouched
-                code, _ = replay("w1", "res-legacy")
+                code, _ = replay("w1", "res-legacy",
+                                 token=self.OWNER)
                 self.assertEqual(code, 409)
                 self.assertEqual(
                     [n for n in notified if n[0] == "old-done"],
@@ -3233,17 +3249,29 @@ class TestCodeRabbitPR4(unittest.TestCase):
             self.assertEqual(old.created_by, "owner")
             self.assertFalse(old.created_by_legacy)
             self.assertTrue(old.notification_recovery_pending)
-            # executor replay (no claim_id, no key) still recovers
-            # the notification exactly once; confirmed delivery
-            # clears the marker, persisted across restart
+            # A shared collaborator naming the executor no longer
+            # recovers it while a separate owner token exists
+            # (round-12 architecture #2); the owner's replay (no
+            # claim_id, no key) still recovers the notification
+            # exactly once -- legacy migration recovery unharmed,
+            # only the presenting principal is authorized now.
+            # Confirmed delivery clears the marker, persisted
+            # across restart.
             srv, base = self._srv(q, store=store, token=self.SHARED,
                                   owner_token=self.OWNER,
                                   notifier=Notifier())
             try:
-                code, out = self._req(base, "/api/message",
+                code, _ = self._req(base, "/api/message",
                     {"type": "result", "task_id": "old-done",
                      "worker": "w1", "ok": True,
                      "result": "replayed-result"}, self.SHARED)
+                self.assertEqual(code, 409)
+                self.assertEqual(notified, [])
+                self.assertTrue(old.notification_recovery_pending)
+                code, out = self._req(base, "/api/message",
+                    {"type": "result", "task_id": "old-done",
+                     "worker": "w1", "ok": True,
+                     "result": "replayed-result"}, self.OWNER)
                 self.assertEqual((code, out["status"]), (200, "done"))
                 self.assertTrue(out["deduplicated"])
                 self.assertEqual(notified,
@@ -3253,7 +3281,7 @@ class TestCodeRabbitPR4(unittest.TestCase):
                 code, _ = self._req(base, "/api/message",
                     {"type": "result", "task_id": "old-done",
                      "worker": "w1", "ok": True,
-                     "result": "replayed-result"}, self.SHARED)
+                     "result": "replayed-result"}, self.OWNER)
                 self.assertEqual(code, 409)
                 self.assertEqual(len(notified), 1)
             finally:
@@ -5254,6 +5282,121 @@ class TestCodeRabbitPR4(unittest.TestCase):
         finally:
             srv.shutdown(); srv.server_close()
 
+    def test_notification_recovery_principal_authorization(self):
+        # Round-12 architecture #2: lease-less notification
+        # recovery (migration marker OR a new-version channel
+        # failure) is triggered only by the executor under its
+        # identity-bound token, the owner, or trusted-mode
+        # shared/anon. A shared collaborator token beside a
+        # separate owner token proves no executor identity --
+        # naming the executor must not trigger their pending
+        # delivery, by name alone or via a deduplicated replay.
+        from coordinator import (Notifier, InvalidTransition,
+                                 apply_message_detailed)
+        def pending_queue():
+            q = TaskQueue()
+            t = q.add("Done", "p")
+            t.status = TaskStatus.DONE; t.result = "ok"
+            t.claimed_by = "exec-1"; t.notified = False
+            t.notification_recovery_pending = True
+            return q, t
+        def counting_notifier(state):
+            def sender(url, payload, headers=None):
+                state["attempts"] += 1
+            return Notifier(webhook_url="https://example.com/hook",
+                            sender=sender)
+        replay = lambda tid, **kw: {"type": "result", "task_id": tid,
+                                    "worker": "exec-1", "ok": True,
+                                    "result": "ok", **kw}
+        # shared collaborator + separate owner: refused both ways,
+        # then the owner recovers the same pending delivery
+        q, task = pending_queue()
+        q.mark_processed(f"{task.id}\0exec-1\0k1", task.id, "exec-1")
+        state = {"attempts": 0}
+        srv, base = self._srv(
+            q, token=self.SHARED, owner_token=self.OWNER,
+            notifier=counting_notifier(state))
+        try:
+            code, _ = self._req(base, "/api/message",
+                                replay(task.id), self.SHARED)
+            self.assertEqual(code, 409)  # claim_id required
+            self.assertEqual(state["attempts"], 0)
+            self.assertFalse(task.notified)
+            self.assertTrue(task.notification_recovery_pending)
+            # even a matching scoped key only deduplicates; it
+            # does not let the collaborator trigger the resend
+            code, out = self._req(
+                base, "/api/message",
+                replay(task.id, idempotency_key="k1"), self.SHARED)
+            self.assertEqual((code, out["deduplicated"]), (200, True))
+            self.assertEqual(state["attempts"], 0)
+            self.assertFalse(task.notified)
+            self.assertTrue(task.notification_recovery_pending)
+            # owner naming the executor recovers it (legacy path
+            # unharmed), exactly once
+            code, out = self._req(base, "/api/message",
+                                  replay(task.id), self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertEqual(state["attempts"], 1)
+            self.assertTrue(task.notified)
+            self.assertFalse(task.notification_recovery_pending)
+        finally:
+            srv.shutdown(); srv.server_close()
+        # identity-bound executor recovers its own; another bound
+        # identity can neither name the executor nor recover as
+        # itself
+        q, task = pending_queue()
+        state = {"attempts": 0}
+        other = "worker9-token-0123456789abcdef012"
+        srv, base = self._srv(
+            q, owner_token=self.OWNER,
+            worker_tokens={"exec-1": self.W2, "other-1": other},
+            notifier=counting_notifier(state))
+        try:
+            code, _ = self._req(base, "/api/message",
+                                replay(task.id), other)
+            self.assertEqual(code, 403)  # bound to other-1
+            code, _ = self._req(
+                base, "/api/message",
+                {**replay(task.id), "worker": "other-1"}, other)
+            self.assertEqual(code, 409)
+            self.assertEqual(state["attempts"], 0)
+            self.assertTrue(task.notification_recovery_pending)
+            code, out = self._req(base, "/api/message",
+                                  replay(task.id), self.W2)
+            self.assertEqual(code, 200)
+            self.assertEqual(state["attempts"], 1)
+            self.assertTrue(task.notified)
+            self.assertFalse(task.notification_recovery_pending)
+        finally:
+            srv.shutdown(); srv.server_close()
+        # trusted mode (shared token, no separate owner): the
+        # legacy executor replay still recovers -- no migration
+        # regression where shared is owner-equivalent
+        q, task = pending_queue()
+        state = {"attempts": 0}
+        srv, base = self._srv(
+            q, token=self.SHARED,
+            notifier=counting_notifier(state))
+        try:
+            code, out = self._req(base, "/api/message",
+                                  replay(task.id), self.SHARED)
+            self.assertEqual(code, 200)
+            self.assertEqual(state["attempts"], 1)
+            self.assertTrue(task.notified)
+        finally:
+            srv.shutdown(); srv.server_close()
+        # protocol layer enforces the same verdict when the hub
+        # passes it; in-process default stays trusted
+        q, task = pending_queue()
+        with self.assertRaises(InvalidTransition):
+            apply_message_detailed(
+                q, replay(task.id),
+                notification_recovery_authorized=False)
+        self.assertTrue(task.notification_recovery_pending)
+        _t, dedup = apply_message_detailed(q, replay(task.id))
+        self.assertTrue(dedup)
+
 
 class TestUpstreamEnvelopeCap(unittest.TestCase):
     """Round-11 #4: upstream envelope cap (4 MiB, Worker parity).
@@ -5296,13 +5439,39 @@ class TestUpstreamEnvelopeCap(unittest.TestCase):
         self.assertEqual(child.status, TaskStatus.PENDING)
         self.assertEqual(child.claimed_by, "")
         self.assertEqual(child.claim_id, "")
+    def _exact_upstream_bytes(self, q, child):
+        # Independent exact total: the whole upstream_results
+        # object as compact JSON, not a prefix of it.
+        import json
+        upstream = {dep: {"title": q.get(dep).title,
+                          "result": q.get(dep).result,
+                          "artifacts": list(q.get(dep).artifacts)}
+                    for dep in child.depends_on}
+        return len(json.dumps(upstream, ensure_ascii=False,
+                              separators=(",", ":")).encode("utf-8"))
+    def _req_raw(self, base, path, obj):
+        import json, urllib.request, urllib.error
+        req = urllib.request.Request(
+            base + path, data=json.dumps(obj).encode(),
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
 
     def test_claim_next_upstream_too_large_no_lease(self):
-        from coordinator import UpstreamTooLarge
+        from coordinator import (UpstreamTooLarge,
+                                 MAX_UPSTREAM_ENVELOPE_BYTES)
         q, child = self._queue()
         with self.assertRaises(UpstreamTooLarge) as cm:
             q.claim_next("w")
         self.assertIn("upstream_too_large", str(cm.exception))
+        self.assertEqual(cm.exception.code, "upstream_too_large")
+        self.assertEqual(cm.exception.upstream_bytes,
+                         self._exact_upstream_bytes(q, child))
+        self.assertEqual(cm.exception.upstream_limit_bytes,
+                         MAX_UPSTREAM_ENVELOPE_BYTES)
         self._assert_unleased(child)
         # Repeatable refusal, never a stranded running lease.
         with self.assertRaises(UpstreamTooLarge):
@@ -5322,8 +5491,171 @@ class TestUpstreamEnvelopeCap(unittest.TestCase):
             apply_message(q, claim_msg(child.id, "w"))
         self._assert_unleased(child)
 
-    def test_web_claim_and_direct_claim_413_no_lease_saved(self):
+    def test_claim_next_skips_oversize_for_later_ready_task(self):
+        # Round-12 #3: an oversize head candidate must not starve
+        # later ready work -- ordinary claim scans in the original
+        # ready order and takes the first candidate that fits.
+        from coordinator import UpstreamTooLarge
         q, child = self._queue()
+        child.priority = 10  # oversize, first in ready order
+        small = q.add("small", "p")
+        claimed = q.claim_next("w")
+        self.assertEqual(claimed.id, small.id)
+        self.assertTrue(small.claim_id)
+        self._assert_unleased(child)  # skipped: pending, no lease
+        # One aggregated skip event, no per-candidate rejection
+        # spam for a poll that successfully claimed other work.
+        skipped = [e for e in q.events()
+                   if e["type"] == "task_claim_skipped"]
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["task_id"], child.id)
+        self.assertEqual(skipped[0]["detail"]["reason"],
+                         "upstream_too_large")
+        self.assertEqual(skipped[0]["detail"]["skipped_candidates"], 1)
+        self.assertEqual(skipped[0]["detail"]["claimed_task_id"],
+                         small.id)
+        self.assertEqual([e for e in q.events()
+                          if e["type"] == "task_claim_rejected"], [])
+        # Once only the oversize candidate remains, the next poll
+        # is the explicit 413 refusal with the exact total.
+        with self.assertRaises(UpstreamTooLarge) as cm:
+            q.claim_next("w2")
+        self.assertEqual(cm.exception.upstream_bytes,
+                         self._exact_upstream_bytes(q, child))
+        self._assert_unleased(child)
+        # Direct claim of the named oversize task still refuses,
+        # even while other claimable work exists.
+        q2, child2 = self._queue()
+        q2.add("small", "p")
+        with self.assertRaises(UpstreamTooLarge):
+            q2.claim_task(child2.id, "w")
+        self._assert_unleased(child2)
+
+    def test_claim_next_skip_respects_order_caps_and_yield(self):
+        # Two oversize candidates ahead of two fitting ones: the
+        # first FITTING task in ready order wins.
+        q, child = self._queue()
+        child.priority = 30
+        q2_child_parents = [q.get(d) for d in child.depends_on]
+        other = q.add("other-oversize", "p", priority=20,
+                      depends_on=[p.id for p in q2_child_parents])
+        first_fit = q.add("first-fit", "p", priority=10)
+        second_fit = q.add("second-fit", "p", priority=0)
+        self.assertEqual(q.claim_next("w").id, first_fit.id)
+        self._assert_unleased(child)
+        self._assert_unleased(other)
+        self.assertEqual(second_fit.status, TaskStatus.PENDING)
+        skipped = [e for e in q.events()
+                   if e["type"] == "task_claim_skipped"]
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["detail"]["skipped_candidates"], 2)
+        # An oversize candidate the worker is not capable of is
+        # not a candidate at all: no 413, just nothing ready.
+        q, child = self._queue()
+        child.required_capabilities = ["coding"]
+        self.assertIsNone(q.claim_next("w", capabilities=[]))
+        self._assert_unleased(child)
+        # A quota-yielded oversize candidate likewise does not
+        # turn this worker's poll into a 413: it is deferred to
+        # the eligible high-quota worker, and work only this
+        # worker can take still claims past it.
+        q, child = self._queue()
+        child.priority = 10
+        child.required_capabilities = ["coding"]
+        mine = q.add("mine", "p", required_capabilities=["review"])
+        q.register_worker("low", ["coding", "review"],
+                          weekly_free_quota_percent=10)
+        q.register_worker("high", ["coding"], max_concurrency=32,
+                          weekly_free_quota_percent=90)
+        limits = {"low": {"capabilities": ["coding", "review"],
+                          "max_concurrency": 1},
+                  "high": {"capabilities": ["coding"],
+                           "max_concurrency": 32}}
+        self.assertEqual(
+            q.claim_next("low", identity_limits=limits).id, mine.id)
+        self._assert_unleased(child)
+        q, child = self._queue()
+        child.required_capabilities = ["coding"]
+        q.register_worker("low", ["coding"],
+                          weekly_free_quota_percent=10)
+        q.register_worker("high", ["coding"], max_concurrency=32,
+                          weekly_free_quota_percent=90)
+        limits = {"low": {"capabilities": ["coding"],
+                          "max_concurrency": 1},
+                  "high": {"capabilities": ["coding"],
+                           "max_concurrency": 32}}
+        self.assertIsNone(q.claim_next("low", identity_limits=limits))
+        self._assert_unleased(child)
+
+    def test_web_claim_skips_oversize_then_413_when_all_oversize(self):
+        from coordinator import MAX_UPSTREAM_ENVELOPE_BYTES
+        q, child = self._queue()
+        child.priority = 10
+        small = q.add("small", "p")
+        exact = self._exact_upstream_bytes(q, child)
+        srv, base = self._srv(q)
+        try:
+            # Ordinary claim delivers the later fitting task.
+            code, out = self._req(base, "/api/claim", {"worker": "w"})
+            self.assertEqual(code, 200)
+            self.assertEqual(out["task"]["id"], small.id)
+            self.assertTrue(out["task"]["claim_id"])
+            self._assert_unleased(child)
+            # Nothing fitting remains: structured 413, exact bytes.
+            code, out = self._req(base, "/api/claim", {"worker": "w2"})
+            self.assertEqual(code, 413)
+            self.assertEqual(out["code"], "upstream_too_large")
+            self.assertEqual(out["upstream_bytes"], exact)
+            self.assertEqual(out["upstream_limit_bytes"],
+                             MAX_UPSTREAM_ENVELOPE_BYTES)
+            self.assertNotIn("claim_id", out)
+            self._assert_unleased(child)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_web_claim_exact_cap_body_is_compact(self):
+        # Round-12 #5: upstream_results exactly at 4 MiB claims,
+        # and the ACTUAL HTTP body carries it compactly -- default
+        # separators would push the sent object past the cap the
+        # check just approved.
+        import json
+        from coordinator import MAX_UPSTREAM_ENVELOPE_BYTES
+        q = TaskQueue(); parent = q.add("P", "p")
+        parent.status = TaskStatus.DONE
+        empty = {"title": "P", "result": "", "artifacts": []}
+        overhead = len(json.dumps(
+            {parent.id: empty}, ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8"))
+        parent.result = "x" * (MAX_UPSTREAM_ENVELOPE_BYTES - overhead)
+        child = q.add("child", "p", depends_on=[parent.id])
+        self.assertEqual(self._exact_upstream_bytes(q, child),
+                         MAX_UPSTREAM_ENVELOPE_BYTES)
+        srv, base = self._srv(q)
+        try:
+            code, raw = self._req_raw(base, "/api/claim",
+                                      {"worker": "w"})
+        finally:
+            srv.shutdown(); srv.server_close()
+        self.assertEqual(code, 200)
+        out = json.loads(raw)
+        self.assertEqual(out["task"]["id"], child.id)
+        self.assertTrue(out["task"]["claim_id"])
+        sent_upstream = len(json.dumps(
+            out["upstream_results"], ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8"))
+        self.assertEqual(sent_upstream, MAX_UPSTREAM_ENVELOPE_BYTES)
+        # The raw body itself is the compact encoding: re-encoding
+        # the parsed body compactly reproduces it byte for byte,
+        # so no separator spaces inflated the sent upstream object.
+        self.assertEqual(raw, json.dumps(
+            out, ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8"))
+
+    def test_web_claim_and_direct_claim_413_no_lease_saved(self):
+        from coordinator import MAX_UPSTREAM_ENVELOPE_BYTES
+        q, child = self._queue()
+        exact = self._exact_upstream_bytes(q, child)
+        self.assertGreater(exact, MAX_UPSTREAM_ENVELOPE_BYTES)
         saves = []
         class Store:
             def save(self, queue):
@@ -5334,12 +5666,24 @@ class TestUpstreamEnvelopeCap(unittest.TestCase):
             code, out = self._req(base, "/api/claim", {"worker": "w"})
             self.assertEqual(code, 413)
             self.assertIn("upstream_too_large", out["error"])
+            # Structured fields, Worker parity: upstream_bytes is
+            # the EXACT total (full metering), never the partial
+            # sum at the point the cap was first passed.
+            self.assertEqual(out["code"], "upstream_too_large")
+            self.assertEqual(out["upstream_bytes"], exact)
+            self.assertEqual(out["upstream_limit_bytes"],
+                             MAX_UPSTREAM_ENVELOPE_BYTES)
             self.assertNotIn("claim_id", out)
             self._assert_unleased(child)
             code, out = self._req(base, "/api/message", {
                 "type": "claim", "task_id": child.id, "worker": "w"})
             self.assertEqual(code, 413)
             self.assertIn("upstream_too_large", out["error"])
+            # Direct claim shares the same structured constructor.
+            self.assertEqual(out["code"], "upstream_too_large")
+            self.assertEqual(out["upstream_bytes"], exact)
+            self.assertEqual(out["upstream_limit_bytes"],
+                             MAX_UPSTREAM_ENVELOPE_BYTES)
             self.assertNotIn("claim_id", out)
             self._assert_unleased(child)
             # No persisted snapshot ever held a lease for the child.
@@ -5413,7 +5757,7 @@ class TestUpstreamEnvelopeCap(unittest.TestCase):
         srv, base = self._srv(q, store=Store())
         orig = web_mod.task_envelope
         def boom(t, queue=None):
-            raise UpstreamTooLarge("upstream_too_large: forced")
+            raise UpstreamTooLarge(4 * 1024 * 1024 + 7)
         web_mod.task_envelope = boom
         try:
             code, out = self._req(base, "/api/claim", {"worker": "w"})
@@ -5422,6 +5766,10 @@ class TestUpstreamEnvelopeCap(unittest.TestCase):
             srv.shutdown(); srv.server_close()
         self.assertEqual(code, 413)
         self.assertIn("upstream_too_large", out["error"])
+        self.assertEqual(out["code"], "upstream_too_large")
+        self.assertEqual(out["upstream_bytes"], 4 * 1024 * 1024 + 7)
+        self.assertEqual(out["upstream_limit_bytes"],
+                         4 * 1024 * 1024)
         self.assertNotIn("claim_id", out)
         self._assert_unleased(task)
         self.assertTrue(saves)

@@ -315,7 +315,8 @@ def result_msg(task_id, worker, ok, result="", error="", artifacts=None,
     if claim_id: msg["claim_id"] = claim_id
     return msg
 
-def apply_message(queue, msg, identity_limits=None):
+def apply_message(queue, msg, identity_limits=None,
+                  notification_recovery_authorized=True):
     """Apply a worker message to the queue. Returns affected task or None.
 
     A result carrying an already-seen idempotency_key is a no-op (trace
@@ -326,12 +327,21 @@ def apply_message(queue, msg, identity_limits=None):
     the worker currently claiming a running task (InvalidTransition
     otherwise); a guarded result raises ResultRejected and leaves the
     task running for resubmission.
+
+    notification_recovery_authorized is the caller's principal
+    verdict for lease-less terminal-notification recovery (see
+    _terminal_notification_recovery): the web hub passes False for
+    a shared collaborator token when a separate owner token exists
+    (naming the executor proves nothing there). In-process callers
+    are already trusted and keep the default True.
     """
     task, _deduplicated = apply_message_detailed(
-        queue, msg, identity_limits=identity_limits)
+        queue, msg, identity_limits=identity_limits,
+        notification_recovery_authorized=notification_recovery_authorized)
     return task
 
-def apply_message_detailed(queue, msg, identity_limits=None):
+def apply_message_detailed(queue, msg, identity_limits=None,
+                           notification_recovery_authorized=True):
     """apply_message plus the actual deduplication outcome.
 
     Returns (task|None, deduplicated). Callers that report or notify on
@@ -339,10 +349,12 @@ def apply_message_detailed(queue, msg, identity_limits=None):
     applying: a concurrent duplicate could win in between.
     """
     outcome = apply_message_outcome(
-        queue, msg, identity_limits=identity_limits)
+        queue, msg, identity_limits=identity_limits,
+        notification_recovery_authorized=notification_recovery_authorized)
     return outcome["task"], outcome["deduplicated"]
 
-def apply_message_outcome(queue, msg, identity_limits=None):
+def apply_message_outcome(queue, msg, identity_limits=None,
+                          notification_recovery_authorized=True):
     """Apply a message; return {task, deduplicated, snapshot}.
 
     `snapshot` is a deep copy of the task captured inside the queue lock
@@ -353,7 +365,9 @@ def apply_message_outcome(queue, msg, identity_limits=None):
     """
     with queue._lock:
         task, deduplicated = _apply_message_locked(
-            queue, msg, identity_limits=identity_limits)
+            queue, msg, identity_limits=identity_limits,
+            notification_recovery_authorized=
+                notification_recovery_authorized)
         snapshot = copy.deepcopy(task) if task is not None else None
     return {"task": task, "deduplicated": deduplicated, "snapshot": snapshot}
 
@@ -409,7 +423,8 @@ def is_legacy_result_replay(queue, task_id, worker, raw_key):
     return _legacy_result_verified(queue, queue.get(task_id),
                                    worker, raw_key)
 
-def _terminal_notification_recovery(queue, t, worker, raw_key=""):
+def _terminal_notification_recovery(queue, t, worker, raw_key="",
+                                    authorized=True):
     """True for an un-notified OLD terminal task replayed by its
     executor.
 
@@ -430,7 +445,23 @@ def _terminal_notification_recovery(queue, t, worker, raw_key=""):
     dedups via the scoped record. The replay payload is never
     applied, the stored terminal state stands, and delivery stays
     exactly-once via the notified flag / claim_notification.
+
+    `authorized` is the presenting principal's right to trigger
+    this recovery at all, judged by the caller that authenticated
+    it: the executor under its identity-bound token, the owner, or
+    a trusted-mode shared/anon principal (no separate owner token)
+    qualify; a shared collaborator token alongside a separate
+    owner token does not -- it can name any worker, so claimed_by
+    matching the presented name proves nothing, and triggering
+    another executor's pending delivery is the owner
+    retry-notifications route's job (which refuses that principal
+    too). The marker also covers new-version tasks whose channel
+    send failed, not only migrated legacy rows, so the gate is on
+    the principal, not on the task's age: legacy recovery by the
+    executor/owner/trusted mode is unchanged.
     """
+    if not authorized:
+        return False
     if t is None or not isinstance(worker, str) or not worker \
             or t.status not in (TaskStatus.DONE, TaskStatus.FAILED) \
             or t.claimed_by != worker \
@@ -442,7 +473,8 @@ def _terminal_notification_recovery(queue, t, worker, raw_key=""):
         and len(raw_key) <= 256 and "\0" not in raw_key \
         and queue.was_processed(raw_key)
 
-def is_terminal_notification_recovery(queue, task_id, worker, raw_key=""):
+def is_terminal_notification_recovery(queue, task_id, worker, raw_key="",
+                                      authorized=True):
     """Web pre-check twin of _terminal_notification_recovery: may a
     claim_id-less result replay proceed to apply_message purely to
     recover the undelivered terminal notification?
@@ -450,7 +482,8 @@ def is_terminal_notification_recovery(queue, task_id, worker, raw_key=""):
     if not isinstance(task_id, str) or not task_id:
         return False
     return _terminal_notification_recovery(
-        queue, queue.get(task_id), worker, raw_key)
+        queue, queue.get(task_id), worker, raw_key,
+        authorized=authorized)
 
 def normalize_input_request(msg):
     """The input_request dict a message will actually store.
@@ -495,7 +528,8 @@ def _require_claim(t, worker, typ, msg=None):
             + (f" claimed by {t.claimed_by}" if t.claimed_by else "")
             + f", not running under {worker or 'anon'}")
 
-def _apply_message_locked(queue, msg, identity_limits=None):
+def _apply_message_locked(queue, msg, identity_limits=None,
+                          notification_recovery_authorized=True):
     if msg.get("type") == "register":
         queue.register_worker(msg.get("worker","anon"), msg.get("capabilities"),
                               tools=msg.get("tools"), model_tier=msg.get("model_tier"),
@@ -625,7 +659,9 @@ def _apply_message_locked(queue, msg, identity_limits=None):
                                detail={"deduplicated": True,
                                        "legacy_key_migrated": True})
             return t, True
-        if _terminal_notification_recovery(queue, t, worker, raw_key):
+        if _terminal_notification_recovery(
+                queue, t, worker, raw_key,
+                authorized=notification_recovery_authorized):
             # Unattributed legacy terminal state: recover the
             # undelivered notification independently -- no global
             # bare key is borrowed for dedup, no other task's key is

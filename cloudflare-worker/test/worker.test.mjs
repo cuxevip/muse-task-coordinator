@@ -3934,9 +3934,10 @@ test("128/129 spilled payloads: claim, heartbeat, archive, full read", async () 
     assert.equal(store.get("task-payload:p-1").result, "result-p-1");
 
     // a paged read covering the whole queue hydrates every
-    // payload on the page, batched at <=128 keys per get (the
-    // stub enforces the real DO cap); the default page is
-    // bounded (see the bounded-reads test below)
+    // payload on the page, in small render-and-release batches
+    // (<=4 keys per get, well under the 128-key DO cap the stub
+    // enforces); the default page is bounded (see the
+    // bounded-reads test below)
     store = new Map([
       ["tasks", ids.map(id => spilledDone(id))],
       ...ids.map(id => ["task-payload:" + id, payloadOf(id)]),
@@ -3949,9 +3950,9 @@ test("128/129 spilled payloads: claim, heartbeat, archive, full read", async () 
     assert.equal(listed.has_more, false);
     assert.equal(listed.tasks[n - 1].result, `result-p-${n - 1}`);
     assert.equal(counter.keys, n, `n=${n} paged-read payload reads`);
-    assert.ok(counter.batches.every(b => b <= 128),
+    assert.ok(counter.batches.every(b => b <= 4),
       `n=${n} batches ${counter.batches}`);
-    assert.equal(counter.batches.length, n === 128 ? 1 : 2);
+    assert.equal(counter.batches.length, Math.ceil(n / 4));
   }
 });
 
@@ -4253,7 +4254,7 @@ test("bounded reads: default page hydrates one page, export streams", async () =
   assert.match(exp, /result-p-0/);
   assert.match(exp, /result-p-299/);
   assert.equal(counter.keys, n);
-  assert.ok(counter.batches.every(b => b <= 16),
+  assert.ok(counter.batches.every(b => b <= 4),
     `export batches ${counter.batches}`);
 
   // a small queue still reads complete results by default
@@ -4504,4 +4505,202 @@ test("rollback conversion failure retries to safe_to_rollback", async () => {
   assert.equal(report.safe_to_rollback, true);
   assert.equal(store.get("tasks")[0].result, "same-result");
   assert.equal(store.has("task-payload:same"), false);
+});
+
+test("byte-budgeted pages: count and cumulative body bytes", async () => {
+  const BUDGET = 4 * 1024 * 1024;
+  // 10 spilled bodies of ~900 KB: a count-only page of 200 would
+  // hydrate ~9 MB here (and ~166 MiB at the review's scale); the
+  // byte budget must cut the page at 4 tasks (4 x ~900 KB fits,
+  // a 5th crosses 4 MiB) with next_offset on the unreturned task
+  const ids = Array.from({ length: 10 }, (_, i) => `big-${i}`);
+  const body = "x".repeat(900000);
+  const store = new Map([
+    ["tasks", ids.map((id, i) =>
+      spilledDone(id, { title: `title-${i}` }))],
+    ...ids.map(id => ["task-payload:" + id,
+      { result: body, error: "", artifacts: [] }]),
+  ]);
+  const h = hubOfStore(store);
+  const counter = countPayloadGets(h);
+  let listed = await (await get(h, "/api/tasks?limit=200")).json();
+  assert.equal(listed.tasks.length, 4);
+  assert.equal(listed.total, 10);
+  assert.equal(listed.has_more, true);
+  assert.equal(listed.next_offset, 4);
+  assert.equal(listed.page_byte_budget, BUDGET);
+  assert.ok(listed.page_bytes <= BUDGET, `page_bytes ${listed.page_bytes}`);
+  assert.ok(listed.tasks.every(t => t.result.length === 900000),
+    "bodies are never truncated");
+  // rendered batch by batch: at most one extra batch hydrated
+  // past the cut, each get <= 4 payload keys
+  assert.ok(counter.keys <= 8, `payload reads ${counter.keys}`);
+  assert.ok(counter.batches.every(b => b <= 4),
+    `batches ${counter.batches}`);
+
+  // following next_offset walks the whole queue, no task lost
+  // or repeated, every page within budget
+  const seen = [...listed.tasks.map(t => t.id)];
+  let offset = listed.next_offset;
+  while (offset !== null) {
+    listed = await (await get(h,
+      `/api/tasks?limit=200&offset=${offset}`)).json();
+    assert.ok(listed.page_bytes <= BUDGET);
+    seen.push(...listed.tasks.map(t => t.id));
+    offset = listed.next_offset;
+  }
+  assert.deepEqual(seen, ids);
+
+  // summary, state and board cut the identical page
+  const summary = await (await get(h, "/api/summary?limit=200")).json();
+  assert.equal(summary.tasks.length, 4);
+  assert.equal(summary.next_offset, 4);
+  assert.equal(summary.page_byte_budget, BUDGET);
+  assert.match(summary.markdown, /title-3/);
+  assert.doesNotMatch(summary.markdown, /title-4/);
+  assert.match(summary.markdown, /next_offset/);
+  const state = await (await get(h, "/api/state?limit=200")).json();
+  assert.deepEqual(Object.keys(state.tasks), ids.slice(0, 4));
+  assert.equal(state.next_offset, 4);
+  assert.equal(state.page_byte_budget, BUDGET);
+  const board = await (await get(h, "/?limit=200")).text();
+  assert.match(board, /title-3/);
+  assert.doesNotMatch(board, /title-4/);
+  assert.match(board, /共 10 条/);
+
+  // a single task larger than the whole budget is returned
+  // alone and untruncated; the next page continues after it
+  const huge = "y".repeat(BUDGET + 100000);
+  const store2 = new Map([
+    ["tasks", [spilledDone("huge"), spilledDone("small")]],
+    ["task-payload:huge", { result: huge, error: "", artifacts: [] }],
+    ["task-payload:small", { result: "small-result", error: "",
+      artifacts: [] }],
+  ]);
+  const h2 = hubOfStore(store2);
+  listed = await (await get(h2, "/api/tasks?limit=200")).json();
+  assert.equal(listed.tasks.length, 1);
+  assert.equal(listed.tasks[0].id, "huge");
+  assert.equal(listed.tasks[0].result.length, huge.length);
+  assert.ok(listed.page_bytes > BUDGET);
+  assert.equal(listed.next_offset, 1);
+  listed = await (await get(h2,
+    `/api/tasks?limit=200&offset=${listed.next_offset}`)).json();
+  assert.deepEqual(listed.tasks.map(t => t.id), ["small"]);
+  assert.equal(listed.tasks[0].result, "small-result");
+  assert.equal(listed.has_more, false);
+  assert.equal(listed.next_offset, null);
+
+  // inline (unspilled) bodies count against the budget too
+  const store3 = new Map([["tasks", [
+    baseTask({ id: "inline-huge", status: "done", finished_at: 2000,
+               result: huge }),
+    baseTask({ id: "inline-small", status: "done", finished_at: 2000,
+               result: "ok" }),
+  ]]]);
+  listed = await (await get(hubOfStore(store3),
+    "/api/tasks?limit=200")).json();
+  assert.deepEqual(listed.tasks.map(t => t.id), ["inline-huge"]);
+  assert.equal(listed.next_offset, 1);
+});
+
+test("ordinary claim skips upstream-over-cap candidates", async () => {
+  const CAP = 4 * 1024 * 1024;
+  // two over-cap dependents outrank one claimable task: the
+  // ordinary claim must skip both (they stay pending, in place)
+  // and lease the claimable one instead of returning 413
+  const overA = "a".repeat(CAP + 100);
+  const overB = "b".repeat(CAP + 200);
+  const store = new Map([["tasks", [
+    baseTask({ id: "parent-a", status: "done", finished_at: 2000,
+               result: overA }),
+    baseTask({ id: "parent-b", status: "done", finished_at: 2000,
+               result: overB }),
+    baseTask({ id: "blocked-a", priority: 10,
+               depends_on: ["parent-a"] }),
+    baseTask({ id: "blocked-b", priority: 9,
+               depends_on: ["parent-b"] }),
+    baseTask({ id: "free", priority: 1 }),
+  ]]]);
+  const h = hubOfStore(store);
+  let res = await post(h, "/api/claim", { worker: "w" });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "free");
+  for (const id of ["blocked-a", "blocked-b"]) {
+    const t = store.get("tasks").find(x => x.id === id);
+    assert.equal(t.status, "pending", id);
+    assert.equal(t.claimed_by, "", id);
+    assert.equal(t.claim_id || "", "", id);
+  }
+
+  // now every eligible candidate is over cap: explicit 413
+  // reporting the first (highest-priority) candidate's size,
+  // still no lease saved
+  res = await post(h, "/api/claim", { worker: "w2" });
+  assert.equal(res.status, 413);
+  const body = await res.json();
+  assert.equal(body.code, "upstream_too_large");
+  assert.equal(body.upstream_bytes, bytesOf({ "parent-a":
+    { title: "t", result: overA, artifacts: [] } }));
+  assert.equal(body.upstream_limit_bytes, CAP);
+  assert.equal(store.get("tasks").find(x => x.id === "blocked-a").status,
+    "pending");
+
+  // direct claim by id still refuses its named over-cap task
+  res = await post(h, "/api/message",
+    { type: "claim", task_id: "blocked-b", worker: "w3" });
+  assert.equal(res.status, 413);
+  assert.match((await res.json()).error, /upstream_too_large/);
+  assert.equal(store.get("tasks").find(x => x.id === "blocked-b").status,
+    "pending");
+});
+
+test("export.md aborts on missing/corrupt spilled payload", async () => {
+  // record already missing when the export reaches it: the body
+  // read fails instead of delivering an empty body as success
+  let store = new Map([
+    ["tasks", [spilledDone("a"), spilledDone("b")]],
+    ["task-payload:a", { result: "result-a", error: "", artifacts: [] }],
+    // task-payload:b deliberately absent
+  ]);
+  let res = await get(hubOfStore(store), "/api/export.md");
+  await assert.rejects(res.text(), /payload record for task b is missing/);
+
+  // corrupt (non-object) record: same abort, never empty success
+  store = new Map([
+    ["tasks", [spilledDone("a")]],
+    ["task-payload:a", "junk"],
+  ]);
+  res = await get(hubOfStore(store), "/api/export.md");
+  await assert.rejects(res.text(), /missing or corrupt/);
+
+  // rollback conversion deletes a not-yet-read payload while
+  // the export is streaming: the stream errors mid-report
+  // instead of completing with an empty body for that task
+  const ids = Array.from({ length: 12 }, (_, i) => `p-${i}`);
+  store = new Map([
+    ["tasks", ids.map(id => spilledDone(id))],
+    ...ids.map(id => ["task-payload:" + id,
+      { result: `result-${id}`, error: "", artifacts: [] }]),
+  ]);
+  res = await get(hubOfStore(store), "/api/export.md");
+  assert.equal(res.status, 200);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let received = "";
+  // read the header and first batch, then simulate the
+  // conversion deleting a later batch's payload record
+  for (let i = 0; i < 2; i++) {
+    const { value, done } = await reader.read();
+    assert.equal(done, false);
+    received += decoder.decode(value, { stream: true });
+  }
+  assert.match(received, /result-p-0/);
+  store.delete("task-payload:p-11");
+  await assert.rejects(async () => {
+    for (;;) {
+      const { done } = await reader.read();
+      if (done) return;
+    }
+  }, /payload record for task p-11 is missing/);
 });

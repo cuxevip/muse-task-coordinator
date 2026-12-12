@@ -13,11 +13,23 @@ const RESULT_MAX_BYTES = 50000;  // 结果载荷上限 50KB，大产物走 artif
 const UPSTREAM_MAX_BYTES = 4 * 1024 * 1024;
 const MAX_DEPENDS_ON = 8192;  // create-time depends_on cap (Python parity)
 // Bounded full reads: task list / summary / state / board return
-// one page by default (small queues still read complete), and
-// only that page's spilled payloads are hydrated. The complete
-// export is /api/export.md, streamed in small batches.
+// one page by default (small queues still read complete). A page
+// is bounded by BOTH task count and cumulative body bytes: the
+// serialized size of each returned task (result/error/artifacts
+// included) is charged against READ_PAGE_MAX_BYTES, so a page of
+// large spilled payloads stops early and next_offset points at
+// the first unreturned task instead of hydrating e.g. 200 x
+// ~850 KiB bodies into the 128 MB isolate. A single task larger
+// than the whole budget is still returned alone, untruncated.
+// Payloads are hydrated, rendered and released a few at a time
+// (READ_PAGE_BATCH), never retained for the whole page. The same
+// budget applies to list, summary, state and board, so all four
+// page identically. The complete export is /api/export.md,
+// streamed in small batches.
 const READ_PAGE_DEFAULT_LIMIT = 100;
 const READ_PAGE_MAX_LIMIT = 200;
+const READ_PAGE_MAX_BYTES = 4 * 1024 * 1024;
+const READ_PAGE_BATCH = 4;
 const BODY_MAX_BYTES = 1024 * 1024;  // 请求正文上限 1MiB，读取时按字节计数
 const EVENT_LIMIT = 10000;
 const EVENT_DETAIL_MAX_BYTES = 4096;  // 单条事件 detail 上限，超限只留摘要
@@ -153,6 +165,13 @@ const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
   "referrer-policy": "no-referrer" };
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
+  status, headers: { "content-type": "application/json; charset=utf-8",
+                     ...SEC_HEADERS },
+});
+// For responses assembled chunk by chunk (byte-budgeted pages,
+// where each batch's payload is released as soon as its chunk is
+// rendered): the caller supplies the finished JSON text.
+const jsonText = (text, status = 200) => new Response(text, {
   status, headers: { "content-type": "application/json; charset=utf-8",
                      ...SEC_HEADERS },
 });
@@ -295,13 +314,15 @@ function parseReadPage(url) {
   if (limit < 1) return null;
   return { limit, offset: rawOffset == null ? 0 : Number(rawOffset) };
 }
-function pageOf(tasks, page) {
-  const items = tasks.slice(page.offset, page.offset + page.limit);
-  const hasMore = page.offset + items.length < tasks.length;
-  return { items, total: tasks.length, limit: page.limit,
-    offset: page.offset, has_more: hasMore,
-    next_offset: hasMore ? page.offset + items.length : null };
-}
+// The page itself is cut by CoordinatorHub.renderBudgetedPage:
+// count limit AND cumulative serialized-body byte budget, with
+// next_offset at the first unreturned task (see READ_PAGE_*).
+// Pagination fields shared by the JSON bounded reads, as a JSON
+// fragment for the chunk-assembled responses.
+const pageFieldsJson = (p) =>
+  `"total":${p.total},"limit":${p.limit},"offset":${p.offset},` +
+  `"has_more":${p.has_more},"next_offset":${p.next_offset},` +
+  `"page_bytes":${p.bytes},"page_byte_budget":${p.byte_budget}`;
 // Archive maintenance request fields (Python archive_terminal /
 // unarchive_tasks validation): limit is an integer in
 // [1, MAX_TASKS]; omitted and explicit null are the same Python
@@ -879,17 +900,20 @@ function markdownTaskLines(t) {
   lines.push("");
   return lines;
 }
-// Markdown for one bounded page: the header counts the WHOLE
-// queue, the sections cover only `tasks` (the page), and a
-// truncated page says so instead of looking complete. The
-// complete report is the streamed /api/export.md.
-function markdown(tasks, allTasks = tasks, page = null) {
+// Markdown for one bounded page, assembled from per-task chunks
+// rendered (and released) batch by batch: the header counts the
+// WHOLE queue, the sections cover only the page, and a truncated
+// page says so instead of looking complete. The complete report
+// is the streamed /api/export.md. `page` is the renderBudgetedPage
+// result ({count, offset, total, has_more, ...}).
+function markdownFromChunks(chunks, allTasks, page) {
   const lines = [markdownHeader(allTasks), ""];
-  for (const t of tasks) lines.push(...markdownTaskLines(t));
+  for (const chunk of chunks) lines.push(chunk);
   if (page?.has_more)
     lines.push(`> 仅显示第 ${page.offset + 1}–` +
-      `${page.offset + tasks.length} 条，共 ${page.total} 条；` +
-      "用 limit/offset 翻页，或 GET /api/export.md 导出全部。", "");
+      `${page.offset + page.count} 条，共 ${page.total} 条；` +
+      "用 limit/offset 翻页（按 next_offset 前进），" +
+      "或 GET /api/export.md 导出全部。", "");
   return lines.join("\n");
 }
 const TEMPLATES = { roles: ["research", "implementation", "review", "synthesis", "general"],
@@ -1015,7 +1039,15 @@ export class CoordinatorHub {
     const rec = await this.state.storage.get(taskPayloadKey(t.id));
     return this.applyPayloadRecord(t, rec);
   }
-  async hydratePayloads(tasks) {
+  // With requirePayloads, a missing/corrupt record is an error,
+  // not an empty body: the complete export must never deliver an
+  // incomplete report as success -- e.g. when a rollback
+  // conversion that started after the export snapshot deletes a
+  // payload record the stream has not read yet. The caller
+  // aborts (stream error) and the operator retries the export
+  // against the converted data. Other callers keep the lenient
+  // behaviour above (marker cleared, inline empties stand).
+  async hydratePayloads(tasks, requirePayloads = false) {
     const marked = (tasks || []).filter(t =>
       t && t[SPILLED_PAYLOAD_FIELD] &&
       !this._hydratedPayloads.has(t));
@@ -1023,9 +1055,20 @@ export class CoordinatorHub {
       const chunk = marked.slice(i, i + STORAGE_GET_MAX_KEYS);
       const records = await this.state.storage.get(
         chunk.map(t => taskPayloadKey(t.id)));
-      for (const t of chunk)
-        this.applyPayloadRecord(t,
-          records?.get?.(taskPayloadKey(t.id)));
+      for (const t of chunk) {
+        const rec = records?.get?.(taskPayloadKey(t.id));
+        if (requirePayloads && !isObj(rec)) {
+          const e = new Error(
+            `spilled payload record for task ${t.id} is missing ` +
+            "or corrupt; aborting instead of rendering an empty " +
+            "body (a concurrent rollback conversion may have " +
+            "deleted it) -- retry after the conversion finishes");
+          e.code = "payload_missing";
+          e.task_id = t.id;
+          throw e;
+        }
+        this.applyPayloadRecord(t, rec);
+      }
     }
     return tasks;
   }
@@ -1041,6 +1084,53 @@ export class CoordinatorHub {
       this._hydratedPayloads.delete(t);
     }
     return t;
+  }
+  // Cut one bounded-read page under BOTH budgets (task count and
+  // cumulative serialized body bytes, READ_PAGE_MAX_BYTES) and
+  // render it batch by batch: hydrate READ_PAGE_BATCH payloads,
+  // render the ones that fit, then release the whole batch --
+  // including a hydrated task that did not fit -- before reading
+  // the next batch, so no page ever retains every body at once.
+  // The first task of a page is always returned, however large,
+  // and bodies are never truncated; the page simply stops before
+  // the first task that would push the cumulative bytes over
+  // budget, and next_offset points at that unreturned task.
+  // `render(t)` returns the caller's chunk for one task (a JSON
+  // fragment, or {task, md} / {row, md} pairs); the returned
+  // `rendered` chunks are in queue order. The byte charge is the
+  // serialized taskDict -- the same measure for list, summary,
+  // state and board, so all four cut identical pages.
+  async renderBudgetedPage(tasks, page, render) {
+    const rendered = [];
+    let index = page.offset, count = 0, bytes = 0;
+    const end = Math.min(tasks.length, page.offset + page.limit);
+    while (index < end) {
+      const batch = tasks.slice(index,
+        Math.min(end, index + READ_PAGE_BATCH));
+      try {
+        await this.hydratePayloads(batch);
+        let stopped = false;
+        for (const t of batch) {
+          const itemBytes = serializedBytes(taskDict(t));
+          if (count > 0 && bytes + itemBytes > READ_PAGE_MAX_BYTES) {
+            stopped = true;  // index stays on this unreturned task
+            break;
+          }
+          bytes += itemBytes;
+          count++;
+          index++;
+          rendered.push(render(t));
+        }
+        if (stopped) break;
+      } finally {
+        for (const t of batch) this.dehydratePayload(t);
+      }
+    }
+    const hasMore = index < tasks.length;
+    return { rendered, count, bytes, total: tasks.length,
+      limit: page.limit, offset: page.offset, has_more: hasMore,
+      next_offset: hasMore ? index : null,
+      byte_budget: READ_PAGE_MAX_BYTES };
   }
   // Serialized size of the claim upstream envelope for `t`: the
   // upstream_results JSON object ({dependency id: {title,
@@ -1114,6 +1204,14 @@ export class CoordinatorHub {
   // exporting thousands of ~49 KB results never accumulates
   // every body (or the whole report) in the isolate. The
   // header counts the whole queue; every task is exported.
+  // Payloads are required: if a record this snapshot points at
+  // is missing/corrupt when its batch is read -- in particular
+  // deleted by a rollback conversion that completed while the
+  // export was streaming -- the stream errors out instead of
+  // rendering an empty body and delivering an incomplete
+  // report as success. Pausing writes does not drain an
+  // already-open export; this abort (then a fresh export
+  // against the converted data) is the guarantee.
   exportMarkdownStream(tasks) {
     const encoder = new TextEncoder();
     let index = 0, headerSent = false;
@@ -1127,12 +1225,16 @@ export class CoordinatorHub {
             if (!tasks.length) controller.close();
             return;
           }
-          const batch = tasks.slice(index, index + 16);
+          const batch = tasks.slice(index, index + READ_PAGE_BATCH);
           if (!batch.length) { controller.close(); return; }
-          await this.hydratePayloads(batch);
-          const chunk = batch.map(t =>
-            markdownTaskLines(t).join("\n")).join("\n");
-          for (const t of batch) this.dehydratePayload(t);
+          let chunk;
+          try {
+            await this.hydratePayloads(batch, true);
+            chunk = batch.map(t =>
+              markdownTaskLines(t).join("\n")).join("\n");
+          } finally {
+            for (const t of batch) this.dehydratePayload(t);
+          }
           index += batch.length;
           controller.enqueue(encoder.encode(
             chunk + (index < tasks.length ? "\n" : "")));
@@ -2775,12 +2877,15 @@ export class CoordinatorHub {
       return json(TEMPLATES);
     }
     // Bounded full reads (see READ_PAGE_*): list/summary/state/
-    // board return one limit/offset page by default and hydrate
-    // only that page's spilled payloads -- a queue of thousands
-    // of ~49 KB results can no longer OOM the isolate on a
-    // plain read, while a small queue still reads complete.
-    // counts/total always describe the whole queue; the
-    // complete report is the streamed /api/export.md below.
+    // board return one page bounded by task count AND cumulative
+    // serialized body bytes, rendering and releasing payloads a
+    // batch at a time -- a queue of large spilled bodies can no
+    // longer OOM the isolate on a plain read, while a small
+    // queue still reads complete. counts/total always describe
+    // the whole queue; next_offset points at the first
+    // unreturned task (a page may hold fewer than `limit` tasks
+    // when the byte budget cuts it). The complete report is the
+    // streamed /api/export.md below.
     const readPage = req.method === "GET" &&
       ["/api/tasks", "/api/summary", "/api/state", "/"]
         .includes(url.pathname) ? parseReadPage(url) : null;
@@ -2789,45 +2894,47 @@ export class CoordinatorHub {
           .includes(url.pathname) && !readPage)
       return json({ error: "limit/offset must be unsigned " +
         "integers (limit >= 1)" }, 400);
-    const page = readPage ? pageOf(tasks, readPage) : null;
     if (req.method === "GET" && url.pathname === "/api/tasks") {
-      await this.hydratePayloads(page.items);
-      return json({ counts: counts(tasks),
-        tasks: page.items.map(taskDict), total: page.total,
-        limit: page.limit, offset: page.offset,
-        has_more: page.has_more, next_offset: page.next_offset });
+      const page = await this.renderBudgetedPage(tasks, readPage,
+        t => JSON.stringify(taskDict(t)));
+      return jsonText(`{"counts":${JSON.stringify(counts(tasks))},` +
+        `"tasks":[${page.rendered.join(",")}],${pageFieldsJson(page)}}`);
     }
     if (req.method === "GET" && url.pathname === "/api/summary") {
-      await this.hydratePayloads(page.items);
+      const page = await this.renderBudgetedPage(tasks, readPage,
+        t => ({ task: JSON.stringify({ ...taskDict(t),
+                  created_at: t.created_at,
+                  finished_at: t.finished_at || 0 }),
+                md: markdownTaskLines(t).join("\n") }));
       const workers = Object.values(await this.loadWorkers());
-      return json({ version: VERSION, counts: counts(tasks), total: tasks.length,
-        limit: page.limit, offset: page.offset,
-        has_more: page.has_more, next_offset: page.next_offset,
-        workers: { total: workers.length,
-                   online: workers.filter(w => now() - w.last_seen <= 120).length,
-                   with_capacity: workers.filter(
-                     w => activeCount(tasks, w.name) < w.max_concurrency).length,
-                   dispatch_order: dispatchOrder(
-                     Object.fromEntries(workers.map(w => [w.name, w])), tasks)
-                     .map(w => ({ name: w.name, quota_tier: w.quota_tier,
-                       weekly_free_quota_percent: w.weekly_free_quota_percent,
-                       weekly_free_quota_resets_at:
-                         w.weekly_free_quota_resets_at,
-                       online: w.online })) },
-        tasks: page.items.map(t => ({ ...taskDict(t),
-          created_at: t.created_at, finished_at: t.finished_at || 0 })),
-        markdown: markdown(page.items, tasks, page) });
+      const workersJson = JSON.stringify({ total: workers.length,
+        online: workers.filter(w => now() - w.last_seen <= 120).length,
+        with_capacity: workers.filter(
+          w => activeCount(tasks, w.name) < w.max_concurrency).length,
+        dispatch_order: dispatchOrder(
+          Object.fromEntries(workers.map(w => [w.name, w])), tasks)
+          .map(w => ({ name: w.name, quota_tier: w.quota_tier,
+            weekly_free_quota_percent: w.weekly_free_quota_percent,
+            weekly_free_quota_resets_at: w.weekly_free_quota_resets_at,
+            online: w.online })) });
+      const md = markdownFromChunks(
+        page.rendered.map(r => r.md), tasks, page);
+      return jsonText(`{"version":${JSON.stringify(VERSION)},` +
+        `"counts":${JSON.stringify(counts(tasks))},` +
+        `${pageFieldsJson(page)},"workers":${workersJson},` +
+        `"tasks":[${page.rendered.map(r => r.task).join(",")}],` +
+        `"markdown":${JSON.stringify(md)}}`);
     }
     if (req.method === "GET" && url.pathname === "/api/state") {
-      await this.hydratePayloads(page.items);
+      const page = await this.renderBudgetedPage(tasks, readPage,
+        t => JSON.stringify(t.id) + ":" + JSON.stringify(taskDict(t)));
       const workers = await this.loadWorkers();
-      return json({ version: VERSION, counts: counts(tasks),
-        tasks: Object.fromEntries(page.items.map(t => [t.id, taskDict(t)])),
-        total: page.total, limit: page.limit, offset: page.offset,
-        has_more: page.has_more, next_offset: page.next_offset,
-        workers: Object.fromEntries(Object.values(workers).map(w =>
-          [w.name, workerDict(w, tasks)])),
-        events: events.slice(-100) });
+      return jsonText(`{"version":${JSON.stringify(VERSION)},` +
+        `"counts":${JSON.stringify(counts(tasks))},` +
+        `"tasks":{${page.rendered.join(",")}},${pageFieldsJson(page)},` +
+        `"workers":${JSON.stringify(Object.fromEntries(
+          Object.values(workers).map(w => [w.name, workerDict(w, tasks)])))},` +
+        `"events":${JSON.stringify(events.slice(-100))}}`);
     }
     if (req.method === "GET" && url.pathname === "/api/export.md") {
       return new Response(this.exportMarkdownStream(tasks),
@@ -2846,23 +2953,30 @@ export class CoordinatorHub {
       return json({ events: evs.slice(-limit) });
     }
     if (req.method === "GET" && url.pathname === "/") {
-      await this.hydratePayloads(page.items);
       const art = t => (t.artifacts || []).map(a =>
         /^https?:\/\//.test(a.url || "")
           ? `<a href="${esc(a.url)}">${esc(a.name)}</a>` : esc(a.name)).join(" ");
-      const rows = page.items.map(t => `<tr><td>${esc(t.title)}</td><td>${esc(t.status)}</td>` +
-        `<td>${esc(t.claimed_by)}</td><td>${esc(displayText(t.result || t.error || "").slice(0, 120))} ${art(t)}</td></tr>`).join("");
+      // Same byte-budgeted page as the JSON reads, rendered and
+      // released batch by batch.
+      const page = await this.renderBudgetedPage(tasks, readPage,
+        t => ({ row: `<tr><td>${esc(t.title)}</td><td>${esc(t.status)}</td>` +
+                `<td>${esc(t.claimed_by)}</td><td>${esc(displayText(t.result || t.error || "").slice(0, 120))} ${art(t)}</td></tr>`,
+                md: markdownTaskLines(t).join("\n") }));
+      const rows = page.rendered.map(r => r.row).join("");
       const evs = events.slice(-30)
         .map(e => `#${e.seq} ${e.type} task=${e.task_id} worker=${e.worker}`).join("\n");
       const pageNote = page.has_more || page.offset
-        ? `<p>第 ${page.offset + 1}–${page.offset + page.items.length} 条` +
-          ` / 共 ${page.total} 条（?limit=&amp;offset= 翻页；` +
+        ? `<p>第 ${page.count ? page.offset + 1 : page.offset}–` +
+          `${page.offset + page.count} 条 / 共 ${page.total} 条` +
+          `（?limit=&amp;offset= 翻页，按 next_offset 前进；` +
           `完整报告 GET /api/export.md）</p>` : "";
+      const md = markdownFromChunks(
+        page.rendered.map(r => r.md), tasks, page);
       return new Response(`<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5>` +
         `<title>Muse Task Coordinator</title><h1>任务看板 ${esc(JSON.stringify(counts(tasks)))}</h1>` +
         `<p><button onclick="exportMarkdown()">导出汇总报告（本页）</button></p>${pageNote}` +
         `<table border=1 cellspacing=0 cellpadding=6><tr><th>任务<th>状态<th>执行者<th>结果/产物${rows}</table>` +
-        `<h2>事件 Trace</h2><pre>${esc(evs)}</pre><pre id="summary">${esc(markdown(page.items, tasks, page))}</pre>` +
+        `<h2>事件 Trace</h2><pre>${esc(evs)}</pre><pre id="summary">${esc(md)}</pre>` +
         // Export from the rendered summary; never store the bearer
         // token in localStorage, where any XSS could steal it.
         `<script>async function exportMarkdown(){let md=document.getElementById("summary").textContent;` +
@@ -3109,19 +3223,33 @@ export class CoordinatorHub {
       // (identity-configured, assigned caps, free slot).
       const counts = activeCounts(tasks);
       const identities = cfg.identitiesConfigured ? cfg.identities : null;
-      const next = ready(tasks, caps).find(t =>
+      const candidates = ready(tasks, caps).filter(t =>
         !quotaYieldReason(worker, t, allWorkers, counts, identities));
-      if (!next) {
+      if (!candidates.length) {
         await this.saveEvents(events, { workers });
         return new Response(null, { status: 204 });
       }
       // Upstream envelope cap, measured in batches BEFORE the
-      // lease mutates or saves: over-cap returns an explicit
-      // 413, the task stays pending, and no lease/card/event
-      // from this request is stored.
-      const upstream = await this.measureUpstream(next, tasks);
-      if (upstream.bytes > UPSTREAM_MAX_BYTES)
-        return this.upstreamTooLarge(upstream.bytes);
+      // lease mutates or saves. An over-cap candidate is SKIPPED
+      // (it stays pending, in place) and the scan continues in
+      // the original priority order to the first candidate whose
+      // upstream fits, so one undeliverable task cannot starve
+      // every later ready task for this worker. Only when every
+      // otherwise-eligible candidate is over cap does the claim
+      // return the explicit 413 (reporting the first, highest-
+      // priority candidate's size), with no lease/card/event
+      // from this request stored. A direct claim by id still
+      // refuses its named over-cap task outright (below).
+      let next = null, upstream = null, firstOverBytes = null;
+      for (const candidate of candidates) {
+        const measured = await this.measureUpstream(candidate, tasks);
+        if (measured.bytes <= UPSTREAM_MAX_BYTES) {
+          next = candidate; upstream = measured; break;
+        }
+        if (firstOverBytes === null) firstOverBytes = measured.bytes;
+      }
+      if (!next)
+        return this.upstreamTooLarge(firstOverBytes);
       next.status = "running"; next.claimed_by = worker;
       next.claim_id = crypto.randomUUID(); next.notified = false;
       next.cascade_failed = false;

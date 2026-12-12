@@ -12,12 +12,16 @@ GET  /api/export.md Markdown summary download (board export button)
 POST /api/claim     {"worker":"name","capabilities":[..]} -> next ready task
                     whose required_capabilities the worker holds (or 204;
                     also 204 when the worker is at max_concurrency;
-                    upstream results over the 4 MiB envelope cap -> 413
-                    upstream_too_large, no lease saved)
+                    ready candidates whose upstream results exceed the
+                    4 MiB envelope cap are skipped in order, and only
+                    when every candidate this worker could take is
+                    oversize -> structured 413 {code,upstream_bytes
+                    (exact total),upstream_limit_bytes}, no lease saved)
 POST /api/message   protocol message (heartbeat/result/input_required,
                     artifacts, idempotency_key); guarded result -> 422,
                     result/input not from the claiming worker -> 409,
-                    direct claim over the upstream cap -> 413
+                    direct claim over the upstream cap -> same
+                    structured 413, no lease saved
 POST /api/tasks/{id}/approve  input_required -> pending, owner response
                     ({"response":..} or the body itself) appended to context
 POST /api/tasks/{id}/cancel   non-terminal -> canceled, dependents fail
@@ -73,7 +77,8 @@ from .notify import (deliver_task_finished_detailed,
                      notifier_has_custom_entry)
 
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
-from .queue import STALL_TIMEOUT_SEC, UpstreamTooLarge
+from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
+                    MAX_UPSTREAM_ENVELOPE_BYTES)
 from .summary import summarize, summary_dict
 
 TEMPLATES = {
@@ -180,6 +185,23 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         store.save(queue)
         queue.mark_notifications_persisted(pending)
         queue.mark_notification_channels_persisted(channel_pending)
+    def upstream_too_large_body(e):
+        # The one structured 413 both claim paths share (ordinary
+        # /api/claim, its envelope-encode fallback, and the direct
+        # {"type":"claim"} message), Worker parity: code identifies
+        # the refusal, upstream_bytes is the EXACT compact-JSON
+        # total of upstream_results (metered in full before the
+        # error was raised -- never an early-stopped lower bound;
+        # null only if an error was constructed without a measured
+        # size), upstream_limit_bytes is the 4 MiB cap.
+        return json.dumps(
+            {"error": str(e),
+             "code": getattr(e, "code", "upstream_too_large"),
+             "upstream_bytes": getattr(e, "upstream_bytes", None),
+             "upstream_limit_bytes": getattr(
+                 e, "upstream_limit_bytes",
+                 MAX_UPSTREAM_ENVELOPE_BYTES)},
+            ensure_ascii=False, separators=(",", ":"))
     def secret_rejection(value, noun, patterns=True):
         """422 error text if value holds a credential / hub token, or
         nests too deeply to scan completely; None when clean. Deep
@@ -513,31 +535,40 @@ async function exportMarkdown() {{
                 # inside claim_next falls back to the registered card;
                 # no requested ceiling uses the card limit alone. The
                 # upstream-envelope cap is checked inside that same
-                # critical section, before the lease: oversize raises
-                # UpstreamTooLarge with the task still pending and no
-                # claim_id minted (413, never a saved lease the client
-                # cannot receive).
+                # critical section, before the lease: oversize
+                # candidates are skipped in ready order (no lease,
+                # no per-poll event) and only when every candidate
+                # this worker could take is oversize does
+                # UpstreamTooLarge raise, with those tasks still
+                # pending and no claim_id minted (structured 413,
+                # never a saved lease the client cannot receive).
                 try:
                     t = queue.claim_next(worker, caps,
                                          max_concurrency=requested_mc,
                                          identity_limits=yield_identities)
                 except UpstreamTooLarge as e:
                     persist()  # rejection event / card, never a lease
-                    return self._send(413, json.dumps({"error": str(e)}))
+                    return self._send(413, upstream_too_large_body(e))
                 if t is None:
                     persist()
                     return self._send(204, b"")  # at capacity / none ready
                 # Encode the envelope BEFORE persisting the lease, so
                 # an encoding failure can roll the lease back instead
                 # of stranding the task running under a claim_id the
-                # client never received.
+                # client never received. Compact separators, the
+                # same encoding the 4 MiB upstream check meters: an
+                # upstream_results object exactly at the cap must
+                # not grow past it from default-separator spaces in
+                # the body actually sent (Worker JSON.stringify
+                # parity).
                 try:
-                    payload = json.dumps(task_envelope(t, queue),
-                                         ensure_ascii=False).encode("utf-8")
+                    payload = json.dumps(
+                        task_envelope(t, queue), ensure_ascii=False,
+                        separators=(",", ":")).encode("utf-8")
                 except UpstreamTooLarge as e:
                     queue.rollback_claim(t.id, worker, t.claim_id)
                     persist()
-                    return self._send(413, json.dumps({"error": str(e)}))
+                    return self._send(413, upstream_too_large_body(e))
                 persist()
                 self._send(200, payload)
             elif path == "/api/message":
@@ -569,6 +600,24 @@ async function exportMarkdown() {{
                     if rejection:
                         return self._send(422,
                                           json.dumps({"error": rejection}))
+                # Who may trigger an undelivered terminal
+                # notification without a lease (recovery replay, or
+                # a deduplicated replay re-notifying below): the
+                # owner, an identity-bound worker (the gate above
+                # already forced body worker to its bound name, and
+                # the protocol still requires claimed_by to match,
+                # so only the executor itself qualifies), or a
+                # shared/anon principal in trusted mode with no
+                # separate owner token (owner-equivalent there).
+                # A shared collaborator token WITH a separate owner
+                # token proves no executor identity -- worker names
+                # are visible to every token holder -- so it must
+                # not trigger another executor's pending delivery
+                # by naming them; the owner retry-notifications
+                # route (which already refuses that principal) and
+                # the executor's own identity remain the paths.
+                recovery_authorized = principal[0] in ("owner", "worker") \
+                    or self._owner_authorized(principal)
                 if body.get("type") in ("result", "input_required", "heartbeat") \
                         and not body.get("claim_id") and not (
                             body.get("type") == "result"
@@ -584,7 +633,8 @@ async function exportMarkdown() {{
                                      queue, body.get("task_id"),
                                      body.get("worker"),
                                      str(body.get("idempotency_key")
-                                         or "")))):
+                                         or ""),
+                                     authorized=recovery_authorized))):
                     # Worker names are visible to every token holder;
                     # without the per-claim nonce anyone could forge a
                     # result for another worker's running task. The
@@ -598,15 +648,19 @@ async function exportMarkdown() {{
                     # executor, which recovers the undelivered
                     # notification independently of any key -- the
                     # payload is never applied and no other task's
-                    # key is migrated away.
+                    # key is migrated away. That recovery additionally
+                    # requires an authorized principal (above): a
+                    # shared collaborator naming the executor is not
+                    # the executor.
                     return self._send(409, '{"error":"claim_id required"}')
                 try: outcome = apply_message_outcome(
-                    queue, body, identity_limits=yield_identities)
+                    queue, body, identity_limits=yield_identities,
+                    notification_recovery_authorized=recovery_authorized)
                 except UpstreamTooLarge as e:
                     # Direct claim refused before any lease was saved:
                     # task stays pending, no claim_id in the response.
                     persist()
-                    return self._send(413, json.dumps({"error": str(e)}))
+                    return self._send(413, upstream_too_large_body(e))
                 except ResultRejected as e:  # acceptance/size/secret guard
                     persist()
                     return self._send(422, json.dumps({"error": str(e)}))
@@ -623,8 +677,17 @@ async function exportMarkdown() {{
                 # deduplicated replay also notifies when the terminal
                 # notification was never delivered (crash before notify);
                 # claim_notification keeps concurrent copies to one send.
+                # A replay-triggered resend is notification recovery,
+                # so it needs the same authorized principal as the
+                # claim_id-less recovery path: a shared collaborator
+                # (owner token separate) presenting even a matching
+                # scoped/legacy key gets its deduplicated response
+                # but does not trigger another executor's pending
+                # delivery. A fresh result applying now is the
+                # original delivery and is never gated here.
                 if t and body.get("type") == "result" and snap \
-                        and snap.status.value in ("done", "failed"):
+                        and snap.status.value in ("done", "failed") \
+                        and (not dedup or recovery_authorized):
                     notify_snap = queue.claim_notification(t.id)
                     if notify_snap is not None:
                         if not notifier:
