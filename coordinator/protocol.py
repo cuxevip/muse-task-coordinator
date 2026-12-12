@@ -38,10 +38,19 @@ SECRET_PATTERNS = [
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),  # JWT
 ]
 
+MAX_SCAN_DEPTH = 32  # containers nested deeper cannot be scanned fully
+
 def contains_secret(value, extra_secrets=(), patterns=True):
     """True if any raw string in value looks like a credential, or equals
     one of extra_secrets (the hub's own tokens: they must never ride in
-    task context/results broadcast to every collaborator)."""
+    task context/results broadcast to every collaborator).
+
+    Raises ValueError if value nests containers deeper than
+    MAX_SCAN_DEPTH: an unscannable payload is refused outright
+    (callers map it to the same rejection as a credential hit)
+    instead of silently skipping the deep strings, which let a
+    credential buried past the depth cap slip through.
+    """
     extras = [e for e in extra_secrets if e]
     for text in _raw_strings(value):
         if patterns and any(pat.search(text) for pat in SECRET_PATTERNS):
@@ -71,34 +80,47 @@ def validate_result(task, msg):
         return "acceptance criteria require acceptance_passed=true"
     payload = {"result": msg.get("result"), "error": msg.get("error"),
                "artifacts": msg.get("artifacts") or []}
+    # Scan the raw strings, not the JSON serialization: escaping turns a
+    # newline/tab after "Bearer" into a literal backslash sequence, which
+    # would slip past the credential patterns. Recurse so nested
+    # result/artifact structures are covered too. Scan before the size
+    # serialization: a payload nested past the scan depth is refused
+    # here instead of blowing the recursion limit inside json.dumps.
+    try:
+        secret = contains_secret(payload)
+    except ValueError:
+        return ("result is nested too deeply to scan for credentials; "
+                "flatten it before submission")
+    if secret:
+        return ("result appears to contain a credential or private key; "
+                "redact it before submission")
     serialized = json.dumps(payload, ensure_ascii=False, default=str)
     if len(serialized.encode("utf-8")) > MAX_RESULT_BYTES:
         return ("result payload exceeds 50 KB; upload large output as an "
                 "artifact and send its URI")
-    # Scan the raw strings, not the JSON serialization: escaping turns a
-    # newline/tab after "Bearer" into a literal backslash sequence, which
-    # would slip past the credential patterns. Recurse so nested
-    # result/artifact structures are covered too.
-    if contains_secret(payload):
-        return ("result appears to contain a credential or private key; "
-                "redact it before submission")
     return None
 
 def _raw_strings(value):
     """Every string in a nested dict/list structure, keys included.
 
-    Iterative with a depth cap: deeply nested payloads must not blow the
-    recursion limit inside the guard itself.
+    Iterative so deeply nested payloads cannot blow the recursion
+    limit inside the guard itself; a container nested deeper than
+    MAX_SCAN_DEPTH raises ValueError (refuse, never skip: skipping
+    is exactly how a buried credential would bypass the scan).
     """
     stack = [(value, 0)]
     while stack:
         v, depth = stack.pop()
         if isinstance(v, str):
             yield v
-        elif depth < 32 and isinstance(v, dict):
+        elif isinstance(v, dict):
+            if depth >= MAX_SCAN_DEPTH:
+                raise ValueError("payload nested too deeply to scan")
             for k, val in v.items():
                 stack.append((k, depth + 1)); stack.append((val, depth + 1))
-        elif depth < 32 and isinstance(v, (list, tuple, set)):
+        elif isinstance(v, (list, tuple, set)):
+            if depth >= MAX_SCAN_DEPTH:
+                raise ValueError("payload nested too deeply to scan")
             for item in v:
                 stack.append((item, depth + 1))
 
@@ -140,7 +162,11 @@ def decode(raw):
         raise ValueError("invalid protocol message")
     return msg
 
-def claim_msg(task_id, worker): return {"protocol": PROTOCOL_VERSION, "type": "claim", "task_id": task_id, "worker": worker, "ts": time.time()}
+def claim_msg(task_id, worker, max_concurrency=None):
+    msg = {"protocol": PROTOCOL_VERSION, "type": "claim",
+           "task_id": task_id, "worker": worker, "ts": time.time()}
+    if max_concurrency is not None: msg["max_concurrency"] = max_concurrency
+    return msg
 def register_msg(worker, capabilities=None, tools=None, model_tier=None,
                  cost_level=None, max_concurrency=None):
     msg = {"protocol": PROTOCOL_VERSION, "type": "register", "worker": worker,
@@ -251,7 +277,12 @@ def _apply_message_locked(queue, msg):
             caps = msg.get("caps")
         else:
             caps = None
-        t, _holds, _reason = queue.claim_task(t.id, worker, caps)
+        # max_concurrency in the message is an enforced ceiling
+        # (min(registered card, message value) in claim_task), not a
+        # hint: the web hub stamps the identity ceiling here, and a
+        # lower caller value must be honoured too.
+        t, _holds, _reason = queue.claim_task(
+            t.id, worker, caps, max_concurrency=msg.get("max_concurrency"))
     elif typ == "heartbeat":
         # Liveness ping: only the claiming worker of a running task may
         # refresh it; a late/stale ping is a harmless no-op. Any accepted
@@ -280,7 +311,12 @@ def _apply_message_locked(queue, msg):
         if isinstance(req, str): req = {"question": req}
         elif not isinstance(req, dict):
             req = {"question": str(msg.get("question") or "")}
-        if contains_secret(req):
+        try:
+            secret = contains_secret(req)
+        except ValueError:
+            raise ResultRejected("input_request is nested too deeply to "
+                                 "scan for credentials; flatten it")
+        if secret:
             raise ResultRejected("input_request appears to contain a "
                                  "credential; redact it before submission")
         t.status = TaskStatus.INPUT_REQUIRED; t.input_request = req

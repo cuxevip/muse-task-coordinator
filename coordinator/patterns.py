@@ -4,10 +4,15 @@ Only mechanisms are borrowed, not runtimes (see docs/PATTERNS.md):
 
 - Google ADK / Microsoft Agent Framework: deterministic Sequential /
   Parallel (fan-out + fan-in barrier) / Loop (maker-checker with
-  ``max_iterations`` and escalate-on-pass) workflow shapes, named
-  ``output_key`` state slots instead of free-form chat hand-offs.
+  ``max_iterations``) workflow shapes. ``output_key`` is only a
+  context/result-text convention (name the conclusion on the result's
+  first line, downstream reads it from the upstream result text) --
+  there is no implemented state-slot storage behind it.
 - Aider architect/editor: a strong-reasoning architect produces the plan
-  (read-only "ask" mode), a cheaper editor applies it.
+  and a cheaper editor applies it. The architect's read-only "ask" mode
+  is a prompt-level constraint only, not enforcement; actually keeping
+  it read-only requires the execution environment to provide read-only
+  mounts / filesystem permissions / a restricted tool set.
 - Restate / Temporal sagas: every forward step may declare a compensating
   action; on terminal failure compensations run in reverse order, and
   transient vs terminal errors are distinguished before retrying.
@@ -26,6 +31,7 @@ No hub state, protocol, or storage format changes.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 
@@ -44,9 +50,11 @@ def _spec(step, *, name, pattern, depends_on=(), extra_context=""):
     ctx = str(spec.get("context") or "")
     note = f"[pattern:{pattern} step:{name}]"
     if step.get("output_key"):
-        note += (f" 把本步结论写入命名状态槽 output_key="
-                 f"{step['output_key']}（结果首行写该键），下游按槽名读取，"
-                 "不要靠聊天转述。")
+        # Text convention only: no state slot is stored anywhere; the
+        # key rides in context/result text for downstream to read.
+        note += (f" 按 context 文本约定在结果首行写 output_key="
+                 f"{step['output_key']}，下游按该键名从上游结果文本读取"
+                 "（无已实现的状态槽存储），不要靠聊天转述。")
     if extra_context:
         note += " " + extra_context
     spec["context"] = (ctx + "\n" + note).strip()
@@ -59,7 +67,8 @@ def _spec(step, *, name, pattern, depends_on=(), extra_context=""):
 
 def sequential(steps, *, prefix="seq"):
     """ADK SequentialAgent: deterministic pipeline, each step gated on
-    the previous one. Steps may declare ``output_key`` state slots."""
+    the previous one. Steps may declare ``output_key`` (a context/
+    result-text naming convention, not an implemented state slot)."""
     if not steps:
         raise ValueError("sequential needs at least one step")
     specs, prev = [], None
@@ -92,10 +101,26 @@ def fan_out_fan_in(branches, join, *, prefix="fan"):
 def maker_checker(maker, checker, *, max_iterations=3, prefix="loop"):
     """ADK LoopAgent maker-checker, unrolled onto the DAG (the hub graph
     is acyclic): maker -> checker -> maker -> checker ... capped at
-    ``max_iterations``. The checker escalates (passes) via the existing
-    acceptance guardrail; later iterations are wasted work if an early
-    checker passes, so keep the cap small and cancel the tail on pass.
-    Checker must not be the maker: it gets the ``review`` capability."""
+    ``max_iterations``.
+
+    Only the *final* checker carries the acceptance guardrail. A
+    non-final checker must be able to reject the work and still
+    complete, releasing the next maker round: with an acceptance
+    guardrail its ``acceptance_passed=false`` verdict would be refused
+    and the checker would stay RUNNING, so the fix-up round could
+    never start. Non-final checkers therefore get no ``acceptance``
+    (any supplied one is dropped for those rounds) and are told to
+    report their verdict -- pass or itemised defects -- with
+    ``ok=true`` either way. The final checker keeps the guardrail
+    (supplied or default), so only an attested pass completes it.
+
+    Because an early pass also completes with ``ok=true``, it releases
+    the tail just like a rejection does: the orchestrator must cancel
+    the remaining maker/checker rounds promptly on an early pass,
+    before they are claimed, or they run as wasted work. Keep the cap
+    small. Checker must not be the maker: it gets the ``review``
+    capability. Ordinary (non-pattern) tasks keep the acceptance
+    guardrail exactly as before."""
     if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) \
             or not 1 <= max_iterations <= 10:
         raise ValueError("max_iterations must be an integer in 1..10")
@@ -110,8 +135,10 @@ def maker_checker(maker, checker, *, max_iterations=3, prefix="loop"):
         specs.append(_spec(m, name=f"{prefix}-maker-{i}",
                            pattern="maker-checker",
                            depends_on=[prev] if prev else [],
-                           extra_context="若上一轮审查已通过，本任务应被取消，"
-                                         "不要重复产出。" if i > 1 else ""))
+                           extra_context="按上一轮审查裁决修正缺陷；若上一轮"
+                                         "审查已通过，本任务本应已被取消"
+                                         "（尾部回收），不要重复产出。"
+                                         if i > 1 else ""))
         c = dict(checker)
         c["title"] = f"{checker['title']}（第{i}轮）"
         c.setdefault("role", "review")
@@ -119,20 +146,40 @@ def maker_checker(maker, checker, *, max_iterations=3, prefix="loop"):
         if "review" not in caps:
             caps.append("review")
         c["required_capabilities"] = caps
-        c.setdefault("acceptance",
-                     "逐条核对验收标准；通过才回 acceptance_passed=true"
-                     "（escalate 退出循环），不通过列明缺陷退回下一轮。")
+        if i < max_iterations:
+            # No acceptance guardrail on non-final rounds (see docstring):
+            # a rejection must complete with ok=true to release the next
+            # maker, not bounce off the guardrail and stick in RUNNING.
+            c.pop("acceptance", None)
+            verdict = ("本轮不是末轮，不设 acceptance 护栏：逐条核对验收"
+                       "标准后，无论通过还是发现缺陷，都以 ok=true 回传"
+                       "裁决（通过须写明已通过，缺陷须逐条列明），以解除"
+                       "下一轮 maker 的依赖；不要用 ok=false 或 "
+                       "acceptance_passed=false 表示否决。若裁决为通过，"
+                       "编排者须及时取消尾部轮次。")
+        else:
+            if not str(c.get("acceptance") or "").strip():
+                c["acceptance"] = ("逐条核对验收标准；通过才回 "
+                                   "acceptance_passed=true（escalate 退出"
+                                   "循环），不通过列明缺陷。")
+            verdict = ("本轮是末轮，带 acceptance 护栏：只有逐条核对全部"
+                       "通过才回 ok=true 且 acceptance_passed=true。")
         specs.append(_spec(c, name=f"{prefix}-checker-{i}",
                            pattern="maker-checker",
-                           depends_on=[f"{prefix}-maker-{i}"]))
+                           depends_on=[f"{prefix}-maker-{i}"],
+                           extra_context=verdict))
         prev = f"{prefix}-checker-{i}"
     return specs
 
 
 def architect_editor(architect, editor, *, prefix="arch"):
-    """Aider architect/editor: architect reasons in read-only ask mode
-    (plan only, no file edits), editor applies the plan. Capability
-    requirements keep the two tiers on different collaborators."""
+    """Aider architect/editor: architect plans, editor applies the plan.
+    Capability requirements keep the two tiers on different
+    collaborators. The architect's read-only "ask" mode is only a
+    prompt-level constraint in its context -- nothing here enforces
+    it; enforcement needs the execution environment to run the
+    architect with read-only mounts / filesystem permissions / a
+    restricted tool set."""
     if not isinstance(architect, dict) or not isinstance(editor, dict):
         raise ValueError("architect and editor must be step dicts")
     a = dict(architect)
@@ -149,7 +196,8 @@ def architect_editor(architect, editor, *, prefix="arch"):
     e["required_capabilities"] = caps
     return [
         _spec(a, name=f"{prefix}-architect", pattern="architect-editor",
-              extra_context="ask 模式：只出方案（改什么、为什么、风险），"
+              extra_context="ask 模式（提示词约束，非强制只读）：只出方案"
+                            "（改什么、为什么、风险），"
                             "不改文件、不执行副作用。"),
         _spec(e, name=f"{prefix}-editor", pattern="architect-editor",
               depends_on=[f"{prefix}-architect"],
@@ -210,8 +258,9 @@ def classify_error(message):
 
 
 def retry_delay(attempt, *, base=5.0, cap=300.0, retry_after=None, seed=""):
-    """Hatchet-style backoff: exponential with deterministic jitter;
-    an explicit ``Retry-After`` from the downstream wins (still capped)."""
+    """Hatchet-style backoff: exponential with deterministic jitter,
+    capped at ``cap`` both before and after jitter; an explicit
+    ``Retry-After`` from the downstream wins (still capped)."""
     if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
         raise ValueError("attempt must be a non-negative integer")
     base, cap = float(base), float(cap)
@@ -227,7 +276,10 @@ def retry_delay(attempt, *, base=5.0, cap=300.0, retry_after=None, seed=""):
         frac = int(hashlib.sha256(f"{seed}:{attempt}".encode()).hexdigest()[:8],
                    16) / 0xFFFFFFFF
         delay *= 0.5 + frac  # 0.5x..1.5x, stable per task+attempt
-    return round(delay, 3)
+    # Cap again after jitter: 1.5x of an already-capped delay would
+    # otherwise exceed cap. min() after round() so rounding up cannot
+    # push a sub-millisecond cap over either.
+    return min(cap, round(delay, 3))
 
 
 def pick_fair(ready, running_by_key, *, key_of, limit_per_key=1):
@@ -304,10 +356,27 @@ def select_snippets(snippets, text):
     return chosen
 
 
+def _idempotency_key(run_id, name):
+    """Unambiguous key for one (run_id, spec name) pair.
+
+    A plain ``f"{run_id}:{name}"`` join collides across the boundary
+    (run ``a:b`` + name ``c`` vs run ``a`` + name ``b:c``), which would
+    silently deduplicate two different tasks into one. Digest the
+    structured pair instead: JSON array encoding keeps the boundary
+    (and any separator/unicode inside either part) unambiguous, and
+    the fixed-length hex digest stays within key length limits
+    however long run_id/name are."""
+    payload = json.dumps([str(run_id), str(name)], ensure_ascii=False,
+                         separators=(",", ":")).encode("utf-8")
+    return "pattern-sha256:" + hashlib.sha256(payload).hexdigest()
+
+
 def enqueue(queue, specs, *, run_id=""):
     """Add specs to a TaskQueue, resolving symbolic depends_on names to
     task ids. With ``run_id``, each task gets a stable idempotency key
-    so re-running the same plan does not duplicate tasks."""
+    (structured digest of the (run_id, name) pair, see
+    :func:`_idempotency_key`) so re-running the same plan does not
+    duplicate tasks."""
     seen = set()
     for spec in specs:
         if not isinstance(spec, dict) or not spec.get("name"):
@@ -324,6 +393,6 @@ def enqueue(queue, specs, *, run_id=""):
         kwargs = {k: spec[k] for k in _TASK_KEYS if k in spec}
         kwargs["depends_on"] = [ids[d] for d in spec.get("depends_on") or []]
         if run_id:
-            kwargs["idempotency_key"] = f"{run_id}:{spec['name']}"
+            kwargs["idempotency_key"] = _idempotency_key(run_id, spec["name"])
         ids[spec["name"]] = queue.add(**kwargs).id
     return ids

@@ -239,7 +239,9 @@ class TestV050(unittest.TestCase):
         q2=SQLiteStore(path).load()
         t=q2.get(a.id)
         self.assertEqual(t.artifacts,[{"name":"out","url":"https://example.com/o"}])
-        self.assertEqual(q2.add("A","p",idempotency_key="k1").id,a.id)  # dedup after restart
+        # pre-identity rows (created_by="") migrate to the owner scope
+        self.assertEqual(q2.add("A","p",idempotency_key="k1",
+                                created_by="owner").id,a.id)  # dedup after restart
         self.assertTrue(q2.was_processed(f"{a.id}\0w\0res-1"))  # scoped key
         self.assertEqual([e["type"] for e in q2.events(task_id=a.id)],
                          ["task_created","task_claimed","task_done","task_deduplicated"])
@@ -1555,3 +1557,287 @@ class TestV070Identity(unittest.TestCase):
         finally:
             del os.environ["COORDINATOR_TOKEN"]
         self.assertEqual((rc, out.strip()), (0, "absent"))
+
+class TestCodeRabbitPR4(unittest.TestCase):
+    """PR #4 (Python hub): deep-nesting credential scan refusal, empty
+    identity map vs unconfigured, direct-claim identity concurrency,
+    legacy created_by migration, artifact dedup-before-cap + legacy
+    recovery, create-scan coverage of every envelope field."""
+    OWNER = "owner-token-0123456789abcdef01234"
+    SHARED = "shared-token-0123456789abcdef0123"
+    W2 = "worker2-token-0123456789abcdef012"
+    SECRET = "api_key=abcdefgh12345678"
+    def _srv(self, q, **kw):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(q, **kw))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def _req(self, base, path, obj=None, token=""):
+        import json, urllib.request, urllib.error
+        data = json.dumps(obj).encode() if obj is not None else None
+        req = urllib.request.Request(base + path, data=data,
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": f"Bearer {token}"} if token else {})},
+            method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = r.read()
+                return r.status, json.loads(body) if body else None
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            return e.code, json.loads(body) if body else None
+    @staticmethod
+    def _nest(depth, leaf):
+        v = leaf
+        for _ in range(depth):
+            v = [v]
+        return v
+
+    def test_deep_nesting_refused_not_skipped(self):
+        from coordinator import claim_msg, result_msg, apply_message
+        from coordinator.protocol import input_required_msg
+        from coordinator.protocol import contains_secret, ResultRejected
+        # shallow secret still detected; clean payload still clean
+        self.assertTrue(contains_secret(self._nest(5, self.SECRET)))
+        self.assertFalse(contains_secret({"a": ["hello"]}))
+        # past the scan depth: explicit refusal, secret or not -- the
+        # deep strings are never silently skipped
+        with self.assertRaises(ValueError):
+            contains_secret(self._nest(40, self.SECRET))
+        with self.assertRaises(ValueError):
+            contains_secret(self._nest(40, "hello"))
+        q = TaskQueue(); q.register_worker("w", max_concurrency=4)
+        a = q.add("A", "p"); apply_message(q, claim_msg(a.id, "w"))
+        with self.assertRaises(ResultRejected):
+            apply_message(q, result_msg(
+                a.id, "w", True, result=self._nest(40, self.SECRET),
+                idempotency_key="deep-1", claim_id=a.claim_id))
+        self.assertEqual(a.status, TaskStatus.RUNNING)  # left for resubmit
+        with self.assertRaises(ResultRejected):
+            apply_message(q, input_required_msg(
+                a.id, "w", {"q": self._nest(40, self.SECRET)},
+                claim_id=a.claim_id))
+        self.assertEqual(a.status, TaskStatus.RUNNING)
+        # rejection did not consume the idempotency key
+        apply_message(q, result_msg(a.id, "w", True, result="ok",
+                      idempotency_key="deep-1", claim_id=a.claim_id))
+        self.assertEqual(a.status, TaskStatus.DONE)
+        # web create with an over-deep ledger: 422, nothing stored
+        q2 = TaskQueue()
+        srv, base = self._srv(q2, owner_token=self.OWNER)
+        try:
+            deep = leaf = {}
+            for _ in range(40):
+                leaf["x"] = {}; leaf = leaf["x"]
+            leaf["x"] = self.SECRET
+            code, _ = self._req(base, "/api/tasks",
+                {"title": "x", "prompt": "p", "task_ledger": deep},
+                self.OWNER)
+            self.assertEqual(code, 422)
+            self.assertEqual(q2.all(), [])
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_empty_identity_map_disables_shared_token(self):
+        # configured-but-empty ({}, "{}"): shared token stays dead,
+        # owner still works -- revoking all workers must not
+        # resurrect legacy shared access
+        for wt in ({}, "{}"):
+            with self.subTest(worker_tokens=wt):
+                q = TaskQueue(); q.add("A", "p")
+                srv, base = self._srv(q, token=self.SHARED,
+                                      owner_token=self.OWNER,
+                                      worker_tokens=wt)
+                try:
+                    self.assertEqual(self._req(
+                        base, "/api/claim", {"worker": "w"},
+                        self.SHARED)[0], 401)
+                    self.assertEqual(self._req(
+                        base, "/api/tasks", None, self.OWNER)[0], 200)
+                finally:
+                    srv.shutdown(); srv.server_close()
+        # never configured (absent / ""): legacy shared mode alive
+        for kw in ({}, {"worker_tokens": ""}):
+            with self.subTest(kw=kw):
+                q = TaskQueue(); q.add("A", "p")
+                srv, base = self._srv(q, token=self.SHARED,
+                                      owner_token=self.OWNER, **kw)
+                try:
+                    self.assertEqual(self._req(
+                        base, "/api/claim", {"worker": "w"},
+                        self.SHARED)[0], 200)
+                finally:
+                    srv.shutdown(); srv.server_close()
+
+    def test_direct_claim_message_enforces_identity_concurrency(self):
+        from coordinator import claim_msg, apply_message
+        # identity ceiling 1 vs registered card 32: direct claim
+        # messages through /api/message obey min(card, identity),
+        # even when the caller asks for 32
+        q = TaskQueue()
+        q.register_worker("muse-2", ["research"], max_concurrency=32)
+        a = q.add("A", "p", required_capabilities=["research"])
+        b = q.add("B", "p", required_capabilities=["research"])
+        srv, base = self._srv(
+            q, token=self.SHARED, owner_token=self.OWNER,
+            worker_tokens={"muse-2": {"token": self.W2,
+                                      "capabilities": ["research"],
+                                      "max_concurrency": 1}})
+        try:
+            code, out = self._req(base, "/api/message",
+                {"type": "claim", "task_id": a.id}, self.W2)
+            self.assertEqual((code, out["status"]), (200, "running"))
+            self.assertTrue(out["claim_id"])
+            code, out = self._req(base, "/api/message",
+                {"type": "claim", "task_id": b.id,
+                 "max_concurrency": 32}, self.W2)
+            self.assertEqual((code, out["status"]), (200, "pending"))
+            self.assertNotIn("claim_id", out)
+            self.assertEqual(b.status, TaskStatus.PENDING)
+        finally:
+            srv.shutdown(); srv.server_close()
+        # protocol level: a lower caller value is kept, a higher one
+        # cannot raise the registered card
+        for card, caller in ((32, 1), (1, 32)):
+            with self.subTest(card=card, caller=caller):
+                q = TaskQueue()
+                q.register_worker("w", max_concurrency=card)
+                x = q.add("X", "p"); y = q.add("Y", "p")
+                apply_message(q, claim_msg(x.id, "w",
+                                           max_concurrency=caller))
+                apply_message(q, claim_msg(y.id, "w",
+                                           max_concurrency=caller))
+                self.assertEqual(x.status, TaskStatus.RUNNING)
+                self.assertEqual(y.status, TaskStatus.PENDING)
+        q = TaskQueue(); q.register_worker("w", max_concurrency=4)
+        x = q.add("X", "p")
+        with self.assertRaises(ValueError):  # strict int, like register
+            apply_message(q, claim_msg(x.id, "w", max_concurrency="2"))
+
+    def _legacy_db(self, artifacts="[]", caps="[]", idem=""):
+        import os, sqlite3, tempfile, time as _t
+        path = tempfile.mktemp(suffix=".db")
+        db = sqlite3.connect(path)  # pre-identity schema: no created_by
+        db.execute("""CREATE TABLE tasks(id TEXT PRIMARY KEY, title TEXT,
+            prompt TEXT, status TEXT, result TEXT, error TEXT,
+            retries INTEGER, created_at REAL, finished_at REAL,
+            depends_on TEXT, context TEXT, claimed_by TEXT,
+            heartbeat_at REAL, priority INTEGER DEFAULT 0,
+            idempotency_key TEXT DEFAULT '', artifacts TEXT DEFAULT '[]',
+            required_capabilities TEXT DEFAULT '[]')""")
+        db.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   ("old1", "Old", "p", "pending", "", "", 0, _t.time(), 0,
+                    "[]", "", "", 0, 0, idem, artifacts, caps))
+        db.commit(); db.close()
+        return path
+
+    def test_legacy_task_idempotency_migrates_to_owner(self):
+        import os
+        from coordinator import SQLiteStore
+        path = self._legacy_db(idem="legacy-k")
+        try:
+            q = SQLiteStore(path).load()
+            old = q.get("old1")
+            self.assertEqual(old.created_by, "owner")
+            # owner replaying the same key gets the original task
+            self.assertEqual(q.add("Old", "p", idempotency_key="legacy-k",
+                                   created_by="owner").id, "old1")
+            # no unscoped fallback: another creator gets its own task
+            self.assertNotEqual(q.add("Old", "p",
+                                      idempotency_key="legacy-k",
+                                      created_by="other").id, "old1")
+            # web owner replay reports deduplicated with the old id
+            srv, base = self._srv(q, owner_token=self.OWNER)
+            try:
+                code, env = self._req(base, "/api/tasks",
+                    {"title": "Old", "prompt": "p",
+                     "idempotency_key": "legacy-k"}, self.OWNER)
+                self.assertEqual(code, 200)
+                self.assertTrue(env["deduplicated"])
+                self.assertEqual(env["task"]["id"], "old1")
+            finally:
+                srv.shutdown(); srv.server_close()
+        finally:
+            os.unlink(path)
+
+    def test_merge_dedup_before_cap_and_legacy_recovery(self):
+        import json, os
+        from coordinator import SQLiteStore
+        from coordinator.queue import merge_artifacts
+        existing = [{"name": f"a{i}", "url": f"https://example.com/{i}"}
+                    for i in range(60)]
+        new = list(existing) + [{"name": f"b{i}",
+                                 "url": f"https://example.com/b{i}"}
+                                for i in range(40)]
+        # 160 raw entries dedupe to exactly the 100 cap: allowed
+        self.assertEqual(len(merge_artifacts(existing, new)), 100)
+        with self.assertRaises(ValueError):  # 101 unique: still capped
+            merge_artifacts(existing, new + [
+                {"name": "x", "url": "https://example.com/x"}])
+        # legacy rows predating the caps load truncated, not crashed:
+        # 101 artifacts (first name over-long), 65 capability labels
+        # (first over-long), worker card with 65 caps + 65 tools
+        arts = [{"name": "n" * 600, "url": "https://example.com/0"}] + [
+            {"name": f"a{i}", "url": f"https://example.com/{i}"}
+            for i in range(1, 101)]
+        caps = ["c" * 200] + [f"cap{i}" for i in range(1, 65)]
+        path = self._legacy_db(artifacts=json.dumps(arts),
+                               caps=json.dumps(caps))
+        try:
+            store = SQLiteStore(path)
+            store._db.execute("INSERT INTO workers VALUES (?,?)", ("w1",
+                json.dumps({"name": "w1", "capabilities": caps,
+                            "tools": [f"t{i}" for i in range(65)],
+                            "max_concurrency": 2})))
+            store._db.commit()
+            q = store.load(); store.close()
+            t = q.get("old1")
+            self.assertEqual(len(t.artifacts), 100)
+            self.assertEqual(len(t.artifacts[0]["name"]), 500)
+            self.assertEqual(len(t.required_capabilities), 64)
+            self.assertEqual(len(t.required_capabilities[0]), 128)
+            card = q.get_worker("w1")
+            self.assertEqual(len(card["capabilities"]), 64)
+            self.assertEqual(len(card["tools"]), 64)
+            fields = {e["detail"]["field"] for e in q.events()
+                      if e["type"] == "legacy_limits_repaired"}
+            self.assertEqual(fields, {"artifacts", "required_capabilities",
+                                      "worker_capabilities", "worker_tools"})
+            # recovered task still merges duplicate artifacts fine
+            self.assertEqual(
+                len(merge_artifacts(t.artifacts, [t.artifacts[0]])), 100)
+            # new requests keep the strict caps
+            with self.assertRaises(ValueError):
+                q.add("X", "p", artifacts=arts)
+            with self.assertRaises(ValueError):
+                q.add("X", "p", required_capabilities=caps)
+        finally:
+            os.unlink(path)
+
+    def test_create_secret_scan_covers_all_envelope_fields(self):
+        q = TaskQueue()
+        srv, base = self._srv(q, owner_token=self.OWNER)
+        try:
+            for field, value in (
+                    ("role", self.SECRET),
+                    ("expected_output", f"send {self.SECRET}"),
+                    ("acceptance", f"check {self.SECRET}"),
+                    ("required_capabilities", [self.SECRET]),
+                    ("caps", [self.SECRET]),
+                    ("depends_on", [self.SECRET]),
+                    ("acceptance", f"hub token is {self.OWNER}")):
+                with self.subTest(field=field):
+                    code, _ = self._req(base, "/api/tasks",
+                        {"title": "x", "prompt": "p", field: value},
+                        self.OWNER)
+                    self.assertEqual(code, 422)
+            self.assertEqual(q.all(), [])  # nothing was stored
+            code, env = self._req(base, "/api/tasks",
+                {"title": "x", "prompt": "p", "role": "research",
+                 "expected_output": "report", "acceptance": "tests pass",
+                 "required_capabilities": ["research"]}, self.OWNER)
+            self.assertEqual(code, 201)
+        finally:
+            srv.shutdown(); srv.server_close()

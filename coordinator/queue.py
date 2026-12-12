@@ -35,16 +35,22 @@ def normalize_budget(budget):
     if not isinstance(budget, dict): raise ValueError("budget must be an object")
     return dict(budget)
 
-def normalize_artifacts(artifacts):
-    """Normalize artifact references to [{name, url, kind?}], deduped.
+MAX_ARTIFACTS = 100
+MAX_CAPABILITIES = 64
 
-    Accepts strings (path/URL) or dicts with name/url (ref/path as url alias).
-    Large results stay outside the message body; only references travel.
+def _normalize_artifacts(artifacts, recover=False):
+    """-> (deduped [{name, url, kind?}], dropped_over_cap_count).
+
+    The 100 cap applies AFTER dedup: merging two lists whose union
+    dedupes to <=100 is fine however many duplicates ride along.
+    recover=True is the legacy-DB path: data written before these
+    request limits existed must not block startup, so over-cap
+    entries are truncated (count reported to the caller) and
+    over-long name/url are clipped instead of raising.
     """
     if artifacts is not None and not isinstance(artifacts, (list, tuple)):
+        if recover: return [], 0
         raise ValueError("artifacts must be an array")
-    if artifacts and len(artifacts) > 100:
-        raise ValueError("artifacts capped at 100 references")
     out=[]; seen=set()
     for item in artifacts or []:
         if isinstance(item, str):
@@ -57,29 +63,68 @@ def normalize_artifacts(artifacts):
         if not name and not url: continue
         name=name or url
         if len(name) > 500 or len(url) > 4096:
-            raise ValueError("artifact name/url too long")
+            if not recover:
+                raise ValueError("artifact name/url too long")
+            name, url = name[:500], url[:4096]
         if (name,url) in seen: continue
         seen.add((name,url))
         entry={"name":name,"url":url}
         if isinstance(item, dict) and item.get("kind"): entry["kind"]=str(item["kind"])
         out.append(entry)
-    return out
+    if len(out) > MAX_ARTIFACTS:
+        if not recover:
+            raise ValueError("artifacts capped at 100 references")
+        return out[:MAX_ARTIFACTS], len(out) - MAX_ARTIFACTS
+    return out, 0
+
+def normalize_artifacts(artifacts):
+    """Normalize artifact references to [{name, url, kind?}], deduped.
+
+    Accepts strings (path/URL) or dicts with name/url (ref/path as url alias).
+    Large results stay outside the message body; only references travel.
+    """
+    return _normalize_artifacts(artifacts)[0]
+
+def recover_artifacts(artifacts):
+    """Legacy stored artifacts -> (kept, dropped_count); never raises
+    on the request limits (cap/length) -- see _normalize_artifacts."""
+    return _normalize_artifacts(artifacts, recover=True)
 
 def merge_artifacts(existing, new):
+    # Dedup before the cap (inside normalize): existing+new may exceed
+    # 100 raw entries while the deduped union is within the cap.
     return normalize_artifacts(list(existing or [])+list(new or []))
 
-def normalize_capabilities(caps):
-    """Accept list or comma string -> deduped capability labels."""
+def _normalize_capabilities(caps, recover=False):
+    """-> (deduped labels, dropped_over_cap_count). recover=True is
+    the legacy-DB path: over-cap labels truncate, over-long labels
+    clip, instead of blocking startup (see _normalize_artifacts)."""
     if isinstance(caps, str): caps=caps.split(",")
     if caps is not None and not isinstance(caps, (list, tuple, set)):
+        if recover: return [], 0
         raise ValueError("capabilities must be a list or comma string")
     out=[]; seen=set()
     for c in caps or []:
         c=str(c).strip()
-        if len(c) > 128: raise ValueError("capability label too long")
+        if len(c) > 128:
+            if not recover:
+                raise ValueError("capability label too long")
+            c=c[:128]
         if c and c not in seen: seen.add(c); out.append(c)
-    if len(out) > 64: raise ValueError("capabilities capped at 64 labels")
-    return out
+    if len(out) > MAX_CAPABILITIES:
+        if not recover:
+            raise ValueError("capabilities capped at 64 labels")
+        return out[:MAX_CAPABILITIES], len(out) - MAX_CAPABILITIES
+    return out, 0
+
+def normalize_capabilities(caps):
+    """Accept list or comma string -> deduped capability labels."""
+    return _normalize_capabilities(caps)[0]
+
+def recover_capabilities(caps):
+    """Legacy stored capability labels -> (kept, dropped_count);
+    never raises on the request limits."""
+    return _normalize_capabilities(caps, recover=True)
 
 def normalize_depends_on(depends_on):
     """Validate depends_on -> deduped list of task-id strings.
@@ -314,18 +359,25 @@ class TaskQueue:
             t.progress_ledger={**default_progress_ledger(),
                                **t.progress_ledger,"stalled":False}
         self.record_event("task_claimed",t.id,worker=worker)
-    def claim_task(self, tid, worker, capabilities=None):
+    def claim_task(self, tid, worker, capabilities=None, max_concurrency=None):
         """Atomically claim one task by id (direct claim message).
 
         capabilities=None means "use the registered capability card";
         an explicit value (even []) overrides it. Enforces required
         capabilities and the worker's max_concurrency in the same
-        critical section as the status change. Returns
-        (task|None, holds_claim, rejection_reason|None); a rejection
-        leaves the task untouched and records task_claim_rejected.
-        Re-claiming a task already running under this worker is a no-op
-        that still holds the claim.
+        critical section as the status change. max_concurrency is an
+        additional caller/identity ceiling: the effective limit is
+        min(registered card, max_concurrency), so it can only tighten
+        the card, never raise it, and a lower caller value is kept.
+        Returns (task|None, holds_claim, rejection_reason|None); a
+        rejection leaves the task untouched and records
+        task_claim_rejected. Re-claiming a task already running under
+        this worker is a no-op that still holds the claim.
         """
+        if max_concurrency is not None and (
+                type(max_concurrency) is not int
+                or not 1 <= max_concurrency <= 32):
+            raise ValueError("max_concurrency must be between 1 and 32")
         with self._lock:
             t=self._tasks.get(tid)
             if t is None: return None,False,None
@@ -356,7 +408,10 @@ class TaskQueue:
                                   detail={"reason":"dependencies_unmet",
                                           "depends_on":list(t.depends_on or [])})
                 return t,False,"dependencies_unmet"
-            if self._active_count_locked(worker)>=self._max_concurrency_locked(worker):
+            limit=self._max_concurrency_locked(worker)
+            if max_concurrency is not None:
+                limit=min(limit, max_concurrency)
+            if self._active_count_locked(worker)>=limit:
                 self.record_event("task_claim_rejected",t.id,worker=worker,
                                   detail={"reason":"max_concurrency"})
                 return t,False,"max_concurrency"

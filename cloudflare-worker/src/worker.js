@@ -106,7 +106,11 @@ function normalizeTask(t) {
   t.artifacts = t.artifacts || [];
   t.required_capabilities = t.required_capabilities || [];
   t.claim_id = t.claim_id || "";
-  t.created_by = t.created_by || "";
+  // Legacy tasks predate created_by: they were created under the owner
+  // scope, so migrate them there. The owner's idempotent replay still
+  // deduplicates against the original task, while no other principal
+  // gets an unscoped fallback onto the legacy key.
+  t.created_by = t.created_by || "owner";
   t.notified = !!t.notified;
   return t;
 }
@@ -236,11 +240,18 @@ function containsSecret(value, extraSecrets = [], patterns = true) {
     if (typeof v === "string") {
       if (patterns && SECRET_PATTERNS.some(p => p.test(v))) return true;
       if (extras.some(e => v.includes(e))) return true;
-    } else if (depth < 32 && Array.isArray(v))
-      for (const item of v) stack.push([item, depth + 1]);
-    else if (depth < 32 && v && typeof v === "object")
-      for (const [k, val] of Object.entries(v))
-        stack.push([k, depth + 1], [val, depth + 1]);
+    } else if (Array.isArray(v) || (v && typeof v === "object")) {
+      // Depth cap is a hard rejection, never a silent skip: a container
+      // nested past the cap could hide a credential below it, so the
+      // whole payload is refused (Python hub parity) instead of the
+      // unscanned remainder passing as clean.
+      if (depth >= 32) return true;
+      if (Array.isArray(v))
+        for (const item of v) stack.push([item, depth + 1]);
+      else
+        for (const [k, val] of Object.entries(v))
+          stack.push([k, depth + 1], [val, depth + 1]);
+    }
   }
   return false;
 }
@@ -345,9 +356,10 @@ const TEMPLATES = { roles: ["research", "implementation", "review", "synthesis",
 
 // Independent worker identities (v0.7): COORDINATOR_WORKER_TOKENS is a
 // JSON object {name: token | {token, capabilities, max_concurrency}}.
-// Each token is bound to that worker name; when configured, the legacy
-// shared COORDINATOR_TOKEN no longer grants access. Malformed config
-// fails closed (500) instead of degrading to shared access.
+// Each token is bound to that worker name; when configured (even as an
+// empty "{}" mapping), the legacy shared COORDINATOR_TOKEN no longer
+// grants access. Malformed config fails closed (500) instead of
+// degrading to shared access.
 const PLACEHOLDERS = new Set(["change-me", "changeme", "replace-me",
   "your-token", "your_token", "example-token", "placeholder"]);
 function tokenProblem(name, value) {
@@ -359,39 +371,43 @@ function tokenProblem(name, value) {
   return null;
 }
 function parseWorkerTokens(raw) {
-  if (!raw) return { identities: {}, error: null };
+  // Distinguish "never configured" (unset/empty: legacy shared token may
+  // still apply) from a configured-but-empty mapping "{}" (identity mode
+  // with every worker revoked: the shared token stays dead).
+  if (raw == null || raw === "")
+    return { identities: {}, error: null, configured: false };
   let obj = raw;
   if (typeof raw === "string") {
     try { obj = JSON.parse(raw); }
-    catch { return { identities: {}, error: "COORDINATOR_WORKER_TOKENS must be a JSON object" }; }
+    catch { return { identities: {}, configured: true, error: "COORDINATOR_WORKER_TOKENS must be a JSON object" }; }
   }
   if (!isObj(obj))
-    return { identities: {}, error: "COORDINATOR_WORKER_TOKENS must be a JSON object" };
+    return { identities: {}, configured: true, error: "COORDINATOR_WORKER_TOKENS must be a JSON object" };
   const identities = Object.create(null), seen = new Map();
   for (const [name, specRaw] of Object.entries(obj)) {
     if (!validWorkerName(name))
-      return { identities: {}, error: `invalid worker name: ${name}` };
+      return { identities: {}, configured: true, error: `invalid worker name: ${name}` };
     const spec = typeof specRaw === "string" ? { token: specRaw } : specRaw;
     if (!isObj(spec) || typeof spec.token !== "string" || !spec.token)
-      return { identities: {}, error: `worker ${name}: missing token` };
+      return { identities: {}, configured: true, error: `worker ${name}: missing token` };
     const problem = tokenProblem(`COORDINATOR_WORKER_TOKENS[${name}]`, spec.token);
-    if (problem) return { identities: {}, error: problem };
+    if (problem) return { identities: {}, configured: true, error: problem };
     if (seen.has(spec.token))
-      return { identities: {}, error: `workers ${seen.get(spec.token)} and ${name} share a token` };
+      return { identities: {}, configured: true, error: `workers ${seen.get(spec.token)} and ${name} share a token` };
     seen.set(spec.token, name);
     let caps = spec.capabilities ?? spec.caps ?? null;
     if (caps != null) {
       if (typeof caps === "string") caps = caps.split(",");
       if (!Array.isArray(caps))
-        return { identities: {}, error: `worker ${name}: capabilities must be a list` };
+        return { identities: {}, configured: true, error: `worker ${name}: capabilities must be a list` };
       caps = caps.map(c => String(c).trim()).filter(Boolean);
     }
     const mc = spec.max_concurrency ?? null;
     if (mc != null && (!Number.isInteger(mc) || mc < 1 || mc > 32))
-      return { identities: {}, error: `worker ${name}: max_concurrency must be 1-32` };
+      return { identities: {}, configured: true, error: `worker ${name}: max_concurrency must be 1-32` };
     identities[name] = { token: spec.token, capabilities: caps, max_concurrency: mc };
   }
-  return { identities, error: null };
+  return { identities, error: null, configured: true };
 }
 
 /** Durable Object hub: single-writer queue, strongly consistent claims. */
@@ -628,8 +644,8 @@ export class CoordinatorHub {
     return diff === 0;
   }
   config() {
-    const { identities, error } = parseWorkerTokens(
-      this.env.COORDINATOR_WORKER_TOKENS);
+    const { identities, error, configured: identitiesConfigured } =
+      parseWorkerTokens(this.env.COORDINATOR_WORKER_TOKENS);
     const token = this.env.COORDINATOR_TOKEN;
     const owner = this.env.COORDINATOR_OWNER_TOKEN;
     const problem = error || tokenProblem("COORDINATOR_TOKEN", token) ||
@@ -637,18 +653,20 @@ export class CoordinatorHub {
     const all = [token, owner].filter(Boolean)
       .concat(Object.values(identities).map(x => x.token));
     if (!problem && new Set(all).size !== all.length)
-      return { identities, token, owner,
+      return { identities, identitiesConfigured, token, owner,
                error: "owner/shared/worker tokens must all differ" };
-    return { identities, token, owner, error: problem };
+    return { identities, identitiesConfigured, token, owner, error: problem };
   }
   principal(req, cfg, url) {
     // -> {role: owner|worker|shared|anon, name} or null. Independent
-    // identities configured => shared token is dead (fail closed).
+    // identities configured => shared token is dead (fail closed),
+    // including an empty "{}" mapping: only a never-configured
+    // COORDINATOR_WORKER_TOKENS leaves the legacy shared token alive.
     if (cfg.owner && this.bearerOk(req, cfg.owner))
       return { role: "owner", name: "" };
     for (const [name, spec] of Object.entries(cfg.identities))
       if (this.bearerOk(req, spec.token)) return { role: "worker", name };
-    if (Object.keys(cfg.identities).length) return null;
+    if (cfg.identitiesConfigured) return null;
     if (cfg.token && this.bearerOk(req, cfg.token))
       return { role: "shared", name: "" };
     if (!cfg.token && !cfg.owner && this.env.ALLOW_NO_AUTH === "1" &&
@@ -889,8 +907,15 @@ export class CoordinatorHub {
       if (body.priority != null &&
           (typeof body.priority !== "number" || !Number.isFinite(body.priority)))
         return json({ error: "priority must be a finite number" }, 400);
+      // Scan every field that lands in the task envelope, not just the
+      // prose ones: role/expected_output/acceptance and the required
+      // capabilities (either spelling) are echoed to workers too.
       if (containsSecret({ title: body.title, prompt: body.prompt,
             context: body.context, artifacts: body.artifacts,
+            role: body.role, expected_output: body.expected_output,
+            acceptance: body.acceptance,
+            required_capabilities: body.required_capabilities,
+            caps: body.caps,
             task_ledger: body.task_ledger,
             progress_ledger: body.progress_ledger, budget: body.budget },
           hubSecrets))
@@ -901,14 +926,18 @@ export class CoordinatorHub {
         return json({ error: "idempotency_key too long" }, 400);
       const creator = principal.name || principal.role;
       // Scoped to creator: guessing another creator's key neither
-      // returns their envelope nor pre-claims the key.
+      // returns their envelope nor pre-claims the key. Legacy tasks
+      // without created_by were migrated to the owner scope by
+      // normalizeTask, so only the owner deduplicates against them.
       const existing = key && tasks.find(t =>
-        t.idempotency_key === key && (t.created_by || "") === creator);
+        t.idempotency_key === key && t.created_by === creator);
       if (!existing && tasks.length >= MAX_TASKS)
         return json({ error: "task quota exceeded" }, 429);
       if (existing) {
         this.record(events, "task_deduplicated", existing.id, "", { deduplicated: true });
-        await this.saveEvents(events);
+        // Persist tasks too so the legacy created_by migration (and any
+        // other backfilled fields) lands with the dedup event.
+        await this.saveTasksAndEvents(tasks, events);
         return json({ ...envelope(existing), deduplicated: true }, 200);
       }
       const ts = now();
@@ -1101,6 +1130,16 @@ export class CoordinatorHub {
           }
           const caps = normalizeCaps(
             body.capabilities ?? body.caps ?? w.capabilities ?? []);
+          // Server-side ceiling: a direct claim only reads the card
+          // (register updateCard=false), so the identityGate-clamped
+          // body.max_concurrency never lands on it and a stale or
+          // owner-registered card could exceed the identity cap.
+          // Enforce min(card, identity cap) here, as /api/claim does
+          // via the card write.
+          const identityCap = cfg.identities[w.name]?.max_concurrency;
+          const effectiveMaxConcurrency = identityCap != null
+            ? Math.min(w.max_concurrency, identityCap)
+            : w.max_concurrency;
           const byId = new Map(tasks.map(x => [x.id, x]));
           const depsDone = repairDependsOn(t.depends_on)
             .every(d => byId.get(d)?.status === "done");
@@ -1115,7 +1154,7 @@ export class CoordinatorHub {
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: "dependencies_unmet",
                           depends_on: repairDependsOn(t.depends_on) });
-          } else if (activeCount(tasks, w.name) >= w.max_concurrency) {
+          } else if (activeCount(tasks, w.name) >= effectiveMaxConcurrency) {
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: "max_concurrency" });
           } else {

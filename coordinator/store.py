@@ -6,8 +6,8 @@ event trace, and processed message keys, so dedup survives restarts.
 Older databases gain the new columns automatically on open.
 """
 import json, os, sqlite3, threading, time
-from .queue import (Task, TaskQueue, TaskStatus, normalize_artifacts,
-                    normalize_capabilities, repair_depends_on,
+from .queue import (Task, TaskQueue, TaskStatus, recover_artifacts,
+                    recover_capabilities, repair_depends_on,
                     default_task_ledger, default_progress_ledger)
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
@@ -133,12 +133,38 @@ class SQLiteStore:
             key_rows = self._db.execute("SELECT key FROM processed_keys").fetchall()
             worker_rows = self._db.execute("SELECT name,data FROM workers").fetchall()
         repairs = []
+        truncations = []  # (task_id, worker, detail) legacy-limit repairs
         for r in rows:
             status = TaskStatus(r[3])
             resumed = bool(resume and status == TaskStatus.RUNNING)
             if resumed: status = TaskStatus.PENDING
             deps, dropped = _safe_depends_on(r[9])
             if dropped: repairs.append((r[0], deps, dropped))
+            # Recovery, not a new request: rows written before the
+            # 100-artifact / 64-capability request caps existed must
+            # load (truncated to the cap, excess counted) instead of
+            # crashing startup on limits they predated.
+            artifacts, art_dropped = recover_artifacts(
+                json.loads(r[15] or "[]"))
+            if art_dropped:
+                truncations.append((r[0], "", {
+                    "field": "artifacts", "kept": len(artifacts),
+                    "dropped": art_dropped}))
+            req_caps, cap_dropped = recover_capabilities(
+                json.loads(r[16] or "[]"))
+            if cap_dropped:
+                truncations.append((r[0], "", {
+                    "field": "required_capabilities",
+                    "kept": len(req_caps), "dropped": cap_dropped}))
+            # Pre-identity rows have no created_by: migrate their
+            # idempotency scope to the owner (the only principal who
+            # could create tasks then), so the owner replaying the
+            # same key after upgrade gets the original task back.
+            # Deliberately NOT an unscoped fallback for every
+            # principal: another creator reusing the key still gets
+            # its own task.
+            created_by = ((r[28] or "").strip() if len(r) > 28 else "") \
+                or "owner"
             t = Task(title=r[1], prompt=r[2], id=r[0], status=status, result=r[4] or "",
                      error=r[5] or "", retries=r[6] or 0, created_at=r[7] or time.time(),
                      finished_at=r[8] or 0.0, depends_on=deps,
@@ -147,9 +173,8 @@ class SQLiteStore:
                      heartbeat_at=0.0 if resumed else (r[12] or 0.0),
                      priority=r[13] or 0,
                      idempotency_key=r[14] or "",
-                     artifacts=normalize_artifacts(json.loads(r[15] or "[]")),
-                     required_capabilities=normalize_capabilities(
-                         json.loads(r[16] or "[]")),
+                     artifacts=artifacts,
+                     required_capabilities=req_caps,
                      role=r[17] or "general", expected_output=r[18] or "",
                      acceptance=r[19] or "",
                      budget=json.loads(r[20] or "{}"),
@@ -161,7 +186,7 @@ class SQLiteStore:
                      updated_at=r[25] or r[7] or time.time(),
                      claim_id="" if resumed else (r[26] or ""),
                      notified=bool(r[27]),
-                     created_by=(r[28] or "") if len(r) > 28 else "")
+                     created_by=created_by)
             q._tasks[t.id] = t
             if t.idempotency_key:  # scoped to creator, as in queue.add
                 q._idem[f"{t.created_by}\0{t.idempotency_key}"] = t.id
@@ -171,7 +196,23 @@ class SQLiteStore:
                 w.pop("online", None); w.pop("active_count", None)  # recomputed
                 mc=w.get("max_concurrency",1)
                 w["max_concurrency"]=mc if type(mc) is int and 1<=mc<=32 else 1
-                w["capabilities"]=normalize_capabilities(w.get("capabilities"))
+                # Same legacy recovery as tasks: a pre-cap card with
+                # >64 labels truncates instead of vanishing silently.
+                w["capabilities"], cap_dropped = recover_capabilities(
+                    w.get("capabilities"))
+                if cap_dropped:
+                    truncations.append(("", name, {
+                        "field": "worker_capabilities",
+                        "kept": len(w["capabilities"]),
+                        "dropped": cap_dropped}))
+                if w.get("tools") is not None:
+                    w["tools"], tool_dropped = recover_capabilities(
+                        w.get("tools"))
+                    if tool_dropped:
+                        truncations.append(("", name, {
+                            "field": "worker_tools",
+                            "kept": len(w["tools"]),
+                            "dropped": tool_dropped}))
                 q._workers[name]=w
             except Exception: pass
         q._events=[{"seq":r[0],"ts":r[1],"type":r[2],"task_id":r[3] or "",
@@ -181,5 +222,8 @@ class SQLiteStore:
         for tid, deps, dropped in repairs:
             q.record_event("depends_on_repaired", tid,
                            detail={"kept": deps, "dropped": dropped})
+        for tid, worker, detail in truncations:
+            q.record_event("legacy_limits_repaired", tid, worker=worker,
+                           detail=detail)
         return q
     def close(self): self._db.close()

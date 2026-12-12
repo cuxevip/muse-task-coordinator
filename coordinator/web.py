@@ -27,7 +27,11 @@ worker name to its own token (see coordinator/identity.py); that token
 can only register/claim/report AS that worker -- naming another worker
 is 403, self-declared capabilities are clamped to the assigned ceiling,
 and the legacy shared COORDINATOR_TOKEN stops granting access once
-independent identities are configured. COORDINATOR_OWNER_TOKEN guards
+independent identities are configured -- including an explicitly
+configured empty map ({}), which revokes every worker without
+resurrecting shared access; only a never-configured
+COORDINATOR_WORKER_TOKENS leaves the shared token alive.
+COORDINATOR_OWNER_TOKEN guards
 task creation, maintenance, approve/cancel/ledger, the board and every
 read route. Without worker tokens, the shared token remains the legacy
 trusted-collaborator mode (owner token still separates owner routes).
@@ -95,6 +99,12 @@ RATE_LIMIT_CREATE_PER_MIN = 600  # task creation, per principal+IP
 
 def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=300, allow_no_auth=False,
                  owner_token="", worker_tokens=None):
+    # "Configured" vs "never configured" must stay distinct: an
+    # explicitly configured EMPTY identity map ({}, "{}") still kills
+    # the legacy shared token -- revoking every worker must not
+    # resurrect shared access. Only worker_tokens=None/"" (env var
+    # absent) leaves the legacy shared-token mode available.
+    identities_configured = worker_tokens is not None and worker_tokens != ""
     identities = parse_worker_tokens(worker_tokens)
     check_token_strength("COORDINATOR_TOKEN", token)
     check_token_strength("COORDINATOR_OWNER_TOKEN", owner_token)
@@ -118,6 +128,19 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             return True
     def persist():
         if store: store.save(queue)
+    def secret_rejection(value, noun, patterns=True):
+        """422 error text if value holds a credential / hub token, or
+        nests too deeply to scan completely; None when clean. Deep
+        payloads are refused, never partially scanned."""
+        try:
+            hit = contains_secret(value, hub_secrets, patterns=patterns)
+        except ValueError:
+            return (f"{noun} is nested too deeply to scan for "
+                    "credentials; flatten it before submission")
+        if hit:
+            return (f"{noun} appears to contain a credential; "
+                    "redact it before submission")
+        return None
     class H(BaseHTTPRequestHandler):
         timeout = 30  # slow-loris: idle connections die instead of piling up
         def log_message(self, *a): pass
@@ -154,7 +177,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             for name, spec in identities.items():
                 if self._bearer_ok(spec["token"]):
                     return ("worker", name)
-            if identities:
+            if identities_configured:
+                # Even an empty configured map: shared token (and
+                # no-auth anon) stay dead; owner/worker tokens only.
                 return None
             if token and self._bearer_ok(token):
                 return ("shared", "")
@@ -326,12 +351,16 @@ async function exportMarkdown() {{
                 if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
                 key = str(body.get("idempotency_key") or "")
-                if contains_secret({k: body.get(k) for k in
-                        ("title", "prompt", "context", "artifacts",
-                         "task_ledger", "progress_ledger", "budget")},
-                        hub_secrets):
-                    return self._send(422, '{"error":"task appears to contain '
-                                      'a credential; redact it before submission"}')
+                # Scan the WHOLE create payload before anything is
+                # stored: every text field that can reach the task
+                # envelope broadcast to collaborators (title, prompt,
+                # context, role, expected_output, acceptance,
+                # required_capabilities/caps, depends_on, artifacts,
+                # ledgers, budget, idempotency_key, ...) -- a field
+                # list here would silently miss the next field added.
+                rejection = secret_rejection(body, "task")
+                if rejection:
+                    return self._send(422, json.dumps({"error": rejection}))
                 creator = principal[1] or principal[0]
                 try:
                     # Dedup flag read in the same critical section as the
@@ -383,14 +412,18 @@ async function exportMarkdown() {{
                 self._send(200, json.dumps(task_envelope(t, queue),
                                            ensure_ascii=False))
             elif path == "/api/message":
-                if body.get("type") in ("result", "input_required") and \
-                        contains_secret({k: body.get(k) for k in
-                            ("result", "error", "artifacts", "input_request")},
-                            hub_secrets, patterns=False):
+                if body.get("type") in ("result", "input_required"):
                     # exact hub-token check here; pattern scan stays in
-                    # the protocol layer so rejections are event-traced
-                    return self._send(422, '{"error":"result appears to contain '
-                                      'a credential; redact it before submission"}')
+                    # the protocol layer so rejections are event-traced.
+                    # Over-deep nesting is refused here too (422), not
+                    # waved through unscanned.
+                    rejection = secret_rejection(
+                        {k: body.get(k) for k in
+                         ("result", "error", "artifacts", "input_request")},
+                        "result", patterns=False)
+                    if rejection:
+                        return self._send(422,
+                                          json.dumps({"error": rejection}))
                 if body.get("type") in ("result", "input_required", "heartbeat") \
                         and not body.get("claim_id") and not (
                             body.get("type") == "result"
@@ -458,9 +491,11 @@ async function exportMarkdown() {{
                 if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
                 tid, action = parts[2], parts[3]
-                if action == "ledger" and contains_secret(body, hub_secrets):
-                    return self._send(422, '{"error":"ledger appears to contain '
-                                      'a credential; redact it"}')
+                if action == "ledger":
+                    rejection = secret_rejection(body, "ledger")
+                    if rejection:
+                        return self._send(422,
+                                          json.dumps({"error": rejection}))
                 try:
                     if action == "approve":
                         response = body.get("response", body)

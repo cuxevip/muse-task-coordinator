@@ -1025,3 +1025,160 @@ test("v0.7 config fail-closed, CSRF, type validation, scoped idempotency", async
   }
   assert.ok(t2.task.id.length >= 32);  // full UUID task ids
 });
+
+// ---- PR #4 CodeRabbit regressions (Worker side) ----
+
+test("credential scan rejects over-deep containers instead of skipping", async () => {
+  const h = hub();
+  const nest = (depth, leaf) => {
+    let v = leaf;
+    for (let i = 0; i < depth; i++) v = { a: v };
+    return v;
+  };
+  // a credential buried past the depth cap must not slip through
+  const buried = await post(h, "/api/tasks", { title: "A", prompt: "p",
+    budget: nest(40, "ghp_" + "A".repeat(20)),
+    idempotency_key: "deep-1" });
+  assert.equal(buried.status, 422);
+  // even a clean over-deep container is explicitly refused, not skipped
+  const cleanDeep = await post(h, "/api/tasks", { title: "A", prompt: "p",
+    task_ledger: { plan: nest(40, "ok") }, idempotency_key: "deep-1" });
+  assert.equal(cleanDeep.status, 422);
+  // arrays nest the same way on the result path
+  const a = await (await post(h, "/api/tasks",
+    { title: "B", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  let deepArr = "ghp_" + "B".repeat(20);
+  for (let i = 0; i < 40; i++) deepArr = [deepArr];
+  const res = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: deepArr,
+    idempotency_key: "deep-res" });
+  assert.equal(res.status, 422);
+  // moderately nested clean payloads still pass, and the rejected
+  // creates did not consume the idempotency key
+  const ok = await post(h, "/api/tasks", { title: "C", prompt: "p",
+    budget: nest(8, "ok"), idempotency_key: "deep-1" });
+  assert.equal(ok.status, 201);
+  assert.equal((await ok.json()).deduplicated, false);
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks.length, 2);  // B (running) + C, no A
+  assert.equal(list.counts.running, 1);
+});
+
+test("empty identity mapping {} keeps the legacy shared token dead", async () => {
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const SHARED = "shared-token-0123456789abcdef0123";
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const shared = { authorization: `Bearer ${SHARED}` };
+  // configured-but-empty: every worker revoked, shared token stays dead,
+  // owner still works
+  const empty = hub({ COORDINATOR_TOKEN: SHARED,
+    COORDINATOR_OWNER_TOKEN: OWNER, COORDINATOR_WORKER_TOKENS: "{}" });
+  assert.equal((await post(empty, "/api/claim", { worker: "muse-2" },
+    shared)).status, 401);
+  assert.equal((await get(empty, "/api/tasks", shared)).status, 401);
+  assert.equal((await post(empty, "/api/tasks",
+    { title: "A", prompt: "p" }, owner)).status, 201);
+  // never configured (unset or empty string): shared token still applies
+  for (const extra of [{}, { COORDINATOR_WORKER_TOKENS: "" }]) {
+    const legacy = hub({ COORDINATOR_TOKEN: SHARED, ...extra });
+    assert.equal((await post(legacy, "/api/tasks",
+      { title: "A", prompt: "p" }, shared)).status, 201);
+  }
+});
+
+test("direct claim enforces min(card, identity) concurrency ceiling", async () => {
+  const W2 = "worker2-token-0123456789abcdef012";
+  const W3 = "worker3-token-0123456789abcdef012";
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const h = hub({ COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({
+      "muse-2": { token: W2, max_concurrency: 1 },
+      "muse-3": { token: W3, max_concurrency: 4 } }) });
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const w2 = { authorization: `Bearer ${W2}` };
+  const w3 = { authorization: `Bearer ${W3}` };
+  // stale/owner-registered cards disagree with the identity ceilings:
+  // muse-2 card says 32 (identity 1), muse-3 card says 1 (identity 4)
+  await post(h, "/api/workers", { worker: "muse-2", max_concurrency: 32 }, owner);
+  await post(h, "/api/workers", { worker: "muse-3", max_concurrency: 1 }, owner);
+  const ids = [];
+  for (const title of ["A", "B", "C", "D"])
+    ids.push((await (await post(h, "/api/tasks",
+      { title, prompt: "p" }, owner)).json()).task.id);
+  const direct = (id, auth) => post(h, "/api/message",
+    { type: "claim", task_id: id }, auth);
+  assert.equal((await (await direct(ids[0], w2)).json()).status, "running");
+  // identity ceiling 1 wins over the card's 32 on a direct claim
+  assert.equal((await (await direct(ids[1], w2)).json()).status, "pending");
+  assert.equal((await (await direct(ids[2], w3)).json()).status, "running");
+  // card ceiling 1 wins over the identity's 4
+  assert.equal((await (await direct(ids[3], w3)).json()).status, "pending");
+  const evs = await (await get(h,
+    "/api/events?type=task_claim_rejected", owner)).json();
+  assert.deepEqual(evs.events.map(e => e.detail.reason),
+    ["max_concurrency", "max_concurrency"]);
+  const list = await (await get(h, "/api/tasks", owner)).json();
+  assert.equal(list.counts.running, 2); assert.equal(list.counts.pending, 2);
+});
+
+test("legacy task without created_by migrates to owner idempotency scope", async () => {
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const legacyTask = () => ({ id: "old1", title: "old", prompt: "p",
+    status: "pending", result: "", error: "", retries: 0, created_at: 1000,
+    finished_at: 0, depends_on: [], context: "", claimed_by: "",
+    heartbeat_at: 0, priority: 0, idempotency_key: "legacy-k",
+    artifacts: [], required_capabilities: [] });  // no created_by field
+  const store = new Map([["tasks", [legacyTask()]]]);
+  const h = new CoordinatorHub(makeState(store),
+    { COORDINATOR_OWNER_TOKEN: OWNER });
+  h.store = store;
+  const owner = { authorization: `Bearer ${OWNER}` };
+  // owner replay returns the original task, deduplicated
+  const replay = await post(h, "/api/tasks",
+    { title: "old again", prompt: "p", idempotency_key: "legacy-k" }, owner);
+  assert.equal(replay.status, 200);
+  const replayed = await replay.json();
+  assert.equal(replayed.deduplicated, true);
+  assert.equal(replayed.task.id, "old1");
+  // migration is persisted and visible, no duplicate was created
+  assert.equal(store.get("tasks").length, 1);
+  assert.equal(store.get("tasks")[0].created_by, "owner");
+  const list = await (await get(h, "/api/tasks", owner)).json();
+  assert.equal(list.tasks[0].created_by, "owner");
+  // no unscoped fallback for other principals: an anon creator with the
+  // same key gets its own new task, not the legacy envelope
+  const store2 = new Map([["tasks", [legacyTask()]]]);
+  const h2 = new CoordinatorHub(makeState(store2), { ALLOW_NO_AUTH: "1" });
+  h2.store = store2;
+  const other = await post(h2, "/api/tasks",
+    { title: "mine", prompt: "p", idempotency_key: "legacy-k" });
+  assert.equal(other.status, 201);
+  const created = await other.json();
+  assert.equal(created.deduplicated, false);
+  assert.notEqual(created.task.id, "old1");
+});
+
+test("task creation credential scan covers every envelope field", async () => {
+  const h = hub();
+  const secret = "ghp_" + "A".repeat(20);
+  for (const field of ["role", "expected_output", "acceptance"]) {
+    const res = await post(h, "/api/tasks", { title: "A", prompt: "p",
+      [field]: secret, idempotency_key: "scan-1" });
+    assert.equal(res.status, 422, field);
+  }
+  for (const field of ["required_capabilities", "caps"]) {
+    const res = await post(h, "/api/tasks", { title: "A", prompt: "p",
+      [field]: [secret], idempotency_key: "scan-1" });
+    assert.equal(res.status, 422, field);
+  }
+  // nothing stored, key not consumed: a clean create with the same key
+  // and clean envelope fields succeeds
+  const ok = await post(h, "/api/tasks", { title: "A", prompt: "p",
+    role: "review", expected_output: "findings", acceptance: "tests pass",
+    required_capabilities: ["review"], idempotency_key: "scan-1" });
+  assert.equal(ok.status, 201);
+  assert.equal((await ok.json()).deduplicated, false);
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks.length, 1);
+});

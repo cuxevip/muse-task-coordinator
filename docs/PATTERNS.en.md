@@ -11,9 +11,9 @@ storage, and auth are untouched.
 
 | Source | Strength | Adopted as | Status |
 |---|---|---|---|
-| Google ADK | Deterministic workflow agents (Sequential / Parallel / Loop) instead of an LLM guessing the next step; named `output_key` state slots; loops exit on escalate or `max_iterations` | `sequential()` / `fan_out_fan_in()` (fan-in barrier waits for every branch) / `maker_checker()` (unrolled on the DAG, capped rounds, checker escalates via the acceptance guardrail); steps may declare `output_key` | Implemented |
+| Google ADK | Deterministic workflow agents (Sequential / Parallel / Loop) instead of an LLM guessing the next step; named `output_key` state slots; loops exit on escalate or `max_iterations` | `sequential()` / `fan_out_fan_in()` (fan-in barrier waits for every branch) / `maker_checker()` (unrolled on the DAG, capped rounds; non-final checkers carry no acceptance guardrail and report their verdict with `ok=true` to release the next round, only the final checker carries the acceptance guardrail); steps may declare `output_key`, but it is only a context/result-text convention (key on the result's first line, downstream reads it from the upstream result text) with no implemented state-slot storage | Implemented |
 | Microsoft Agent Framework | Graph orchestration + checkpointing + human-in-the-loop request/response contracts; fan-out/fan-in barriers; transformer nodes for validation | Barrier join task must reconcile disagreements; human confirmation keeps using the existing `input_required`/approve path | Implemented (barrier) / existing (HITL) |
-| Aider architect/editor | Strong reasoning model plans read-only (ask mode), cheaper editor model applies edits | `architect_editor()`: architect capability + read-only constraint, editor capability + follow-the-plan constraint, bad plans bounce to `input_required` | Implemented |
+| Aider architect/editor | Strong reasoning model plans read-only (ask mode), cheaper editor model applies edits | `architect_editor()`: architect capability + prompt-level read-only constraint (not enforced, see trade-offs), editor capability + follow-the-plan constraint, bad plans bounce to `input_required` | Implemented |
 | Restate / Temporal | Saga compensations in reverse order, compensations must be idempotent; transient vs terminal errors; durable timers/awakeables wait without holding a process | `saga()` + `compensation_plan()` (reverse, chained); `classify_error()`; waiting on external events keeps using `input_required` | Implemented |
 | Hatchet | Per-key concurrency limits with cross-key fairness (round-robin), `Retry-After`, conditional parents (skip_if/cancel_if), cron | `pick_fair()` (per-key cap + round-robin claim order); `retry_delay()` (Retry-After wins, exponential backoff with deterministic jitter); conditional skip is cancel-the-tail for now | Implemented (fairness/backoff) |
 | smolagents ManagedAgent | Collaborators exposed to the manager by name+description, called like tools; `provide_run_summary` compressed results | `managed_agent_card()`: register payload + one-line manager prompt, compressed run summary required | Implemented |
@@ -47,9 +47,27 @@ order and POST them one by one.
 
 ## Known trade-offs
 
-- `maker_checker` unrolls onto the DAG instead of a true loop: if an
-  early checker passes, cancel the tail tasks (the context says so);
-  rounds are capped at 10 to bound cost.
+- `maker_checker` unrolls onto the DAG instead of a true loop.
+  Non-final checkers carry no acceptance guardrail: a rejection still
+  completes with `ok=true` and itemised defects, releasing the next
+  maker round (otherwise `acceptance_passed=false` would bounce off
+  the guardrail, the checker would stick in RUNNING, and the fix-up
+  round could never start). Only the final checker carries the
+  acceptance guardrail; ordinary tasks keep theirs unchanged. An
+  early pass also completes with `ok=true` and releases the tail, so
+  the orchestrator must cancel the remaining rounds promptly on an
+  early pass, before they are claimed, or they run as wasted work.
+  Rounds are capped at 10 to bound cost.
+- The architect's read-only mode is a prompt-level constraint, not
+  enforcement: `architect_editor()` only writes the ask-mode
+  instruction into context; nothing stops the architect from editing
+  files. Real read-only requires the execution environment to provide
+  read-only mounts / filesystem permissions / a restricted tool set.
+- `output_key` is only a context-text convention, not an implemented
+  state slot: the conclusion is named on the result's first line and
+  downstream reads it from the upstream result text. There is no
+  state storage and no lookup-by-slot API; if the first-line key is
+  missing, downstream can only fall back to reading the full text.
 - `pick_fair`/`retry_delay` are pure functions not yet wired into the
   dispatcher/claim path; wiring them needs identical Python + Worker
   semantics and consistency tests.
