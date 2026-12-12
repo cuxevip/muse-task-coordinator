@@ -47,7 +47,7 @@ function makeState(store) {
 }
 function hub(env = {}) {
   const store = new Map();
-  const h = new CoordinatorHub(makeState(store), env);
+  const h = new CoordinatorHub(makeState(store), { ALLOW_NO_AUTH: "1", ...env });
   h.store = store;
   return h;
 }
@@ -377,7 +377,7 @@ test("legacy stored tasks and workers get new-field defaults", async () => {
     ["workers", { w: { name: "w", registered_at: 1000, tasks_done: 3,
       tasks_failed: 1, capabilities: ["code"], last_seen: Date.now() / 1000 } }],
   ]);
-  const h = new CoordinatorHub(makeState(store), {});
+  const h = new CoordinatorHub(makeState(store), { ALLOW_NO_AUTH: "1" });
   const list = await (await get(h, "/api/tasks")).json();
   assert.equal(list.tasks[0].role, "general");
   assert.equal(list.tasks[0].updated_at, 1000);
@@ -584,7 +584,7 @@ test("legacy events array migrates to records and retention prunes", async () =>
     ["events", [{ seq: 1, ts: 1, type: "legacy", task_id: "", worker: "",
                   detail: { blob: "x".repeat(10000) } }]],
   ]);
-  const h = new CoordinatorHub(makeState(store), {});
+  const h = new CoordinatorHub(makeState(store), { ALLOW_NO_AUTH: "1" });
   await post(h, "/api/tasks", { title: "A", prompt: "p" });
   assert.equal(store.has("events"), false);
   assert.equal(store.get("event:000000000001").detail.truncated, true);
@@ -597,7 +597,7 @@ test("legacy events array migrates to records and retention prunes", async () =>
       { seq: i + 1, ts: 1, type: "legacy", task_id: "", worker: "",
         detail: {} }))],
   ]);
-  const h2 = new CoordinatorHub(makeState(many), {});
+  const h2 = new CoordinatorHub(makeState(many), { ALLOW_NO_AUTH: "1" });
   await post(h2, "/api/tasks", { title: "A", prompt: "p" });
   const keys = [...many.keys()].filter(k => k.startsWith("event:")).sort();
   assert.equal(many.has("events"), false);
@@ -728,7 +728,7 @@ test("depends_on validated before store; legacy bad rows do not block", async ()
       depends_on: ["parent", 1], claimed_by: "", heartbeat_at: 0,
       priority: 0 },
   ]]]);
-  const h2 = new CoordinatorHub(makeState(store), {});
+  const h2 = new CoordinatorHub(makeState(store), { ALLOW_NO_AUTH: "1" });
   h2.store = store;
   const claim1 = await (await post(h2, "/api/claim", { worker: "w1" })).json();
   assert.equal(claim1.task.id, "bad1");  // bad row claimable, no crash
@@ -803,7 +803,7 @@ test("cascade fails input_required dependents", async () => {
       depends_on: ["parent"], claimed_by: "", heartbeat_at: 0, priority: 0,
       input_request: { question: "?" } },
   ]]]);
-  const h = new CoordinatorHub(makeState(store), {});
+  const h = new CoordinatorHub(makeState(store), { ALLOW_NO_AUTH: "1" });
   h.store = store;
   await post(h, "/api/tasks/parent/cancel", {});
   const list = await (await get(h, "/api/tasks")).json();
@@ -874,4 +874,12 @@ test("terminal notification replay after crash, never twice", async () => {
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("no token denied by default; ALLOW_NO_AUTH opts in", async () => {
+  const denied = hub({ ALLOW_NO_AUTH: "0" });
+  assert.equal((await get(denied, "/api/tasks")).status, 401);
+  assert.equal((await get(denied, "/health")).status, 200);
+  const open = hub({});
+  assert.equal((await get(open, "/api/tasks")).status, 200);
 });

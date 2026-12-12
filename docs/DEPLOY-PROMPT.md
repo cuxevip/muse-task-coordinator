@@ -32,7 +32,7 @@
 2. 脚本生成的 COORDINATOR_TOKEN 只显示一次：请提醒我立刻存入密码管理器，不要把令牌转发到其他聊天或提交仓库；配置文件 /etc/muse-coordinator.env 保持 600。
 3. 验证：systemctl status muse-coordinator 正常，curl http://127.0.0.1:9529/health 正常，带令牌 /api/tasks 返回 JSON，不带令牌返回 401。
 4. 对外访问：中枢只监听本机 127.0.0.1:9529，不要直接开放 9529 到公网；如需外网协作者接入，按 docs/VPS.md 第 4 节配 HTTPS 反向代理（域名我提供），防火墙只开 SSH 与 HTTPS。
-5. 回报：服务状态、健康检查结果、备份命令（sudo sh /opt/muse-task-coordinator/deploy/backup_sqlite.sh，默认安装目录）与更新方法（重跑一键脚本），以及协作者接入命令（令牌处用占位符）。
+5. 回报：服务状态、健康检查结果、备份命令（sudo sh /opt/muse-task-coordinator-src/deploy/backup_sqlite.sh，默认源码目录）与更新方法（重跑一键脚本），以及协作者接入命令（令牌处用占位符）。
 6. 说明怎么把几个 Muse 聚到这个中枢：所有 Muse 连同一个中枢地址（外网与内网其他机器走 HTTPS 域名、只有同机可用本机地址）、共用同一把令牌（经密码管理器/安全渠道分发，不贴聊天），各自唯一 --worker 名字（如 muse-research/muse-coder/muse-reviewer）与 --caps 跑 worker_client.py；给我每个协作者的接入命令模板（令牌占位符）和一条测试任务验证方法，并指向 docs/MULTI-MUSE.md。
 涉及删机、删盘、改生产配置等不可逆操作先停下来问我，不要自行执行。
 ```

@@ -529,7 +529,7 @@ export class CoordinatorHub {
   authorized(req) {
     const token = this.env.COORDINATOR_TOKEN;
     const owner = this.env.COORDINATOR_OWNER_TOKEN;
-    if (!token && !owner) return true; // local dev only; set secret in production
+    if (!token && !owner) return this.env.ALLOW_NO_AUTH === "1"; // deny by default; local dev opts in explicitly
     const auth = req.headers.get("authorization");
     return (!!token && auth === `Bearer ${token}`) ||
       (!!owner && auth === `Bearer ${owner}`);

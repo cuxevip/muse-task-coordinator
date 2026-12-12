@@ -72,7 +72,7 @@ COORDINATOR_TOKEN=<your-random-token>
 启动并验证：
 
 ```bash
-sudo systemctl start muse-coordinator
+sudo systemctl restart muse-coordinator
 sudo systemctl status muse-coordinator --no-pager
 curl http://127.0.0.1:9529/health
 

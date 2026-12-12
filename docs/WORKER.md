@@ -11,6 +11,7 @@
 </div>
 
 > 不想自己点？把 [发给 Muse 的一键部署提示词](DEPLOY-PROMPT.md) 整段复制发给 Muse，它会替你部署并验证。按钮原理、GitHub Actions / Workers Builds 自动部署与手动部署见下方第 0 节起。
+> 安全默认：未设置任何令牌时 API 一律 401（`/health` 除外），首次部署也不会开放；只有本地开发显式设置 `ALLOW_NO_AUTH=1` 才放行，生产不要设置。
 
 [English](WORKER.en.md) · [部署总览](DEPLOYMENT.md) · [API](API.md) · [VPS 教程](VPS.md) · [多 Muse 聚合教程](MULTI-MUSE.md)
 
@@ -30,13 +31,13 @@ Cloudflare Worker 版是协作中枢：Durable Object 单写队列保存任务�
 
 ### GitHub Actions 自动部署
 
-仓库自备 `.github/workflows/deploy-worker.yml`：推送 `main` 且 `cloudflare-worker/**` 有变更、或手动 `workflow_dispatch` 时，先跑 Worker 测试再 `wrangler deploy`。在仓库 Settings → Secrets and variables → Actions 添加：
+先按下方完整内容在仓库创建 `.github/workflows/deploy-worker.yml`（所有用户都要先建，仓库默认不带该文件）；建好后推送 `main` 且 `cloudflare-worker/**` 有变更、或手动 `workflow_dispatch` 时，先跑 Worker 测试再 `wrangler deploy`。在仓库 Settings → Secrets and variables → Actions 添加：
 
 - `CLOUDFLARE_API_TOKEN`：Cloudflare API Token，权限 Workers Scripts: Edit（只给目标账号）。
 - `CLOUDFLARE_ACCOUNT_ID`：目标 Cloudflare 账号 ID。
 - `COORDINATOR_TOKEN`（可选）：设置后每次部署同步为 Worker Secret；不设置则保留控制台已有 Secret。
 
-没配 Cloudflare 两个 Secret 时任务自动跳过部署（不报红）。注意：用令牌推送 `.github/workflows/` 文件需要令牌带 `workflow` 权限；没有该权限时，在 GitHub 网页端新建该文件（内容见仓库同路径文件）即可。
+没配 Cloudflare 两个 Secret 时任务自动跳过部署（不报红）。创建方式：有 `workflow` 权限的令牌可直接提交该文件；没有就在 GitHub 网页端新建，内容用下方完整工作流。
 
 
 <details>

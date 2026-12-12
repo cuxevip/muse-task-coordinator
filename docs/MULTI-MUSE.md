@@ -69,7 +69,7 @@ python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
   --max-concurrency 1 --command '<agent 命令>'
 ```
 
-客户端会自动注册能力卡、领取任务、每 60 秒发心跳、回传结果。`--command` 是本机把任务信封 JSON（stdin）交给该 Muse/agent 执行并把结果写到 stdout 的命令，具体形式取决于你的 agent 运行方式；只运行可信命令。先加 `--once` 各验一轮，再去掉常驻轮询。任务带 `acceptance` 时，agent 必须在确认验收后输出含 `"acceptance_passed": true` 的 JSON 结果；只输出普通文本会被判验收未过（422）重试。只有命令本身确实执行验收时才加 `--attest-acceptance`。同一台机器开多个 Muse 时，每个进程用不同 `--worker` 名即可；不同账号/不同机器的 Muse 只要能访问同一个 `$HUB` 并持有令牌，就能聚到同一队列。
+客户端会自动注册能力卡、领取任务、每 60 秒发心跳、回传结果。`--command` 是本机把任务信封 JSON（stdin）交给该 Muse/agent 执行并把结果写到 stdout 的命令，具体形式取决于你的 agent 运行方式；只运行可信命令。先加 `--once` 各验一轮，再去掉常驻轮询。任务带 `acceptance` 时，agent 必须在确认验收后输出 JSON 且正文放 `result` 字段，如 `{"result": "报告正文", "acceptance_passed": true}`（只写其他字段会被丢弃成空结果）；只输出普通文本会被判验收未过（422）重试。只有命令本身确实执行验收时才加 `--attest-acceptance`。同一台机器开多个 Muse 时，每个进程用不同 `--worker` 名即可；不同账号/不同机器的 Muse 只要能访问同一个 `$HUB` 并持有令牌，就能聚到同一队列。
 
 ### 方式 B：只能发消息、不能常驻进程的 Muse
 

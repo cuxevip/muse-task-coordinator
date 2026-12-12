@@ -74,7 +74,7 @@ Optional notification variables go in the same file: `BARK_KEY`, `TELEGRAM_BOT_T
 Start and verify:
 
 ```bash
-sudo systemctl start muse-coordinator
+sudo systemctl restart muse-coordinator
 sudo systemctl status muse-coordinator --no-pager
 curl http://127.0.0.1:9529/health
 

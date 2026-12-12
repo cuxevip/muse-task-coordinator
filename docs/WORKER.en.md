@@ -11,6 +11,7 @@
 </div>
 
 > Prefer not to click? Copy a [one-click deploy prompt for Muse](DEPLOY-PROMPT.en.md) and send it to Muse; it will deploy and verify for you. How the button works, GitHub Actions / Workers Builds auto-deployment, and manual deployment are covered from section 0 below.
+> Secure default: with no token configured the API returns 401 (except `/health`), so a first deploy is never open; only local development may explicitly set `ALLOW_NO_AUTH=1` — never set it in production.
 
 [中文](WORKER.md) · [Deployment overview](DEPLOYMENT.md) · [API](API.md) · [VPS guide](VPS.en.md) · [Multi-Muse guide](MULTI-CLAUDE.en.md)
 
@@ -30,7 +31,7 @@ Cloudflare forks the repo to your GitHub, reads `cloudflare-worker/wrangler.toml
 
 ### GitHub Actions
 
-`.github/workflows/deploy-worker.yml` runs the Worker tests and `wrangler deploy` on pushes to `main` touching `cloudflare-worker/**`, or on manual `workflow_dispatch`. Add under Settings → Secrets and variables → Actions:
+First create `.github/workflows/deploy-worker.yml` in your repo from the full content below (every user must create it; the repo does not ship it). Once created, it runs the Worker tests and `wrangler deploy` on pushes to `main` touching `cloudflare-worker/**`, or on manual `workflow_dispatch`. Add under Settings → Secrets and variables → Actions:
 
 - `CLOUDFLARE_API_TOKEN`: Cloudflare API token with Workers Scripts: Edit on the target account.
 - `CLOUDFLARE_ACCOUNT_ID`: target Cloudflare account ID.

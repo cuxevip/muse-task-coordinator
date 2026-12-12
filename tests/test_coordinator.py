@@ -77,7 +77,7 @@ class TestCollaboration(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
         q = TaskQueue(); q.add("A", "p")
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(q))
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(q, allow_no_auth=True))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{srv.server_address[1]}"
         def post(path, obj):
@@ -98,7 +98,7 @@ class TestHubDeployment(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
         q = TaskQueue(); q.add("A", "p")
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(q, token=token))
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(q, token=token, allow_no_auth=True))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         return q, srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def test_token_auth(self):
@@ -148,7 +148,7 @@ class TestV040(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
         q=TaskQueue(); q.add("low","p",priority=1); q.add("high","p",priority=9)
-        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q))
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q, allow_no_auth=True))
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         base=f"http://127.0.0.1:{srv.server_address[1]}"
         def post(path,obj):
@@ -166,7 +166,7 @@ class TestV050(unittest.TestCase):
         import threading
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
-        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token))
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token,allow_no_auth=True))
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         return srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def test_idempotency_key_dedup_queue_and_web(self):
@@ -270,7 +270,7 @@ class TestCapsStateExportDemo(unittest.TestCase):
         import threading
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
-        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token))
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token,allow_no_auth=True))
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         return srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def test_caps_claim_routing(self):
@@ -369,7 +369,7 @@ class TestFullMerge(unittest.TestCase):
         import threading
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
-        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token))
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token,allow_no_auth=True))
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         return srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def _post(self, base, path, obj):
@@ -717,7 +717,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
         srv=ThreadingHTTPServer(("127.0.0.1",0),
-                                make_handler(q,token=token,notifier=notifier))
+                                make_handler(q,token=token,notifier=notifier,allow_no_auth=True))
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         return srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def _post(self, base, path, obj):
@@ -1058,7 +1058,7 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
         from coordinator.web import make_handler
         srv=ThreadingHTTPServer(("127.0.0.1",0),
             make_handler(q,token=token,notifier=notifier,
-                         owner_token=owner_token))
+                         owner_token=owner_token,allow_no_auth=True))
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         return srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def _post(self, base, path, obj, token=""):
@@ -1292,3 +1292,21 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
         self.assertTrue(run_once(base,"","muse-2",cmd))
         self.assertEqual((a.status,a.result),(TaskStatus.DONE,"verified"))
         srv.shutdown()
+
+
+class TestNoAuthDeniedByDefault(unittest.TestCase):
+    def test_no_token_denied_by_default(self):
+        import urllib.request, urllib.error
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        q=TaskQueue()
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q))
+        import threading; threading.Thread(target=srv.serve_forever,daemon=True).start()
+        base=f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(base+"/api/tasks",timeout=5)
+            self.assertEqual(cm.exception.code,401)
+            self.assertEqual(urllib.request.urlopen(base+"/health",timeout=5).status,200)
+        finally:
+            srv.shutdown()

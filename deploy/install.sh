@@ -31,7 +31,11 @@ find "$DST/coordinator" -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null 
 # 配置与令牌：无配置则生成；令牌为空/占位符则自动生成随机令牌
 gen_token() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 mkdir -p "$(dirname "$ENV_FILE")"
-[ -f "$ENV_FILE" ] || cp deploy/muse-coordinator.env.example "$ENV_FILE"
+if [ ! -f "$ENV_FILE" ]; then
+  cp deploy/muse-coordinator.env.example "$ENV_FILE"
+  # 首次生成配置：DB_PATH 跟随实际安装目录（已有配置不改，保留原数据库）
+  sed -i "s|^DB_PATH=.*|DB_PATH=$DST/coordinator.db|" "$ENV_FILE"
+fi
 chmod 600 "$ENV_FILE"
 cur_token="$(awk -F= '$1=="COORDINATOR_TOKEN"{print substr($0, index($0,"=")+1)}' "$ENV_FILE" | tail -n 1)"
 # systemd EnvironmentFile 会去掉外层引号：解析时同样去掉，避免空引号被当非空令牌

@@ -80,7 +80,7 @@ def _task_dict(t):
             "notified": bool(getattr(t, "notified", False)),
             "updated_at": getattr(t, "updated_at", t.created_at)}
 
-def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=300,
+def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=300, allow_no_auth=False,
                  owner_token=""):
     def persist():
         if store: store.save(queue)
@@ -96,7 +96,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             n = int(self.headers.get("Content-Length", 0))
             return json.loads(self.rfile.read(n) or b"{}")
         def _authorized(self):
-            if not token and not owner_token: return True
+            if not token and not owner_token: return allow_no_auth  # deny by default; local dev opts in explicitly
             auth = self.headers.get("Authorization")
             return (bool(token) and auth == f"Bearer {token}") or \
                 (bool(owner_token) and auth == f"Bearer {owner_token}")
@@ -313,8 +313,8 @@ async function exportMarkdown() {{
             else: self._send(404, "{}")
     return H
 
-def serve(queue, host="127.0.0.1", port=9529, store=None, token="", notifier=None,
+def serve(queue, host="127.0.0.1", port=9529, store=None, token="", notifier=None, allow_no_auth=False,
           owner_token=""):
     ThreadingHTTPServer((host, port), make_handler(
-        queue, store, token, notifier=notifier,
+        queue, store, token, notifier=notifier, allow_no_auth=allow_no_auth,
         owner_token=owner_token)).serve_forever()
