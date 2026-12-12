@@ -14,10 +14,14 @@ all held are claimed. The capability card (--tools, --model-tier,
 --cost-level, --max-concurrency 1-32) is registered with the hub, which
 stops handing out tasks while max_concurrency tasks are running.
 --weekly-free-quota-percent 0-100 reports this account's remaining
-weekly free quota (ask the worker / check its usage page; update it as
-it burns down): the hub dispatches to high-quota (>=50%) collaborators
-first, low/unknown workers yield tasks a fresh high-quota worker can
-take, and an exhausted (0%) worker claims nothing non-urgent, so free
+weekly free quota (ask the worker / check its usage page) ONCE, at
+startup registration: resident polling claims do not re-report the
+same startup observation, so it ages out (unknown after 7 days or
+past its reset) instead of being kept fresh forever; re-check usage
+and restart with a fresh value to update it as it burns down. The
+hub dispatches to high-quota (>=50%) collaborators first,
+low/unknown workers yield tasks a fresh high-quota worker can take,
+and an exhausted (0%) worker claims nothing non-urgent, so free
 quota is spent before anyone's paid quota.
 Exit code 0 alone does NOT attest acceptance: acceptance_passed is sent
 only when the command's JSON output declares it, or the operator passes
@@ -606,6 +610,9 @@ def run_once(hub, token, worker, command, capabilities=None,
     True: result accepted by the hub. False: no task available.
     Raises ResultSubmissionError if the hub rejects the result, and
     HubError if the claim itself fails -- neither is reported as success.
+    Quota arguments, when passed, are a fresh observation reported on
+    this claim; main() deliberately passes none while polling so the
+    startup observation ages out instead of being refreshed forever.
     """
     code, env = call(hub, token, "/api/claim",
                      {"worker": worker, "capabilities": list(capabilities or []),
@@ -704,8 +711,11 @@ def main():
                     help="capability card: max simultaneous tasks, 1-32")
     ap.add_argument("--weekly-free-quota-percent", type=_quota_percent,
                     default=None,
-                    help="remaining weekly free quota 0-100; hub sends "
-                         "work to high-quota collaborators first")
+                    help="remaining weekly free quota 0-100, reported "
+                         "once at startup registration (polling does "
+                         "not re-report it; restart with a freshly "
+                         "checked value to update); hub sends work to "
+                         "high-quota collaborators first")
     ap.add_argument("--weekly-free-quota-resets-at", type=float, default=None,
                     help="epoch seconds when the weekly free quota resets")
     ap.add_argument("--command", required=True)
@@ -736,10 +746,14 @@ def main():
         return 1
     while True:
         try:
+            # No quota fields on polling claims: the startup value
+            # was reported once at registration above. Re-sending it
+            # on every claim would refresh quota_reported_at forever,
+            # so a stale startup observation would never age out to
+            # unknown; updating means re-checking usage and
+            # restarting (re-registering) with a fresh value.
             worked = run_once(a.hub, a.token, a.worker, a.command, caps,
-                              attest_acceptance=a.attest_acceptance, allow_http=a.allow_http,
-                              weekly_free_quota_percent=a.weekly_free_quota_percent,
-                              weekly_free_quota_resets_at=a.weekly_free_quota_resets_at)
+                              attest_acceptance=a.attest_acceptance, allow_http=a.allow_http)
         except HubError as e:
             # Rejected result / failed claim: say why (hub reason only,
             # no raw output), exit non-zero for --once, keep polling

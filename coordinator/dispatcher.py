@@ -6,7 +6,7 @@ import threading, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 from .queue import TaskStatus, MAX_RETRIES, TERMINAL_STATUSES, merge_artifacts
 from .protocol import validate_result
-from .notify import deliver_task_finished
+from .notify import deliver_task_finished_detailed
 
 class Dispatcher:
     """Dispatch ready tasks to worker callables in parallel.
@@ -23,6 +23,15 @@ class Dispatcher:
     """
     def __init__(self, queue, worker, max_parallel=MAX_PARALLEL, store=None, notifier=None):
         self.queue=queue; self.worker=worker; self.max_parallel=max_parallel; self.store=store; self.notifier=notifier
+    def _persist(self):
+        if not self.store: return
+        # Capture unpersisted notification completions BEFORE the
+        # save; only those the save actually held are forgotten
+        # when it commits (a failed save keeps them tracked so a
+        # later retry re-saves instead of skipping the task).
+        pending=list(self.queue.notification_unpersisted())
+        self.store.save(self.queue)
+        self.queue.mark_notifications_persisted(pending)
     def _still_mine_locked(self, task, claim_id):
         return (task.status==TaskStatus.RUNNING
                 and task.claimed_by=="dispatcher"
@@ -49,6 +58,8 @@ class Dispatcher:
             task.claimed_by="dispatcher"; task.claim_id=claim_id
             task.notified=False
             task.notification_recovery_pending=False  # new attempt
+            task.notification_delivered_channels=[]
+            self.queue._notification_unpersisted.pop(task.id, None)
             self.queue.record_event("task_claimed", task.id, worker="dispatcher")
         committed_terminal=False
         try:
@@ -103,7 +114,7 @@ class Dispatcher:
                 self._commit_failure_locked(task, error)
                 committed_terminal=task.status==TaskStatus.FAILED
         finally:
-            if self.store: self.store.save(self.queue)
+            self._persist()
             if committed_terminal:
                 snap=self.queue.claim_notification(task.id)
                 if snap is not None:
@@ -111,22 +122,34 @@ class Dispatcher:
                         # No channel configured: nothing is pending,
                         # settle it so archive maintenance is not
                         # blocked forever (Worker parity).
-                        self.queue.complete_notification(task.id)
+                        self.queue.complete_notification(
+                            task.id, outcome="settled")
                     else:
                         try:
-                            delivered=deliver_task_finished(
+                            outcome=deliver_task_finished_detailed(
                                 self.notifier, snap)
                         except Exception:
-                            self.queue.fail_notification(task.id)
-                            if self.store: self.store.save(self.queue)
+                            self.queue.fail_notification(
+                                task.id,
+                                getattr(snap,
+                                        "notification_delivered_channels",
+                                        []))
+                            self._persist()
                             raise
-                        if delivered:
-                            self.queue.complete_notification(task.id)
+                        if outcome["settled"]:
+                            self.queue.complete_notification(
+                                task.id,
+                                outcome["delivered_channels"],
+                                outcome="delivered"
+                                if outcome["sent"] else "settled")
                         else:
-                            # Configured channel(s) failed: never
-                            # record delivery; stay recoverable.
-                            self.queue.fail_notification(task.id)
-                    if self.store: self.store.save(self.queue)
+                            # Some configured channel still owed:
+                            # record the delivered ones (a retry
+                            # skips them), never settle `notified`.
+                            self.queue.fail_notification(
+                                task.id,
+                                outcome["delivered_channels"])
+                    self._persist()
     def _resolve_blocked(self):
         """Pending tasks exist but none is ready and nothing is running
         in this dispatcher. Returns True when run_all should stop.
@@ -154,6 +177,7 @@ class Dispatcher:
                     # rule in queue.cascade_failed): settled, so
                     # archive maintenance can retire it.
                     t.notified=True; t.notification_recovery_pending=False
+                    t.notification_delivered_channels=[]
                     self.queue.record_event("task_failed", t.id,
                         detail={"error":"dependency failed",
                                 "notification":"not_required"})
@@ -178,6 +202,7 @@ class Dispatcher:
                 t.finished_at=t.updated_at=time.time()
                 t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
                 t.notified=True; t.notification_recovery_pending=False
+                t.notification_delivered_channels=[]
                 self.queue.record_event("task_failed", t.id,
                     detail={"error":"dependency cycle",
                             "notification":"not_required"})

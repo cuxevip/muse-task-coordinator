@@ -25,18 +25,27 @@ PROTOCOL_VERSION = 1
 MAX_RESULT_BYTES = 50000  # 50 KB; larger output travels as artifact reference
 
 # Credential-shaped strings only: long token bodies, not the bare words
-# "password"/"bearer"/"token" in ordinary prose.
+# "password"/"bearer"/"token" in ordinary prose. Every unbounded
+# quantifier is possessive ({n,}+): the token body is consumed once
+# and never handed back, so scanning is linear in the input length.
+# The JWT pattern in particular backtracked quadratically on a long
+# eyJ-prefixed segment run with no valid third segment -- each
+# segment length was retried against the following dot/boundary --
+# and this scan runs under the queue lock on the result path, so a
+# crafted payload stalled every other worker. Possessive segments
+# lose no matches: the classes are word characters, so a \b can
+# only sit at the segment's real end, never inside it.
 SECRET_PATTERNS = [
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
-    re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{16,}"),
-    re.compile(r"\b(?:ghp|github_pat|xox[baprs]|sk_live|sk_test)_[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"(?i)bearer\s++[A-Za-z0-9._~+/=-]{16,}+"),
+    re.compile(r"\b(?:ghp|github_pat|xox[baprs]|sk_live|sk_test)_[A-Za-z0-9_-]{12,}+\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}+\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     # assignment-shaped secrets: password=..., api_key: "...", token = ...
     re.compile(r"(?i)\b(?:password|passwd|api[_-]?key|secret|access[_-]?token|"
-               r"auth[_-]?token|bark[_-]?key)\s*[:=]\s*['\"]?[^\s'\"]{8,}"),
-    re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b"),          # Telegram bot token
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),  # JWT
+               r"auth[_-]?token|bark[_-]?key)\s*+[:=]\s*+['\"]?[^\s'\"]{8,}+"),
+    re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{30,}+\b"),          # Telegram bot token
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\b"),  # JWT
 ]
 
 MAX_SCAN_DEPTH = 32  # containers nested deeper cannot be scanned fully
@@ -71,6 +80,51 @@ class InvalidTransition(ValueError):
     key is checked first and stays an idempotent no-op.
     """
 
+def _payload_size_and_texts(value, limit):
+    """(size_lower_bound, raw_strings) for a result payload.
+
+    Iterative, depth-capped like _raw_strings (ValueError past
+    MAX_SCAN_DEPTH). The size is a lower bound on the JSON
+    serialization -- raw UTF-8 string bytes, scalar minimums, no
+    punctuation/escaping -- so exceeding `limit` here proves the
+    exact size exceeds it too, while staying under proves nothing
+    (the exact check still runs after the scan). Counting stops
+    as soon as the bound passes the limit, and a string longer
+    than the remaining budget is never encoded just to measure
+    it: an oversize payload is refused by arithmetic, before any
+    credential regex touches it.
+    """
+    texts=[]; total=0; stack=[(value, 0)]
+    while stack:
+        if total > limit:
+            return total, texts
+        v, depth = stack.pop()
+        if isinstance(v, str):
+            texts.append(v)
+            if len(v) > limit - total:
+                total = limit + 1
+            else:
+                total += len(v.encode("utf-8"))
+        elif isinstance(v, dict):
+            if depth >= MAX_SCAN_DEPTH:
+                raise ValueError("payload nested too deeply to scan")
+            for k, val in v.items():
+                stack.append((k, depth + 1)); stack.append((val, depth + 1))
+        elif isinstance(v, (list, tuple, set)):
+            if depth >= MAX_SCAN_DEPTH:
+                raise ValueError("payload nested too deeply to scan")
+            for item in v:
+                stack.append((item, depth + 1))
+        elif isinstance(v, bool) or v is None:
+            total += 4
+        elif isinstance(v, int):
+            # Decimal digit count lower bound without str(v):
+            # a huge int's repr is itself the oversize payload.
+            total += (abs(v).bit_length() * 30103) // 100000 + 1
+        else:
+            total += 1
+    return total, texts
+
 def validate_result(task, msg):
     """Return a rejection reason, or None if the result may be applied."""
     if msg.get("artifacts") is not None and \
@@ -81,18 +135,26 @@ def validate_result(task, msg):
         return "acceptance criteria require acceptance_passed=true"
     payload = {"result": msg.get("result"), "error": msg.get("error"),
                "artifacts": msg.get("artifacts") or []}
-    # Scan the raw strings, not the JSON serialization: escaping turns a
-    # newline/tab after "Bearer" into a literal backslash sequence, which
-    # would slip past the credential patterns. Recurse so nested
-    # result/artifact structures are covered too. Scan before the size
-    # serialization: a payload nested past the scan depth is refused
-    # here instead of blowing the recursion limit inside json.dumps.
+    # Size FIRST, scan second: this runs under the queue lock, so a
+    # multi-megabyte payload must be refused by the cheap iterative
+    # size bound instead of holding the lock through a credential
+    # regex scan of the whole thing. Only a payload whose raw size
+    # fits the cap reaches the patterns, bounding the scan to
+    # ~50 KB of text. The scan reads raw strings, not the JSON
+    # serialization: escaping turns a newline/tab after "Bearer"
+    # into a literal backslash sequence, which would slip past the
+    # patterns. A payload nested past the scan depth is refused
+    # during the size walk instead of blowing the recursion limit
+    # inside json.dumps.
     try:
-        secret = contains_secret(payload)
+        size, texts = _payload_size_and_texts(payload, MAX_RESULT_BYTES)
     except ValueError:
         return ("result is nested too deeply to scan for credentials; "
                 "flatten it before submission")
-    if secret:
+    if size > MAX_RESULT_BYTES:
+        return ("result payload exceeds 50 KB; upload large output as an "
+                "artifact and send its URI")
+    if any(pat.search(text) for text in texts for pat in SECRET_PATTERNS):
         return ("result appears to contain a credential or private key; "
                 "redact it before submission")
     serialized = json.dumps(payload, ensure_ascii=False, default=str)
@@ -208,7 +270,7 @@ def result_msg(task_id, worker, ok, result="", error="", artifacts=None,
     if claim_id: msg["claim_id"] = claim_id
     return msg
 
-def apply_message(queue, msg):
+def apply_message(queue, msg, identity_limits=None):
     """Apply a worker message to the queue. Returns affected task or None.
 
     A result carrying an already-seen idempotency_key is a no-op (trace
@@ -220,20 +282,22 @@ def apply_message(queue, msg):
     otherwise); a guarded result raises ResultRejected and leaves the
     task running for resubmission.
     """
-    task, _deduplicated = apply_message_detailed(queue, msg)
+    task, _deduplicated = apply_message_detailed(
+        queue, msg, identity_limits=identity_limits)
     return task
 
-def apply_message_detailed(queue, msg):
+def apply_message_detailed(queue, msg, identity_limits=None):
     """apply_message plus the actual deduplication outcome.
 
     Returns (task|None, deduplicated). Callers that report or notify on
     the outcome must use this instead of reading was_processed() before
     applying: a concurrent duplicate could win in between.
     """
-    outcome = apply_message_outcome(queue, msg)
+    outcome = apply_message_outcome(
+        queue, msg, identity_limits=identity_limits)
     return outcome["task"], outcome["deduplicated"]
 
-def apply_message_outcome(queue, msg):
+def apply_message_outcome(queue, msg, identity_limits=None):
     """Apply a message; return {task, deduplicated, snapshot}.
 
     `snapshot` is a deep copy of the task captured inside the queue lock
@@ -243,7 +307,8 @@ def apply_message_outcome(queue, msg):
     handler also see (and notify) `done`.
     """
     with queue._lock:
-        task, deduplicated = _apply_message_locked(queue, msg)
+        task, deduplicated = _apply_message_locked(
+            queue, msg, identity_limits=identity_limits)
         snapshot = copy.deepcopy(task) if task is not None else None
     return {"task": task, "deduplicated": deduplicated, "snapshot": snapshot}
 
@@ -385,7 +450,7 @@ def _require_claim(t, worker, typ, msg=None):
             + (f" claimed by {t.claimed_by}" if t.claimed_by else "")
             + f", not running under {worker or 'anon'}")
 
-def _apply_message_locked(queue, msg):
+def _apply_message_locked(queue, msg, identity_limits=None):
     if msg.get("type") == "register":
         queue.register_worker(msg.get("worker","anon"), msg.get("capabilities"),
                               tools=msg.get("tools"), model_tier=msg.get("model_tier"),
@@ -453,7 +518,8 @@ def _apply_message_locked(queue, msg):
             t.id, worker, caps, max_concurrency=msg.get("max_concurrency"),
             weekly_free_quota_percent=msg.get("weekly_free_quota_percent"),
             weekly_free_quota_resets_at=msg.get(
-                "weekly_free_quota_resets_at"))
+                "weekly_free_quota_resets_at"),
+            identity_limits=identity_limits)
     elif typ == "heartbeat":
         # Liveness ping: only the claiming worker of a running task may
         # refresh it; a late/stale ping is a harmless no-op. Any accepted

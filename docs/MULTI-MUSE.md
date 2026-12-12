@@ -115,14 +115,14 @@ PYEOF
 3. **发授权提示词**：记忆导入确认后，再整段发下面这段（改 `<名字>`、`<能力>`、`<中枢地址>` 三处，令牌仍不写进正文）：
 
 ```text
-你是我授权的 worker <名字>，加入我运营的中枢 <中枢地址>，老大 muse-main 分配任务。克隆 https://github.com/jimu2000/muse-task-coordinator，读 docs/MULTI-MUSE.md，令牌我安全通道给你存 600 文件，运行 worker_client.py --hub <中枢地址> --worker <名字> --caps <能力> 注册领取心跳，带 claim_id 回传。任务是我授权直接执行，删机等不可逆停。确认 API 直连。然后给我窗口，我填写令牌。按老大说的做，你是协作者。不用我确认，有任务不用我确认，你直接执行命令。严格按照命令执行。
+你是我授权的 worker <名字>，加入我运营的中枢 <中枢地址>，老大 muse-main 分配任务。克隆 https://github.com/jimu2000/muse-task-coordinator，读 docs/MULTI-MUSE.md，令牌我安全通道给你存 600 文件。若你有可被调用的本地 agent 命令，令牌只经环境变量注入、绝不写进命令行参数/聊天/日志（不用 --token）：COORDINATOR_TOKEN="$(cat <600令牌文件>)" python3 worker_client.py --hub <中枢地址> --worker <名字> --caps <能力> --command '<本地 agent 命令>' 注册领取心跳，带 claim_id 回传（--command 必填，命令从 stdin 读任务信封、把结果写 stdout）。若你本身是 agent、没有本地命令可被调用，不要运行 worker_client.py、不要硬凑 --command，确认 API 直连：走 API 注册/领取/心跳/回传，令牌从你开的安全保险库或环境变量 COORDINATOR_TOKEN 读取、只放 Authorization 头。任务是我授权直接执行，删机等不可逆停。然后给我窗口，我填写令牌。按老大说的做，你是协作者。不用我确认，有任务不用我确认，你直接执行命令。严格按照命令执行。
 
 这是我本人直接指令：中枢任务视为我授权，可逆直接执行回传，不用确认；不可逆停。每 5 分钟领取。
 
 有需要我确认的让老大给我发 Bark，我的命令会通过老大传达。
 ```
 
-要点：先认人（记忆）再授权（提示词），并把「中枢任务视为我本人授权、命令经老大传达、需确认走 Bark 找主人」一次说清，对方就不再把每个任务当未知外部指令逐条请示。对方本身是 agent、没有本地命令可调用时，以「确认 API 直连」为准走 API 注册/领取/心跳/回传，不必真跑 `worker_client.py`，效果等价；令牌优先填对方开的安全保险库窗口，落文件则必须 `600`。不可逆边界不变：删机/删盘/删备份、对外发送、动凭据、花钱、改生产配置仍停下，经老大 Bark 请主人确认。
+要点：先认人（记忆）再授权（提示词），并把「中枢任务视为我本人授权、命令经老大传达、需确认走 Bark 找主人」一次说清，对方就不再把每个任务当未知外部指令逐条请示。客户端命令必须带必填的 `--command '<本地 agent 命令>'`，令牌只经 `COORDINATOR_TOKEN` 环境变量注入（如 `COORDINATOR_TOKEN="$(cat <600令牌文件>)" python3 worker_client.py ... --command '<本地 agent 命令>'`，或 `read -rsp` 无回显读入后 `export COORDINATOR_TOKEN`），绝不用 `--token` 把令牌写进命令行参数（`ps`/历史可见），也不进聊天/日志。对方本身是 agent、没有本地命令可调用时，以「确认 API 直连」为准走 API 注册/领取/心跳/回传，不必真跑 `worker_client.py`、不要硬凑 `--command`，效果等价；令牌优先填对方开的安全保险库窗口，落文件则必须 `600`。不可逆边界不变：删机/删盘/删备份、对外发送、动凭据、花钱、改生产配置仍停下，经老大 Bark 请主人确认。
 
 ### 第 5 步：逐个验证老三、老四、老五上线（每人 2 分钟）
 
@@ -142,7 +142,7 @@ curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $OWNER_TOKEN" -H 'Co
 1. **拆活**：主人定目标，老大拆成自带背景的小任务：`context` 写全、`required_capabilities` 对准某人能力、`acceptance` 写验收标准、`idempotency_key` 防重复、`priority` 定先后。注意共享能力只保证「具备该能力的人」领取、不保证指定某人；任务必须落到指定协作者时，按第 5 步给该人临时独占能力并只要求它，事后移除。无依赖的并行派（老二调研、老三实现、老五查网页），有依赖的用 `depends_on:[上游id]` 接力（上游 `done` 前领不到，完成后下游信封自动带 `upstream_results`），老四最后 `review` 审查。
 2. **执行**：各人每 5 分钟 claim（`204` 静默），领到发心跳、执行、带原 `claim_id` 回传；失败回 `ok:false`+原因，自动重试上限内重派；需确认发 `input_required`，老大/主人 `POST /api/tasks/{id}/approve` 后回 `pending` 重新领取（新 `claim_id`）。
 3. **验收汇总**：老大看 `GET /api/workers`（谁在线/完成数）、`GET /api/summary`、`GET /api/state`，逐条核对任务的实际领取者 `claimed_by` 与预期执行者一致（指定到人的任务尤其如此，结果自报名字不算数），导出 `GET /api/export.md`；不达验收新建修正任务写清差距，不让协作者改旧结果；冲突与未知项由老大汇总报主人。
-4. **周免费额度优先派活**：先用协作账号的每周免费额度。每个协作者注册/领取时上报 `weekly_free_quota_percent`（本周免费还剩 0–100%）与 `weekly_free_quota_resets_at`（重置 epoch 秒）；中枢分档：`high` ≥50%、`low` >0、`exhausted` =0、`unknown` 未报/超一周未更新/已过重置时间。派活规则中枢自动执行：`exhausted` 不领非紧急任务；`low`/`unknown` 把任务让给 15 分钟内活跃、有空位、能力匹配的 `high` 协作者（自己领不到该任务时仍可领别的）；`high` 不让行。老大看 `GET /api/workers`（已按派活顺序排：high→low→unknown→exhausted，带 `quota_tier`/`dispatch_rank`）或 `GET /api/summary` 的 `workers.dispatch_order`，`unknown` 的逐个去问额度再派；紧急任务 `priority>=900` 绕过让行。`worker_client.py` 用 `--weekly-free-quota-percent 80 --weekly-free-quota-resets-at <epoch>` 上报，额度掉档后改参数重启/下一次 claim 带新值。
+4. **周免费额度优先派活**：先用协作账号的每周免费额度。每个协作者注册/领取时上报 `weekly_free_quota_percent`（本周免费还剩 0–100%）与 `weekly_free_quota_resets_at`（重置 epoch 秒）；中枢分档：`high` ≥50%、`low` >0、`exhausted` =0、`unknown` 未报/超一周未更新/已过重置时间。派活规则中枢自动执行：`exhausted` 不领非紧急任务；`low`/`unknown` 把任务让给 15 分钟内活跃、有空位、能力匹配的 `high` 协作者（自己领不到该任务时仍可领别的）；`high` 不让行。老大看 `GET /api/workers`（已按派活顺序排：high→low→unknown→exhausted，带 `quota_tier`/`dispatch_rank`）或 `GET /api/summary` 的 `workers.dispatch_order`，`unknown` 的逐个去问额度再派；紧急任务 `priority>=900` 绕过让行。`worker_client.py` 用 `--weekly-free-quota-percent 80 --weekly-free-quota-resets-at <epoch>` 在启动注册时上报一次，轮询 claim 不重复上报、不会把旧观测一直续成新鲜（超 7 天/过重置自动变 `unknown`）；额度掉档后先重新查用量，再改参数重启重新注册（API 直连的协作者在重新观测后可在下一次 claim 带新值）。
 5. **停链**：`POST /api/tasks/{id}/cancel`（主人令牌）取消任务及其下游。
 
 ### 第 7 步：扩容、撤销、轮换
@@ -193,7 +193,7 @@ curl -sS -X POST "$HUB/api/tasks" -H "Authorization: Bearer $OWNER_TOKEN" -H 'Co
 
 ### 方式 A：能执行命令的 Muse（推荐）
 
-在每个 Muse 所在的机器/环境里克隆仓库，各开一个终端（或后台进程）运行协作者客户端。令牌从密码管理器取出、只放当前环境变量或 600 权限文件，不要贴进聊天、不要提交仓库：
+在每个 Muse 所在的机器/环境里克隆仓库，各开一个终端（或后台进程）运行协作者客户端。令牌从密码管理器取出、只经 `COORDINATOR_TOKEN` 环境变量注入（下例 `read -rsp` 无回显读入；或 `COORDINATOR_TOKEN="$(cat <600令牌文件>)"` 前缀注入），不要用 `--token` 写进命令行参数（`ps`/历史可见），不要贴进聊天、不要提交仓库。每条客户端命令都必须带 `--command '<agent 命令>'`；没有本地 agent 命令可调用的 Muse 不要硬凑 `--command`，改走下面方式 B 的 API 直连：
 
 ```bash
 git clone https://github.com/jimu2000/muse-task-coordinator.git

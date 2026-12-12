@@ -5,7 +5,10 @@ import { CoordinatorHub } from "../src/worker.js";
 // Durable Object storage double: values are structured-cloned in and out
 // (like the real thing, so unsaved mutations never leak into the store),
 // put() accepts an entries object, list/delete work by prefix/key list.
-// store.failPutWhen(entries) may be set to make matching puts throw.
+// store.failPutWhen(entries) may be set to make matching puts throw;
+// store.failDeleteWhen(keys) likewise for deletes (to prove a
+// transaction rolls back puts that already landed when a later
+// delete in the same commit fails).
 // Like the real SQLite-backed Durable Object, one key+value pair may
 // not exceed 8 MiB: put() measures the JSON UTF-8 byte size of every
 // single value (plus its key) and throws past the limit, so a commit
@@ -37,6 +40,8 @@ function makeState(store) {
       const keys = Array.isArray(k) ? k : [k];
       if (keys.length > 128)
         throw new RangeError("delete supports up to 128 keys");
+      if (store.failDeleteWhen && store.failDeleteWhen(keys))
+        throw new Error("injected delete failure");
       let n = 0;
       for (const key of keys)
         if (store.delete(key)) n++;
@@ -3302,4 +3307,340 @@ test("archive closure scheduling matches Python candidate order", async () => {
     { task_ids: ["parent", "solo", "r1", "r2"], limit: 3 })).json();
   assert.deepEqual(res.archived, ["r1", "r2", "parent"]);
   assert.deepEqual(res.skipped, { solo: "limit" });
+});
+
+const BUDGET_BYTES = 8 * 1024 * 1024 - 64 * 1024 - "tasks".length;
+const bytesOf = (v) => new TextEncoder().encode(JSON.stringify(v)).length;
+const baseTask = (over = {}) => ({ title: "t", prompt: "p", result: "",
+  error: "", retries: 0, created_at: 1000, finished_at: 0, depends_on: [],
+  context: "", claimed_by: "", heartbeat_at: 0, priority: 0,
+  idempotency_key: "", artifacts: [], required_capabilities: [],
+  created_by: "anon", notified: true, status: "pending", ...over });
+// Pad the first task's context so the serialized active set sits
+// `margin` bytes under the budget (normalizeTask backfill on load
+// adds a few hundred bytes, well inside the margins used here).
+function seedNearBudget(tasks, margin) {
+  const cur = bytesOf(tasks);
+  tasks[0].context = "x".repeat(Math.max(0,
+    (tasks[0].context || "").length + (BUDGET_BYTES - margin - cur)));
+  return tasks;
+}
+const hubOfStore = (store, env = {}) => {
+  const h = new CoordinatorHub(makeState(store),
+    { ALLOW_NO_AUTH: "1", ...env });
+  h.store = store;
+  return h;
+};
+
+test("enlarging writes past the tasks byte budget: 507 + archive recovery", async () => {
+  // create: refused whole, key not consumed; archive frees space,
+  // the identical retry then creates
+  let store = new Map([["tasks", seedNearBudget(
+    [baseTask({ id: "old", status: "done", finished_at: 2000 })], 5000)]]);
+  let h = hubOfStore(store);
+  const createBody = { title: "new", prompt: "p",
+    context: "y".repeat(20000), idempotency_key: "cap-1" };
+  let res = await post(h, "/api/tasks", createBody);
+  assert.equal(res.status, 507);
+  let body = await res.json();
+  assert.equal(body.code, "tasks_storage_limit");
+  assert.equal(body.recovery, "archive_terminal_tasks_then_retry");
+  assert.match(body.error, /archive terminal tasks/);
+  assert.match(body.error, /no idempotency key was consumed/);
+  assert.ok(body.bytes > body.budget_bytes);
+  assert.deepEqual(store.get("tasks").map(t => t.id), ["old"]);
+  res = await post(h, "/api/maintenance/archive", { task_ids: ["old"] });
+  assert.deepEqual((await res.json()).archived, ["old"]);
+  res = await post(h, "/api/tasks", createBody);
+  assert.equal(res.status, 201);
+  assert.equal((await res.json()).deduplicated, false);
+
+  // result: refused whole (task still running, key unconsumed),
+  // identical resubmission succeeds after archiving
+  store = new Map([["tasks", seedNearBudget([
+    baseTask({ id: "old", status: "done", finished_at: 2000 }),
+    baseTask({ id: "run", status: "running", claimed_by: "w",
+               claim_id: "c1", heartbeat_at: Date.now() / 1000 }),
+  ], 5000)]]);
+  h = hubOfStore(store);
+  const resultBody = { type: "result", task_id: "run", worker: "w",
+    claim_id: "c1", ok: true, result: "y".repeat(20000),
+    idempotency_key: "res-cap" };
+  res = await post(h, "/api/message", resultBody);
+  assert.equal(res.status, 507);
+  assert.equal(store.get("tasks").find(t => t.id === "run").status,
+    "running");
+  assert.ok(![...store.keys()].some(k => k.startsWith("processed:")));
+  await post(h, "/api/maintenance/archive", { task_ids: ["old"] });
+  res = await post(h, "/api/message", resultBody);
+  assert.equal(res.status, 200);
+  body = await res.json();
+  assert.equal(body.deduplicated, false);
+  assert.equal(body.status, "done");
+
+  // ledger, approve, input_required, claim: every other enlarging
+  // path is refused the same way and leaves state untouched
+  store = new Map([["tasks", seedNearBudget(
+    [baseTask({ id: "p" })], 5000)]]);
+  h = hubOfStore(store);
+  res = await post(h, "/api/tasks/p/ledger",
+    { task_ledger: { plan: ["y".repeat(20000)] } });
+  assert.equal(res.status, 507);
+  assert.deepEqual(store.get("tasks")[0].task_ledger?.plan ?? [], []);
+
+  store = new Map([["tasks", seedNearBudget(
+    [baseTask({ id: "p", status: "input_required",
+                input_request: { question: "?" } })], 5000)]]);
+  h = hubOfStore(store);
+  res = await post(h, "/api/tasks/p/approve",
+    { answer: "y".repeat(20000) });
+  assert.equal(res.status, 507);
+  assert.equal(store.get("tasks")[0].status, "input_required");
+
+  store = new Map([["tasks", seedNearBudget(
+    [baseTask({ id: "p", status: "running", claimed_by: "w",
+                claim_id: "c1", heartbeat_at: Date.now() / 1000 })],
+    5000)]]);
+  h = hubOfStore(store);
+  res = await post(h, "/api/message", { type: "input_required",
+    task_id: "p", worker: "w", claim_id: "c1",
+    question: "y".repeat(20000) });
+  assert.equal(res.status, 507);
+  assert.equal(store.get("tasks")[0].status, "running");
+
+  store = new Map([["tasks", seedNearBudget(
+    [baseTask({ id: "p" })], 10)]]);
+  h = hubOfStore(store);
+  res = await post(h, "/api/claim", { worker: "w" });
+  assert.equal(res.status, 507);
+  assert.equal(store.get("tasks")[0].status, "pending");
+  assert.equal(store.has("workers"), false);  // commit refused whole
+});
+
+test("over-budget legacy set: shrink/recovery writes still land", async () => {
+  // archive (shrinking) is never budget-refused, even when the
+  // stored set already sits past the budget
+  let store = new Map([["tasks", [
+    baseTask({ id: "a", status: "done", finished_at: 2000,
+               context: "x".repeat(4200000) }),
+    baseTask({ id: "b", status: "done", finished_at: 2000,
+               context: "x".repeat(4200000) }),
+  ]]]);
+  assert.ok(bytesOf(store.get("tasks")) > BUDGET_BYTES);
+  let h = hubOfStore(store);
+  let res = await (await post(h, "/api/maintenance/archive",
+    { task_ids: ["a"] })).json();
+  assert.deepEqual(res.archived, ["a"]);
+
+  // cancel (recovery transition, hard ceiling) over budget
+  store = new Map([["tasks", [
+    baseTask({ id: "p", context: "x".repeat(8350000) })]]]);
+  h = hubOfStore(store);
+  res = await post(h, "/api/tasks/p/cancel", {});
+  assert.equal(res.status, 200);
+  assert.equal(store.get("tasks")[0].status, "canceled");
+
+  // heartbeat reap must not block the archive route that frees
+  // the space: reap + archive in one request over budget
+  store = new Map([["tasks", [
+    baseTask({ id: "run", status: "running", claimed_by: "w",
+               claim_id: "c1", heartbeat_at: 1,
+               context: "x".repeat(8340000) }),
+    baseTask({ id: "old", status: "done", finished_at: 2000 }),
+  ]]]);
+  h = hubOfStore(store);
+  res = await (await post(h, "/api/maintenance/archive",
+    { task_ids: ["old"] })).json();
+  assert.deepEqual(res.archived, ["old"]);
+  assert.equal(store.get("tasks")[0].status, "pending");  // reaped
+});
+
+test("quota yield only to a currently eligible high-quota worker", async () => {
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const LOW = "low-token-0123456789abcdef0123456";
+  const HIGH = "high-token-0123456789abcdef012345";
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const low = { authorization: `Bearer ${LOW}` };
+  const high = { authorization: `Bearer ${HIGH}` };
+  const nowSec = Date.now() / 1000;
+  const card = (name, over = {}) => ({ name, capabilities: ["coding"],
+    tools: [], model_tier: "unknown", cost_level: "unknown",
+    max_concurrency: 32, tasks_done: 0, tasks_failed: 0,
+    registered_at: nowSec, last_seen: nowSec,
+    weekly_free_quota_percent: 90, quota_reported_at: nowSec,
+    weekly_free_quota_resets_at: null, ...over });
+  const scenario = (identities, highCard, extraTasks = []) => {
+    const store = new Map([
+      ["tasks", [
+        baseTask({ id: "target", required_capabilities: ["coding"] }),
+        ...extraTasks,
+      ]],
+      ["workers", {
+        low: card("low", { weekly_free_quota_percent: 10,
+                           max_concurrency: 1 }),
+        high: highCard,
+      }],
+    ]);
+    return hubOfStore(store, { COORDINATOR_OWNER_TOKEN: OWNER,
+      COORDINATOR_WORKER_TOKENS: JSON.stringify(identities) });
+  };
+  const lowSpec = { token: LOW, capabilities: ["coding"] };
+
+  // ghost: high card in the registry but no longer a configured
+  // identity -- low must not yield to a worker who cannot claim
+  let h = scenario({ low: lowSpec }, card("high"));
+  assert.equal((await post(h, "/api/claim", {}, low)).status, 200);
+  assert.equal(h.store.get("tasks")[0].claimed_by, "low");
+
+  // identity capabilities filter: card claims coding, the
+  // assigned identity only allows review -- not eligible
+  h = scenario({ low: lowSpec,
+    high: { token: HIGH, capabilities: ["review"] } }, card("high"));
+  assert.equal((await post(h, "/api/claim", {}, low)).status, 200);
+
+  // identity concurrency ceiling: card says 32, identity allows
+  // 1 and that slot is already running -- not eligible
+  h = scenario({ low: lowSpec,
+      high: { token: HIGH, capabilities: ["coding"],
+              max_concurrency: 1 } },
+    card("high"),
+    [baseTask({ id: "busy", status: "running", claimed_by: "high",
+                claim_id: "c9", heartbeat_at: nowSec })]);
+  assert.equal((await post(h, "/api/claim", {}, low)).status, 200);
+  assert.equal(h.store.get("tasks")[0].claimed_by, "low");
+
+  // eligible high identity (assigned caps + free slot): low
+  // yields, direct claim records the reason once, high claims
+  h = scenario({ low: lowSpec,
+    high: { token: HIGH, capabilities: ["coding"],
+            max_concurrency: 32 } }, card("high"));
+  const direct = await (await post(h, "/api/message",
+    { type: "claim", task_id: "target" }, low)).json();
+  assert.equal(direct.status, "pending");
+  const evs = await (await get(h,
+    "/api/events?type=task_claim_rejected", owner)).json();
+  assert.equal(evs.events.length, 1);
+  assert.equal(evs.events[0].detail.reason, "quota_priority");
+  assert.equal((await post(h, "/api/claim", {}, low)).status, 204);
+  const claim = await (await post(h, "/api/claim", {}, high)).json();
+  assert.equal(claim.task.id, "target");
+
+  // identity without assigned caps/ceiling: the card decides
+  h = scenario({ low: lowSpec, high: HIGH }, card("high"));
+  assert.equal((await post(h, "/api/claim", {}, low)).status, 204);
+});
+
+test("notification retry never writes back the pre-wait snapshot", async () => {
+  const store = new Map([["tasks", [
+    baseTask({ id: "a", status: "done", finished_at: 2000,
+               notified: false, claimed_by: "w" }),
+    baseTask({ id: "b" }),
+  ]]]);
+  const h = hubOfStore(store,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    // A concurrent request commits while the webhook is in
+    // flight; the retry must not overwrite it afterwards.
+    const created = await post(h, "/api/tasks",
+      { title: "C", prompt: "p" });
+    assert.equal(created.status, 201);
+    return new Response("ok");
+  };
+  try {
+    const retry = await (await post(h,
+      "/api/maintenance/retry-notifications", {})).json();
+    assert.deepEqual(retry.delivered, ["a"]);
+    assert.equal(retry.pending_count, 0);
+    const tasks = store.get("tasks");
+    assert.deepEqual(tasks.map(t => t.title), ["t", "t", "C"]);
+    assert.equal(tasks.find(t => t.id === "a").notified, true);
+    // both trace events survive, sequenced without collision
+    const types = [...store.entries()]
+      .filter(([k]) => k.startsWith("event:"))
+      .map(([, v]) => v).sort((x, y) => x.seq - y.seq)
+      .map(e => e.type);
+    assert.deepEqual(types, ["task_created", "notification_retry"]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("in-progress notification: not re-sent, still pending_count", async () => {
+  const store = new Map([["tasks", [
+    baseTask({ id: "a", status: "done", finished_at: 2000,
+               notified: false, claimed_by: "w" }),
+  ]]]);
+  const h = hubOfStore(store,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  let calls = 0, release;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = () => {
+    calls++;
+    return new Promise(resolve => {
+      release = () => resolve(new Response("ok"));
+    });
+  };
+  try {
+    const first = post(h, "/api/maintenance/retry-notifications", {});
+    while (!release) await new Promise(r => setTimeout(r, 1));
+    // explicit: skipped in_progress, no second send, counted
+    let retry = await (await post(h,
+      "/api/maintenance/retry-notifications",
+      { task_ids: ["a"] })).json();
+    assert.deepEqual(retry.skipped, { a: "in_progress" });
+    assert.deepEqual(retry.retried, []);
+    assert.equal(retry.pending_count, 1);
+    // bulk: not attempted, still counted as undelivered
+    retry = await (await post(h,
+      "/api/maintenance/retry-notifications", {})).json();
+    assert.deepEqual(retry.retried, []);
+    assert.equal(retry.pending_count, 1);
+    assert.equal(calls, 1);
+    release();
+    retry = await (await first).json();
+    assert.deepEqual(retry.delivered, ["a"]);
+    assert.equal(retry.pending_count, 0);
+    assert.equal(calls, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("unarchive transaction: delete failure rolls back landed puts", async () => {
+  const body = baseTask({ id: "ok", status: "done", finished_at: 2000 });
+  const meta = { task_id: "ok", status: "done", depends_on: [],
+    bytes: bytesOf(body) };
+  const store = new Map([
+    ["archived:ok", body], ["archived-meta:ok", meta],
+    ["archived_count", 1],
+  ]);
+  const h = hubOfStore(store);
+  // Writes land first (tasks + counter visible inside the
+  // transaction), then the delete of the archived records fails:
+  // the whole commit must roll back, not half-restore.
+  let observed = null;
+  store.failDeleteWhen = (keys) => {
+    if (!keys.includes("archived:ok")) return false;
+    observed = { tasks: (store.get("tasks") || []).map(t => t.id),
+                 count: store.get("archived_count") };
+    return true;
+  };
+  await assert.rejects(post(h, "/api/maintenance/unarchive",
+    { task_ids: ["ok"] }), /injected delete failure/);
+  assert.deepEqual(observed, { tasks: ["ok"], count: 0 });
+  assert.equal((store.get("tasks") || []).length, 0);
+  assert.equal(store.has("archived:ok"), true);
+  assert.equal(store.has("archived-meta:ok"), true);
+  assert.equal(store.get("archived_count"), 1);
+  assert.ok(![...store.values()].some(
+    v => v && v.type === "task_unarchived"));
+  // injection cleared: the identical retry succeeds cleanly
+  store.failDeleteWhen = null;
+  const retry = await (await post(h, "/api/maintenance/unarchive",
+    { task_ids: ["ok"] })).json();
+  assert.deepEqual(retry.restored, ["ok"]);
+  assert.equal(store.has("archived:ok"), false);
+  assert.equal(store.has("archived-meta:ok"), false);
+  assert.equal(store.get("archived_count"), 0);
 });

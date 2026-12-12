@@ -1604,7 +1604,17 @@ class TestCodeRabbitPR4(unittest.TestCase):
     cycles restore atomically when the complete cycle is in one
     batch (archived dependencies outside the batch still block),
     owner maintenance retry-notifications resends undelivered
-    terminal notifications without client replay or state change."""
+    terminal notifications without client replay or state change.
+    Round 8 (Python): JWT scan linear + result size checked before
+    the credential scan, huge quota integers are 400 not a dropped
+    connection, direct-claim replay refreshes the quota report, a
+    fresh percent is not discarded by the old reset passing, quota
+    yielding only defers to currently-eligible identity workers
+    with running counts computed once, archive blocking propagates
+    once and limit-skipped units are not permanently blocked,
+    notification retry skips already-delivered channels per task,
+    and a save-failed completion is re-saved by the next retry
+    with recovery reported only after the commit."""
     OWNER = "owner-token-0123456789abcdef01234"
     SHARED = "shared-token-0123456789abcdef0123"
     W2 = "worker2-token-0123456789abcdef012"
@@ -3514,7 +3524,8 @@ class TestCodeRabbitPR4(unittest.TestCase):
         q = TaskQueue(); t = q.add("T", "p"); t.status = TaskStatus.DONE
         # nothing configured: empty sent list is settled, not failed
         self.assertEqual(Notifier().task_finished_detailed(t),
-                         {"configured": [], "sent": [], "failed": []})
+                         {"configured": [], "sent": [], "failed": [],
+                          "skipped": [], "delivered_channels": []})
         self.assertTrue(deliver_task_finished(Notifier(), t))
         # configured channel failing: empty sent list is a failure
         def boom(url, payload, headers=None):
@@ -4323,10 +4334,17 @@ class TestCodeRabbitPR4(unittest.TestCase):
         # persistence failure after a real send: the send cannot
         # be rolled back, so the response is 500 with the outcome
         # (never a clean success the disk does not have); the
-        # in-memory flag still prevents a same-process resend
+        # in-memory flag still prevents a same-process resend.
+        # The next retry RE-SAVES the completion instead of
+        # skipping it as already_notified, and reports the
+        # recovery only once that commit succeeds.
         class FailingStore:
+            fail = True
+            saves = 0
             def save(self, queue):
-                raise OSError("disk full")
+                FailingStore.saves += 1
+                if FailingStore.fail:
+                    raise OSError("disk full")
         sent = []
         q = TaskQueue()
         task = q.add("T", "p"); task.status = TaskStatus.DONE
@@ -4343,13 +4361,331 @@ class TestCodeRabbitPR4(unittest.TestCase):
             self.assertEqual(code, 500)
             self.assertFalse(out["ok"])
             self.assertEqual(out["delivered"], [task.id])
+            self.assertEqual(out["persistence_pending"], [task.id])
             self.assertIn("persistence failed", out["error"])
             self.assertEqual(sent, [task.id])
+            # still failing: the retry attempts the re-save (not a
+            # resend, not an already_notified skip) and withholds
+            # the recovered report until the commit lands
+            saves = FailingStore.saves
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {"task_ids": [task.id]}, self.OWNER)
+            self.assertEqual(code, 500)
+            self.assertFalse(out["ok"])
+            self.assertEqual(out["retried"], [task.id])
+            self.assertEqual(out["delivered"], [])
+            self.assertEqual(out["skipped"], {})
+            self.assertEqual(out["persistence_pending"], [task.id])
+            self.assertGreater(FailingStore.saves, saves)
+            self.assertEqual(sent, [task.id])  # no same-process resend
+            # disk recovers: bulk retry re-saves and only now
+            # reports the recovery; still no resend
+            FailingStore.fail = False
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["retried"], [task.id])
+            self.assertEqual(out["delivered"], [task.id])
+            self.assertEqual(out["persistence_pending"], [])
+            self.assertEqual(sent, [task.id])
+            # committed at last: further retries are plain skips
             code, out = self._req(
                 base, "/api/maintenance/retry-notifications",
                 {"task_ids": [task.id]}, self.OWNER)
             self.assertEqual(out["skipped"],
                              {task.id: "already_notified"})
-            self.assertEqual(sent, [task.id])  # no same-process resend
+            self.assertEqual(sent, [task.id])
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_jwt_scan_linear_and_size_before_scan(self):
+        import time as _time
+        from coordinator.protocol import contains_secret, validate_result
+        # a real JWT shape is still caught
+        jwt = "eyJ" + "a" * 20 + "." + "b" * 20 + "." + "c" * 20
+        self.assertTrue(contains_secret("leaked " + jwt))
+        # crafted near-miss: long eyJ segment run, no third segment.
+        # The old backtracking pattern retried segment lengths
+        # quadratically; possessive segments scan linearly.
+        evil = "eyJ" + "a" * 200000 + "." + "b" * 200000 + "!"
+        start = _time.monotonic()
+        self.assertFalse(contains_secret(evil))
+        self.assertLess(_time.monotonic() - start, 2.0)
+        # size before scan: an oversize payload is refused by the
+        # size bound even when it also carries a credential, and a
+        # huge int is measured by digits, never stringified
+        q = TaskQueue(); t = q.add("T", "p")
+        reason = validate_result(t, {"ok": True,
+                                     "result": jwt + "x" * 60000})
+        self.assertIn("50 KB", reason)
+        reason = validate_result(t, {"ok": True,
+                                     "result": 10 ** 60000})
+        self.assertIn("50 KB", reason)
+        # in-cap credential still gets the credential reason
+        reason = validate_result(t, {"ok": True, "result": jwt})
+        self.assertIn("credential", reason)
+
+    def test_huge_quota_integers_are_400_not_dropped(self):
+        q = TaskQueue()
+        huge = 10 ** 400
+        for kwargs in ({"weekly_free_quota_percent": huge},
+                       {"weekly_free_quota_percent": -huge},
+                       {"weekly_free_quota_resets_at": huge},
+                       {"weekly_free_quota_percent": 50,
+                        "weekly_free_quota_resets_at": huge}):
+            with self.assertRaises(ValueError, msg=str(kwargs)[:40]):
+                q.register_worker("w", **kwargs)
+            with self.assertRaises(ValueError, msg=str(kwargs)[:40]):
+                q.claim_next("w", **kwargs)
+            with self.assertRaises(ValueError, msg=str(kwargs)[:40]):
+                q.claim_task("x", "w", **kwargs)
+        # web: 400 response, connection intact, nothing registered
+        srv, base = self._srv(q, owner_token=self.OWNER)
+        try:
+            code, _ = self._req(base, "/api/workers",
+                {"worker": "w", "weekly_free_quota_percent": huge},
+                self.OWNER)
+            self.assertEqual(code, 400)
+            code, _ = self._req(base, "/api/claim",
+                {"worker": "w", "weekly_free_quota_resets_at": huge},
+                self.OWNER)
+            self.assertEqual(code, 400)
+            self.assertIsNone(q.get_worker("w"))
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_notification_retry_skips_delivered_channels(self):
+        import os, tempfile
+        from coordinator import Notifier, SQLiteStore
+        attempts = []
+        state = {"webhook_down": True}
+        def sender(url, payload, headers=None):
+            channel = "webhook" if "example.com" in url else "bark"
+            attempts.append(channel)
+            if channel == "webhook" and state["webhook_down"]:
+                raise OSError("503")
+        q = TaskQueue()
+        task = q.add("T", "p"); task.status = TaskStatus.DONE
+        task.result = "ok"; task.claimed_by = "w"
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path)
+        srv, base = self._srv(
+            q, store=store, owner_token=self.OWNER,
+            notifier=Notifier(bark_key="k",
+                              webhook_url="https://example.com/hook",
+                              sender=sender))
+        try:
+            # partial failure: bark delivered, webhook owed;
+            # not notified until every channel settles
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual((code, out["failed"]), (200, [task.id]))
+            self.assertEqual(attempts, ["bark", "webhook"])
+            self.assertFalse(task.notified)
+            self.assertEqual(task.notification_delivered_channels,
+                             ["bark"])
+            # channel record persists across a reload
+            q2 = store.load()
+            self.assertEqual(
+                q2.get(task.id).notification_delivered_channels,
+                ["bark"])
+            self.assertFalse(q2.get(task.id).notified)
+            # retry while still down: bark is NOT re-sent
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual(out["failed"], [task.id])
+            self.assertEqual(attempts, ["bark", "webhook", "webhook"])
+            self.assertFalse(task.notified)
+            # webhook recovers: only webhook is sent, now notified
+            state["webhook_down"] = False
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual(out["delivered"], [task.id])
+            self.assertEqual(attempts,
+                             ["bark", "webhook", "webhook", "webhook"])
+            self.assertTrue(task.notified)
+            self.assertEqual(task.notification_delivered_channels,
+                             ["bark", "webhook"])
+            q2 = store.load()
+            self.assertTrue(q2.get(task.id).notified)
+            self.assertEqual(
+                q2.get(task.id).notification_delivered_channels,
+                ["bark", "webhook"])
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_archive_blocked_propagates_limit_not_permanent(self):
+        # chain P <- A <- B (B depends on A depends on P), pending
+        # dependent on B blocks the whole chain in one propagation;
+        # an independent terminal task still archives
+        q = TaskQueue()
+        p = q.add("P", "p")
+        a = q.add("A", "p", depends_on=[p.id])
+        b = q.add("B", "p", depends_on=[a.id])
+        q.add("Pending", "p", depends_on=[b.id])
+        d = q.add("D", "p")
+        for task in (p, a, b, d):
+            task.status = TaskStatus.DONE; task.notified = True
+        out = q.archive_terminal(
+            limit=10, task_ids=[p.id, a.id, b.id, d.id])
+        self.assertEqual(out["archived"], [d.id])
+        self.assertEqual(out["skipped"],
+                         {p.id: "depended_on", a.id: "depended_on",
+                          b.id: "depended_on"})
+        # limit-skipped closure members are not permanently
+        # blocked: P's closure (P+A) exceeds limit 1, but A alone
+        # archives in the same call, and P archives next call
+        q = TaskQueue()
+        p = q.add("P", "p")
+        a = q.add("A", "p", depends_on=[p.id])
+        for task in (p, a):
+            task.status = TaskStatus.DONE; task.notified = True
+        out = q.archive_terminal(limit=1, task_ids=[p.id, a.id])
+        self.assertEqual(out["archived"], [a.id])
+        self.assertEqual(out["skipped"], {p.id: "limit"})
+        out = q.archive_terminal(limit=1, task_ids=[p.id])
+        self.assertEqual(out["archived"], [p.id])
+
+    def test_yield_only_to_currently_eligible_identity(self):
+        # high card registered, then identity config revokes it /
+        # clamps its capabilities / caps its concurrency: low must
+        # not yield to a worker who cannot actually take the task
+        def scenario(identity_limits, high_running=0):
+            q = TaskQueue()
+            q.register_worker("low", ["coding"],
+                              weekly_free_quota_percent=10)
+            q.register_worker("high", ["coding"], max_concurrency=32,
+                              weekly_free_quota_percent=90)
+            for i in range(high_running):
+                t = q.add(f"R{i}", "p",
+                          required_capabilities=["coding"])
+                t.status = TaskStatus.RUNNING; t.claimed_by = "high"
+            task = q.add("A", "p", required_capabilities=["coding"])
+            claimed = q.claim_next(
+                "low", identity_limits=identity_limits)
+            return claimed.id if claimed else None, task.id
+        both = {"low": {"capabilities": ["coding"],
+                        "max_concurrency": 1},
+                "high": {"capabilities": ["coding"],
+                         "max_concurrency": 32}}
+        # eligible high: low yields
+        self.assertEqual(scenario(both)[0], None)
+        # high revoked from identity config: no yield
+        revoked = {"low": both["low"]}
+        claimed, task_id = scenario(revoked)
+        self.assertEqual(claimed, task_id)
+        # identity capability ceiling excludes the task
+        clamped = {"low": both["low"],
+                   "high": {"capabilities": ["review"],
+                            "max_concurrency": 32}}
+        claimed, task_id = scenario(clamped)
+        self.assertEqual(claimed, task_id)
+        # identity concurrency cap 1 with one running, card says 32
+        capped = {"low": both["low"],
+                  "high": {"capabilities": ["coding"],
+                           "max_concurrency": 1}}
+        claimed, task_id = scenario(capped, high_running=1)
+        self.assertEqual(claimed, task_id)
+        # no identity configuration: registered card still attracts
+        self.assertEqual(scenario(None)[0], None)
+        # web path: identity config is what claim_next defers to --
+        # a high card whose identity was revoked does not block low
+        q = TaskQueue()
+        q.register_worker("low", ["coding"],
+                          weekly_free_quota_percent=10)
+        q.register_worker("high", ["coding"],
+                          weekly_free_quota_percent=90)
+        task = q.add("A", "p", required_capabilities=["coding"])
+        srv, base = self._srv(
+            q, owner_token=self.OWNER,
+            worker_tokens={"low": self.W2})
+        try:
+            code, env = self._req(base, "/api/claim", {}, self.W2)
+            self.assertEqual(code, 200)
+            self.assertEqual(env["task"]["id"], task.id)
+            self.assertEqual(task.claimed_by, "low")
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_yield_counts_running_once_per_claim(self):
+        # many ready tasks + capability-mismatched high workers:
+        # one claim scans running counts once, not per candidate
+        # per task
+        q = TaskQueue()
+        q.register_worker("low", ["coding"],
+                          weekly_free_quota_percent=10)
+        for i in range(8):
+            q.register_worker(f"high{i}", ["review"],
+                              weekly_free_quota_percent=90)
+        for i in range(20):
+            q.add(f"T{i}", "p", required_capabilities=["coding"])
+        scans = []
+        original = q._active_counts_locked
+        def counting():
+            scans.append(1)
+            return original()
+        q._active_counts_locked = counting
+        claimed = q.claim_next("low")
+        self.assertIsNotNone(claimed)  # highs cannot take coding
+        self.assertEqual(len(scans), 1)
+
+    def test_retry_resave_settled_outcome_and_deconfigured_channel(self):
+        from coordinator import Notifier
+        from coordinator.notify import deliver_task_finished_detailed
+        # bark delivered, webhook owed; webhook then deconfigured:
+        # the remaining configured set is fully delivered, so the
+        # next attempt settles without sending anything
+        sent = []
+        def sender(url, payload, headers=None):
+            sent.append(url)
+            if "example.com" in url:
+                raise OSError("503")
+        q = TaskQueue(); task = q.add("T", "p")
+        task.status = TaskStatus.DONE
+        mixed = Notifier(bark_key="k",
+                         webhook_url="https://example.com/hook",
+                         sender=sender)
+        outcome = deliver_task_finished_detailed(mixed, task)
+        self.assertFalse(outcome["settled"])
+        self.assertEqual(outcome["delivered_channels"], ["bark"])
+        outcome = deliver_task_finished_detailed(
+            Notifier(bark_key="k", sender=sender), task)
+        self.assertTrue(outcome["settled"])
+        self.assertEqual(outcome["sent"], [])
+        self.assertEqual(len(sent), 2)  # bark once, webhook once
+        # settled (no channel) completion whose save fails: the
+        # re-save reports settled, never delivered, after commit
+        class FlakyStore:
+            fail = True
+            def save(self, queue):
+                if FlakyStore.fail:
+                    raise OSError("disk full")
+        q = TaskQueue(); task = q.add("T", "p")
+        task.status = TaskStatus.DONE
+        srv, base = self._srv(q, store=FlakyStore(),
+                              owner_token=self.OWNER)
+        try:
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual(code, 500)
+            self.assertEqual(out["settled"], [task.id])
+            self.assertEqual(out["persistence_pending"], [task.id])
+            FlakyStore.fail = False
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertEqual(out["settled"], [task.id])
+            self.assertEqual(out["delivered"], [])
+            self.assertEqual(out["persistence_pending"], [])
         finally:
             srv.shutdown(); srv.server_close()

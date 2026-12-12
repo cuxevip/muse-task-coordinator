@@ -37,3 +37,34 @@ test("weekly free quota: high first, low/zero yield, order reported", async () =
     new Request("https://localhost/api/summary"))).json();
   assert.equal(summary.workers.dispatch_order[0].name, "high");
 });
+
+test("new percent with expired old reset stays unknown (Python parity)", async () => {
+  const h = hub();
+  const nowSec = Date.now() / 1000;
+  const tierOf = async (name) => (await (await h.fetch(
+    new Request("https://localhost/api/workers"))).json())
+    .workers.find(w => w.name === name);
+  // 90% reported with a reset already in the past: unknown
+  await post(h, "/api/workers", { worker: "w", capabilities: ["coding"],
+    weekly_free_quota_percent: 90,
+    weekly_free_quota_resets_at: nowSec - 10 });
+  assert.equal((await tierOf("w")).quota_tier, "unknown");
+  // a fresh percent-only report keeps the expired reset: the
+  // tier stays unknown until a future reset is reported, and a
+  // low-quota worker does not yield to it
+  await post(h, "/api/workers", { worker: "w",
+    weekly_free_quota_percent: 95 });
+  const w = await tierOf("w");
+  assert.equal(w.quota_tier, "unknown");
+  assert.equal(w.weekly_free_quota_percent, 95);
+  await post(h, "/api/workers", { worker: "low",
+    capabilities: ["coding"], weekly_free_quota_percent: 10 });
+  await post(h, "/api/tasks", { title: "A", prompt: "p",
+    required_capabilities: ["coding"] });
+  assert.equal((await post(h, "/api/claim", { worker: "low" })).status,
+    200);
+  // reporting a future reset (percent retained) restores high
+  await post(h, "/api/workers", { worker: "w",
+    weekly_free_quota_resets_at: nowSec + 86400 });
+  assert.equal((await tierOf("w")).quota_tier, "high");
+});

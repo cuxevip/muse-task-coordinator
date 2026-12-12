@@ -19,8 +19,39 @@ const MAX_TASKS = 10000, MAX_WORKERS = 256;
 const DO_KEY_VALUE_MAX_BYTES = 8 * 1024 * 1024;
 const ACTIVE_TASKS_MAX_BYTES =
   DO_KEY_VALUE_MAX_BYTES - 64 * 1024 - "tasks".length;
+// Physical ceiling for the "tasks" pair (no margin): recovery
+// transitions that must stay possible while the active set is
+// already over the budget above (heartbeat reap, cancel, the
+// notification-marker commit after a network wait) are checked
+// against this instead, so they are refused only when the value
+// truly cannot be stored.
+const ACTIVE_TASKS_HARD_MAX_BYTES =
+  DO_KEY_VALUE_MAX_BYTES - "tasks".length;
 const serializedBytes = (v) =>
   new TextEncoder().encode(JSON.stringify(v)).length;
+// Explicit capacity error for a write that would enlarge the
+// active set past its byte budget. Raised BEFORE anything is
+// written (the whole commit -- tasks, events, workers, any
+// idempotency key riding it -- is refused), so the caller can
+// free space and retry the identical request: archive terminal
+// tasks (POST /api/maintenance/archive) to shrink the active
+// set, then retry. Shrinking or same-size writes are never
+// refused by the budget, so that recovery always stays open
+// even when a legacy active set already sits over budget.
+function tasksCapacityError(bytes, budgetBytes) {
+  const e = new Error(
+    `active tasks storage budget exceeded (${bytes} bytes > ` +
+    `${budgetBytes} byte budget for the single "tasks" value); ` +
+    "archive terminal tasks via POST /api/maintenance/archive " +
+    "to free space, then retry -- this change was not stored " +
+    "and no idempotency key was consumed");
+  e.status = 507;
+  e.code = "tasks_storage_limit";
+  e.recovery = "archive_terminal_tasks_then_retry";
+  e.bytes = bytes;
+  e.budgetBytes = budgetBytes;
+  return e;
+}
 const MAX_ARTIFACTS = 100;  // unique artifact references per task (after dedup)
 const MAX_ARTIFACT_NAME = 500, MAX_ARTIFACT_URL = 4096;
 const PRIORITY_MIN = -1000, PRIORITY_MAX = 1000;
@@ -300,10 +331,31 @@ function parseWeeklyQuota(card) {
   }
   return out;
 }
+// Running-lease counts per worker, tallied ONCE per claim: a
+// claim that scans many ready tasks (or re-checks the yield
+// reason for its trace event) must not recount the running set
+// for every candidate -- one claim, one count, one consistent
+// snapshot of who holds a free slot.
+function activeCounts(tasks) {
+  const counts = new Map();
+  for (const t of tasks)
+    if (t.status === "running" && t.claimed_by)
+      counts.set(t.claimed_by, (counts.get(t.claimed_by) || 0) + 1);
+  return counts;
+}
 // Quota-first dispatch (Python parity): exhausted claims nothing
 // non-urgent; low/unknown yields to a fresh high-quota worker with a
 // free slot who holds the required capabilities; urgent bypasses.
-function quotaYieldReason(worker, task, workers, tasks) {
+// Yielding is only to a worker who could actually claim this task
+// right now: in identity mode (identities != null) that means a
+// currently configured identity -- a stale registry card for a
+// revoked/never-configured worker never attracts a yield -- with
+// the identity's assigned capabilities (a stale card claiming
+// more does not count) and the identity concurrency ceiling
+// folded into the card's limit. In shared/anon mode
+// (identities == null) the registered card alone decides, as
+// before. `counts` is the caller's once-per-claim activeCounts().
+function quotaYieldReason(worker, task, workers, counts, identities) {
   if ((task.priority || 0) >= QUOTA_URGENT_PRIORITY) return null;
   const tier = quotaTier(workers[worker] || {});
   if (tier === "exhausted") return "quota_exhausted";
@@ -311,11 +363,16 @@ function quotaYieldReason(worker, task, workers, tasks) {
   const required = task.required_capabilities || [];
   for (const [name, other] of Object.entries(workers)) {
     if (name === worker || quotaTier(other) !== "high") continue;
+    if (identities && !Object.hasOwn(identities, name)) continue;
     if (now() - (other.last_seen || 0) > QUOTA_YIELD_FRESH_SEC) continue;
-    const cap = Math.max(1, Math.min(32,
-      Math.floor(Number(other.max_concurrency)) || 1));
-    if (activeCount(tasks, name) >= cap) continue;
-    if (required.every(c => (other.capabilities || []).includes(c)))
+    const spec = identities ? identities[name] : null;
+    const cap = Math.min(
+      Math.max(1, Math.min(32,
+        Math.floor(Number(other.max_concurrency)) || 1)),
+      spec?.max_concurrency ?? Infinity);
+    if ((counts.get(name) || 0) >= cap) continue;
+    const caps = spec?.capabilities ?? other.capabilities ?? [];
+    if (required.every(c => caps.includes(c)))
       return "quota_priority";
   }
   return null;
@@ -761,6 +818,11 @@ export class CoordinatorHub {
     this._pendingWorkers = null;  // worker card write riding the next persist
     this._notifyClaims = new Set();  // in-flight terminal notifications
     this._rate = new Map();  // per-principal rate limit windows (in-memory)
+    // Serialized size of the active set as loaded for the current
+    // request (updated after every committed tasks write): the
+    // baseline persist() compares against to tell an enlarging
+    // write from a shrinking/same-size recovery write.
+    this._tasksBaselineBytes = null;
   }
   async load() { return (await this.state.storage.get("tasks")) || []; }
   async loadWorkers() {
@@ -811,9 +873,41 @@ export class CoordinatorHub {
   // records there, so a concurrent move either lands entirely
   // before (verify sees it and aborts, nothing written) or after
   // this commit -- never interleaved into a half-applied batch.
-  async persist(events, entries = {}, deletes = [], verify = null) {
+  //
+  // Byte budget: EVERY write path that enlarges the single
+  // "tasks" value -- create, claim, heartbeat, input_required,
+  // result/artifacts, ledger, approve, stall, dedup migration,
+  // unarchive -- funnels through here, so the budget is checked
+  // here once, before any entry of the commit is written: an
+  // enlarging write past ACTIVE_TASKS_MAX_BYTES is refused whole
+  // with the explicit capacity error (archive terminal tasks,
+  // then retry; nothing stored, no idempotency key consumed).
+  // A write that shrinks or holds the active set is never
+  // refused, however far over budget a legacy set already sits,
+  // so archive recovery always stays open. `capacityMode`:
+  // "budget" (default, the margin budget) or "hard" (the
+  // physical pair ceiling, for recovery transitions -- reap,
+  // cancel, notification markers -- that must stay possible
+  // while over budget and are refused only when unstorable).
+  async persist(events, entries = {}, deletes = [], verify = null,
+                capacityMode = "budget") {
     const kept = events.slice(-EVENT_LIMIT);
     const out = { ...entries };
+    let tasksBytes = null;
+    if (out.tasks !== undefined) {
+      tasksBytes = serializedBytes(out.tasks);
+      const budget = capacityMode === "hard"
+        ? ACTIVE_TASKS_HARD_MAX_BYTES : ACTIVE_TASKS_MAX_BYTES;
+      if (tasksBytes > budget) {
+        let baseline = this._tasksBaselineBytes;
+        if (baseline == null) {
+          const stored = await this.state.storage.get("tasks");
+          baseline = stored ? serializedBytes(stored) : 2;
+        }
+        if (tasksBytes > baseline)
+          throw tasksCapacityError(tasksBytes, budget);
+      }
+    }
     if (this._pendingWorkers) out.workers = this._pendingWorkers;
     for (const ev of kept)
       if (!this._persistedEventSeqs.has(ev.seq) &&
@@ -844,6 +938,7 @@ export class CoordinatorHub {
     for (const ev of kept)
       if (!this._legacyEventSeqs.has(ev.seq))
         this._persistedEventSeqs.add(ev.seq);
+    if (tasksBytes != null) this._tasksBaselineBytes = tasksBytes;
     if (out.workers && out.workers === this._pendingWorkers)
       this._pendingWorkers = null;
     await this.cleanupEvents(kept);
@@ -880,8 +975,9 @@ export class CoordinatorHub {
   }
   async saveEvents(events) { return this.persist(events); }
   async saveTasksAndEvents(tasks, events, extra = {}, deletes = [],
-                           verify = null) {
-    return this.persist(events, { tasks, ...extra }, deletes, verify);
+                           verify = null, capacityMode = "budget") {
+    return this.persist(events, { tasks, ...extra }, deletes, verify,
+                        capacityMode);
   }
   // Pre-upgrade result-key migration. Old submissions stored their
   // idempotency key unscoped, in one of two shapes:
@@ -1542,6 +1638,11 @@ export class CoordinatorHub {
     }
     // Quota reports apply even on a direct-claim read of the card:
     // reporting fresh quota must never need a separate register.
+    // Python parity: a percent-only report refreshes
+    // quota_reported_at but keeps the previously reported reset
+    // time -- if that reset has already passed, the tier stays
+    // "unknown" (quotaTier) until a future reset is reported;
+    // the new percent alone never resurrects an expired window.
     if (quota.weekly_free_quota_percent != null) {
       w.weekly_free_quota_percent = quota.weekly_free_quota_percent;
       w.quota_reported_at = now();
@@ -1650,7 +1751,23 @@ export class CoordinatorHub {
   // nothing and are skipped unless an explicit recovery marker
   // says a notification really is owed. Sends are sequential, so
   // a bulk retry never fans out unbounded webhook traffic.
-  async retryNotifications(tasks, events, limit, taskIds) {
+  // A task whose notification is already in flight (another
+  // request is inside notifyOnce for it) is never re-sent here --
+  // explicit callers get skipped in_progress -- but it IS counted
+  // in pending_count: until that send is confirmed, the
+  // notification is still undelivered.
+  //
+  // The sends await the network, and the Durable Object input
+  // gate does not block other requests during a fetch: a
+  // concurrent create/cancel/result can commit while a webhook
+  // is in flight. The pre-wait tasks/events snapshot must
+  // therefore never be written back. After the sends, this
+  // re-reads the current tasks/events and commits ONLY the
+  // notification markers (notified / recovery-pending flags for
+  // the attempted tasks) plus the notification_retry trace
+  // events, sequenced from the fresh event tail -- concurrent
+  // commits survive untouched.
+  async retryNotifications(tasks, _events, limit, taskIds) {
     const explicit = taskIds != null;
     let notifiedIds = new Set(), recoveryIds = new Set();
     if (typeof this.state.storage.list === "function") {
@@ -1683,7 +1800,9 @@ export class CoordinatorHub {
           .map(t => t.id);
     const delivered = [], settled = [], failed = [], retried = [];
     const skipped = Object.create(null);
-    let dirty = false;
+    // Marker/event outcomes to commit AFTER the network waits,
+    // against a fresh re-read -- never by writing this snapshot.
+    const outcomes = [];  // {tid, outcome, claimedBy, trace}
     for (const tid of candidateIds) {
       const t = byId.get(tid);
       if (!t) {
@@ -1696,13 +1815,11 @@ export class CoordinatorHub {
       const reason = skipReasonOf(t);
       if (reason) {
         if (explicit) skipped[tid] = reason;
-        // Reflect a delivery record the snapshot flag lags, so the
-        // settled state persists with this call's save.
-        if (reason === "already_notified" && !t.notified) {
-          t.notified = true;
-          t.notification_recovery_pending = false;
-          dirty = true;
-        }
+        // Reflect a delivery record the snapshot flag lags, in
+        // the post-wait marker commit below.
+        if (reason === "already_notified" && !t.notified)
+          outcomes.push({ tid, outcome: "already_notified",
+                          claimedBy: t.claimed_by || "", trace: false });
         continue;
       }
       if (retried.length >= limit) {
@@ -1710,8 +1827,9 @@ export class CoordinatorHub {
         continue;
       }
       const outcome = await this.notifyOnce(t);
-      dirty = true;
       if (outcome === "in_flight") {
+        // Someone else is sending it right now: do not re-send,
+        // but pending_count below still counts it as undelivered.
         if (explicit) skipped[tid] = "in_progress";
         continue;
       }
@@ -1726,14 +1844,67 @@ export class CoordinatorHub {
         notifiedIds.add(tid);
       } else {
         failed.push(tid);
+        recoveryIds.add(tid);
       }
-      this.record(events, "notification_retry", tid,
-                  t.claimed_by || "",
-                  { outcome, trigger: "owner_maintenance" });
+      outcomes.push({ tid, outcome, claimedBy: t.claimed_by || "",
+                      trace: true });
     }
-    if (dirty) await this.saveTasksAndEvents(tasks, events);
-    const pending = tasks.filter(t => skipReasonOf(t) === null).length;
-    return { delivered, settled, failed, retried, skipped, pending };
+    // Pending = owed and not yet confirmed delivered, including
+    // in-progress sends (ours just failed, or another request's
+    // still in flight): skipReasonOf's in_progress is a reason
+    // not to re-send, never a reason to stop counting.
+    const isPending = (t) =>
+      (t.status === "done" || t.status === "failed") &&
+      !t.notified && !notifiedIds.has(t.id) &&
+      !(t.cascade_failed && !t.notification_recovery_pending &&
+        !recoveryIds.has(t.id));
+    if (!outcomes.length)
+      return { delivered, settled, failed, retried, skipped,
+               pending: tasks.filter(isPending).length };
+    // Re-read after the network waits and commit only the
+    // notification markers + retry trace events onto the current
+    // state. Storage-only awaits from here to the save, so no
+    // concurrent commit can interleave into this one.
+    const freshTasks = await this.load();
+    freshTasks.forEach(normalizeTask);
+    const freshEvents = await this.loadEvents();
+    if (typeof this.state.storage.list === "function") {
+      notifiedIds = new Set(
+        [...(await this.state.storage.list({ prefix: "notified:" })).keys()]
+          .map(k => k.slice("notified:".length)));
+      recoveryIds = new Set(
+        [...(await this.state.storage.list(
+          { prefix: "notification-recovery:" })).keys()]
+          .map(k => k.slice("notification-recovery:".length)));
+    }
+    const freshById = new Map(freshTasks.map(t => [t.id, t]));
+    for (const { tid, outcome, claimedBy, trace } of outcomes) {
+      const t = freshById.get(tid);
+      if (t && (t.status === "done" || t.status === "failed")) {
+        if (outcome === "failed") {
+          // A concurrent delivery during our failed send wins:
+          // never unset a confirmed notification.
+          if (!t.notified && !notifiedIds.has(tid)) {
+            t.notification_recovery_pending = true;
+            recoveryIds.add(tid);
+          }
+        } else {
+          t.notified = true;
+          t.notification_recovery_pending = false;
+          notifiedIds.add(tid);
+          recoveryIds.delete(tid);
+        }
+      }
+      if (trace)
+        this.record(freshEvents, "notification_retry", tid, claimedBy,
+                    { outcome, trigger: "owner_maintenance" });
+    }
+    // Markers only: this commit must stay possible while the
+    // active set is over the byte budget (hard ceiling only).
+    await this.saveTasksAndEvents(freshTasks, freshEvents, {}, [],
+                                  null, "hard");
+    return { delivered, settled, failed, retried, skipped,
+             pending: freshTasks.filter(isPending).length };
   }
   bearerOk(req, expected) {
     const auth = req.headers.get("authorization") || "";
@@ -1829,6 +2000,20 @@ export class CoordinatorHub {
     return null;
   }
   async fetch(req) {
+    try {
+      return await this.fetchInner(req);
+    } catch (e) {
+      // The one controlled refusal every enlarging write path
+      // shares (see persist): explicit capacity error with its
+      // recovery, never an unhandled storage throw.
+      if (e?.code === "tasks_storage_limit")
+        return json({ error: e.message, code: e.code,
+                      recovery: e.recovery, bytes: e.bytes,
+                      budget_bytes: e.budgetBytes }, 507);
+      throw e;
+    }
+  }
+  async fetchInner(req) {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/health")  // no auth, no task data
       return json({ ok: true, status: "ok", version: VERSION, ts: now() });
@@ -1897,14 +2082,21 @@ export class CoordinatorHub {
           t.notification_recovery_pending = true;
       }
     }
+    // Byte-budget baseline for this request: the active set as
+    // loaded (normalized, delivery flags reflected). persist()
+    // refuses only writes that enlarge past the budget from here.
+    this._tasksBaselineBytes = serializedBytes(tasks);
     const events = await this.loadEvents();
     // Stall maintenance must see running tasks before heartbeat reap
     // requeues them (stall timeout > heartbeat timeout by default), so it
     // skips the reap like the Python hub; every other route reaps first.
+    // Reap is a recovery transition (hard ceiling): an over-budget
+    // legacy set must never make every route -- archive included --
+    // fail before it can be shrunk.
     const isStallMaintenance = req.method === "POST" &&
       url.pathname === "/api/maintenance/stalls";
     if (!isStallMaintenance && this.reap(tasks, events))
-      await this.saveTasksAndEvents(tasks, events);
+      await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
     if (req.method === "GET" && url.pathname === "/api/workers") {
       const workers = await this.loadWorkers();
       return json({ workers: dispatchOrder(workers, tasks) });
@@ -2201,8 +2393,13 @@ export class CoordinatorHub {
         return new Response(null, { status: 204 });  // concurrency full
       }
       const allWorkers = this._pendingWorkers || await this.loadWorkers();
+      // One running-count tally for the whole claim scan, and
+      // yielding only to a currently eligible high-quota worker
+      // (identity-configured, assigned caps, free slot).
+      const counts = activeCounts(tasks);
+      const identities = cfg.identitiesConfigured ? cfg.identities : null;
       const next = ready(tasks, caps).find(t =>
-        !quotaYieldReason(worker, t, allWorkers, tasks));
+        !quotaYieldReason(worker, t, allWorkers, counts, identities));
       if (!next) { await this.saveEvents(events); return new Response(null, { status: 204 }); }
       next.status = "running"; next.claimed_by = worker;
       next.claim_id = crypto.randomUUID(); next.notified = false;
@@ -2314,7 +2511,10 @@ export class CoordinatorHub {
         t.claim_id = ""; t.finished_at = now(); t.updated_at = now();
         this.record(events, "task_canceled", t.id, "", {});
         this.cascade(tasks, events, t.id);
-        await this.saveTasksAndEvents(tasks, events);
+        // Cancel (+cascade) is a recovery transition: it makes
+        // tasks terminal/archivable, so it stays possible while
+        // over budget (hard ceiling only).
+        await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
         return json({ ok: true, status: t.status });
       }
       if (containsSecret(body, hubSecrets))
@@ -2463,6 +2663,12 @@ export class CoordinatorHub {
           const byId = new Map(tasks.map(x => [x.id, x]));
           const depsDone = repairDependsOn(t.depends_on)
             .every(d => byId.get(d)?.status === "done");
+          // Yield verdict for this claim, evaluated exactly once
+          // (one running-count tally); the branch and its trace
+          // event below share this value.
+          const yieldReason = quotaYieldReason(w.name, t,
+            this._pendingWorkers || {}, activeCounts(tasks),
+            cfg.identitiesConfigured ? cfg.identities : null);
           if (isArchived) {
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: "archived" });
@@ -2480,11 +2686,9 @@ export class CoordinatorHub {
           } else if (activeCount(tasks, w.name) >= effectiveMaxConcurrency) {
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: "max_concurrency" });
-          } else if (quotaYieldReason(w.name, t,
-                       this._pendingWorkers || {}, tasks)) {
+          } else if (yieldReason) {
             this.record(events, "task_claim_rejected", t.id, body.worker,
-                        { reason: quotaYieldReason(w.name, t,
-                            this._pendingWorkers || {}, tasks) });
+                        { reason: yieldReason });
           } else {
             t.status = "running"; t.claimed_by = w.name;
             t.claim_id = crypto.randomUUID(); t.notified = false;

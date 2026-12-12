@@ -66,7 +66,7 @@ from .protocol import (task_envelope, apply_message_outcome,
                        normalize_input_request, is_legacy_result_replay,
                        is_terminal_notification_recovery)
 from .identity import parse_worker_tokens, check_token_strength, valid_worker_name
-from .notify import deliver_task_finished
+from .notify import deliver_task_finished_detailed
 
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
 from .queue import STALL_TIMEOUT_SEC
@@ -113,6 +113,8 @@ def _task_dict(t):
             "notified": bool(getattr(t, "notified", False)),
             "notification_recovery_pending": bool(
                 getattr(t, "notification_recovery_pending", False)),
+            "notification_delivered_channels": list(getattr(
+                t, "notification_delivered_channels", []) or []),
             "updated_at": getattr(t, "updated_at", t.created_at)}
 
 RATE_LIMIT_PER_MIN = 1200       # per principal+IP; worker poll is ~12/min
@@ -135,6 +137,17 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         raise ValueError("owner/shared/worker tokens must all differ; "
                          "one secret must mean one identity")
     hub_secrets = tuple(all_tokens)
+    # Quota yielding defers only to workers in the CURRENT identity
+    # configuration, clamped to their assigned ceilings -- a revoked
+    # worker's stale high-quota card, or a ceiling lowered since it
+    # registered, must not keep attracting yields it cannot take.
+    # None (never configured) leaves registered cards in charge; an
+    # explicitly empty map yields to nobody. Tokens never ride along.
+    yield_identities = {
+        name: {"capabilities": spec.get("capabilities"),
+               "max_concurrency": spec.get("max_concurrency")}
+        for name, spec in identities.items()} \
+        if identities_configured else None
     _rate = {}; _rate_lock = threading.Lock()
     def rate_ok(key, limit):
         now = time.time()
@@ -148,7 +161,17 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     del _rate[k]
             return True
     def persist():
-        if store: store.save(queue)
+        if not store:
+            # Nothing to commit to: in-memory completion is final.
+            queue.mark_notifications_persisted()
+            return
+        # Capture unpersisted notification completions BEFORE the
+        # save and forget exactly those once it commits; a failed
+        # save keeps them tracked so the next retry re-saves
+        # (补存) instead of skipping them as already_notified.
+        pending = list(queue.notification_unpersisted())
+        store.save(queue)
+        queue.mark_notifications_persisted(pending)
     def secret_rejection(value, noun, patterns=True):
         """422 error text if value holds a credential / hub token, or
         nests too deeply to scan completely; None when clean. Deep
@@ -482,7 +505,8 @@ async function exportMarkdown() {{
                 # inside claim_next falls back to the registered card;
                 # no requested ceiling uses the card limit alone.
                 t = queue.claim_next(worker, caps,
-                                     max_concurrency=requested_mc)
+                                     max_concurrency=requested_mc,
+                                     identity_limits=yield_identities)
                 persist()
                 if t is None: return self._send(204, b"")  # at capacity / none ready
                 self._send(200, json.dumps(task_envelope(t, queue),
@@ -547,7 +571,8 @@ async function exportMarkdown() {{
                     # payload is never applied and no other task's
                     # key is migrated away.
                     return self._send(409, '{"error":"claim_id required"}')
-                try: outcome = apply_message_outcome(queue, body)
+                try: outcome = apply_message_outcome(
+                    queue, body, identity_limits=yield_identities)
                 except ResultRejected as e:  # acceptance/size/secret guard
                     persist()
                     return self._send(422, json.dumps({"error": str(e)}))
@@ -572,23 +597,37 @@ async function exportMarkdown() {{
                             # No channel configured: nothing pending,
                             # settle so archiving is not blocked
                             # forever (Worker parity).
-                            queue.complete_notification(t.id)
+                            queue.complete_notification(
+                                t.id, outcome="settled")
                         else:
                             try:
-                                delivered = deliver_task_finished(
-                                    notifier, notify_snap)
+                                delivery = \
+                                    deliver_task_finished_detailed(
+                                        notifier, notify_snap)
                             except Exception:
-                                queue.fail_notification(t.id)
+                                queue.fail_notification(
+                                    t.id, getattr(
+                                        notify_snap,
+                                        "notification_delivered_channels",
+                                        []))
                                 persist()
                                 raise
-                            if delivered:
-                                queue.complete_notification(t.id)
+                            if delivery["settled"]:
+                                queue.complete_notification(
+                                    t.id,
+                                    delivery["delivered_channels"],
+                                    outcome="delivered"
+                                    if delivery["sent"] else "settled")
                             else:
-                                # Configured channel(s) failed (empty
-                                # sent list): do NOT mark delivered;
-                                # the task stays notification-pending
-                                # and an executor replay re-sends.
-                                queue.fail_notification(t.id)
+                                # Some configured channel still
+                                # owed: record the delivered ones
+                                # (the replay/retry skips them) and
+                                # stay notification-pending --
+                                # `notified` only settles when every
+                                # channel is delivered.
+                                queue.fail_notification(
+                                    t.id,
+                                    delivery["delivered_channels"])
                         persist()
                 out = {"ok": bool(t), "deduplicated": dedup,
                        "status": snap.status.value if snap else None}
@@ -623,9 +662,15 @@ async function exportMarkdown() {{
                 # limit scope it. Only the notification is
                 # retried: status/result/error/finished_at never
                 # change, delivery is claimed per task so a
-                # concurrent replay still sends exactly once, and
-                # a channel failure leaves the task pending for
-                # the next retry instead of recording delivery.
+                # concurrent replay still sends exactly once, a
+                # channel failure leaves the task pending for the
+                # next retry instead of recording delivery, and
+                # channels already delivered are skipped -- only
+                # the channels still owed are re-sent, with
+                # `notified` settling once all are delivered. A
+                # completion whose save failed is re-saved by the
+                # next retry and reported recovered only after
+                # that commit succeeds.
                 if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
                 try:
@@ -634,6 +679,16 @@ async function exportMarkdown() {{
                         limit=body.get("limit"))
                 except (ValueError, TypeError) as e:
                     return self._send(400, json.dumps({"error": str(e)}))
+                # Completions from an earlier attempt whose save
+                # failed are still tracked: this retry re-saves
+                # them (补存) instead of skipping them as
+                # already_notified, and reports their recovery
+                # only once that commit succeeds.
+                unpersisted_before = queue.notification_unpersisted()
+                explicit_ids = body.get("task_ids")
+                resave_scope = [
+                    tid for tid in unpersisted_before
+                    if explicit_ids is None or tid in explicit_ids]
                 delivered=[]; settled=[]; failed=[]
                 skipped=dict(selection["skipped"])
                 for tid in selection["task_ids"]:
@@ -654,30 +709,76 @@ async function exportMarkdown() {{
                         # No channel configured: nothing to send,
                         # settle so archiving unblocks -- reported
                         # as settled, never as delivered.
-                        queue.complete_notification(tid)
+                        queue.complete_notification(
+                            tid, outcome="settled")
                         settled.append(tid); outcome="settled"
+                        delivery=None
                     else:
                         try:
-                            sent = deliver_task_finished(notifier, snap)
+                            delivery = \
+                                deliver_task_finished_detailed(
+                                    notifier, snap)
                         except Exception:
-                            sent = False
-                        if sent:
-                            queue.complete_notification(tid)
-                            delivered.append(tid); outcome="delivered"
+                            delivery = None
+                        if delivery is not None \
+                                and delivery["settled"]:
+                            # Every configured channel is now on
+                            # the delivered record (channels sent
+                            # on earlier attempts were skipped,
+                            # not re-sent): only now notified.
+                            queue.complete_notification(
+                                tid, delivery["delivered_channels"],
+                                outcome="delivered"
+                                if delivery["sent"] else "settled")
+                            if delivery["sent"]:
+                                delivered.append(tid)
+                                outcome="delivered"
+                            else:
+                                settled.append(tid)
+                                outcome="settled"
                         else:
-                            queue.fail_notification(tid)
+                            queue.fail_notification(
+                                tid,
+                                delivery["delivered_channels"]
+                                if delivery is not None else getattr(
+                                    snap,
+                                    "notification_delivered_channels",
+                                    []))
                             failed.append(tid); outcome="failed"
                     queue.record_event(
                         "notification_retry", tid,
                         worker=snap.claimed_by,
                         detail={"outcome": outcome,
-                                "trigger": "owner_maintenance"})
+                                "trigger": "owner_maintenance",
+                                **({"delivered_channels":
+                                    delivery["delivered_channels"],
+                                    "failed_channels":
+                                    delivery["failed"]}
+                                   if delivery is not None else {})})
                 attempted = set(delivered) | set(settled) | set(failed)
+                # Re-save scope: earlier completions in this
+                # request's scope that were not re-attempted above
+                # and still stand notified in memory.
+                resave = []
+                for tid in resave_scope:
+                    if tid in attempted:
+                        continue
+                    task = queue.get(tid)
+                    if task is not None and getattr(
+                            task, "notified", False):
+                        resave.append(tid)
+                        skipped.pop(tid, None)
+                        queue.record_event(
+                            "notification_retry", tid,
+                            worker=task.claimed_by,
+                            detail={"outcome": "resave",
+                                    "trigger": "owner_maintenance"})
                 retried = [tid for tid in selection["task_ids"]
-                           if tid in attempted]
+                           if tid in attempted] + resave
                 result = {"ok": True, "retried": retried,
                           "delivered": delivered, "settled": settled,
                           "failed": failed, "skipped": skipped,
+                          "persistence_pending": [],
                           "pending_count":
                               queue.notification_pending_count()}
                 if retried:
@@ -687,14 +788,31 @@ async function exportMarkdown() {{
                         # The sends already happened and cannot be
                         # rolled back; say so instead of reporting
                         # a clean success the disk does not have.
-                        # After a restart the still-pending flags
-                        # resend (at-least-once).
+                        # Re-save candidates are NOT reported as
+                        # recovered -- that report waits for a
+                        # commit that lands -- and stay tracked
+                        # for the next retry. After a restart the
+                        # still-pending flags resend (at-least-once).
                         result["ok"] = False
+                        result["persistence_pending"] = [
+                            tid for tid in
+                            queue.notification_unpersisted()
+                            if tid in attempted or tid in resave]
                         result["error"] = (
                             "persistence failed; delivered "
                             "notifications may be resent after restart")
                         return self._send(
                             500, json.dumps(result, ensure_ascii=False))
+                    # Commit landed: only now report the re-saved
+                    # completions as recovered, under the outcome
+                    # their original send earned.
+                    for tid in resave:
+                        if unpersisted_before.get(tid) == "settled":
+                            settled.append(tid)
+                        else:
+                            delivered.append(tid)
+                    result["delivered"] = delivered
+                    result["settled"] = settled
                 self._send(200, json.dumps(result, ensure_ascii=False))
             elif path in ("/api/maintenance/archive",
                           "/api/maintenance/unarchive"):

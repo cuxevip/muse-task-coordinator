@@ -1,4 +1,6 @@
-import time, unittest
+import sys, time, unittest
+from unittest.mock import patch
+import worker_client
 from coordinator.queue import TaskQueue, quota_tier
 
 class TestWeeklyQuotaDispatch(unittest.TestCase):
@@ -50,5 +52,108 @@ class TestWeeklyQuotaDispatch(unittest.TestCase):
         t = q.claim_next("low", weekly_free_quota_percent=95)
         self.assertEqual(t.claimed_by, "low")
         self.assertEqual(q.get_worker("low")["quota_tier"], "high")
+    def test_direct_claim_replay_updates_quota_keeps_claim(self):
+        # idempotent direct claim: fresh quota report lands, but
+        # claim_id and status are untouched
+        q = TaskQueue()
+        q.register_worker("w", ["coding"], weekly_free_quota_percent=90)
+        task = q.add("A", "p", required_capabilities=["coding"])
+        claimed, holds, reason = q.claim_task(task.id, "w")
+        self.assertTrue(holds); self.assertIsNone(reason)
+        claim_id = claimed.claim_id
+        again, holds, reason = q.claim_task(
+            task.id, "w", weekly_free_quota_percent=5)
+        self.assertTrue(holds); self.assertIsNone(reason)
+        self.assertEqual(again.claim_id, claim_id)
+        self.assertEqual(again.status.value, "running")
+        self.assertEqual(q.get_worker("w")["quota_tier"], "low")
+        self.assertEqual(
+            q.get_worker("w")["weekly_free_quota_percent"], 5)
+    def test_fresh_percent_not_discarded_by_old_reset(self):
+        now = time.time()
+        # register path: new percent, no reset time, old reset
+        # already passed -> new report tiers on its own
+        q = TaskQueue()
+        q.register_worker("w", ["coding"], weekly_free_quota_percent=90,
+                          weekly_free_quota_resets_at=now - 10)
+        self.assertEqual(q.get_worker("w")["quota_tier"], "unknown")
+        q.register_worker("w", ["coding"], weekly_free_quota_percent=80)
+        worker = q.get_worker("w")
+        self.assertEqual(worker["quota_tier"], "high")
+        self.assertIsNone(worker["weekly_free_quota_resets_at"])
+        # claim path: same rule via claim_next's report
+        q = TaskQueue()
+        q.register_worker("w", ["coding"], weekly_free_quota_percent=90,
+                          weekly_free_quota_resets_at=now - 10)
+        q.add("A", "p", required_capabilities=["coding"])
+        claimed = q.claim_next("w", weekly_free_quota_percent=80)
+        self.assertIsNotNone(claimed)
+        self.assertEqual(q.get_worker("w")["quota_tier"], "high")
+        # direct claim path too
+        q = TaskQueue()
+        q.register_worker("w", ["coding"], weekly_free_quota_percent=90,
+                          weekly_free_quota_resets_at=now - 10)
+        task = q.add("A", "p", required_capabilities=["coding"])
+        claimed, holds, _ = q.claim_task(
+            task.id, "w", weekly_free_quota_percent=80)
+        self.assertTrue(holds)
+        self.assertEqual(q.get_worker("w")["quota_tier"], "high")
+        # a still-future stored reset is kept with the new percent
+        q = TaskQueue()
+        q.register_worker("w", ["coding"], weekly_free_quota_percent=90,
+                          weekly_free_quota_resets_at=now + 86400)
+        q.register_worker("w", ["coding"], weekly_free_quota_percent=80)
+        worker = q.get_worker("w")
+        self.assertEqual(worker["quota_tier"], "high")
+        self.assertEqual(worker["weekly_free_quota_resets_at"],
+                         now + 86400)
+    def test_explicit_expired_reset_still_unknown(self):
+        # explicitly reporting an already-past reset with the new
+        # percent: stored as given, tier unknown (register + claim)
+        now = time.time()
+        q = TaskQueue()
+        q.register_worker("w", ["coding"], weekly_free_quota_percent=80,
+                          weekly_free_quota_resets_at=now + 86400)
+        q.register_worker("w", ["coding"], weekly_free_quota_percent=80,
+                          weekly_free_quota_resets_at=now - 10)
+        self.assertEqual(q.get_worker("w")["quota_tier"], "unknown")
+        q = TaskQueue()
+        q.register_worker("w", ["coding"], weekly_free_quota_percent=80,
+                          weekly_free_quota_resets_at=now + 86400)
+        q.add("A", "p", required_capabilities=["coding"])
+        q.claim_next("w", weekly_free_quota_percent=80,
+                     weekly_free_quota_resets_at=now - 10)
+        self.assertEqual(q.get_worker("w")["quota_tier"], "unknown")
+    def test_worker_client_reports_startup_quota_only_at_registration(self):
+        # Regression: resident polling must not re-send the startup
+        # quota on every claim, or quota_reported_at refreshes
+        # forever and a stale observation never ages out to unknown.
+        calls = []
+        def fake_call(hub, token, path, obj, allow_http=False):
+            calls.append((path, dict(obj)))
+            if path == "/api/workers":
+                return 201, {"ok": True}
+            if sum(p == "/api/claim" for p, _ in calls) >= 3:
+                raise KeyboardInterrupt  # stop the resident loop
+            return 204, None
+        argv = ["worker_client.py", "--hub", "https://hub.example.com",
+                "--worker", "muse-2", "--caps", "coding",
+                "--command", "true", "--interval", "0",
+                "--weekly-free-quota-percent", "80",
+                "--weekly-free-quota-resets-at", "1765684800"]
+        with patch.object(sys, "argv", argv), \
+                patch.object(worker_client, "call", fake_call):
+            with self.assertRaises(KeyboardInterrupt):
+                worker_client.main()
+        registrations = [o for p, o in calls if p == "/api/workers"]
+        claims = [o for p, o in calls if p == "/api/claim"]
+        self.assertEqual(len(registrations), 1)
+        self.assertEqual(registrations[0]["weekly_free_quota_percent"], 80)
+        self.assertEqual(
+            registrations[0]["weekly_free_quota_resets_at"], 1765684800)
+        self.assertEqual(len(claims), 3)
+        for claim in claims:
+            self.assertNotIn("weekly_free_quota_percent", claim)
+            self.assertNotIn("weekly_free_quota_resets_at", claim)
 if __name__ == "__main__":
     unittest.main()

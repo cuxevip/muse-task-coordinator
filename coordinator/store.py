@@ -9,6 +9,7 @@ import hashlib, json, os, sqlite3, threading, time
 from .queue import (Task, TaskQueue, TaskStatus, recover_artifacts,
                     recover_capabilities, recover_capability_labels,
                     repair_depends_on, MAX_PROCESSED_KEYS,
+                    QUOTA_RESETS_AT_MAX,
                     default_task_ledger, default_progress_ledger)
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
@@ -23,7 +24,8 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
  stall_count INTEGER DEFAULT 0, input_request TEXT, updated_at REAL DEFAULT 0,
  claim_id TEXT DEFAULT '', notified INTEGER DEFAULT 0,
  created_by TEXT DEFAULT '',
- notification_recovery_pending INTEGER DEFAULT 0)"""
+ notification_recovery_pending INTEGER DEFAULT 0,
+ notification_delivered_channels TEXT DEFAULT '[]')"""
 # Archived terminal tasks: same columns, own table, out of the
 # active quota but retained complete and restorable (queue.
 # archive_terminal). Create-idempotency records are rebuilt from
@@ -39,7 +41,7 @@ COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
         "depends_on,context,claimed_by,heartbeat_at,priority,idempotency_key,artifacts,"
         "required_capabilities,role,expected_output,acceptance,budget,task_ledger,"
         "progress_ledger,stall_count,input_request,updated_at,claim_id,notified,created_by,"
-        "notification_recovery_pending")
+        "notification_recovery_pending,notification_delivered_channels")
 NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT ''"),
             ("artifacts","TEXT DEFAULT '[]'"), ("required_capabilities","TEXT DEFAULT '[]'"),
             ("role","TEXT DEFAULT 'general'"), ("expected_output","TEXT DEFAULT ''"),
@@ -55,7 +57,10 @@ NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT '
             ("created_by","TEXT"),
             # Pending-notification recovery marker, separate from
             # the created_by legacy marker (see queue.Task).
-            ("notification_recovery_pending","INTEGER DEFAULT 0"))
+            ("notification_recovery_pending","INTEGER DEFAULT 0"),
+            # Per-channel delivery record: a retry after restart
+            # still skips channels already delivered.
+            ("notification_delivered_channels","TEXT DEFAULT '[]'"))
 
 def _row_hash(row):
     """Content hash of one stored task row (tuple in COLS order).
@@ -215,7 +220,10 @@ class SQLiteStore:
                          and not getattr(t, "created_by", "")
                          else getattr(t, "created_by", "") or "",
                          1 if getattr(t, "notification_recovery_pending",
-                                      False) else 0)
+                                      False) else 0,
+                         json.dumps(list(getattr(
+                             t, "notification_delivered_channels",
+                             []) or [])))
                 # Active and archived sets sync EXACTLY, deletions
                 # included, in this transaction: an insert-only sync
                 # would resurrect an archived task as active on
@@ -297,6 +305,14 @@ class SQLiteStore:
                 # rolled-back state, so the retry rewrites exactly
                 # the rows that never landed.
                 self._persisted_rows.update(pending_cache)
+                # Notification completions THIS snapshot held are
+                # now committed; forget their re-save tracking. A
+                # completion that landed after the snapshot (its
+                # snapshot row still un-notified) stays tracked.
+                queue.mark_notifications_persisted(
+                    [t.id for t in snap["tasks"]
+                     + (snap.get("archived") or [])
+                     if getattr(t, "notified", False)])
             except Exception:
                 self._db.rollback()
                 raise
@@ -382,6 +398,24 @@ class SQLiteStore:
                                     "dependency cycle")):
                 notified = True
                 recovery_pending = False
+            # Per-channel delivery record, repaired like other
+            # stored lists: only deduped short strings survive, a
+            # corrupt value reads as nothing delivered (the retry
+            # then re-sends, at-least-once, never loses delivery).
+            delivered_channels = []
+            try:
+                raw_channels = json.loads(r[30] or "[]") \
+                    if len(r) > 30 else []
+            except Exception:
+                raw_channels = []
+            if isinstance(raw_channels, list):
+                for channel in raw_channels:
+                    if isinstance(channel, str) and channel \
+                            and len(channel) <= 64 \
+                            and channel not in delivered_channels:
+                        delivered_channels.append(channel)
+                    if len(delivered_channels) >= 16:
+                        break
             t = Task(title=r[1], prompt=r[2], id=r[0], status=status, result=r[4] or "",
                      error=r[5] or "", retries=r[6] or 0, created_at=r[7] or time.time(),
                      finished_at=r[8] or 0.0, depends_on=deps,
@@ -405,7 +439,8 @@ class SQLiteStore:
                      notified=notified,
                      created_by=created_by,
                      created_by_legacy=created_by_legacy,
-                     notification_recovery_pending=recovery_pending)
+                     notification_recovery_pending=recovery_pending,
+                     notification_delivered_channels=delivered_channels)
             return t
         for r in rows:
             t = build(r)
@@ -430,7 +465,8 @@ class SQLiteStore:
                 w.pop("online", None); w.pop("active_count", None)  # recomputed
                 w.pop("quota_tier", None); w.pop("dispatch_rank", None)
                 for _f, _hi in (("weekly_free_quota_percent", 100),
-                                ("weekly_free_quota_resets_at", None),
+                                ("weekly_free_quota_resets_at",
+                                 QUOTA_RESETS_AT_MAX),
                                 ("quota_reported_at", None)):
                     _v = w.get(_f)
                     if isinstance(_v, bool) or not isinstance(_v, (int, float)) \

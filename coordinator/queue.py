@@ -34,6 +34,8 @@ def normalize_ledger(ledger, default):
     if ledger is None: return default()
     if not isinstance(ledger, dict): raise ValueError("ledger must be an object")
     return {**default(), **ledger}
+QUOTA_RESETS_AT_MAX = 253402300799  # 9999-12-31 epoch seconds
+
 def validate_weekly_quota(percent=None, resets_at=None):
     """Validate a worker's self-reported weekly free quota.
 
@@ -42,14 +44,24 @@ def validate_weekly_quota(percent=None, resets_at=None):
     bool/str/NaN/inf are caller errors, never silently coerced -- a
     coerced 0 would starve a worker, a coerced 100 would let an
     exhausted account burn paid quota first.
+
+    Range is checked BEFORE math.isfinite: isfinite(10**400) raises
+    OverflowError converting the huge int to float, which escaped as
+    a dropped connection instead of the caller's 400. A range
+    comparison against a huge int is exact and safe; NaN fails every
+    range comparison, and only an in-range float reaches isfinite.
     """
     if percent is not None:
-        if isinstance(percent, bool) or not isinstance(percent, (int, float)) \
-                or not math.isfinite(percent) or not 0 <= percent <= 100:
+        if isinstance(percent, bool) \
+                or not isinstance(percent, (int, float)) \
+                or not 0 <= percent <= 100 \
+                or not math.isfinite(percent):
             raise ValueError("weekly_free_quota_percent must be a number 0-100")
     if resets_at is not None:
-        if isinstance(resets_at, bool) or not isinstance(resets_at, (int, float)) \
-                or not math.isfinite(resets_at) or resets_at < 0:
+        if isinstance(resets_at, bool) \
+                or not isinstance(resets_at, (int, float)) \
+                or not 0 <= resets_at <= QUOTA_RESETS_AT_MAX \
+                or not math.isfinite(resets_at):
             raise ValueError("weekly_free_quota_resets_at must be epoch seconds")
     return percent, resets_at
 
@@ -59,8 +71,10 @@ def quota_tier(worker, now=None):
     already passed -- the lead must ask that worker again)."""
     now = time.time() if now is None else now
     pct = (worker or {}).get("weekly_free_quota_percent")
+    # Range first, as in validate_weekly_quota: a stored huge int
+    # must read as unknown, not raise OverflowError in isfinite.
     if isinstance(pct, bool) or not isinstance(pct, (int, float)) \
-            or not math.isfinite(pct) or not 0 <= pct <= 100:
+            or not 0 <= pct <= 100 or not math.isfinite(pct):
         return "unknown"
     reported = (worker or {}).get("quota_reported_at") or 0
     if not reported or now - reported > QUOTA_REPORT_MAX_AGE_SEC:
@@ -328,6 +342,12 @@ class Task:
     # (delivery confirmed) clears it. A fresh claim also clears it:
     # that attempt's notification is a new one.
     notification_recovery_pending: bool = False
+    # Channels this attempt's terminal notification already reached
+    # (e.g. ["bark"] when telegram failed): a retry skips them
+    # instead of re-sending, and `notified` settles only when every
+    # configured channel is delivered or no longer configured.
+    # Cleared by a fresh claim (that attempt owes a new notice).
+    notification_delivered_channels: list = field(default_factory=list)
 
 def _scc_units(order, edges):
     """Strongly connected components of `order` under `edges`.
@@ -393,6 +413,14 @@ class TaskQueue:
         # never separate facts (claimed_by, a result event) combined.
         self._processed={}
         self._notification_claims=set()  # in-flight terminal notifications
+        # task_id -> "delivered"/"settled" for notifications completed
+        # in memory whose persistence is not yet confirmed (the save
+        # after the send failed, or has not run). A retry re-saves
+        # (补存) these instead of skipping them as already_notified,
+        # and only reports the recovery once that commit succeeds.
+        # Insertion-ordered; cleared by a confirmed save (store /
+        # web persist wrapper), never by the send alone.
+        self._notification_unpersisted={}
 
     # ---- event trace (append-only) ----
     def record_event(self, type, task_id="", worker="", detail=None):
@@ -637,6 +665,16 @@ class TaskQueue:
     def _active_count_locked(self, name):
         return sum(1 for t in self._tasks.values()
                    if t.status==TaskStatus.RUNNING and t.claimed_by==name)
+    def _active_counts_locked(self):
+        """Running-task count per worker, ONE scan for a whole claim:
+        the claimant's own capacity check and every quota-yield
+        candidate share it instead of rescanning all tasks per
+        candidate per ready task."""
+        counts={}
+        for t in self._tasks.values():
+            if t.status==TaskStatus.RUNNING and t.claimed_by:
+                counts[t.claimed_by]=counts.get(t.claimed_by,0)+1
+        return counts
     def _max_concurrency_locked(self, name):
         w=self._workers.get(name) or {}
         value=w.get("max_concurrency",1)
@@ -645,6 +683,8 @@ class TaskQueue:
         t.status=TaskStatus.RUNNING; t.claimed_by=worker
         t.claim_id=uuid.uuid4().hex; t.notified=False
         t.notification_recovery_pending=False  # new attempt, new notice
+        t.notification_delivered_channels=[]  # ...owed on every channel
+        self._notification_unpersisted.pop(t.id, None)
         t.heartbeat_at=t.updated_at=time.time()
         if isinstance(getattr(t,"progress_ledger",None),dict):
             t.progress_ledger={**default_progress_ledger(),
@@ -652,7 +692,8 @@ class TaskQueue:
         self.record_event("task_claimed",t.id,worker=worker)
     def claim_task(self, tid, worker, capabilities=None, max_concurrency=None,
                    weekly_free_quota_percent=None,
-                   weekly_free_quota_resets_at=None):
+                   weekly_free_quota_resets_at=None,
+                   identity_limits=None):
         """Atomically claim one task by id (direct claim message).
 
         capabilities=None means "use the registered capability card";
@@ -665,7 +706,13 @@ class TaskQueue:
         Returns (task|None, holds_claim, rejection_reason|None); a
         rejection leaves the task untouched and records
         task_claim_rejected. Re-claiming a task already running under
-        this worker is a no-op that still holds the claim.
+        this worker is idempotent -- same claim_id, same status --
+        but a quota report riding on it still updates the card (the
+        worker's freshest report must not be dropped just because
+        the claim itself was a replay). identity_limits, when given,
+        is the CURRENT identity configuration ({name: {capabilities,
+        max_concurrency}}) quota yielding may defer to; None means
+        no identity configuration (registered cards decide).
         """
         if max_concurrency is not None and (
                 type(max_concurrency) is not int
@@ -707,6 +754,12 @@ class TaskQueue:
                                   detail={"required_capabilities":sorted(required)})
                 return t,False,"capabilities"
             if t.status==TaskStatus.RUNNING and t.claimed_by==worker:
+                # Idempotent replay: refresh the quota report only;
+                # claim_id/status/heartbeat are untouched and no
+                # concurrency or yield re-check can revoke the hold.
+                self._update_quota_locked(
+                    worker, weekly_free_quota_percent,
+                    weekly_free_quota_resets_at)
                 return t,True,None
             if t.status!=TaskStatus.PENDING:
                 return t,False,None
@@ -722,13 +775,17 @@ class TaskQueue:
             limit=self._max_concurrency_locked(worker)
             if max_concurrency is not None:
                 limit=min(limit, max_concurrency)
-            if self._active_count_locked(worker)>=limit:
+            counts=self._active_counts_locked()
+            if counts.get(worker,0)>=limit:
                 self.record_event("task_claim_rejected",t.id,worker=worker,
                                   detail={"reason":"max_concurrency"})
                 return t,False,"max_concurrency"
             self._update_quota_locked(worker, weekly_free_quota_percent,
                                       weekly_free_quota_resets_at)
-            reason=self._quota_yield_reason_locked(worker, t)
+            reason=self._quota_yield_reason_locked(
+                worker, t,
+                self._quota_yield_context_locked(
+                    worker, identity_limits, counts))
             if reason:
                 self.record_event("task_claim_rejected",t.id,worker=worker,
                                   detail={"reason":reason})
@@ -737,7 +794,8 @@ class TaskQueue:
             return t,True,None
     def claim_next(self, worker, capabilities=None, max_concurrency=None,
                    weekly_free_quota_percent=None,
-                   weekly_free_quota_resets_at=None):
+                   weekly_free_quota_resets_at=None,
+                   identity_limits=None):
         """Atomically claim the next ready task for a worker, or None.
 
         Capacity check, task selection and the status change happen in
@@ -751,6 +809,8 @@ class TaskQueue:
         identity ceiling into this value before calling). Omitting it
         uses the registered card limit alone. The card itself is
         never rewritten here -- only register_worker changes it.
+        identity_limits is the current identity configuration quota
+        yielding may defer to (see claim_task).
         """
         if max_concurrency is not None and (
                 type(max_concurrency) is not int
@@ -768,15 +828,21 @@ class TaskQueue:
             limit=self._max_concurrency_locked(worker)
             if max_concurrency is not None:
                 limit=min(limit, max_concurrency)
-            if self._active_count_locked(worker)>=limit:
+            counts=self._active_counts_locked()
+            if counts.get(worker,0)>=limit:
                 return None
             self._update_quota_locked(worker, weekly_free_quota_percent,
                                       weekly_free_quota_resets_at)
+            # One yield context for the whole claim: eligible
+            # high-quota candidates and the running counts are
+            # computed once, not per ready task / per candidate.
+            context=self._quota_yield_context_locked(
+                worker, identity_limits, counts)
             # Quota-first dispatch: skip tasks a fresh high-quota
             # collaborator can take (they poll within minutes), but
             # still claim tasks only this worker is eligible for.
             for t in self._ready_locked(caps):
-                if not self._quota_yield_reason_locked(worker, t):
+                if not self._quota_yield_reason_locked(worker, t, context):
                     self._claim_locked(t,worker)
                     return t
             return None
@@ -822,19 +888,62 @@ class TaskQueue:
                 return None
             self._notification_claims.add(tid)
             return copy.deepcopy(t)
-    def complete_notification(self, tid):
+    def _record_delivered_channels_locked(self, t, channels):
+        merged=list(getattr(t, "notification_delivered_channels", [])
+                    or [])
+        for channel in channels or []:
+            if isinstance(channel, str) and channel \
+                    and channel not in merged:
+                merged.append(channel)
+        t.notification_delivered_channels=merged
+        return merged
+    def complete_notification(self, tid, delivered_channels=None,
+                              outcome="delivered"):
         """Delivery confirmed: set `notified` and clear the pending
         recovery marker -- the ONLY place that marker clears
-        (besides a fresh claim starting a new attempt)."""
+        (besides a fresh claim starting a new attempt).
+
+        delivered_channels merges into the task's per-channel record
+        (a retry that finally reaches the last channel keeps the
+        earlier channels on record). Completion is tracked as
+        unpersisted until a save confirms it: if that save fails,
+        the next owner retry re-saves instead of skipping the task
+        as already_notified, and reports the recovery only after
+        the commit lands. outcome is "delivered" (a channel sent)
+        or "settled" (nothing configured / nothing left to send),
+        remembered so the re-save reports the same outcome.
+        """
         with self._lock:
             t=self._tasks.get(tid)
             if t is not None:
+                self._record_delivered_channels_locked(
+                    t, delivered_channels)
                 t.notified=True
                 t.notification_recovery_pending=False
+                self._notification_unpersisted[tid]=(
+                    outcome if outcome in ("delivered", "settled")
+                    else "delivered")
             self._notification_claims.discard(tid)
+    def notification_unpersisted(self):
+        """{task_id: outcome} completed in memory, save unconfirmed."""
+        with self._lock:
+            return dict(self._notification_unpersisted)
+    def mark_notifications_persisted(self, task_ids=None):
+        """A save committed: forget unpersisted completions it held.
+
+        task_ids=None clears all (a caller that captured the set
+        before saving passes exactly those ids, so a completion
+        that landed during the save stays tracked for re-save).
+        """
+        with self._lock:
+            if task_ids is None:
+                self._notification_unpersisted.clear()
+            else:
+                for tid in task_ids:
+                    self._notification_unpersisted.pop(tid, None)
     def release_notification(self, tid):
         with self._lock: self._notification_claims.discard(tid)
-    def fail_notification(self, tid):
+    def fail_notification(self, tid, delivered_channels=None):
         """Delivery attempted and failed: release the claim and keep
         the task recoverable -- `notified` stays clear (archive
         maintenance keeps refusing it) and the recovery marker is
@@ -845,12 +954,18 @@ class TaskQueue:
         Recovery no longer depends on that replay alone: the
         owner maintenance retry (pending_notifications + the web
         retry-notifications route) resends without the client.
+        Channels that DID deliver in a partial failure are recorded
+        on the task, so the retry skips them and only the failed
+        channels are re-sent; `notified` settles only once every
+        configured channel is delivered (or deconfigured).
         """
         with self._lock:
             t=self._tasks.get(tid)
             if t is not None and t.status in (TaskStatus.DONE,
                                               TaskStatus.FAILED) \
                     and not getattr(t, "notified", False):
+                self._record_delivered_channels_locked(
+                    t, delivered_channels)
                 t.notification_recovery_pending=True
             self._notification_claims.discard(tid)
     def notification_pending_count(self):
@@ -919,44 +1034,104 @@ class TaskQueue:
                     "pending_count":self.notification_pending_count()}
 
     # ---- weekly free-quota dispatch ----
+    @staticmethod
+    def _apply_quota_report_locked(w, percent, resets_at, now):
+        """One quota report onto a card (register and claim share it).
+
+        A fresh percent with NO reset time must not be discarded by
+        the PREVIOUS report's reset time already passing: that old
+        reset described the old week, so an expired stored reset is
+        cleared and the new percent tiers on its own freshness. A
+        still-future stored reset is kept (same week), and an
+        explicitly reported reset -- even an already-past one --
+        is stored as given, so quota_tier reads unknown until the
+        worker reports a current week.
+        """
+        if percent is not None:
+            w["weekly_free_quota_percent"]=percent
+            w["quota_reported_at"]=now
+            if resets_at is None:
+                old=w.get("weekly_free_quota_resets_at")
+                if isinstance(old, (int, float)) \
+                        and not isinstance(old, bool) and old \
+                        and old <= now:
+                    w["weekly_free_quota_resets_at"]=None
+        if resets_at is not None:
+            w["weekly_free_quota_resets_at"]=resets_at
     def _update_quota_locked(self, worker, percent, resets_at):
         if percent is None and resets_at is None: return
         w=self._workers.get(worker)
         if w is None: return
         now=time.time()
-        if percent is not None:
-            w["weekly_free_quota_percent"]=percent
-            w["quota_reported_at"]=now
-        if resets_at is not None:
-            w["weekly_free_quota_resets_at"]=resets_at
+        self._apply_quota_report_locked(w, percent, resets_at, now)
         w["last_seen"]=now
-    def _quota_yield_reason_locked(self, worker, task):
+    def _quota_yield_context_locked(self, worker, identity_limits=None,
+                                    counts=None):
+        """Eligible yield targets for one claim, computed once.
+
+        A low/unknown worker yields only to a worker who could
+        actually take the task NOW: high tier, seen within
+        QUOTA_YIELD_FRESH_SEC, and -- when identity_limits carries
+        the current identity configuration -- still configured
+        there (a revoked worker's stale high card must not attract
+        yields forever), with capabilities clamped to the identity
+        ceiling and concurrency capped at min(card, identity).
+        identity_limits=None means no identity configuration, so
+        registered cards decide; an empty dict means configured
+        with nobody eligible. counts is the claim's single
+        running-count scan, shared by every candidate check.
+        """
+        now=time.time()
+        tier=quota_tier(self._workers.get(worker) or {}, now)
+        candidates=[]
+        if tier not in ("high", "exhausted"):
+            for name, other in self._workers.items():
+                if name == worker: continue
+                spec=None
+                if identity_limits is not None:
+                    spec=identity_limits.get(name)
+                    if spec is None: continue  # revoked / unconfigured
+                if quota_tier(other, now) != "high": continue
+                if now - (other.get("last_seen") or 0) \
+                        > QUOTA_YIELD_FRESH_SEC:
+                    continue
+                caps=_stored_capability_set(other.get("capabilities"))
+                limit=self._max_concurrency_locked(name)
+                if spec is not None:
+                    ceiling=spec.get("capabilities")
+                    if ceiling is not None:
+                        caps&= _stored_capability_set(ceiling)
+                    cap_mc=spec.get("max_concurrency")
+                    if type(cap_mc) is int and 1<=cap_mc<=32:
+                        limit=min(limit, cap_mc)
+                candidates.append((name, caps, limit))
+        return {"tier":tier, "candidates":candidates,
+                "counts":counts if counts is not None
+                else self._active_counts_locked()}
+    def _quota_yield_reason_locked(self, worker, task, context=None):
         """None = may claim; else why this worker must yield.
 
         Spend collaborators' weekly free quota first: an exhausted
         worker claims nothing (non-urgent); a low/unknown worker
-        yields a task to a high-quota (>=50% free left) worker who
-        was seen within QUOTA_YIELD_FRESH_SEC, has a free slot, and
-        holds the task's required capabilities. High-quota workers
-        never yield; urgent tasks (priority>=900, owner-marked)
-        bypass yielding so work never stalls waiting for quota.
+        yields a task to a currently-eligible high-quota (>=50%
+        free left) worker (see _quota_yield_context_locked) who
+        holds the task's required capabilities and has a free
+        slot. Capability mismatch excludes a candidate BEFORE its
+        running count is consulted. High-quota workers never
+        yield; urgent tasks (priority>=900, owner-marked) bypass
+        yielding so work never stalls waiting for quota.
         """
         if (getattr(task, "priority", 0) or 0) >= QUOTA_URGENT_PRIORITY:
             return None
-        now=time.time()
-        tier=quota_tier(self._workers.get(worker) or {}, now)
-        if tier == "exhausted": return "quota_exhausted"
-        if tier == "high": return None
+        if context is None:
+            context=self._quota_yield_context_locked(worker)
+        if context["tier"] == "exhausted": return "quota_exhausted"
+        if context["tier"] == "high": return None
         required=set(getattr(task, "required_capabilities", []) or [])
-        for name, other in self._workers.items():
-            if name == worker: continue
-            if quota_tier(other, now) != "high": continue
-            if now - (other.get("last_seen") or 0) > QUOTA_YIELD_FRESH_SEC:
-                continue
-            if self._active_count_locked(name) >= \
-                    self._max_concurrency_locked(name):
-                continue
-            if required <= _stored_capability_set(other.get("capabilities")):
+        counts=context["counts"]
+        for name, caps, limit in context["candidates"]:
+            if not required <= caps: continue
+            if counts.get(name,0) < limit:
                 return "quota_priority"
         return None
     # ---- collaborator registry ----
@@ -990,11 +1165,9 @@ class TaskQueue:
             if model_tier is not None: w["model_tier"]=str(model_tier)
             if cost_level is not None: w["cost_level"]=str(cost_level)
             if max_concurrency is not None: w["max_concurrency"]=max_concurrency
-            if weekly_free_quota_percent is not None:
-                w["weekly_free_quota_percent"]=weekly_free_quota_percent
-                w["quota_reported_at"]=now
-            if weekly_free_quota_resets_at is not None:
-                w["weekly_free_quota_resets_at"]=weekly_free_quota_resets_at
+            self._apply_quota_report_locked(
+                w, weekly_free_quota_percent,
+                weekly_free_quota_resets_at, now)
             w.setdefault("capabilities",[]); w.setdefault("tools",[])
             w.setdefault("model_tier","unknown"); w.setdefault("cost_level","unknown")
             w.setdefault("max_concurrency",1)
@@ -1163,19 +1336,37 @@ class TaskQueue:
                         else:
                             is_blocked=True
                 prereq_units.append(pre); blocked.append(is_blocked)
+            # Propagate blocking ONCE, backwards: a unit whose
+            # closure contains a directly-blocked unit can never
+            # archive in this call, and so on up the chain. One
+            # reverse BFS over the prerequisite graph replaces
+            # rediscovering the same blocked dependent inside
+            # every ancestor's closure (quadratic on a long chain
+            # ending in one pending dependent).
+            blocked_units={ui for ui, is_blocked in enumerate(blocked)
+                           if is_blocked}
+            if blocked_units:
+                required_by=[[] for _ in units]
+                for ui, pre in enumerate(prereq_units):
+                    for p in pre: required_by[p].append(ui)
+                stack=list(blocked_units)
+                while stack:
+                    u=stack.pop()
+                    for nxt in required_by[u]:
+                        if nxt not in blocked_units:
+                            blocked_units.add(nxt); stack.append(nxt)
             archived=[]; archived_units=set(); limit_skipped=set()
             slots=limit
             def closure(ui):
                 """(kind, unit_set, size): everything that must
                 archive for unit ui, itself included. kind is
-                "blocked" (an ineligible dependent stands in the
-                way), "limit" (closure exceeds the remaining
-                limit; search stops early), or "ok"."""
+                "limit" (closure exceeds the remaining limit;
+                search stops early) or "ok". Blocked units are
+                precomputed above and never reach here."""
                 seen=set(); stack=[ui]; size=0
                 while stack:
                     u=stack.pop()
                     if u in seen or u in archived_units: continue
-                    if blocked[u]: return "blocked", seen, size
                     seen.add(u); size+=len(units[u])
                     if size>slots: return "limit", seen, size
                     stack.extend(prereq_units[u]-seen)
@@ -1185,10 +1376,17 @@ class TaskQueue:
             # so a later independent task can never steal the
             # quota an earlier cycle needed to move whole.
             for ui in range(len(units)):
-                if ui in archived_units: continue
+                if ui in archived_units or ui in blocked_units:
+                    continue
                 kind, members, size=closure(ui)
-                if kind=="blocked": continue
                 if kind=="limit":
+                    # Only this root is limit-skipped, for the
+                    # skipped-reason report: the units inside its
+                    # (partial) closure are NOT marked blocked or
+                    # limit-skipped -- a smaller dependent unit
+                    # may still archive on its own later in this
+                    # same call, and nothing here is permanent
+                    # beyond the call.
                     limit_skipped.add(ui); continue
                 # Archive the closure dependent-first (a unit
                 # before the units it depends on), priority order
@@ -1380,6 +1578,8 @@ class TaskQueue:
                         t.input_request=None
                         t.notified=True  # no notification owed (above)
                         t.notification_recovery_pending=False
+                        t.notification_delivered_channels=[]
+                        self._notification_unpersisted.pop(t.id, None)
                         failed.append((t.id,pid)); queue.append(t.id)
             for tid,pid in failed:
                 self.record_event("dependency_failed", tid,
