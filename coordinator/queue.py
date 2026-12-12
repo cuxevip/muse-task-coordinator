@@ -38,7 +38,31 @@ def normalize_budget(budget):
 MAX_ARTIFACTS = 100
 MAX_CAPABILITIES = 64
 
-def _normalize_artifacts(artifacts, recover=False):
+def _artifact_entry(item):
+    """One artifact reference -> {name, url, kind?} or None.
+
+    No length limits here: the caller decides whether this reference
+    is new (limits apply) or a stored legacy reference being
+    recovered/merged (preserved exactly, never clipped -- a clipped
+    URL is a broken link, and the stored data predates the limits).
+    """
+    if isinstance(item, str):
+        name=url=item.strip()
+    elif isinstance(item, dict):
+        url=str(item.get("url") or item.get("ref") or item.get("path") or "").strip()
+        name=str(item.get("name") or url).strip()
+    else:
+        return None
+    if not name and not url: return None
+    entry={"name":name or url,"url":url}
+    if isinstance(item, dict) and item.get("kind"): entry["kind"]=str(item["kind"])
+    return entry
+
+def _check_artifact_length(entry):
+    if len(entry["name"]) > 500 or len(entry["url"]) > 4096:
+        raise ValueError("artifact name/url too long")
+
+def _normalize_artifacts(artifacts, recover=False, preserve_lengths=False):
     """-> (deduped [{name, url, kind?}], dropped_over_cap_count).
 
     The 100 cap applies AFTER dedup: merging two lists whose union
@@ -46,31 +70,23 @@ def _normalize_artifacts(artifacts, recover=False):
     recover=True is the legacy-DB path: data written before these
     request limits existed must not block startup, so over-cap
     entries are truncated (count reported to the caller) and
-    over-long name/url are clipped instead of raising.
+    over-long name/url are preserved in full instead of clipped or
+    raising. preserve_lengths=True is the merge path for already
+    stored references: lengths are preserved, but the count cap
+    still raises (the union cap is enforced by the caller).
     """
     if artifacts is not None and not isinstance(artifacts, (list, tuple)):
         if recover: return [], 0
         raise ValueError("artifacts must be an array")
     out=[]; seen=set()
     for item in artifacts or []:
-        if isinstance(item, str):
-            name=url=item.strip()
-        elif isinstance(item, dict):
-            url=str(item.get("url") or item.get("ref") or item.get("path") or "").strip()
-            name=str(item.get("name") or url).strip()
-        else:
-            continue
-        if not name and not url: continue
-        name=name or url
-        if len(name) > 500 or len(url) > 4096:
-            if not recover:
-                raise ValueError("artifact name/url too long")
-            name, url = name[:500], url[:4096]
-        if (name,url) in seen: continue
-        seen.add((name,url))
-        entry={"name":name,"url":url}
-        if isinstance(item, dict) and item.get("kind"): entry["kind"]=str(item["kind"])
-        out.append(entry)
+        entry=_artifact_entry(item)
+        if entry is None: continue
+        if not recover and not preserve_lengths:
+            _check_artifact_length(entry)
+        key=(entry["name"],entry["url"])
+        if key in seen: continue
+        seen.add(key); out.append(entry)
     if len(out) > MAX_ARTIFACTS:
         if not recover:
             raise ValueError("artifacts capped at 100 references")
@@ -87,13 +103,35 @@ def normalize_artifacts(artifacts):
 
 def recover_artifacts(artifacts):
     """Legacy stored artifacts -> (kept, dropped_count); never raises
-    on the request limits (cap/length) -- see _normalize_artifacts."""
+    on the request limits and never clips a stored name/url -- the
+    length limits apply to new references only (see
+    _normalize_artifacts). Over-cap entries still truncate."""
     return _normalize_artifacts(artifacts, recover=True)
 
 def merge_artifacts(existing, new):
-    # Dedup before the cap (inside normalize): existing+new may exceed
-    # 100 raw entries while the deduped union is within the cap.
-    return normalize_artifacts(list(existing or [])+list(new or []))
+    """Stored references + new references -> deduped union, cap 100.
+
+    Length limits apply only to NEW references: a stored legacy
+    name/url over the current limits is preserved in full, while
+    every incoming reference is length-validated (Worker parity)
+    before dedup against the stored set. Dedup runs before the
+    cap: existing+new may exceed 100 raw entries while the deduped
+    union is within the cap.
+    """
+    if new is not None and not isinstance(new, (list, tuple)):
+        raise ValueError("artifacts must be an array")
+    out, _ = _normalize_artifacts(existing, preserve_lengths=True)
+    seen={(e["name"], e["url"]) for e in out}
+    for item in new or []:
+        entry=_artifact_entry(item)
+        if entry is None: continue
+        _check_artifact_length(entry)
+        key=(entry["name"], entry["url"])
+        if key in seen: continue
+        seen.add(key); out.append(entry)
+    if len(out) > MAX_ARTIFACTS:
+        raise ValueError("artifacts capped at 100 references")
+    return out
 
 def _normalize_capabilities(caps, recover=False):
     """-> (deduped labels, dropped_over_cap_count). recover=True is
@@ -221,6 +259,14 @@ class Task:
     updated_at: float = field(default_factory=time.time)
     claim_id: str = ""      # nonce of the current claim; stale attempts differ
     created_by: str = ""    # principal that created it (idempotency scope)
+    # Legacy marker: the stored row predates created_by (absent/NULL
+    # in the DB), as opposed to an explicitly empty creator. Only
+    # the create path migrates it, and only to the deployment-mode
+    # operator scope (owner/shared/anon) currently authorized to
+    # create when that principal replays the idempotency key; it is
+    # never indexed under the empty scope and never migrates for a
+    # worker identity (workers cannot create tasks).
+    created_by_legacy: bool = False
     notified: bool = False  # terminal notification delivered (at-least-once)
 
 class TaskQueue:
@@ -228,8 +274,13 @@ class TaskQueue:
     def __init__(self):
         self._tasks={}; self._workers={}; self._lock=threading.RLock()
         self._events=[]; self._event_seq=0
-        self._idem={}          # idempotency_key -> task_id
-        self._processed={}   # scoped result keys, insertion-ordered for eviction
+        self._idem={}          # scoped create idempotency_key -> task_id
+        # Result keys, insertion-ordered for eviction. Value is the
+        # (task_id, worker) attribution bound in the same record, or
+        # None for an unattributed legacy bare key: migration of a
+        # bare key to scoped form requires that same-record binding,
+        # never separate facts (claimed_by, a result event) combined.
+        self._processed={}
         self._notification_claims=set()  # in-flight terminal notifications
 
     # ---- event trace (append-only) ----
@@ -261,36 +312,54 @@ class TaskQueue:
         return evs[-limit:]
 
     # ---- idempotent messages ----
-    def mark_processed(self, key):
+    def mark_processed(self, key, task_id="", worker=""):
         """True if key is new (caller should apply), False if duplicate.
 
-        Keys are scoped by the caller (task+worker+key); past the quota
-        the oldest keys evict -- a replay that old is stopped by the
-        terminal/claim check instead of the dedup record.
+        Keys are scoped by the caller (task+worker+key) and the
+        record binds that task+worker attribution alongside the key;
+        past the quota the oldest keys evict -- a replay that old is
+        stopped by the terminal/claim check instead of the dedup
+        record.
         """
         if not key: return True
         with self._lock:
             if key in self._processed: return False
-            self._processed[key]=True
+            self._processed[key]=(task_id, worker) \
+                if task_id and worker else None
             while len(self._processed)>MAX_PROCESSED_KEYS:
                 del self._processed[next(iter(self._processed))]
             return True
     def was_processed(self, key):
         with self._lock: return bool(key) and key in self._processed
+    def processed_attribution(self, key):
+        """(task_id, worker) bound in key's own record, or None.
+
+        None means the record is absent or unattributed (a legacy
+        bare key): it binds neither task nor executor and must never
+        be migrated or used as a global dedup on separate evidence.
+        """
+        with self._lock:
+            value=self._processed.get(key) if key else None
+            if isinstance(value, tuple) and len(value)==2 \
+                    and all(isinstance(v, str) and v for v in value):
+                return value
+            return None
     def migrate_processed_key(self, old, new):
         """Rename a processed key in place, keeping its eviction slot.
 
-        Used when a pre-scoping bare result key is verified as one
-        task+worker's committed result and migrated to scoped form:
-        the record's age (hence eviction order) is the original
-        processing time, not the migration time. False when old is
+        Used only when a pre-scoping bare result key's own record
+        binds the task+worker it is migrated for (see
+        processed_attribution): the record's age (hence eviction
+        order) is the original processing time, not the migration
+        time, and its attribution rides along. False when old is
         absent or new already present (nothing renamed).
         """
         with self._lock:
             if old not in self._processed or new in self._processed:
                 return False
             self._processed = {
-                (new if k == old else k): True for k in self._processed}
+                (new if k == old else k): v
+                for k, v in self._processed.items()}
             return True
 
     def add(self, title, prompt, depends_on=None, context="", priority=0,
@@ -334,14 +403,44 @@ class TaskQueue:
                input_request=dict(input_request) if isinstance(input_request, dict) else None)
         # Idempotency keys are scoped to the creating principal: another
         # creator reusing/guessing the same key gets its own task, never
-        # this task's envelope, and cannot pre-claim the key.
-        scoped = f"{fields['created_by']}\0{key}" if key else ""
+        # this task's envelope, and cannot pre-claim the key. The one
+        # controlled exception is the operator scope across an
+        # auth-mode change: a legacy task with the absent-created_by
+        # marker (or one created under another operator scope,
+        # owner/shared/anon) migrates to the principal currently
+        # authorized to create in this deployment mode -- "shared"
+        # in shared-token mode, "owner" in owner/identity mode,
+        # "anon" in loopback no-auth mode (the web hub derives
+        # created_by from the authenticated principal and only lets
+        # that operator reach this path; a worker identity is
+        # refused creation before it) -- when it replays the key, so
+        # a mode change never duplicates the task. An explicitly
+        # empty creator is not the legacy marker and never migrates.
+        creator = fields['created_by']
+        scoped = f"{creator}\0{key}" if key else ""
         with self._lock:
             if scoped:
                 existing=self.get_by_idempotency_key(scoped)
+                migrated=False
+                if existing is None and creator in ("owner", "shared", "anon"):
+                    for cand in self._tasks.values():
+                        if cand.idempotency_key == key and (
+                                getattr(cand, "created_by_legacy", False)
+                                or cand.created_by in ("owner", "shared", "anon")):
+                            existing=cand; migrated=True; break
                 if existing is not None:
-                    self.record_event("task_deduplicated", existing.id,
-                                      detail={"deduplicated":True})
+                    if migrated:
+                        old_scope=f"{existing.created_by}\0{key}"
+                        if self._idem.get(old_scope) == existing.id:
+                            del self._idem[old_scope]
+                        existing.created_by=creator
+                        existing.created_by_legacy=False
+                        self._idem[scoped]=existing.id
+                    self.record_event(
+                        "task_deduplicated", existing.id,
+                        detail={"deduplicated":True,
+                                **({"migrated_creator":creator}
+                                   if migrated else {})})
                     return existing
             if len(self._tasks) >= MAX_TASKS:
                 raise ValueError("task quota exceeded")
@@ -465,14 +564,25 @@ class TaskQueue:
                 return t,False,"max_concurrency"
             self._claim_locked(t,worker)
             return t,True,None
-    def claim_next(self, worker, capabilities=None):
+    def claim_next(self, worker, capabilities=None, max_concurrency=None):
         """Atomically claim the next ready task for a worker, or None.
 
         Capacity check, task selection and the status change happen in
         one critical section, so concurrent claims by the same worker
-        can never exceed max_concurrency. capabilities=None uses the
-        registered card; an explicit value overrides it.
+        can never exceed the effective limit. capabilities=None uses
+        the registered card; an explicit value overrides it.
+        max_concurrency is a per-request ceiling only: the effective
+        limit is min(registered card, max_concurrency) computed
+        inside the lock, so a claim request can tighten the card for
+        this claim but can never raise it (the web hub folds any
+        identity ceiling into this value before calling). Omitting it
+        uses the registered card limit alone. The card itself is
+        never rewritten here -- only register_worker changes it.
         """
+        if max_concurrency is not None and (
+                type(max_concurrency) is not int
+                or not 1 <= max_concurrency <= 32):
+            raise ValueError("max_concurrency must be between 1 and 32")
         with self._lock:
             if not valid_worker_name(worker): return None
             if capabilities is None:
@@ -480,7 +590,10 @@ class TaskQueue:
                 caps=_stored_capability_set(card.get("capabilities"))
             else:
                 caps=set(normalize_capabilities(capabilities))
-            if self._active_count_locked(worker)>=self._max_concurrency_locked(worker):
+            limit=self._max_concurrency_locked(worker)
+            if max_concurrency is not None:
+                limit=min(limit, max_concurrency)
+            if self._active_count_locked(worker)>=limit:
                 return None
             ready=self._ready_locked(caps)
             if not ready: return None
@@ -502,7 +615,12 @@ class TaskQueue:
                     # Insertion order is the eviction order: persistence
                     # must restore exactly this retained window, oldest
                     # first, or a restart would evict the wrong keys.
-                    "processed":list(self._processed)}
+                    # Attribution rides in the same snapshot so a key
+                    # and its task+worker binding persist together.
+                    "processed":list(self._processed),
+                    "processed_attribution":{
+                        k: v for k, v in self._processed.items()
+                        if isinstance(v, tuple) and len(v)==2}}
 
     # ---- terminal notification (at-least-once, no duplicates) ----
     def claim_notification(self, tid):

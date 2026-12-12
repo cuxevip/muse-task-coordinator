@@ -49,7 +49,8 @@ from urllib.parse import urlparse, parse_qs
 from . import __version__
 from .protocol import (task_envelope, apply_message_outcome,
                        ResultRejected, InvalidTransition, contains_secret,
-                       normalize_input_request, is_legacy_result_replay)
+                       normalize_input_request, is_legacy_result_replay,
+                       is_terminal_notification_recovery)
 from .identity import parse_worker_tokens, check_token_strength, valid_worker_name
 
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
@@ -77,7 +78,9 @@ TEMPLATES = {
 
 def _task_dict(t):
     return {"id": t.id, "title": t.title, "status": t.status.value,
-            "claimed_by": t.claimed_by, "created_by": getattr(t, "created_by", ""),
+            "claimed_by": t.claimed_by,
+            # Legacy-marker tasks output "" until migrated (Worker parity)
+            "created_by": getattr(t, "created_by", "") or "",
             "result": t.result, "error": t.error,
             "priority": t.priority, "retries": t.retries,
             "required_capabilities": list(getattr(t, "required_capabilities", []) or []),
@@ -366,10 +369,12 @@ async function exportMarkdown() {{
                 try:
                     # Dedup flag read in the same critical section as the
                     # insert, so concurrent same-key posts report exactly
-                    # one creation.
+                    # one creation. Pre-existing id (not just an exact
+                    # scoped-key hit) counts: a legacy/operator-scope
+                    # key migrated to this creator in queue.add is a
+                    # deduplication too, and must report 200.
                     with queue._lock:
-                        dedup = bool(key and queue.get_by_idempotency_key(
-                            f"{creator}\0{key}"))
+                        before_ids = set(queue._tasks)
                         t = queue.add(body.get("title", "task"), body.get("prompt", ""),
                                       depends_on=body.get("depends_on"), context=body.get("context", ""),
                                       priority=body.get("priority", 0),
@@ -383,6 +388,7 @@ async function exportMarkdown() {{
                                       task_ledger=body.get("task_ledger"),
                                       progress_ledger=body.get("progress_ledger"),
                                       created_by=creator)
+                        dedup = t.id in before_ids
                 except (ValueError, TypeError) as e:
                     code = 429 if "quota" in str(e) else 400
                     return self._send(code, json.dumps({"error": str(e)}))
@@ -395,19 +401,34 @@ async function exportMarkdown() {{
             elif path == "/api/claim":
                 worker = body.get("worker", "anon")
                 caps = body.get("capabilities", body.get("caps"))
+                # The request's max_concurrency (already folded with
+                # any identity ceiling by _identity_gate) is a
+                # per-claim ceiling, never a card update: writing it
+                # to the registered card first would let any claim
+                # request raise its own limit. Validate it before
+                # touching the card so a bad value changes nothing.
+                requested_mc = body.get("max_concurrency")
+                if requested_mc is not None and (
+                        type(requested_mc) is not int
+                        or not 1 <= requested_mc <= 32):
+                    return self._send(400, json.dumps(
+                        {"error": "max_concurrency must be between 1 and 32"}))
                 try:
                     queue.register_worker(  # None keeps registered card fields
                         worker, caps, tools=body.get("tools"),
                         model_tier=body.get("model_tier"),
                         cost_level=body.get("cost_level"),
-                        max_concurrency=body.get("max_concurrency"))
+                        max_concurrency=None)
                 except (ValueError, TypeError) as e:
                     return self._send(400, json.dumps({"error": str(e)}))
                 # Capacity check + selection + claim are one atomic
-                # queue operation: concurrent claims by this worker can
-                # never both pass a stale active_count. caps=None inside
-                # claim_next falls back to the registered card.
-                t = queue.claim_next(worker, caps)
+                # queue operation at min(requested, registered card):
+                # concurrent claims by this worker can never both pass
+                # a stale active_count or a just-raised card. caps=None
+                # inside claim_next falls back to the registered card;
+                # no requested ceiling uses the card limit alone.
+                t = queue.claim_next(worker, caps,
+                                     max_concurrency=requested_mc)
                 persist()
                 if t is None: return self._send(204, b"")  # at capacity / none ready
                 self._send(200, json.dumps(task_envelope(t, queue),
@@ -423,10 +444,16 @@ async function exportMarkdown() {{
                     # top-level "question" format, which the raw-field
                     # scan missed (a hub token there was stored and
                     # broadcast); discarded raw values are not scanned,
-                    # so a clean legacy question still passes.
+                    # so a clean legacy question still passes. A
+                    # non-text question is a 400 on both hubs (Worker
+                    # parity), never stringified and stored.
                     if body.get("type") == "input_required":
-                        stored = {"input_request":
-                                  normalize_input_request(body)}
+                        try:
+                            stored = {"input_request":
+                                      normalize_input_request(body)}
+                        except ValueError as e:
+                            return self._send(
+                                400, json.dumps({"error": str(e)}))
                     else:
                         stored = {k: body.get(k) for k in
                                   ("result", "error", "artifacts")}
@@ -438,25 +465,33 @@ async function exportMarkdown() {{
                 if body.get("type") in ("result", "input_required", "heartbeat") \
                         and not body.get("claim_id") and not (
                             body.get("type") == "result"
-                            and body.get("idempotency_key")
-                            and (queue.was_processed(
-                                f"{body.get('task_id','')}\0{body.get('worker','')}"
-                                f"\0{body['idempotency_key']}")
-                                or is_legacy_result_replay(
-                                    queue, body.get("task_id"),
-                                    body.get("worker"),
-                                    str(body["idempotency_key"])))):
+                            and ((body.get("idempotency_key")
+                                  and (queue.was_processed(
+                                      f"{body.get('task_id','')}\0{body.get('worker','')}"
+                                      f"\0{body['idempotency_key']}")
+                                      or is_legacy_result_replay(
+                                          queue, body.get("task_id"),
+                                          body.get("worker"),
+                                          str(body["idempotency_key"]))))
+                                 or is_terminal_notification_recovery(
+                                     queue, body.get("task_id"),
+                                     body.get("worker"),
+                                     str(body.get("idempotency_key")
+                                         or "")))):
                     # Worker names are visible to every token holder;
                     # without the per-claim nonce anyone could forge a
                     # result for another worker's running task. The
-                    # only claim_id-less replays allowed are dedups:
-                    # the scoped record, or a pre-upgrade bare record
-                    # verified against this terminal task and its
-                    # executor (protocol migrates it to scoped form
-                    # under the lock; a bare global key alone, a wrong
-                    # worker, or a non-terminal task never qualifies),
-                    # so a result committed before the upgrade can
-                    # still recover its undelivered notification.
+                    # only claim_id-less replays allowed are dedups
+                    # and notification recovery: the scoped record, a
+                    # pre-upgrade bare record whose own attribution
+                    # binds this task and executor (protocol migrates
+                    # it to scoped form under the lock; a bare global
+                    # key alone or a wrong worker never qualifies), or
+                    # an un-notified terminal task replayed by its
+                    # executor, which recovers the undelivered
+                    # notification independently of any key -- the
+                    # payload is never applied and no other task's
+                    # key is migrated away.
                     return self._send(409, '{"error":"claim_id required"}')
                 try: outcome = apply_message_outcome(queue, body)
                 except ResultRejected as e:  # acceptance/size/secret guard

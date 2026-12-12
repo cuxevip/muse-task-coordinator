@@ -34,10 +34,14 @@ const displayText = (v) => typeof v === "string" ? v : v == null ? "" : JSON.str
 // Artifact references: strings or {name,url|ref|path} -> [{name,url,kind?}], deduped.
 // Shared field-length validation for create and result-merge: a new
 // reference with name > 500 or url > 4096 is rejected (throws) before
-// anything is stored or any idempotency key is consumed. recover=true
-// is only for legacy stored rows predating the limits: over-long
-// fields are clipped instead of blocking every later read/merge
-// (Python store parity).
+// anything is stored or any idempotency key is consumed. Lengths are
+// Unicode code points (Python len parity), not UTF-16 code units: a
+// 251-character non-BMP name is 502 UTF-16 units but within the cap.
+// recover=true is only for legacy stored rows predating the limits:
+// over-long fields are preserved verbatim -- the limits gate new
+// references only, and clipping a stored URL would destroy it.
+const exceedsCodePoints = (s, cap) =>
+  s.length > cap && [...s].length > cap;
 function normalizeArtifacts(list, recover = false) {
   const out = [], seen = new Set();
   if (!Array.isArray(list)) return out;
@@ -50,11 +54,9 @@ function normalizeArtifacts(list, recover = false) {
     } else continue;
     if (!name && !url) continue;
     name = name || url;
-    if (name.length > MAX_ARTIFACT_NAME || url.length > MAX_ARTIFACT_URL) {
-      if (!recover) throw new Error("artifact name/url too long");
-      name = name.slice(0, MAX_ARTIFACT_NAME);
-      url = url.slice(0, MAX_ARTIFACT_URL);
-    }
+    if (!recover && (exceedsCodePoints(name, MAX_ARTIFACT_NAME) ||
+                     exceedsCodePoints(url, MAX_ARTIFACT_URL)))
+      throw new Error("artifact name/url too long");
     const key = name + "\0" + url;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -62,7 +64,19 @@ function normalizeArtifacts(list, recover = false) {
   }
   return out;
 }
-const mergeArtifacts = (a, b) => normalizeArtifacts([...(a || []), ...(b || [])]);
+// Result merge: stored references are kept verbatim (recover), only
+// the incoming references are length-validated; dedup spans both.
+function mergeArtifacts(existing, incoming) {
+  const out = normalizeArtifacts(existing, true);
+  const seen = new Set(out.map(a => a.name + "\0" + a.url));
+  for (const a of normalizeArtifacts(incoming)) {
+    const key = a.name + "\0" + a.url;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(a);
+  }
+  return out;
+}
 // The input_request object a message will actually store, normalized
 // BEFORE any credential scan: a dict input_request wins as-is, a bare
 // string becomes {question}, anything else (missing/non-dict) falls
@@ -70,11 +84,23 @@ const mergeArtifacts = (a, b) => normalizeArtifacts([...(a || []), ...(b || [])]
 // the full pattern scan, storage and the event trace must all use
 // this one object -- scanning the raw fields both misses the legacy
 // question and false-positives on discarded values (Python parity).
+// A legacy question that is present but not text is a controlled
+// 400 (never coerced via String(...), which would store garbage
+// like "[object Object]"); a missing/null question keeps the empty
+// default, and a question discarded by a dict/string input_request
+// is not validated at all.
 function normalizeInputRequest(body) {
   const req = body?.input_request;
   if (isObj(req)) return req;
   if (typeof req === "string") return { question: req };
-  return { question: String(body?.question || "") };
+  const question = body?.question;
+  if (question == null) return { question: "" };
+  if (typeof question !== "string") {
+    const e = new Error("question must be a string");
+    e.status = 400;
+    throw e;
+  }
+  return { question };
 }
 // Capability / tool labels: list or comma string -> deduped list.
 function normalizeCaps(caps) {
@@ -129,10 +155,10 @@ function normalizeTask(t) {
   t.created_at = t.created_at || now();
   t.updated_at = t.updated_at || t.created_at;
   t.depends_on = repairDependsOn(t.depends_on);
-  // Legacy rows written before the artifact limits existed recover by
-  // clipping over-long name/url, dedup + truncation to the cap
-  // (Python store parity), never by blocking every later result
-  // merge on an over-limit stored list.
+  // Legacy rows written before the artifact limits existed keep
+  // over-long name/url verbatim (dedup + truncation to the count
+  // cap only), never by blocking every later result merge on an
+  // over-limit stored list or destroying a stored URL by clipping.
   t.artifacts = normalizeArtifacts(t.artifacts, true).slice(0, MAX_ARTIFACTS);
   t.required_capabilities = t.required_capabilities || [];
   t.claim_id = t.claim_id || "";
@@ -301,8 +327,9 @@ function validateResult(t, body) {
   // (same name+url, whether already stored or repeated in this
   // submission) do not consume slots: dedup happens inside
   // mergeArtifacts, before the count. The same merge enforces the
-  // shared name/url length limits on the incoming references
-  // (stored ones were already clipped by normalizeTask recovery).
+  // shared name/url length limits on the incoming references only;
+  // stored legacy references are preserved verbatim, never rejected
+  // or clipped for exceeding limits that postdate them.
   let mergedArtifacts;
   try { mergedArtifacts = mergeArtifacts(t.artifacts, body.artifacts ?? []); }
   catch (e) { return e.message; }
@@ -595,9 +622,21 @@ export class CoordinatorHub {
   // and falls through to the normal result path: a current claim
   // applies its result and writes its own scoped record, a terminal
   // replay gets the usual 409, and the legacy record is left as-is.
+  // A raw key that itself spells a full current scoped key for this
+  // task+worker ("<task>\0<worker>\0<raw>") is never legacy evidence:
+  // the record it resolves to is the current scoped record of that
+  // inner raw key, indistinguishable in shape from a pre-upgrade
+  // record, and treating it as legacy would swallow this different
+  // key's submission as a replay. It falls through to normal result
+  // validation instead; replaying the inner raw key itself still
+  // deduplicates through its scoped record before this is reached.
   async legacyResultRecovery(t, body, rawKey) {
     const worker = body.worker || "";
     if (!worker || !rawKey) return null;
+    const scopedPrefix = `${t.id}\0${worker}\0`;
+    if (rawKey.startsWith(scopedPrefix) &&
+        rawKey.length > scopedPrefix.length)
+      return null;
     const legacyEntry =
       await this.state.storage.get(processedEntryKey(rawKey));
     if (legacyEntry?.key === rawKey && legacyEntry.task_id === t.id &&
@@ -1163,8 +1202,14 @@ export class CoordinatorHub {
       // Normalize input_request first; the precheck below, the full
       // scan in the input_required branch, storage and the event
       // trace all use this same object.
-      const inputRequest = body.type === "input_required"
-        ? normalizeInputRequest(body) : null;
+      let inputRequest = null;
+      if (body.type === "input_required") {
+        try { inputRequest = normalizeInputRequest(body); }
+        catch (e) {  // non-text legacy question: controlled 400
+          if (e.status) return json({ error: e.message }, e.status);
+          throw e;
+        }
+      }
       if (["result", "input_required"].includes(body.type) &&
           containsSecret(body.type === "input_required"
               ? { input_request: inputRequest }

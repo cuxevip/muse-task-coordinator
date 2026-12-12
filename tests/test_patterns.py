@@ -332,13 +332,15 @@ class RunCappedTest(unittest.TestCase):
 
     @staticmethod
     def _background_cmd(pidfile, parent_tail, *, ignore_term=False,
-                        redirect_grandchild=False):
+                        redirect_grandchild=False, escaped=False):
         # Parent spawns a grandchild that records its pid then sleeps
         # 30s (far beyond any test bound, so only group termination
         # can end it), waits for the pid file so the pid is known even
         # if cleanup kills the grandchild immediately, then runs
         # parent_tail. The grandchild inherits the pipes unless
-        # redirect_grandchild sends its stdio to DEVNULL.
+        # redirect_grandchild sends its stdio to DEVNULL. With
+        # escaped=True it starts its own session, so no group signal
+        # can reach it while it still holds the inherited pipes.
         grandchild = (
             "import os,signal,time;"
             + ("signal.signal(signal.SIGTERM,signal.SIG_IGN);"
@@ -348,7 +350,7 @@ class RunCappedTest(unittest.TestCase):
               "f.close();time.sleep(30)")
         popen_kw = (",stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,"
                     "stderr=subprocess.DEVNULL" if redirect_grandchild
-                    else "")
+                    else ",start_new_session=True" if escaped else "")
         parent = (
             "import os,subprocess,sys,time;"
             f"subprocess.Popen([sys.executable,'-c',{grandchild!r}]"
@@ -541,6 +543,64 @@ class RunCappedTest(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix",
                          "process-group termination is POSIX")
+    def test_reader_join_capped_by_command_deadline(self):
+        # Child exits just before the deadline while a grandchild
+        # holds the pipes: the reader join gets only the time left
+        # to the deadline, not a fresh full join grace past it.
+        # Cleanup still kills the grandchild first, then the failure
+        # is TimeoutExpired (a fixed-grace join would instead raise
+        # the unfinished-I/O RuntimeError after the grace).
+        for name, mod, fn in self.IMPLS:
+            with self.subTest(impl=name):
+                elapsed, _exc = self._assert_background_killed(
+                    mod, fn,
+                    lambda pidfile: self._background_cmd(
+                        pidfile,
+                        "time.sleep(0.8);print('hi',flush=True)"),
+                    subprocess.TimeoutExpired, timeout=1)
+                self.assertLess(elapsed, 5)
+
+    @unittest.skipUnless(os.name == "posix",
+                         "process-group termination is POSIX")
+    def test_escaped_session_grandchild_bounded_failure(self):
+        # Grandchild escapes into its own session holding stdout, so
+        # group SIGTERM/SIGKILL cannot reach it and the reader thread
+        # never confirms completion: the run must still fail within
+        # its bounds -- not hang joining the reader, and not close
+        # stdout synchronously under the blocked reader (which can
+        # wait on the pipe lock). The grandchild is therefore still
+        # alive when the failure returns; the test then kills it
+        # directly so nothing is left behind.
+        for name, mod, fn in self.IMPLS:
+            with self.subTest(impl=name):
+                with tempfile.TemporaryDirectory() as td:
+                    pidfile = os.path.join(td, "pid")
+                    cmd = self._background_cmd(
+                        pidfile, "print('hi',flush=True)",
+                        escaped=True)
+                    original_join = mod._THREAD_JOIN_TIMEOUT
+                    mod._THREAD_JOIN_TIMEOUT = 0.3
+                    pid = None
+                    try:
+                        start = time.monotonic()
+                        with self.assertRaisesRegex(
+                                RuntimeError, "did not finish"):
+                            fn(cmd, "", timeout=30)
+                        elapsed = time.monotonic() - start
+                        pid = self._wait_pidfile(pidfile, timeout=3)
+                        self.assertTrue(
+                            self._pid_alive(pid),
+                            "escaped grandchild should outlive the "
+                            "bounded failure return")
+                        self.assertLess(elapsed, 5)
+                    finally:
+                        mod._THREAD_JOIN_TIMEOUT = original_join
+                        self._force_kill_pidfile_group(pidfile)
+                    if pid is not None:
+                        self._assert_pid_dead(pid)
+
+    @unittest.skipUnless(os.name == "posix",
+                         "process-group termination is POSIX")
     def test_interrupt_kills_background_grandchild(self):
         # The command runs in its own session, so terminal SIGINT no
         # longer reaches it directly: KeyboardInterrupt must terminate
@@ -645,7 +705,11 @@ class RunCappedTest(unittest.TestCase):
         # grandchild ignores SIGTERM, so only force-termination ends
         # it. Interrupt both during the terminate grace and at the
         # SIGKILL itself; cleanup must still force-kill, reclaim
-        # bounded, and only then propagate KeyboardInterrupt.
+        # bounded, and only then propagate KeyboardInterrupt. The
+        # grace SIGINT is injected synchronously on cleanup's first
+        # join after SIGTERM (explicit handshake below), never via a
+        # Timer that scheduling delay could land after cleanup had
+        # already finished.
         for name, mod, fn in self.IMPLS:
             for point in ("grace", "reclaim"):
                 with self.subTest(impl=name, point=point):
@@ -657,29 +721,39 @@ class RunCappedTest(unittest.TestCase):
                         original_signal = mod._signal_tree
                         original_join = mod._THREAD_JOIN_TIMEOUT
                         mod._THREAD_JOIN_TIMEOUT = 0.3
-                        calls, timers, injected = [], [], []
+                        calls, injected, armed = [], [], []
 
                         def signal_wrapper(p, force,
                                            _orig=original_signal,
                                            _point=point):
                             calls.append(force)
-                            if not injected and (
-                                    (_point == "grace" and not force)
-                                    or (_point == "reclaim" and force)):
+                            if _point == "reclaim" and force \
+                                    and not injected:
+                                # Interrupt before the SIGKILL
+                                # lands; the retry must still kill.
                                 injected.append(True)
-                                if _point == "grace":
-                                    timer = threading.Timer(
-                                        0.1, lambda: os.kill(
-                                            os.getpid(), signal.SIGINT))
-                                    timers.append(timer)
-                                    timer.start()
-                                else:
-                                    # Interrupt before the SIGKILL
-                                    # lands; the retry must still kill.
-                                    os.kill(os.getpid(), signal.SIGINT)
-                            return _orig(p, force)
+                                os.kill(os.getpid(), signal.SIGINT)
+                            result = _orig(p, force)
+                            if _point == "grace" and not force:
+                                # SIGTERM sent: cleanup is entering
+                                # the terminate grace. Arm the join
+                                # handshake so SIGINT is delivered
+                                # synchronously inside that grace,
+                                # however long scheduling takes --
+                                # cleanup cannot finish first.
+                                armed.append(True)
+                            return result
+
+                        original_join_method = threading.Thread.join
+
+                        def join_wrapper(thread, timeout=None):
+                            if armed and not injected:
+                                injected.append(True)
+                                os.kill(os.getpid(), signal.SIGINT)
+                            return original_join_method(thread, timeout)
 
                         mod._signal_tree = signal_wrapper
+                        threading.Thread.join = join_wrapper
                         try:
                             start = time.monotonic()
                             with self.assertRaises(KeyboardInterrupt):
@@ -690,9 +764,9 @@ class RunCappedTest(unittest.TestCase):
                         finally:
                             mod._signal_tree = original_signal
                             mod._THREAD_JOIN_TIMEOUT = original_join
-                            for timer in timers:
-                                timer.cancel()
+                            threading.Thread.join = original_join_method
                             self._force_kill_pidfile_group(pidfile)
+                        self.assertTrue(injected)
                         self.assertTrue(calls and calls[0] is False)
                         self.assertIn(True, calls)
                         self.assertLess(elapsed, 5)

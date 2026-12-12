@@ -253,39 +253,80 @@ def _scoped_result_key(task_id, worker, raw_key):
     return f"{task_id}\0{worker}\0{raw_key}" if raw_key else ""
 
 def _legacy_result_verified(queue, t, worker, raw_key):
-    """True only for a pre-scoping result record that can be tied to
-    this exact task and executor.
+    """True only when ONE persistent record binds task+executor+key.
 
     Before scoped keys, processed_keys held the bare idempotency key
-    (global). That record alone must never dedup a result -- reusing
-    the key on another task or as another worker is a new result.
-    It is verifiable as THIS task's committed result only when the
-    task is terminal (done/failed, so the result was applied and
-    claimed_by still names the executor), the presenter is that
-    executor, and the bare key is still in the processed set. A key
-    containing the scope separator is scoped-format, never legacy:
-    treating another task's scoped record as a bare key would steal
-    its dedup entry.
+    (global, unattributed). That record alone must never dedup a
+    result or migrate: reusing the key on another task or as
+    another worker is a new result, and combining separate facts --
+    the bare key exists, the task is terminal, claimed_by names the
+    presenter, a result event names the presenter -- does not prove
+    the key was this executor's for this task (worker A may have
+    submitted the keyed attempt, worker B a later one; migrating on
+    that basis would steal A's record and swallow B's result).
+    Migration requires the bare key's own stored record to carry
+    the (task_id, worker) attribution matching this task and
+    presenter exactly. A key containing the scope separator is
+    scoped-format, never legacy: treating another task's scoped
+    record as a bare key would steal its dedup entry.
     """
     return bool(raw_key) and isinstance(raw_key, str) \
         and len(raw_key) <= 256 and "\0" not in raw_key \
         and isinstance(worker, str) and bool(worker) \
         and t is not None \
-        and t.status in (TaskStatus.DONE, TaskStatus.FAILED) \
-        and t.claimed_by == worker \
-        and queue.was_processed(raw_key)
+        and queue.processed_attribution(raw_key) == (t.id, worker)
 
 def is_legacy_result_replay(queue, task_id, worker, raw_key):
     """Web pre-check twin of the protocol's legacy migration: may a
-    claim_id-less result replay proceed to apply_message, where the
-    bare pre-upgrade record is migrated to its scoped form under the
-    queue lock and the un-notified terminal state is recovered?
-    Anything unverifiable stays subject to the claim_id requirement.
+    claim_id-less result replay proceed to apply_message, where a
+    bare pre-upgrade record whose own attribution binds this task
+    and executor is migrated to its scoped form under the queue
+    lock? Anything unattributed stays subject to the claim_id
+    requirement (or the independent notification recovery below).
     """
     if not isinstance(task_id, str) or not task_id:
         return False
     return _legacy_result_verified(queue, queue.get(task_id),
                                    worker, raw_key)
+
+def _terminal_notification_recovery(queue, t, worker, raw_key=""):
+    """True for an un-notified OLD terminal task replayed by its
+    executor.
+
+    Independent of key attribution: an unattributed legacy terminal
+    state (done/failed, notification never delivered) recovers its
+    notification on the executor's replay without borrowing a
+    global bare key for dedup and without migrating (stealing) a
+    key that may belong to another task. "Old" is evidenced by the
+    task's absent-created_by legacy marker, or by the replay
+    presenting a bare-format key still in the processed set (a
+    pre-scoping record; DBs an interim version already stamped
+    have no marker left). A fresh terminal task meets neither and
+    keeps the usual InvalidTransition -- its keyed replay already
+    dedups via the scoped record. The replay payload is never
+    applied, the stored terminal state stands, and delivery stays
+    exactly-once via the notified flag / claim_notification.
+    """
+    if t is None or not isinstance(worker, str) or not worker \
+            or t.status not in (TaskStatus.DONE, TaskStatus.FAILED) \
+            or t.claimed_by != worker \
+            or getattr(t, "notified", False):
+        return False
+    if getattr(t, "created_by_legacy", False):
+        return True
+    return bool(raw_key) and isinstance(raw_key, str) \
+        and len(raw_key) <= 256 and "\0" not in raw_key \
+        and queue.was_processed(raw_key)
+
+def is_terminal_notification_recovery(queue, task_id, worker, raw_key=""):
+    """Web pre-check twin of _terminal_notification_recovery: may a
+    claim_id-less result replay proceed to apply_message purely to
+    recover the undelivered terminal notification?
+    """
+    if not isinstance(task_id, str) or not task_id:
+        return False
+    return _terminal_notification_recovery(
+        queue, queue.get(task_id), worker, raw_key)
 
 def normalize_input_request(msg):
     """The input_request dict a message will actually store.
@@ -297,11 +338,29 @@ def normalize_input_request(msg):
     before applying (the web hub's exact hub-token check) must scan
     this normalized value -- scanning the raw fields both misses the
     legacy question and false-positives on discarded values.
+
+    A question that is present but not text (number/bool/list/
+    object) raises ValueError -- the web hub maps it to 400, and a
+    direct protocol caller gets the same rejection -- instead of
+    being stringified into "123" / "{'x': 1}" and stored. That
+    applies to the legacy top-level question and to a dict
+    input_request's own question alike. A missing/null question
+    still normalizes to "". A top-level question discarded by a
+    dict/string input_request is neither stored nor validated.
     """
     req = msg.get("input_request")
     if isinstance(req, str): return {"question": req}
     if not isinstance(req, dict):
-        return {"question": str(msg.get("question") or "")}
+        question = msg.get("question")
+        if question is None: return {"question": ""}
+        if not isinstance(question, str):
+            raise ValueError("question must be a string")
+        return {"question": question}
+    question = req.get("question")
+    if question is None:
+        return {**req, "question": ""} if "question" in req else req
+    if not isinstance(question, str):
+        raise ValueError("question must be a string")
     return req
 
 def _require_claim(t, worker, typ, msg=None):
@@ -424,18 +483,26 @@ def _apply_message_locked(queue, msg):
                                detail={"deduplicated": True})
             return t, True
         if _legacy_result_verified(queue, t, worker, raw_key):
-            # Result committed before the scoped-key upgrade (bare key
-            # in SQLite) whose terminal notification may never have
-            # been delivered: migrate the record to its scoped form
-            # (same eviction slot) and treat the replay as the dedup
-            # it is, so the caller can recover the notification from
-            # the terminal snapshot. Unverifiable bare keys fall
-            # through to the claim check below and are never accepted
-            # as a global dedup.
+            # The bare key's own persistent record binds this task
+            # and executor: migrate it to scoped form (same eviction
+            # slot, attribution rides along) and treat the replay as
+            # the dedup it is, so the caller can also recover an
+            # undelivered terminal notification from the snapshot.
             queue.migrate_processed_key(raw_key, key)
             queue.record_event("message_deduplicated", t.id, worker=worker,
                                detail={"deduplicated": True,
                                        "legacy_key_migrated": True})
+            return t, True
+        if _terminal_notification_recovery(queue, t, worker, raw_key):
+            # Unattributed legacy terminal state: recover the
+            # undelivered notification independently -- no global
+            # bare key is borrowed for dedup, no other task's key is
+            # migrated away, and the replay payload is not applied.
+            # The caller notifies from the terminal snapshot exactly
+            # once (notified flag / claim_notification).
+            queue.record_event("message_deduplicated", t.id, worker=worker,
+                               detail={"deduplicated": True,
+                                       "notification_recovery": True})
             return t, True
         _require_claim(t, worker, typ, msg)
         reason = validate_result(t, msg)
@@ -443,14 +510,27 @@ def _apply_message_locked(queue, msg):
             queue.record_event("result_rejected", t.id, worker=worker,
                                detail={"reason": reason})
             raise ResultRejected(reason)
-        if key and not queue.mark_processed(key):
+        # Merge before marking the key: a rejected merge (over-cap /
+        # over-long new reference) must neither store the result nor
+        # consume the idempotency key, so a corrected resubmission
+        # under the same key still applies. It is a guarded-result
+        # rejection (web 422, Worker parity), not a bare ValueError.
+        try:
+            merged_artifacts = merge_artifacts(
+                getattr(t, "artifacts", []), msg["artifacts"]) \
+                if msg.get("artifacts") else None
+        except ValueError as e:
+            queue.record_event("result_rejected", t.id, worker=worker,
+                               detail={"reason": str(e)})
+            raise ResultRejected(str(e))
+        if key and not queue.mark_processed(key, t.id, worker):
             # Unreachable under the queue lock; kept as a hard guard so a
             # duplicate can never be applied twice.
             queue.record_event("message_deduplicated", t.id, worker=worker,
                                detail={"deduplicated": True})
             return t, True
-        if msg.get("artifacts"):
-            t.artifacts = merge_artifacts(getattr(t, "artifacts", []), msg["artifacts"])
+        if merged_artifacts is not None:
+            t.artifacts = merged_artifacts
         if msg.get("ok"):
             t.status = TaskStatus.DONE; t.result = msg.get("result", ""); t.error = ""
             ev = "task_done"

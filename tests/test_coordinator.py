@@ -239,9 +239,10 @@ class TestV050(unittest.TestCase):
         q2=SQLiteStore(path).load()
         t=q2.get(a.id)
         self.assertEqual(t.artifacts,[{"name":"out","url":"https://example.com/o"}])
-        # explicitly empty creator round-trips as "" (only a DB whose
-        # created_by column was missing migrates rows to "owner")
+        # explicitly empty creator round-trips as "" and is not the
+        # legacy marker (only a missing created_by column / NULL is)
         self.assertEqual(t.created_by,"")
+        self.assertFalse(t.created_by_legacy)
         self.assertEqual(q2.add("A","p",idempotency_key="k1",
                                 created_by="").id,a.id)  # dedup after restart
         self.assertNotEqual(q2.add("A","p",idempotency_key="k1",
@@ -298,13 +299,21 @@ class TestCapsStateExportDemo(unittest.TestCase):
         # no caps: high-priority research task is skipped, any-task claimed
         code,env=post("/api/claim",{"worker":"plain"})
         self.assertEqual(env["task"]["title"],"any-task")
-        # caps via claim body (max_concurrency=2: scholar claims again below
-        # while this task is still running; default 1 would return 204)
+        # caps via claim body; the claim's max_concurrency=2 is a
+        # per-request ceiling only and must not raise the registered
+        # card (default 1), so a second claim is still 204 until the
+        # card itself is registered with max_concurrency=2
         code,env=post("/api/claim",{"worker":"scholar","caps":"research","max_concurrency":2})
         self.assertEqual(env["task"]["title"],"research-task")
         self.assertEqual(env["task"]["required_capabilities"],["research"])
-        # registered caps survive a later claim without caps field
+        self.assertEqual(q.get_worker("scholar")["max_concurrency"],1)
         q.add("research-2","p",required_capabilities=["research"])
+        code,env=post("/api/claim",{"worker":"scholar","max_concurrency":2})
+        self.assertEqual(code,204); self.assertIsNone(env)
+        code,_=post("/api/workers",{"worker":"scholar","max_concurrency":2})
+        self.assertEqual(code,201)
+        # registered caps survive a later claim without caps field, and
+        # omitting max_concurrency uses the registered card limit
         code,env=post("/api/claim",{"worker":"scholar"})
         self.assertEqual(env["task"]["title"],"research-2")
         srv.shutdown()
@@ -1571,7 +1580,13 @@ class TestCodeRabbitPR4(unittest.TestCase):
     ordered processed-key window, stored-input hub-token scan.
     Round 3: invalid worker name on direct claim vs quota, atomic
     created_by migration, pre-upgrade bare result-key notification
-    recovery scoped to task+executor."""
+    recovery scoped to task+executor.
+    Round 4: legacy result-key migration only on same-record
+    task+executor+key evidence (unattributed terminal state recovers
+    its notification independently), shared-mode legacy create
+    migration by the currently authorized operator, legacy artifact
+    URL preservation, server unset-vs-{} worker tokens, non-text
+    legacy question 400."""
     OWNER = "owner-token-0123456789abcdef01234"
     SHARED = "shared-token-0123456789abcdef0123"
     W2 = "worker2-token-0123456789abcdef012"
@@ -1725,6 +1740,85 @@ class TestCodeRabbitPR4(unittest.TestCase):
         with self.assertRaises(ValueError):  # strict int, like register
             apply_message(q, claim_msg(x.id, "w", max_concurrency="2"))
 
+    def test_claim_next_request_ceiling_never_raises_card(self):
+        import threading
+        # queue level, concurrent: card 1 + request 32 claims exactly
+        # one task, and the card is never rewritten by claiming
+        q = TaskQueue(); q.register_worker("w", max_concurrency=1)
+        for i in range(8):
+            q.add(f"T{i}", "p")
+        claimed = []
+        def claim():
+            t = q.claim_next("w", max_concurrency=32)
+            if t is not None:
+                claimed.append(t.id)
+        threads = [threading.Thread(target=claim) for _ in range(8)]
+        for th in threads: th.start()
+        for th in threads: th.join()
+        self.assertEqual(len(claimed), 1)
+        self.assertEqual(q.get_worker("w")["max_concurrency"], 1)
+        # a lower request ceiling tightens this claim only; omitting
+        # it falls back to the registered card limit
+        q = TaskQueue(); q.register_worker("w", max_concurrency=4)
+        for i in range(3):
+            q.add(f"T{i}", "p")
+        self.assertIsNotNone(q.claim_next("w", max_concurrency=1))
+        self.assertIsNone(q.claim_next("w", max_concurrency=1))
+        self.assertIsNotNone(q.claim_next("w"))
+        self.assertEqual(q.get_worker("w")["max_concurrency"], 4)
+        for bad in (0, 33, 1.5, True, "2"):
+            with self.assertRaises(ValueError):
+                q.claim_next("w", max_concurrency=bad)
+        # web /api/claim, concurrent: request 32 cannot raise card 1
+        q = TaskQueue(); q.register_worker("w", max_concurrency=1)
+        for i in range(8):
+            q.add(f"T{i}", "p")
+        srv, base = self._srv(q, token=self.SHARED,
+                              owner_token=self.OWNER)
+        try:
+            codes = []
+            def web_claim():
+                codes.append(self._req(
+                    base, "/api/claim",
+                    {"worker": "w", "max_concurrency": 32},
+                    self.SHARED)[0])
+            threads = [threading.Thread(target=web_claim)
+                       for _ in range(8)]
+            for th in threads: th.start()
+            for th in threads: th.join()
+            self.assertEqual(sorted(codes), [200] + [204] * 7)
+            self.assertEqual(q.get_worker("w")["max_concurrency"], 1)
+            # invalid request ceiling: 400, card untouched
+            self.assertEqual(self._req(
+                base, "/api/claim",
+                {"worker": "w", "max_concurrency": "32"},
+                self.SHARED)[0], 400)
+            self.assertEqual(q.get_worker("w")["max_concurrency"], 1)
+        finally:
+            srv.shutdown(); srv.server_close()
+        # identity ceiling and card both bind /api/claim: min wins
+        for card, identity_cap in ((32, 1), (1, 4)):
+            with self.subTest(card=card, identity_cap=identity_cap):
+                q = TaskQueue()
+                q.register_worker("muse-2", max_concurrency=card)
+                q.add("A", "p"); q.add("B", "p")
+                srv, base = self._srv(
+                    q, token=self.SHARED, owner_token=self.OWNER,
+                    worker_tokens={"muse-2": {
+                        "token": self.W2,
+                        "max_concurrency": identity_cap}})
+                try:
+                    self.assertEqual(self._req(
+                        base, "/api/claim", {"max_concurrency": 32},
+                        self.W2)[0], 200)
+                    self.assertEqual(self._req(
+                        base, "/api/claim", {"max_concurrency": 32},
+                        self.W2)[0], 204)
+                    self.assertEqual(
+                        q.get_worker("muse-2")["max_concurrency"], card)
+                finally:
+                    srv.shutdown(); srv.server_close()
+
     def _legacy_db(self, artifacts="[]", caps="[]", idem=""):
         import os, sqlite3, tempfile, time as _t
         path = tempfile.mktemp(suffix=".db")
@@ -1749,10 +1843,16 @@ class TestCodeRabbitPR4(unittest.TestCase):
         try:
             q = SQLiteStore(path).load()
             old = q.get("old1")
-            self.assertEqual(old.created_by, "owner")
+            # the legacy marker is preserved, not stamped to a scope
+            # at load: migration waits for an authorized replay
+            self.assertEqual(old.created_by, "")
+            self.assertTrue(old.created_by_legacy)
             # owner replaying the same key gets the original task
+            # and migrates it to the owner scope
             self.assertEqual(q.add("Old", "p", idempotency_key="legacy-k",
                                    created_by="owner").id, "old1")
+            self.assertEqual(old.created_by, "owner")
+            self.assertFalse(old.created_by_legacy)
             # no unscoped fallback: another creator gets its own task
             self.assertNotEqual(q.add("Old", "p",
                                       idempotency_key="legacy-k",
@@ -1786,11 +1886,15 @@ class TestCodeRabbitPR4(unittest.TestCase):
             merge_artifacts(existing, new + [
                 {"name": "x", "url": "https://example.com/x"}])
         # legacy rows predating the caps load, not crashed: 101
-        # artifacts (first name over-long) truncate, but the 65
-        # required-capability labels (first over-long) and the worker
-        # card's 65 capabilities are gate labels and are preserved
-        # exactly; only descriptive tools truncate
-        arts = [{"name": "n" * 600, "url": "https://example.com/0"}] + [
+        # artifacts truncate to the cap, but the first entry's
+        # over-long name AND url are preserved in full (length
+        # limits apply to new references only -- a clipped URL is a
+        # broken link); the 65 required-capability labels (first
+        # over-long) and the worker card's 65 capabilities are gate
+        # labels and are preserved exactly; only descriptive tools
+        # truncate
+        long_url = "https://example.com/" + "u" * 5000
+        arts = [{"name": "n" * 600, "url": long_url}] + [
             {"name": f"a{i}", "url": f"https://example.com/{i}"}
             for i in range(1, 101)]
         caps = ["c" * 200] + [f"cap{i}" for i in range(1, 65)]
@@ -1806,7 +1910,8 @@ class TestCodeRabbitPR4(unittest.TestCase):
             q = store.load(); store.close()
             t = q.get("old1")
             self.assertEqual(len(t.artifacts), 100)
-            self.assertEqual(len(t.artifacts[0]["name"]), 500)
+            self.assertEqual(t.artifacts[0]["name"], "n" * 600)
+            self.assertEqual(t.artifacts[0]["url"], long_url)
             self.assertEqual(t.required_capabilities, caps)
             card = q.get_worker("w1")
             self.assertEqual(card["capabilities"], caps)
@@ -1814,9 +1919,19 @@ class TestCodeRabbitPR4(unittest.TestCase):
             fields = {e["detail"]["field"] for e in q.events()
                       if e["type"] == "legacy_limits_repaired"}
             self.assertEqual(fields, {"artifacts", "worker_tools"})
-            # recovered task still merges duplicate artifacts fine
-            self.assertEqual(
-                len(merge_artifacts(t.artifacts, [t.artifacts[0]])), 100)
+            # merging a new clean reference keeps the legacy URL in
+            # full; every incoming reference is length-validated
+            # (Worker parity), even one duplicating the stored
+            # legacy reference
+            merged = merge_artifacts(t.artifacts[:1],
+                                     [{"name": "new",
+                                       "url": "https://example.com/new"}])
+            self.assertEqual(len(merged), 2)
+            self.assertEqual(merged[0]["url"], long_url)
+            with self.assertRaises(ValueError):
+                merge_artifacts(t.artifacts, [t.artifacts[0]])
+            with self.assertRaises(ValueError):
+                merge_artifacts([], [{"name": "new", "url": long_url}])
             # new requests keep the strict caps
             with self.assertRaises(ValueError):
                 q.add("X", "p", artifacts=arts)
@@ -1973,25 +2088,37 @@ class TestCodeRabbitPR4(unittest.TestCase):
         try:
             store = SQLiteStore(path)
             q = store.load()
-            self.assertEqual(q.get("old1").created_by, "owner")
+            # missing column -> legacy marker preserved (NULL), not
+            # stamped to any scope at load/save time
+            self.assertEqual(q.get("old1").created_by, "")
+            self.assertTrue(q.get("old1").created_by_legacy)
             # a new task with an explicitly empty creator in the same
-            # (now migrated) DB must stay empty across save/load,
-            # while the migrated legacy row stays "owner"
+            # (now migrated) DB must stay empty and non-legacy across
+            # save/load, while the legacy marker survives the save
             new = q.add("New", "p", idempotency_key="new-k",
                         created_by="")
             store.save(q); store.close()
             q2 = SQLiteStore(path).load()
-            self.assertEqual(q2.get("old1").created_by, "owner")
+            self.assertEqual(q2.get("old1").created_by, "")
+            self.assertTrue(q2.get("old1").created_by_legacy)
             self.assertEqual(q2.get(new.id).created_by, "")
+            self.assertFalse(q2.get(new.id).created_by_legacy)
+            # explicit-empty scope dedups only against itself: an
+            # operator replaying its key gets its own task (empty is
+            # not the legacy marker and never migrates)
             self.assertEqual(q2.add("New", "p",
                                     idempotency_key="new-k",
                                     created_by="").id, new.id)
             self.assertNotEqual(q2.add("New", "p",
                                        idempotency_key="new-k",
                                        created_by="owner").id, new.id)
+            self.assertEqual(q2.get(new.id).created_by, "")
+            # the legacy marker migrates on the operator replay
             self.assertEqual(q2.add("Old", "p",
                                     idempotency_key="legacy-k",
                                     created_by="owner").id, "old1")
+            self.assertEqual(q2.get("old1").created_by, "owner")
+            self.assertFalse(q2.get("old1").created_by_legacy)
         finally:
             os.unlink(path)
 
@@ -2221,16 +2348,20 @@ class TestCodeRabbitPR4(unittest.TestCase):
         finally:
             srv.shutdown(); srv.server_close()
 
-    def test_created_by_migration_atomic_with_backfill(self):
+    def test_schema_migration_atomic_and_marker_preserved(self):
         import os, sqlite3
         from coordinator import SQLiteStore
         path = self._legacy_db(idem="legacy-k")  # no created_by column
         try:
-            # fail the backfill UPDATE: the ALTER must roll back with
-            # it, leaving the pre-migration shape for the next open
+            # fail a late migration step (the processed_keys seq
+            # backfill UPDATE): every ALTER must roll back with it,
+            # leaving the pre-migration shape for the next open
             db = sqlite3.connect(path)
+            db.execute("CREATE TABLE processed_keys"
+                       "(key TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO processed_keys VALUES ('k1')")
             db.execute("CREATE TRIGGER fail_backfill BEFORE UPDATE "
-                       "ON tasks BEGIN SELECT RAISE(ABORT, "
+                       "ON processed_keys BEGIN SELECT RAISE(ABORT, "
                        "'backfill boom'); END")
             db.commit(); db.close()
             with self.assertRaises(sqlite3.Error):
@@ -2240,22 +2371,30 @@ class TestCodeRabbitPR4(unittest.TestCase):
                 "PRAGMA table_info(tasks)")]
             self.assertNotIn("created_by", cols)
             self.assertNotIn("role", cols)  # whole migration rolled back
+            pcols = [r[1] for r in db.execute(
+                "PRAGMA table_info(processed_keys)")]
+            self.assertNotIn("task_id", pcols)
             self.assertEqual(db.execute(
                 "SELECT COUNT(*) FROM tasks").fetchone()[0], 1)
             db.execute("DROP TRIGGER fail_backfill")
             db.commit(); db.close()
-            # retry migrates and stamps the legacy row "owner", while
-            # an explicitly empty creator stays empty (existing
-            # round-trip test covers the reload; here same DB)
+            # retry migrates; the legacy row keeps its marker (not
+            # stamped to a scope), while an explicitly empty creator
+            # stays empty and non-legacy across save/load
             store = SQLiteStore(path)
             q = store.load()
-            self.assertEqual(q.get("old1").created_by, "owner")
+            self.assertEqual(q.get("old1").created_by, "")
+            self.assertTrue(q.get("old1").created_by_legacy)
+            self.assertTrue(q.was_processed("k1"))
+            self.assertIsNone(q.processed_attribution("k1"))
             new = q.add("New", "p", idempotency_key="new-k",
                         created_by="")
             store.save(q); store.close()
             q2 = SQLiteStore(path).load()
-            self.assertEqual(q2.get("old1").created_by, "owner")
+            self.assertEqual(q2.get("old1").created_by, "")
+            self.assertTrue(q2.get("old1").created_by_legacy)
             self.assertEqual(q2.get(new.id).created_by, "")
+            self.assertFalse(q2.get(new.id).created_by_legacy)
         finally:
             os.unlink(path)
 
@@ -2329,18 +2468,17 @@ class TestCodeRabbitPR4(unittest.TestCase):
                          "worker": worker, "ok": True,
                          "result": "replayed-result",
                          "idempotency_key": key, **extra}, self.SHARED)
-                # wrong worker: bare key is not a global dedup and
-                # does not waive claim_id; record stays unmigrated
+                # wrong worker: the unattributed bare key is not a
+                # global dedup, does not waive claim_id, and does
+                # not recover someone else's notification
                 code, _ = replay("mallory", "res-legacy")
                 self.assertEqual(code, 409)
                 code, _ = replay("mallory", "res-legacy",
                                  claim_id="claim-old")
                 self.assertEqual(code, 409)
-                # right executor, unknown key: nothing to verify
-                code, _ = replay("w1", "res-unknown")
-                self.assertEqual(code, 409)
                 self.assertEqual(notified, [])
                 self.assertTrue(q.was_processed("res-legacy"))
+                self.assertIsNone(q.processed_attribution("res-legacy"))
                 # same bare key on another worker's running task is a
                 # new result, not swallowed by the global record
                 other = q.add("Other", "p")
@@ -2354,10 +2492,13 @@ class TestCodeRabbitPR4(unittest.TestCase):
                 self.assertTrue(q.was_processed("res-legacy"))
                 self.assertEqual(notified, [(other.id, "done",
                                              "replayed-result")])
-                # verified replay (terminal task + its executor +
-                # bare record), no claim_id: dedup, stored result
-                # kept, undelivered notification recovered once,
-                # record migrated to scoped form
+                # Executor replay of the unattributed legacy
+                # terminal state, no claim_id: the undelivered
+                # notification recovers independently -- stored
+                # result kept, payload not applied -- WITHOUT
+                # borrowing the global bare key for dedup and
+                # without migrating it (it may be another task's
+                # record; separate facts never bind it here).
                 code, out = replay("w1", "res-legacy")
                 self.assertEqual(code, 200)
                 self.assertTrue(out["deduplicated"])
@@ -2366,32 +2507,514 @@ class TestCodeRabbitPR4(unittest.TestCase):
                                  "stored-result")
                 self.assertEqual(notified[-1],
                                  ("old-done", "done", "stored-result"))
-                self.assertFalse(q.was_processed("res-legacy"))
-                self.assertTrue(q.was_processed(
+                self.assertTrue(q.was_processed("res-legacy"))
+                self.assertIsNone(q.processed_attribution("res-legacy"))
+                self.assertFalse(q.was_processed(
                     "old-done\0w1\0res-legacy"))
-                # second replay: scoped dedup, no second notification
-                code, out = replay("w1", "res-legacy")
-                self.assertEqual(code, 200)
-                self.assertTrue(out["deduplicated"])
+                # second replay: notification already delivered and
+                # no same-record evidence binds the bare key, so it
+                # is a plain late result again -- 409, no resend,
+                # key still untouched
+                code, _ = replay("w1", "res-legacy")
+                self.assertEqual(code, 409)
                 self.assertEqual(
                     [n for n in notified if n[0] == "old-done"],
                     [("old-done", "done", "stored-result")])
+                self.assertTrue(q.was_processed("res-legacy"))
             finally:
                 srv.shutdown(); srv.server_close()
-            # protocol-level twin: failed terminal task migrates too
+            # protocol-level twin: failed legacy terminal state
+            # recovers the same way, bare key left as-is
             _t, dedup = apply_message_detailed(q, {
                 "type": "result", "task_id": "old-failed",
                 "worker": "w3", "ok": False, "error": "again",
                 "idempotency_key": "res-failed"})
             self.assertTrue(dedup)
-            self.assertFalse(q.was_processed("res-failed"))
-            self.assertTrue(q.was_processed(
+            self.assertTrue(q.was_processed("res-failed"))
+            self.assertFalse(q.was_processed(
                 "old-failed\0w3\0res-failed"))
-            # migration + notified flag persist across restart
+            # bare records + notified flag persist across restart
             store.save(q); store.close()
             q2 = SQLiteStore(path).load()
-            self.assertTrue(q2.was_processed("old-done\0w1\0res-legacy"))
-            self.assertFalse(q2.was_processed("res-legacy"))
+            self.assertTrue(q2.was_processed("res-legacy"))
+            self.assertIsNone(q2.processed_attribution("res-legacy"))
+            self.assertFalse(q2.was_processed("old-done\0w1\0res-legacy"))
             self.assertTrue(q2.get("old-done").notified)
         finally:
             os.unlink(path)
+
+    def test_legacy_result_key_migrates_only_on_same_record_evidence(self):
+        import os, tempfile
+        from coordinator import SQLiteStore, claim_msg, apply_message
+        from coordinator.protocol import (apply_message_detailed,
+                                          InvalidTransition)
+        def terminal(notified=False):
+            q = TaskQueue()
+            t = q.add("Old", "p", created_by="owner")
+            t.status = TaskStatus.DONE; t.claimed_by = "w1"
+            t.result = "stored"; t.notified = notified
+            return q, t
+        def replay(q, t, worker, key, **extra):
+            return apply_message_detailed(q, {
+                "type": "result", "task_id": t.id, "worker": worker,
+                "ok": True, "result": "replayed",
+                "idempotency_key": key, **extra})
+        # same record binds task+executor+key: migrates to scoped
+        # form, attribution rides along, payload not re-applied
+        q, t = terminal()
+        q._processed["bound-k"] = (t.id, "w1")
+        _t, dedup = replay(q, t, "w1", "bound-k")
+        self.assertTrue(dedup)
+        self.assertEqual(t.result, "stored")
+        self.assertFalse(q.was_processed("bound-k"))
+        self.assertEqual(q.processed_attribution(f"{t.id}\0w1\0bound-k"),
+                         (t.id, "w1"))
+        # bound record, wrong executor: no dedup, no migration
+        q, t = terminal(notified=True)
+        q._processed["bound-k"] = (t.id, "w1")
+        with self.assertRaises(InvalidTransition):
+            replay(q, t, "other", "bound-k")
+        self.assertEqual(q.processed_attribution("bound-k"), (t.id, "w1"))
+        # record bound to a DIFFERENT task never dedups or migrates
+        # here, even with the executor bound in the same record
+        q, t = terminal(notified=True)
+        q._processed["other-k"] = ("someone-else", "w1")
+        with self.assertRaises(InvalidTransition):
+            replay(q, t, "w1", "other-k")
+        self.assertEqual(q.processed_attribution("other-k"),
+                         ("someone-else", "w1"))
+        self.assertFalse(q.was_processed(f"{t.id}\0w1\0other-k"))
+        # unattributed bare key + already-notified terminal state:
+        # separate facts (terminal + claimed_by + bare key exists)
+        # never combine into a dedup
+        q, t = terminal(notified=True)
+        q._processed["bare-k"] = None
+        with self.assertRaises(InvalidTransition):
+            replay(q, t, "w1", "bare-k")
+        self.assertTrue(q.was_processed("bare-k"))
+        # a current claim is never swallowed by an earlier worker's
+        # key (bound or unattributed): B's result applies normally
+        # and A's record is left untouched
+        for record in ("bound", "bare"):
+            with self.subTest(record=record):
+                q = TaskQueue(); t = q.add("A", "p", created_by="owner")
+                apply_message(q, claim_msg(t.id, "b"))
+                q._processed["old-k"] = (t.id, "a") \
+                    if record == "bound" else None
+                _t, dedup = replay(q, t, "b", "old-k",
+                                   claim_id=t.claim_id)
+                self.assertFalse(dedup)
+                self.assertEqual(t.status, TaskStatus.DONE)
+                self.assertEqual(t.result, "replayed")
+                self.assertTrue(q.was_processed("old-k"))
+                self.assertTrue(q.was_processed(f"{t.id}\0b\0old-k"))
+        # attribution persists in the same record across restart,
+        # so the bound migration still works after a reload
+        path = tempfile.mktemp(suffix=".db")
+        try:
+            q, t = terminal()
+            q._processed["bound-k"] = (t.id, "w1")
+            store = SQLiteStore(path); store.save(q); store.close()
+            q2 = SQLiteStore(path).load()
+            self.assertEqual(q2.processed_attribution("bound-k"),
+                             (t.id, "w1"))
+            _t, dedup = replay(q2, q2.get(t.id), "w1", "bound-k")
+            self.assertTrue(dedup)
+            self.assertFalse(q2.was_processed("bound-k"))
+            self.assertTrue(q2.was_processed(f"{t.id}\0w1\0bound-k"))
+        finally:
+            os.unlink(path)
+
+    def test_unattributed_terminal_notification_recovery_independent(self):
+        from coordinator.protocol import (apply_message_detailed,
+                                          InvalidTransition)
+        # legacy-marker terminal task: executor replay recovers the
+        # notification with no key or an unknown key -- independent
+        # of any global bare key -- payload never applied
+        q = TaskQueue(); t = q.add("Old", "p")
+        t.status = TaskStatus.DONE; t.claimed_by = "w1"
+        t.result = "stored"; t.created_by_legacy = True
+        for key in ("", "res-unknown"):
+            _t, dedup = apply_message_detailed(q, {
+                "type": "result", "task_id": t.id, "worker": "w1",
+                "ok": True, "result": "replayed",
+                "idempotency_key": key})
+            self.assertTrue(dedup)
+            self.assertEqual(t.result, "stored")
+        with self.assertRaises(InvalidTransition):  # wrong executor
+            apply_message_detailed(q, {
+                "type": "result", "task_id": t.id, "worker": "other",
+                "ok": True, "result": "x", "idempotency_key": ""})
+        t.notified = True  # delivered: recovery window closes
+        with self.assertRaises(InvalidTransition):
+            apply_message_detailed(q, {
+                "type": "result", "task_id": t.id, "worker": "w1",
+                "ok": True, "result": "x", "idempotency_key": ""})
+        # interim-stamped DB (no marker left): presenting a bare
+        # pre-scoping key still recovers, key left untouched; an
+        # unknown key does not
+        q = TaskQueue(); t = q.add("Old", "p", created_by="owner")
+        t.status = TaskStatus.FAILED; t.claimed_by = "w1"
+        t.error = "stored-error"
+        q._processed["res-bare"] = None
+        with self.assertRaises(InvalidTransition):
+            apply_message_detailed(q, {
+                "type": "result", "task_id": t.id, "worker": "w1",
+                "ok": False, "error": "x",
+                "idempotency_key": "res-unknown"})
+        _t, dedup = apply_message_detailed(q, {
+            "type": "result", "task_id": t.id, "worker": "w1",
+            "ok": False, "error": "again",
+            "idempotency_key": "res-bare"})
+        self.assertTrue(dedup)
+        self.assertEqual(t.error, "stored-error")
+        self.assertTrue(q.was_processed("res-bare"))
+        self.assertFalse(q.was_processed(f"{t.id}\0w1\0res-bare"))
+
+    def test_shared_mode_legacy_create_migrates_by_current_operator(self):
+        import os
+        from coordinator import SQLiteStore
+        # still in shared-token mode after the upgrade: the shared
+        # operator replay migrates the legacy key, no duplicate;
+        # then upgrading to owner+identity mode, the owner replay
+        # still hits the same task; a worker identity cannot create
+        # and never migrates anything
+        path = self._legacy_db(idem="legacy-k")
+        try:
+            store = SQLiteStore(path); q = store.load()
+            srv, base = self._srv(q, token=self.SHARED)
+            try:
+                code, env = self._req(base, "/api/tasks",
+                    {"title": "Old", "prompt": "p",
+                     "idempotency_key": "legacy-k"}, self.SHARED)
+                self.assertEqual(code, 200)
+                self.assertTrue(env["deduplicated"])
+                self.assertEqual(env["task"]["id"], "old1")
+            finally:
+                srv.shutdown(); srv.server_close()
+            self.assertEqual(len(q.all()), 1)
+            self.assertEqual(q.get("old1").created_by, "shared")
+            self.assertFalse(q.get("old1").created_by_legacy)
+            srv, base = self._srv(
+                q, owner_token=self.OWNER,
+                worker_tokens={"muse-2": self.W2})
+            try:
+                code, _ = self._req(base, "/api/tasks",
+                    {"title": "Old", "prompt": "p",
+                     "idempotency_key": "legacy-k"}, self.W2)
+                self.assertEqual(code, 403)
+                self.assertEqual(q.get("old1").created_by, "shared")
+                code, env = self._req(base, "/api/tasks",
+                    {"title": "Old", "prompt": "p",
+                     "idempotency_key": "legacy-k"}, self.OWNER)
+                self.assertEqual(code, 200)
+                self.assertTrue(env["deduplicated"])
+                self.assertEqual(env["task"]["id"], "old1")
+            finally:
+                srv.shutdown(); srv.server_close()
+            self.assertEqual(len(q.all()), 1)
+            self.assertEqual(q.get("old1").created_by, "owner")
+            store.save(q); store.close()
+            q2 = SQLiteStore(path).load()
+            self.assertEqual(q2.get("old1").created_by, "owner")
+            self.assertFalse(q2.get("old1").created_by_legacy)
+        finally:
+            os.unlink(path)
+        # explicitly shared-created task migrates on owner replay
+        q = TaskQueue()
+        old = q.add("Old", "p", idempotency_key="k2", created_by="shared")
+        srv, base = self._srv(q, owner_token=self.OWNER)
+        try:
+            code, env = self._req(base, "/api/tasks",
+                {"title": "Old", "prompt": "p", "idempotency_key": "k2"},
+                self.OWNER)
+            self.assertEqual((code, env["task"]["id"]), (200, old.id))
+            self.assertTrue(env["deduplicated"])
+        finally:
+            srv.shutdown(); srv.server_close()
+        self.assertEqual(old.created_by, "owner")
+        # explicitly empty creator is not the legacy marker: neither
+        # operator deduplicates against it or migrates it
+        for kw, tok in (({"token": self.SHARED}, self.SHARED),
+                        ({"owner_token": self.OWNER}, self.OWNER)):
+            q = TaskQueue()
+            old = q.add("Old", "p", idempotency_key="k3", created_by="")
+            srv, base = self._srv(q, **kw)
+            try:
+                code, env = self._req(base, "/api/tasks",
+                    {"title": "Mine", "prompt": "p",
+                     "idempotency_key": "k3"}, tok)
+                self.assertEqual(code, 201)
+                self.assertFalse(env["deduplicated"])
+                self.assertNotEqual(env["task"]["id"], old.id)
+            finally:
+                srv.shutdown(); srv.server_close()
+            self.assertEqual(old.created_by, "")
+            self.assertFalse(old.created_by_legacy)
+        # anon is the authorized creator in loopback no-auth mode:
+        # its replay migrates the legacy key instead of duplicating
+        path = self._legacy_db(idem="legacy-k")
+        try:
+            q = SQLiteStore(path).load()
+            srv, base = self._srv(q, allow_no_auth=True)
+            try:
+                code, env = self._req(base, "/api/tasks",
+                    {"title": "Old", "prompt": "p",
+                     "idempotency_key": "legacy-k"})
+                self.assertEqual(code, 200)
+                self.assertTrue(env["deduplicated"])
+                self.assertEqual(env["task"]["id"], "old1")
+            finally:
+                srv.shutdown(); srv.server_close()
+            self.assertEqual(len(q.all()), 1)
+            self.assertEqual(q.get("old1").created_by, "anon")
+            self.assertFalse(q.get("old1").created_by_legacy)
+        finally:
+            os.unlink(path)
+
+    def test_server_worker_tokens_unset_vs_configured_empty(self):
+        import contextlib, io, json, os
+        from unittest import mock
+        import coordinator.server as server_mod
+        cases = [
+            # unset/empty: None into serve(), shared token stays
+            # alive, no no-token warning
+            ({"COORDINATOR_TOKEN": self.SHARED}, None, False),
+            ({"COORDINATOR_TOKEN": self.SHARED,
+              "COORDINATOR_WORKER_TOKENS": ""}, None, False),
+            # configured {}: parsed map into serve(), shared token
+            # dead -- with nothing else usable the warning fires
+            ({"COORDINATOR_TOKEN": self.SHARED,
+              "COORDINATOR_WORKER_TOKENS": "{}"}, {}, True),
+            ({"COORDINATOR_OWNER_TOKEN": self.OWNER,
+              "COORDINATOR_WORKER_TOKENS": "{}"}, {}, False),
+            ({"COORDINATOR_OWNER_TOKEN": self.OWNER,
+              "COORDINATOR_WORKER_TOKENS":
+                  json.dumps({"muse-2": self.W2})},
+             {"muse-2": {"token": self.W2, "capabilities": None,
+                         "max_concurrency": None}}, False),
+            ({}, None, True),
+            ({"ALLOW_NO_AUTH": "1"}, None, False),
+            ({"ALLOW_NO_AUTH": "1",
+              "COORDINATOR_WORKER_TOKENS": "{}"}, {}, True),
+        ]
+        for extra, want_tokens, want_warning in cases:
+            with self.subTest(env=extra):
+                env = {"HOST": "127.0.0.1", "PORT": "9529",
+                       "DB_PATH": "unused.db", **extra}
+                captured = {}
+                fake_store = mock.Mock()
+                fake_store.load.return_value = TaskQueue()
+                err = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(
+                            server_mod, "SQLiteStore",
+                            return_value=fake_store), \
+                        mock.patch.object(
+                            server_mod, "Notifier",
+                            return_value=mock.Mock()), \
+                        mock.patch.object(
+                            server_mod, "serve",
+                            side_effect=lambda q, **kw:
+                                captured.update(kw)), \
+                        contextlib.redirect_stderr(err):
+                    server_mod.main()
+                self.assertEqual(captured["worker_tokens"], want_tokens)
+                self.assertEqual("warning: no token" in err.getvalue(),
+                                 want_warning)
+
+    def test_server_entry_auth_paths_end_to_end(self):
+        # Production entry (server.main) -> serve kwargs -> handler:
+        # unset/empty keeps shared + ALLOW_NO_AUTH alive, explicit {}
+        # revokes workers and disables the shared token.
+        import os
+        from unittest import mock
+        import coordinator.server as server_mod
+        def entry_kwargs(extra, q):
+            captured = {}
+            fake_store = mock.Mock()
+            fake_store.load.return_value = q
+            env = {"HOST": "127.0.0.1", "PORT": "9529",
+                   "DB_PATH": "unused.db", **extra}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(server_mod, "SQLiteStore",
+                                      return_value=fake_store), \
+                    mock.patch.object(server_mod, "Notifier",
+                                      return_value=mock.Mock()), \
+                    mock.patch.object(
+                        server_mod, "serve",
+                        side_effect=lambda queue, **kw:
+                            captured.update(kw)):
+                server_mod.main()
+            captured.pop("store"); captured.pop("notifier")
+            captured.pop("host"); captured.pop("port")
+            return captured
+        # unset: shared token claims through the real handler
+        q = TaskQueue(); q.add("A", "p")
+        kw = entry_kwargs({"COORDINATOR_TOKEN": self.SHARED}, q)
+        self.assertIsNone(kw["worker_tokens"])
+        srv, base = self._srv(q, **kw)
+        try:
+            self.assertEqual(self._req(
+                base, "/api/claim", {"worker": "w"}, self.SHARED)[0],
+                200)
+        finally:
+            srv.shutdown(); srv.server_close()
+        # empty string + ALLOW_NO_AUTH: anon creates
+        q = TaskQueue()
+        kw = entry_kwargs({"ALLOW_NO_AUTH": "1",
+                           "COORDINATOR_WORKER_TOKENS": ""}, q)
+        self.assertIsNone(kw["worker_tokens"])
+        srv, base = self._srv(q, **kw)
+        try:
+            self.assertEqual(self._req(
+                base, "/api/tasks", {"title": "A", "prompt": "p"})[0],
+                201)
+        finally:
+            srv.shutdown(); srv.server_close()
+        # explicit {}: shared dead, owner still works
+        q = TaskQueue(); q.add("A", "p")
+        kw = entry_kwargs({"COORDINATOR_TOKEN": self.SHARED,
+                           "COORDINATOR_OWNER_TOKEN": self.OWNER,
+                           "COORDINATOR_WORKER_TOKENS": "{}"}, q)
+        self.assertEqual(kw["worker_tokens"], {})
+        srv, base = self._srv(q, **kw)
+        try:
+            self.assertEqual(self._req(
+                base, "/api/claim", {"worker": "w"}, self.SHARED)[0],
+                401)
+            self.assertEqual(self._req(
+                base, "/api/tasks", None, self.OWNER)[0], 200)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_non_text_legacy_question_400(self):
+        from coordinator import claim_msg, apply_message
+        from coordinator.protocol import normalize_input_request
+        q = TaskQueue(); q.register_worker("w", max_concurrency=32)
+        srv, base = self._srv(q, token=self.SHARED,
+                              owner_token=self.OWNER)
+        def claimed(title):
+            t = q.add(title, "p")
+            apply_message(q, claim_msg(t.id, "w"))
+            return t
+        try:
+            # non-text legacy top-level question (incl. falsy 0/False):
+            # 400, never stringified/stored, task still running
+            for bad in (123, 0, True, False, ["x"], {"x": 1}):
+                with self.subTest(question=bad):
+                    t = claimed("bad-question")
+                    code, _ = self._req(base, "/api/message",
+                        {"type": "input_required", "task_id": t.id,
+                         "worker": "w", "claim_id": t.claim_id,
+                         "question": bad}, self.SHARED)
+                    self.assertEqual(code, 400)
+                    self.assertEqual(t.status, TaskStatus.RUNNING)
+                    self.assertIsNone(t.input_request)
+            # a dict input_request's own question is text-validated too
+            for bad in (123, 0, False, ["x"], {"x": 1}):
+                with self.subTest(dict_question=bad):
+                    t = claimed("bad-dict-question")
+                    code, _ = self._req(base, "/api/message",
+                        {"type": "input_required", "task_id": t.id,
+                         "worker": "w", "claim_id": t.claim_id,
+                         "input_request": {"question": bad}}, self.SHARED)
+                    self.assertEqual(code, 400)
+                    self.assertEqual(t.status, TaskStatus.RUNNING)
+                    self.assertIsNone(t.input_request)
+            t = claimed("dict-question")
+            code, _ = self._req(base, "/api/message",
+                {"type": "input_required", "task_id": t.id,
+                 "worker": "w", "claim_id": t.claim_id,
+                 "input_request": {"question": "which region?",
+                                   "detail": {"n": 123}}}, self.SHARED)
+            self.assertEqual(code, 200)
+            self.assertEqual(t.input_request["question"],
+                             "which region?")
+            # discarded top-level question is not stored/validated
+            t = claimed("discarded-bad-question")
+            code, _ = self._req(base, "/api/message",
+                {"type": "input_required", "task_id": t.id,
+                 "worker": "w", "claim_id": t.claim_id,
+                 "input_request": {"question": "which region?"},
+                 "question": 123}, self.SHARED)
+            self.assertEqual(code, 200)
+            self.assertEqual(t.input_request,
+                             {"question": "which region?"})
+            # missing/null legacy question still normalizes to ""
+            t = claimed("null-question")
+            code, _ = self._req(base, "/api/message",
+                {"type": "input_required", "task_id": t.id,
+                 "worker": "w", "claim_id": t.claim_id,
+                 "question": None}, self.SHARED)
+            self.assertEqual(code, 200)
+            self.assertEqual(t.input_request, {"question": ""})
+        finally:
+            srv.shutdown(); srv.server_close()
+        # protocol level: same rejection, no state change
+        with self.assertRaises(ValueError):
+            normalize_input_request({"question": 123})
+        with self.assertRaises(ValueError):
+            normalize_input_request(
+                {"input_request": {"question": 123}})
+        self.assertEqual(
+            normalize_input_request(
+                {"input_request": {"question": None}}),
+            {"question": ""})
+        self.assertEqual(
+            normalize_input_request(
+                {"input_request": {"question": "q?"}, "question": 123}),
+            {"question": "q?"})
+        q2 = TaskQueue(); t = q2.add("A", "p")
+        apply_message(q2, claim_msg(t.id, "w"))
+        with self.assertRaises(ValueError):
+            apply_message(q2, {"type": "input_required",
+                               "task_id": t.id, "worker": "w",
+                               "claim_id": t.claim_id, "question": 123})
+        self.assertEqual(t.status, TaskStatus.RUNNING)
+        self.assertIsNone(t.input_request)
+
+    def test_legacy_artifact_url_preserved_new_reference_limits(self):
+        from coordinator import claim_msg, result_msg, apply_message
+        from coordinator.queue import (recover_artifacts,
+                                       normalize_artifacts)
+        long_url = "https://example.com/" + "u" * 5000
+        # recovery branch: stored name/url preserved in full
+        kept, dropped = recover_artifacts(
+            [{"name": "n" * 600, "url": long_url}])
+        self.assertEqual((kept, dropped),
+                         ([{"name": "n" * 600, "url": long_url}], 0))
+        # new references keep the length limits
+        with self.assertRaises(ValueError):
+            normalize_artifacts([{"name": "x", "url": long_url}])
+        # a rejected result merge neither stores the result nor
+        # consumes the idempotency key
+        q = TaskQueue(); t = q.add("A", "p")
+        apply_message(q, claim_msg(t.id, "w"))
+        with self.assertRaises(ValueError):
+            apply_message(q, result_msg(
+                t.id, "w", True, result="done",
+                artifacts=[{"name": "new", "url": long_url}],
+                idempotency_key="res-art", claim_id=t.claim_id))
+        self.assertEqual(t.status, TaskStatus.RUNNING)
+        self.assertEqual(t.result, "")
+        self.assertFalse(q.was_processed(f"{t.id}\0w\0res-art"))
+        apply_message(q, result_msg(
+            t.id, "w", True, result="done",
+            artifacts=[{"name": "new",
+                        "url": "https://example.com/new"}],
+            idempotency_key="res-art", claim_id=t.claim_id))
+        self.assertEqual(t.status, TaskStatus.DONE)
+        # merging a new clean reference onto a recovered legacy
+        # artifact keeps the legacy URL in full
+        q = TaskQueue(); t = q.add("B", "p")
+        t.artifacts = [{"name": "legacy", "url": long_url}]
+        apply_message(q, claim_msg(t.id, "w"))
+        apply_message(q, result_msg(
+            t.id, "w", True, result="done",
+            artifacts=[{"name": "new",
+                        "url": "https://example.com/new"}],
+            idempotency_key="res-art-2", claim_id=t.claim_id))
+        self.assertEqual(t.status, TaskStatus.DONE)
+        self.assertEqual(t.artifacts[0]["url"], long_url)
+        self.assertEqual(len(t.artifacts), 2)

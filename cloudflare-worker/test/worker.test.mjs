@@ -1581,18 +1581,91 @@ test("artifact name/url length limits shared by create and result merge", async 
   assert.equal(done.status, 200);
   assert.equal((await done.json()).deduplicated, false);
 
-  // legacy stored over-long artifacts recover by clipping, never block
+  // legacy stored over-long artifacts are preserved verbatim, never
+  // clipped or blocking: the length limits gate new references only
+  const legacyName = "n".repeat(600);
+  const legacyUrl = "https://example.com/" + "u".repeat(4980) + "/tail";
   const store = new Map([["tasks", [{ id: "old1", title: "old", prompt: "p",
-    status: "pending", result: "", error: "", retries: 0, created_at: 1000,
-    depends_on: [], context: "", claimed_by: "", heartbeat_at: 0,
+    status: "running", result: "", error: "", retries: 0, created_at: 1000,
+    depends_on: [], context: "", claimed_by: "w",
+    heartbeat_at: Date.now() / 1000, claim_id: "claim-old",
     priority: 0, idempotency_key: "",
-    artifacts: [{ name: "n".repeat(600), url: "u".repeat(5000) }],
+    artifacts: [{ name: legacyName, url: legacyUrl }],
     required_capabilities: [], created_by: "owner" }]]]);
   const h3 = new CoordinatorHub(makeState(store), { ALLOW_NO_AUTH: "1" });
   h3.store = store;
-  const list = await (await get(h3, "/api/tasks")).json();
-  assert.equal(list.tasks[0].artifacts[0].name.length, 500);
-  assert.equal(list.tasks[0].artifacts[0].url.length, 4096);
+  let list = await (await get(h3, "/api/tasks")).json();
+  assert.deepEqual(list.tasks[0].artifacts,
+    [{ name: legacyName, url: legacyUrl }]);
+  // result merge validates only the incoming references: an over-long
+  // new reference is refused (task running, key reusable, stored
+  // legacy reference untouched), a clean one merges alongside it
+  const badMerge = await post(h3, "/api/message", { type: "result",
+    task_id: "old1", worker: "w", claim_id: "claim-old", ok: true,
+    result: "done", idempotency_key: "legacy-merge",
+    artifacts: [{ name: "a", url: url4096 + "x" }] });
+  assert.equal(badMerge.status, 422);
+  assert.match((await badMerge.json()).error, /artifact name\/url too long/);
+  list = await (await get(h3, "/api/tasks")).json();
+  assert.equal(list.tasks[0].status, "running");
+  assert.deepEqual(list.tasks[0].artifacts,
+    [{ name: legacyName, url: legacyUrl }]);
+  const merged = await post(h3, "/api/message", { type: "result",
+    task_id: "old1", worker: "w", claim_id: "claim-old", ok: true,
+    result: "done", idempotency_key: "legacy-merge",
+    artifacts: [{ name: "new", url: "https://example.com/new" }] });
+  assert.equal(merged.status, 200);
+  assert.equal((await merged.json()).deduplicated, false);
+  list = await (await get(h3, "/api/tasks")).json();
+  assert.equal(list.tasks[0].status, "done");
+  assert.deepEqual(list.tasks[0].artifacts,
+    [{ name: legacyName, url: legacyUrl },
+     { name: "new", url: "https://example.com/new" }]);
+});
+
+test("artifact field limits count Unicode code points, not UTF-16 units", async () => {
+  const emoji = "\u{1F600}";  // non-BMP: 1 code point, 2 UTF-16 units
+  assert.equal(emoji.length, 2);
+  assert.equal([...emoji].length, 1);
+  const h = hub();
+  // 251 non-BMP characters = 502 UTF-16 units: within the 500 cap
+  const name251 = emoji.repeat(251);
+  assert.equal(name251.length, 502);
+  const ok251 = await post(h, "/api/tasks", { title: "A", prompt: "p",
+    artifacts: [{ name: name251, url: "https://example.com/a" }] });
+  assert.equal(ok251.status, 201);
+  assert.equal((await ok251.json()).task.artifacts[0].name, name251);
+  // exact boundaries pass, one code point over is refused
+  const name500 = emoji.repeat(500), url4096cp = emoji.repeat(4096);
+  const okMax = await post(h, "/api/tasks", { title: "B", prompt: "p",
+    artifacts: [{ name: name500, url: url4096cp }] });
+  assert.equal(okMax.status, 201);
+  const okMaxJson = await okMax.json();
+  assert.equal(okMaxJson.task.artifacts[0].name, name500);
+  assert.equal(okMaxJson.task.artifacts[0].url, url4096cp);
+  for (const artifacts of [
+      [{ name: emoji.repeat(501), url: "https://example.com/a" }],
+      [{ name: "a", url: emoji.repeat(4097) }]]) {
+    const bad = await post(h, "/api/tasks",
+      { title: "C", prompt: "p", artifacts });
+    assert.equal(bad.status, 400);
+    assert.match((await bad.json()).error, /artifact name\/url too long/);
+  }
+  assert.equal((await (await get(h, "/api/tasks")).json()).tasks.length, 2);
+  // result merge shares the code-point counting
+  const h2 = hub();
+  const b = await (await post(h2, "/api/tasks",
+    { title: "B", prompt: "p" })).json();
+  await post(h2, "/api/claim", { worker: "w" });
+  const url2049 = "https://example.com/" + emoji.repeat(2049);
+  assert.ok(url2049.length > 4096);  // UTF-16 units over, code points under
+  const done = await post(h2, "/api/message", { type: "result",
+    task_id: b.task.id, worker: "w", ok: true, result: "done",
+    artifacts: [{ name: name251, url: url2049 }],
+    idempotency_key: "cp-res" });
+  assert.equal(done.status, 200);
+  const list = await (await get(h2, "/api/tasks")).json();
+  assert.deepEqual(list.tasks[0].artifacts, [{ name: name251, url: url2049 }]);
 });
 
 test("input_request normalized before scan and storage", async () => {
@@ -1652,4 +1725,104 @@ test("input_request normalized before scan and storage", async () => {
   assert.deepEqual((await stored(id)).input_request, { question: "" });
   // the hub token never reached storage or the event trace
   assert.equal(JSON.stringify([...h.store.values()]).includes(TOKEN), false);
+});
+
+test("non-text legacy question is a controlled 400; string/default kept", async () => {
+  const h = hub();
+  const claimed = async (title) => {
+    const a = await (await post(h, "/api/tasks",
+      { title, prompt: "p" })).json();
+    await post(h, "/api/claim", { worker: "w" });
+    return a.task.id;
+  };
+  const stored = async (id) => (await (await get(h, "/api/tasks")).json())
+    .tasks.find(t => t.id === id);
+  const ask = (id, extra) => post(h, "/api/message",
+    { type: "input_required", task_id: id, worker: "w", ...extra });
+
+  // every non-text legacy question (incl. falsy 0/false and the
+  // fallback after a discarded non-dict input_request) is refused
+  // with 400, leaving the task running for a clean resubmission
+  const id = await claimed("bad-question");
+  for (const extra of [
+      { question: 123 }, { question: 0 }, { question: true },
+      { question: false }, { question: { text: "?" } },
+      { question: ["?"] },
+      { input_request: ["discarded"], question: 123 }]) {
+    const bad = await ask(id, extra);
+    assert.equal(bad.status, 400, JSON.stringify(extra));
+    assert.match((await bad.json()).error, /question must be a string/);
+    assert.equal((await stored(id)).status, "running");
+    assert.equal((await stored(id)).input_request, null);
+  }
+  // a normal legacy string still stores normalized
+  assert.equal((await ask(id, { question: "which region?" })).status, 200);
+  assert.deepEqual((await stored(id)).input_request,
+    { question: "which region?" });
+  // missing and null questions keep the empty default
+  for (const [title, extra] of [["missing", {}], ["null", { question: null }]]) {
+    const tid = await claimed(title);
+    assert.equal((await ask(tid, extra)).status, 200, title);
+    assert.deepEqual((await stored(tid)).input_request, { question: "" });
+  }
+  // a question discarded by a dict/string input_request is not
+  // validated: the winning format alone decides
+  for (const [title, extra] of [
+      ["dict-wins", { input_request: { question: "dict?" }, question: 123 }],
+      ["string-wins", { input_request: "string?", question: { bad: 1 } }]]) {
+    const tid = await claimed(title);
+    assert.equal((await ask(tid, extra)).status, 200, title);
+    assert.deepEqual((await stored(tid)).input_request,
+      { question: title === "dict-wins" ? "dict?" : "string?" });
+  }
+});
+
+test("raw key spelling a full scoped key is not legacy evidence", async () => {
+  // Terminal task: a different submission whose raw key spells the
+  // scoped key of "k1" takes normal validation (409), while the
+  // same-key replay still deduplicates through the scoped record.
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  const msg = { type: "result", task_id: a.task.id, worker: "w",
+    ok: true, result: "done", idempotency_key: "k1" };
+  assert.equal((await (await post(h, "/api/message", msg)).json())
+    .deduplicated, false);
+  const spelled = `${a.task.id}\0w\0k1`;  // full scoped key as raw key
+  const different = await post(h, "/api/message",
+    { ...msg, idempotency_key: spelled });
+  assert.equal(different.status, 409);
+  const replay = await (await post(h, "/api/message", msg)).json();
+  assert.equal(replay.deduplicated, true);
+  assert.equal(replay.status, "done");
+
+  // Running task (retry): the spelled-key submission is a new key,
+  // so the current claim's result applies instead of being swallowed
+  // as a replay of the earlier attempt; both keys then replay as
+  // their own scoped records.
+  const h2 = hub();
+  const b = await (await post(h2, "/api/tasks", { title: "B", prompt: "p" })).json();
+  await post(h2, "/api/claim", { worker: "w" });
+  const failed = await (await post(h2, "/api/message", { type: "result",
+    task_id: b.task.id, worker: "w", ok: false, error: "boom",
+    idempotency_key: "k1" })).json();
+  assert.equal(failed.status, "pending");  // retry, key k1 recorded
+  await post(h2, "/api/claim", { worker: "w" });
+  const spelledB = `${b.task.id}\0w\0k1`;
+  const applied = await post(h2, "/api/message", { type: "result",
+    task_id: b.task.id, worker: "w", ok: true, result: "fresh",
+    idempotency_key: spelledB });
+  assert.equal(applied.status, 200);
+  const appliedJson = await applied.json();
+  assert.equal(appliedJson.deduplicated, false);
+  assert.equal(appliedJson.status, "done");
+  for (const key of [spelledB, "k1"]) {
+    const again = await (await post(h2, "/api/message", { type: "result",
+      task_id: b.task.id, worker: "w", ok: true, result: "fresh",
+      idempotency_key: key })).json();
+    assert.equal(again.deduplicated, true, JSON.stringify(key));
+    assert.equal(again.status, "done");
+  }
+  // no migration marker was minted for the spelled key
+  assert.equal([...h2.store.values()].some(v => v?.migrated_from), false);
 });

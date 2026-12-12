@@ -27,7 +27,8 @@ WORKERS_SCHEMA = """CREATE TABLE IF NOT EXISTS workers(name TEXT PRIMARY KEY, da
 EVENTS_SCHEMA = """CREATE TABLE IF NOT EXISTS events(
  seq INTEGER PRIMARY KEY, ts REAL, type TEXT, task_id TEXT, worker TEXT, detail TEXT)"""
 PROCESSED_SCHEMA = """CREATE TABLE IF NOT EXISTS processed_keys(
- key TEXT PRIMARY KEY, seq INTEGER)"""
+ key TEXT PRIMARY KEY, seq INTEGER,
+ task_id TEXT DEFAULT '', worker TEXT DEFAULT '')"""
 COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
         "depends_on,context,claimed_by,heartbeat_at,priority,idempotency_key,artifacts,"
         "required_capabilities,role,expected_output,acceptance,budget,task_ledger,"
@@ -40,7 +41,11 @@ NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT '
             ("stall_count","INTEGER DEFAULT 0"), ("input_request","TEXT"),
             ("updated_at","REAL DEFAULT 0"), ("claim_id","TEXT DEFAULT ''"),
             ("notified","INTEGER DEFAULT 0"),
-            ("created_by","TEXT DEFAULT ''"))
+            # No DEFAULT: adding the column to a pre-identity table
+            # leaves existing rows NULL, the legacy marker (see
+            # __init__); a DEFAULT '' would erase the distinction
+            # from an explicitly empty creator.
+            ("created_by","TEXT"))
 
 def _safe_depends_on(raw):
     """Stored depends_on, repaired -> (kept_ids, dropped_count).
@@ -68,15 +73,12 @@ class SQLiteStore:
                 try: os.chmod(path + suffix, 0o600)
                 except OSError: pass
         # The whole schema migration is ONE transaction, begun before
-        # any ALTER: the created_by column and its backfill must land
-        # together or not at all. If the ALTER committed alone (crash
-        # or failure before the UPDATE), the column would exist with
-        # '' rows and pre-identity tasks would be indistinguishable
-        # from explicitly-empty creators forever -- their owner scope
-        # could never be stamped on a later open. BEGIN IMMEDIATE
-        # also serialises concurrent openers, so two processes
-        # migrating the same legacy DB cannot both see a column
-        # missing and race the ALTER.
+        # any ALTER, so a failure midway leaves the DB in its
+        # pre-migration shape and the next open retries the whole
+        # migration instead of finding a half-migrated schema.
+        # BEGIN IMMEDIATE also serialises concurrent openers, so two
+        # processes migrating the same legacy DB cannot both see a
+        # column missing and race the ALTER.
         self._db.execute("BEGIN IMMEDIATE")
         try:
             self._db.execute(SCHEMA); self._db.execute(WORKERS_SCHEMA)
@@ -84,39 +86,39 @@ class SQLiteStore:
             self._db.execute(PROCESSED_SCHEMA)
             cols=[r[1] for r in self._db.execute(
                 "PRAGMA table_info(tasks)")]
-            # Distinguish "column did not exist" (pre-identity rows:
-            # the only principal who could create tasks was the
-            # owner, so their idempotency scope migrates to "owner")
-            # from a row in a current-schema DB whose creator is
-            # explicitly empty (must round-trip as "", never silently
-            # become "owner"). The migration is stamped into the rows
-            # here, in the same transaction that adds the column --
-            # afterwards the two cases would be indistinguishable,
-            # both reading back as ''.
-            created_by_missing = "created_by" not in cols
+            # Pre-identity rows keep the legacy marker: created_by
+            # is added WITHOUT a default, so existing rows read back
+            # NULL -- distinct from an explicitly empty creator (""),
+            # which must round-trip as "" and never migrate. The
+            # marker is NOT stamped to a scope here: which operator
+            # scope it migrates to depends on the deployment mode at
+            # replay time ("shared" while still in shared-token
+            # mode, "owner" after upgrading to owner/identity mode),
+            # and only the create path migrates it, when the
+            # currently authorized operator replays the key (see
+            # queue.add). Stamping "owner" at open would duplicate
+            # the task on a shared-mode replay.
             for col, ddl in NEW_COLS:
                 if col not in cols:
                     self._db.execute(
                         f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
-            if created_by_missing:
-                self._db.execute(
-                    "UPDATE tasks SET created_by='owner' "
-                    "WHERE created_by IS NULL OR created_by=''")
             # Processed-key order is the eviction order; legacy tables
             # have no seq column, so backfill it from insertion rowid.
+            # task_id/worker are the attribution bound in the same
+            # record as the key; legacy rows get '' (unattributed:
+            # the bare key binds neither task nor executor and must
+            # never migrate on separate evidence).
             pcols=[r[1] for r in self._db.execute(
                 "PRAGMA table_info(processed_keys)")]
-            if "seq" not in pcols:
-                self._db.execute(
-                    "ALTER TABLE processed_keys ADD COLUMN seq INTEGER")
+            for col in ("seq INTEGER", "task_id TEXT DEFAULT ''",
+                        "worker TEXT DEFAULT ''"):
+                if col.split()[0] not in pcols:
+                    self._db.execute(
+                        f"ALTER TABLE processed_keys ADD COLUMN {col}")
             self._db.execute(
                 "UPDATE processed_keys SET seq=rowid WHERE seq IS NULL")
             self._db.commit()
         except Exception:
-            # Roll the ALTERs back with the failed backfill: the DB
-            # stays in its pre-migration shape and the next open
-            # retries the whole migration instead of finding a
-            # half-migrated schema it can no longer repair.
             self._db.rollback()
             self._db.close()
             raise
@@ -154,7 +156,12 @@ class SQLiteStore:
                          getattr(t, "updated_at", 0.0) or t.created_at,
                          getattr(t, "claim_id", "") or "",
                          1 if getattr(t, "notified", False) else 0,
-                         getattr(t, "created_by", "") or ""))
+                         # Legacy marker round-trips as NULL until the
+                         # create path migrates it to an operator
+                         # scope; an explicitly empty creator stays "".
+                         None if getattr(t, "created_by_legacy", False)
+                         and not getattr(t, "created_by", "")
+                         else getattr(t, "created_by", "") or ""))
                 for w in snap["workers"]:
                     self._db.execute("INSERT OR REPLACE INTO workers VALUES (?,?)",
                                      (w["name"], json.dumps(w, ensure_ascii=False)))
@@ -175,10 +182,15 @@ class SQLiteStore:
                     if k not in seen: seen.add(k); retained.append(k)
                 retained=retained[-MAX_PROCESSED_KEYS:] \
                     if MAX_PROCESSED_KEYS > 0 else []
+                attribution=snap.get("processed_attribution") or {}
                 self._db.execute("DELETE FROM processed_keys")
                 self._db.executemany(
-                    "INSERT INTO processed_keys(key, seq) VALUES (?,?)",
-                    [(k, i) for i, k in enumerate(retained)])
+                    "INSERT INTO processed_keys(key, seq, task_id, worker) "
+                    "VALUES (?,?,?,?)",
+                    [(k, i,
+                      attribution.get(k, ("", ""))[0],
+                      attribution.get(k, ("", ""))[1])
+                     for i, k in enumerate(retained)])
                 self._db.commit()
             except Exception:
                 self._db.rollback()
@@ -191,7 +203,8 @@ class SQLiteStore:
             ev_rows = self._db.execute(
                 "SELECT seq,ts,type,task_id,worker,detail FROM events ORDER BY seq").fetchall()
             key_rows = self._db.execute(
-                "SELECT key FROM processed_keys ORDER BY seq, rowid").fetchall()
+                "SELECT key, task_id, worker FROM processed_keys "
+                "ORDER BY seq, rowid").fetchall()
             worker_rows = self._db.execute("SELECT name,data FROM workers").fetchall()
         repairs = []
         truncations = []  # (task_id, worker, detail) legacy-limit repairs
@@ -217,12 +230,16 @@ class SQLiteStore:
                     "dropped": art_dropped}))
             req_caps = recover_capability_labels(
                 json.loads(r[16] or "[]"))
-            # created_by round-trips exactly as stored: pre-identity
-            # rows were stamped "owner" when the column was added
-            # (see __init__), and an explicitly empty creator in a
-            # current-schema DB stays empty -- no owner fallback here.
-            created_by = r[28] if len(r) > 28 and \
-                isinstance(r[28], str) else ""
+            # created_by round-trips exactly as stored: NULL is the
+            # pre-identity legacy marker (kept as a flag, output as
+            # ""), an explicitly empty creator stays "" and is not
+            # legacy, and a non-text stored value is explicit junk,
+            # not the marker. No scope is stamped here -- migration
+            # happens only on an authorized operator replay.
+            raw_created_by = r[28] if len(r) > 28 else None
+            created_by_legacy = raw_created_by is None
+            created_by = raw_created_by \
+                if isinstance(raw_created_by, str) else ""
             t = Task(title=r[1], prompt=r[2], id=r[0], status=status, result=r[4] or "",
                      error=r[5] or "", retries=r[6] or 0, created_at=r[7] or time.time(),
                      finished_at=r[8] or 0.0, depends_on=deps,
@@ -244,9 +261,15 @@ class SQLiteStore:
                      updated_at=r[25] or r[7] or time.time(),
                      claim_id="" if resumed else (r[26] or ""),
                      notified=bool(r[27]),
-                     created_by=created_by)
+                     created_by=created_by,
+                     created_by_legacy=created_by_legacy)
             q._tasks[t.id] = t
-            if t.idempotency_key:  # scoped to creator, as in queue.add
+            if t.idempotency_key and not created_by_legacy:
+                # Scoped to creator, as in queue.add. A legacy-marker
+                # task is deliberately not indexed under the empty
+                # scope: an explicit-empty creator must not dedup
+                # against it, and operator migration scans for the
+                # marker instead.
                 q._idem[f"{t.created_by}\0{t.idempotency_key}"] = t.id
         for name, data in worker_rows:
             try:
@@ -278,12 +301,17 @@ class SQLiteStore:
         # a legacy DB holding more than the window (insert-only sync
         # never deleted evicted keys) keeps only the newest window,
         # and the next save deletes the rest in its transaction.
-        keys=[r[0] for r in key_rows]
+        # Attribution is restored only when the same record binds
+        # both task and worker; a legacy bare key stays unattributed.
         if MAX_PROCESSED_KEYS > 0:
-            keys=keys[-MAX_PROCESSED_KEYS:]
+            key_rows=key_rows[-MAX_PROCESSED_KEYS:]
         else:
-            keys=[]
-        q._processed={k: True for k in keys}
+            key_rows=[]
+        q._processed={
+            r[0]: (r[1], r[2])
+            if isinstance(r[1], str) and r[1]
+            and isinstance(r[2], str) and r[2] else None
+            for r in key_rows}
         for tid, deps, dropped in repairs:
             q.record_event("depends_on_repaired", tid,
                            detail={"kept": deps, "dropped": dropped})

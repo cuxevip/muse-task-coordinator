@@ -120,6 +120,17 @@ def run_capped(command, input_text, timeout=3600, cap=OUTPUT_CAP_BYTES):
     - stdin is written from a thread under the same timeout deadline,
       so a child that never reads stdin cannot block the caller past
       ``timeout`` (it is killed and TimeoutExpired raised);
+    - after the child exits, reader/writer threads are joined only
+      for the time remaining to the command deadline (capped by the
+      join grace), never a fresh full grace past it; if the deadline
+      expires with I/O unfinished, the leftover group is cleaned up
+      first and TimeoutExpired is raised;
+    - each I/O thread records completion in its ``finally``; a pipe
+      is closed only once its thread has confirmed completion (or
+      never started), never merely because ``is_alive()`` is false,
+      and an unconfirmed pipe is left unclosed instead of a
+      synchronous ``close()`` that could wait on the pipe lock held
+      by a blocked reader/writer, so failure return stays bounded;
     - if creating/starting an I/O thread fails after the command has
       spawned, the already-started command is terminated and reclaimed
       before the exception propagates (only threads that actually
@@ -140,7 +151,7 @@ def run_capped(command, input_text, timeout=3600, cap=OUTPUT_CAP_BYTES):
     p = _spawn(command, safe_env())
     out, err, errors, overflow = [], collections.deque(), [], []
 
-    def drain(stream, sink, is_stdout=False):
+    def drain(stream, sink, is_stdout, done):
         total = 0
         kept = 0  # stderr tail length currently held in sink
         try:
@@ -175,8 +186,12 @@ def run_capped(command, input_text, timeout=3600, cap=OUTPUT_CAP_BYTES):
                     overflow.append(total)
         except Exception as e:  # surfaced in the calling thread below
             errors.append(e)
+        finally:
+            # Independent completion proof: set only after the last
+            # use of the stream, whatever path drain took.
+            done.set()
 
-    def feed():
+    def feed(done):
         try:
             p.stdin.write(input_text)
         except (BrokenPipeError, OSError):
@@ -188,27 +203,77 @@ def run_capped(command, input_text, timeout=3600, cap=OUTPUT_CAP_BYTES):
                 p.stdin.close()
             except Exception:
                 pass
+            finally:
+                done.set()
 
+    # (thread, done_event, stream) per I/O thread. ``done`` is set in
+    # the thread's finally, after its last use of the stream; it, not
+    # is_alive(), is the proof a pipe is safe to close.
     threads = []
 
-    def started_threads():
-        # ident is set only once a thread actually started; joining a
-        # thread whose start() failed raises RuntimeError, so cleanup
-        # must only ever wait on these.
-        return [t for t in threads if t.ident is not None]
+    def unfinished_threads():
+        # Completion not confirmed in the thread's finally: still, or
+        # possibly still, using its stream. The done event alone is
+        # authoritative -- ident/is_alive() are not: a thread whose
+        # start() was interrupted may have no ident yet and still run.
+        # The only other way done gets set is a start() that raised
+        # before the thread ran (see the start loop), which confirms
+        # the stream was never used.
+        return [(t, done) for t, done, _stream in threads
+                if not done.is_set()]
+
+    def wait_unfinished(entry, wait):
+        # Join a started thread; wait on the event for one whose
+        # start() has not (yet) produced an ident, since joining an
+        # unstarted thread raises. Either way the done event, set in
+        # finally after the last stream use, decides completion.
+        t, done = entry
+        if t.ident is not None:
+            t.join(timeout=wait)
+        else:
+            done.wait(timeout=wait)
 
     def join_threads(wait):
         join_deadline = time.monotonic() + wait
-        for t in started_threads():
-            t.join(timeout=max(0.0, join_deadline - time.monotonic()))
-        return not any(t.is_alive() for t in started_threads())
+        for entry in unfinished_threads():
+            wait_unfinished(
+                entry,
+                max(0.0, join_deadline - time.monotonic()))
+        return not unfinished_threads()
+
+    reclaiming = set()
 
     def close_streams():
-        # Only once no thread is using them: closing a pipe under a
-        # blocked reader/writer can block or race fd reuse.
-        if any(t.is_alive() for t in started_threads()):
-            return
+        # Close a pipe only once its I/O thread has confirmed
+        # completion in finally (or never started, so no thread is
+        # using it). is_alive() alone is not that proof, and closing
+        # under a blocked reader/writer can wait on the pipe lock or
+        # race fd reuse, so an unconfirmed pipe is never closed
+        # synchronously: a daemon reclaimer closes it once completion
+        # is confirmed (e.g. an escaped grandchild finally exits and
+        # the reader reaches EOF), and the failure path returns
+        # within its bound instead of hanging in close().
+        by_stream = {id(stream): done
+                     for _t, done, stream in threads}
         for stream in (p.stdin, p.stdout, p.stderr):
+            done = by_stream.get(id(stream))
+            if done is not None and not done.is_set():
+                if id(stream) not in reclaiming:
+                    reclaiming.add(id(stream))
+
+                    def reclaim(stream=stream, done=done):
+                        done.wait()
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+
+                    try:
+                        threading.Thread(target=reclaim,
+                                         daemon=True).start()
+                    except Exception:
+                        pass  # process exit reclaims it instead
+                continue
             try:
                 stream.close()
             except Exception:
@@ -218,15 +283,15 @@ def run_capped(command, input_text, timeout=3600, cap=OUTPUT_CAP_BYTES):
         # Threads done, shell reaped, and no group member left.
         settle_deadline = time.monotonic() + wait
         while True:
-            if not any(t.is_alive() for t in started_threads()) \
-                    and p.poll() is not None and not _group_alive(p):
+            if not unfinished_threads() and p.poll() is not None \
+                    and not _group_alive(p):
                 return True
             remaining = settle_deadline - time.monotonic()
             if remaining <= 0:
                 return False
-            alive = [t for t in started_threads() if t.is_alive()]
+            alive = unfinished_threads()
             if alive:
-                alive[0].join(timeout=min(0.02, remaining))
+                wait_unfinished(alive[0], min(0.02, remaining))
             else:
                 time.sleep(min(0.02, remaining))
 
@@ -260,15 +325,14 @@ def run_capped(command, input_text, timeout=3600, cap=OUTPUT_CAP_BYTES):
         # itself may linger as a zombie under an init that does not
         # reap, so only wait briefly for it once the threads are done.
         join_deadline = time.monotonic() + _THREAD_JOIN_TIMEOUT
-        while any(t.is_alive() for t in started_threads()) \
-                or p.poll() is None:
+        while unfinished_threads() or p.poll() is None:
             remaining = join_deadline - time.monotonic()
             if remaining <= 0:
                 break
-            alive = [t for t in started_threads() if t.is_alive()]
+            alive = unfinished_threads()
             try:
                 if alive:
-                    alive[0].join(timeout=min(0.02, remaining))
+                    wait_unfinished(alive[0], min(0.02, remaining))
                 else:
                     time.sleep(min(0.02, remaining))
             except BaseException as e:
@@ -329,14 +393,27 @@ def run_capped(command, input_text, timeout=3600, cap=OUTPUT_CAP_BYTES):
         # Thread creation/start is inside the cleanup protection: if
         # it fails, the spawned command is terminated and reclaimed
         # before the exception propagates. Append before start() so a
-        # thread that did start is always visible to cleanup; one that
-        # did not has ident None and is never joined.
-        for target, args in ((drain, (p.stdout, out, True)),
-                             (drain, (p.stderr, err)),
-                             (feed, ())):
-            t = threading.Thread(target=target, args=args, daemon=True)
-            threads.append(t)
-            t.start()
+        # thread that did start is always visible to cleanup. A
+        # start() raising an ordinary exception before any ident
+        # exists confirms the thread never ran, so its done event is
+        # set and its pipe may be closed; an interrupt (BaseException)
+        # during start() confirms nothing -- done stays unset, cleanup
+        # waits bounded on the event, and the pipe is not closed
+        # synchronously under a thread that may still be starting.
+        for target, args, stream in (
+                (drain, (p.stdout, out, True), p.stdout),
+                (drain, (p.stderr, err, False), p.stderr),
+                (feed, (), p.stdin)):
+            done = threading.Event()
+            t = threading.Thread(target=target, args=args + (done,),
+                                 daemon=True)
+            threads.append((t, done, stream))
+            try:
+                t.start()
+            except Exception:
+                if t.ident is None:
+                    done.set()
+                raise
         rc, timeout_error = None, None
         while True:
             remaining = None if deadline is None \
@@ -359,9 +436,24 @@ def run_capped(command, input_text, timeout=3600, cap=OUTPUT_CAP_BYTES):
             if timeout_error is not None:
                 raise timeout_error
             raise errors[0]
-        join_threads(_THREAD_JOIN_TIMEOUT)
-        if errors or overflow or any(t.is_alive()
-                                      for t in started_threads()):
+        # Join only for what is left of the command deadline (capped
+        # by the join grace), never a fresh full grace past it: a
+        # child exiting just before the deadline with a grandchild
+        # holding the pipes must not stretch the run by the whole
+        # grace. Deadline expiry cleans up first, then fails as a
+        # timeout; unfinished I/O inside the deadline fails below.
+        join_wait = _THREAD_JOIN_TIMEOUT if deadline is None else min(
+            _THREAD_JOIN_TIMEOUT,
+            max(0.0, deadline - time.monotonic()))
+        join_threads(join_wait)
+        unfinished = unfinished_threads()
+        # Classify before cleanup: cleanup's own bounded duration
+        # must not turn an in-deadline unfinished-I/O failure into a
+        # timeout, nor hide that the deadline expired during the join.
+        deadline_expired = bool(
+            unfinished and deadline is not None
+            and time.monotonic() >= deadline)
+        if errors or overflow or unfinished:
             cleanup_failure()
             if errors:
                 raise errors[0]
@@ -370,6 +462,8 @@ def run_capped(command, input_text, timeout=3600, cap=OUTPUT_CAP_BYTES):
                     f"command stdout exceeded the output cap ({cap}); "
                     "truncated output was drained and discarded, refusing "
                     "to return it as success")
+            if deadline_expired:
+                raise subprocess.TimeoutExpired(command, timeout)
             raise RuntimeError(
                 "command I/O threads did not finish after the process "
                 "exited (a child process may hold stdin/stdout/stderr "

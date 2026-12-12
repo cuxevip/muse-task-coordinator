@@ -297,6 +297,9 @@ curl "$HUB/health"
 
 - 本地测试：`npm test` 使用 Node 内置测试运行器，不需要先部署。
 - 需要回滚时，在 Cloudflare 控制台的 Worker 版本记录中选择上一个正常版本，或检出旧提交后重新 `npx wrangler deploy`。回滚代码不会自动回滚 Durable Object 数据，涉及数据结构变更时先确认兼容性。
+- **回滚到独立身份（v0.7）之前的基线前，先让旧共享凭据失效**：旧代码不认识 `COORDINATOR_WORKER_TOKENS`，只要 `COORDINATOR_TOKEN` Secret 还在，旧共享令牌就会在回滚后重新生效、绕过独立身份。回滚前先删除该 Secret（`npx wrangler secret delete COORDINATOR_TOKEN`）或轮换成一个未分发的新随机值，并确认旧共享令牌请求返回 `401` 后再回滚；不要把旧共享令牌重新发给协作者。
+- **新版作用域幂等键在旧代码下的终态重放限制**：新版结果键按（任务、执行者、原始键）作用域存储，旧代码只认未作用域的裸键，无法识别新版记录；回滚后重放新版已提交的终态结果可能返回 `409`、不去重，不要依赖重放来恢复状态，先查任务当前状态与事件记录再决定是否人工处理。
+- **通知补发/重复风险**：回滚不回滚数据，新旧版本的已通知标记可能互不识别；终态任务在回滚后重放或恢复时可能补发通知，也可能重复发送（至少一次语义）。回滚窗口内先暂停或让下游按任务 ID 去重，并预期可能收到重复通知，不要把重复通知当作新任务执行。
 - 轮换令牌：再次运行 `npx wrangler secret put COORDINATOR_TOKEN` 写入新令牌，然后逐个更新协作者；旧令牌在新 Secret 生效后失效，切换时预留短暂停机窗口。轮换后用旧令牌请求 `/api/tasks` 验证返回 `401`。强烈建议再设主人令牌 `npx wrangler secret put COORDINATOR_OWNER_TOKEN`（与协作者令牌不同、>=32 字符随机）：设置后建任务、看板/汇总读取、approve/cancel/ledger 必须用主人令牌，协作者令牌只能注册/领取/回传，不能注入任务或读他人上下文。**独立身份（v0.7，推荐）**：`npx wrangler secret put COORDINATOR_WORKER_TOKENS` 写入 JSON `{"muse-2":{"token":"<>=32随机>","capabilities":["research"]}}`，每把令牌绑定 worker 名与能力上限，冒名 403；配置后共享 `COORDINATOR_TOKEN` 立即失效，每个 Muse 改用自己的令牌（`COORDINATOR_TOKEN=<自己的令牌> worker_client.py --worker muse-2 ...`），撤销只删一条。
 - 查看日志可用 `npx wrangler tail`；日志中不要打印令牌、任务中的凭据或完整敏感结果。
 
