@@ -1,6 +1,6 @@
 # VPS Installation and Usage Guide
 
-[中文](VPS.md) · [Deployment overview](DEPLOYMENT.md) · [API](API.md) · [Worker guide](WORKER.en.md)
+[中文](VPS.md) · [Deployment overview](DEPLOYMENT.md) · [API](API.md) · [Worker guide](WORKER.en.md) · [Multi-Muse guide](MULTI-CLAUDE.en.md)
 
 The VPS edition exposes the same API as the Cloudflare Worker edition and suits self-hosted data, private-network deployment, or full control over backups. The hub is a Python standard-library program with zero third-party dependencies; SQLite stores the queue. Choose one production setup:
 
@@ -170,6 +170,22 @@ python3 worker_client.py \
 - Stdout of the form `{"result":"...","artifacts":[{"name":"Report","url":"https://example.com/report"}]}` attaches artifact references. Exit code 0 does not attest acceptance: a task with `acceptance` needs `"acceptance_passed":true` in the command's JSON output, or `--attest-acceptance` when the operator asserts the command itself verifies the criteria.
 - Only run trusted commands; a capability declaration is not a sandbox or proof of permission.
 - See [API.md](API.md) for all fields, states, and errors.
+
+### Bringing several Muse agents onto this VPS hub
+
+Gathering works identically for the systemd and Docker installs: every Muse connects to the same hub with the same `COORDINATOR_TOKEN`, each under a unique name — do not install one hub per Muse. Only the URL differs: a Muse on the same host/private network may use `http://127.0.0.1:9529` or a private address; a Muse on another network must use the HTTPS reverse-proxy domain from section 4 (e.g. `https://coordinator.example.com`) — never `9529` directly and never the token over plain HTTP.
+
+```bash
+export HUB='https://coordinator.example.com'   # remote Muse: HTTPS domain; same host: http://127.0.0.1:9529
+# Muse 1 (research): --worker muse-research --caps research,web
+# Muse 2 (coding):   --worker muse-coder    --caps coding,testing
+# Muse 3 (review):   --worker muse-reviewer --caps review,security
+python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+  --worker muse-coder --caps coding,testing --max-concurrency 1 \
+  --command '<agent command>'
+```
+
+The lead Muse splits work via `POST /api/tasks` (full `context`, `required_capabilities`, `depends_on`, `acceptance`); each Muse claims by capability, heartbeats, and reports back; the lead collects via `/api/workers`, `/api/state`, and `/api/summary`. For a Muse that can only send messages (no resident process), the API join prompt, gathering checklist, and troubleshooting are in [MULTI-CLAUDE.en.md](MULTI-CLAUDE.en.md).
 
 Orchestrator demo:
 

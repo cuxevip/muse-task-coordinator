@@ -1,6 +1,6 @@
 # Cloudflare Worker 使用与安装教程
 
-[English](WORKER.en.md) · [部署总览](DEPLOYMENT.md) · [API](API.md) · [VPS 教程](VPS.md)
+[English](WORKER.en.md) · [部署总览](DEPLOYMENT.md) · [API](API.md) · [VPS 教程](VPS.md) · [多 Muse 聚合教程](MULTI-MUSE.md)
 
 Cloudflare Worker 版是协作中枢：Durable Object 单写队列保存任务、协作者、事件与幂等键；多个 Muse、子代理或脚本从不同网络领取任务并回传结果。无需自己维护服务器，适合优先上线的场景。Worker 与 VPS 版使用同一套 API。
 
@@ -175,6 +175,22 @@ python3 worker_client.py \
 - 非零退出会回传失败并按重试策略处理。
 - 先加 `--once` 做单轮验证，再去掉它常驻轮询。
 - `--command` 只应运行可信命令；任务内容不是沙箱，协作者能力声明也不是权限证明。
+
+### 把几个 Muse 聚到这个 Worker 中枢
+
+Worker 方案里中枢地址就是部署得到的 `*.workers.dev`（或自定义域名），几个 Muse 无论在哪个账号、哪台机器，都连这同一个地址、共用同一把 `COORDINATOR_TOKEN`，各自取唯一名字即可聚到同一队列，不要每个 Muse 各部署一个 Worker：
+
+```bash
+export HUB='https://muse-task-coordinator.<your-subdomain>.workers.dev'
+# Muse 1（调研机）：--worker muse-research --caps research,web
+# Muse 2（编码机）：--worker muse-coder    --caps coding,testing
+# Muse 3（审查机）：--worker muse-reviewer --caps review,security
+python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+  --worker muse-coder --caps coding,testing --max-concurrency 1 \
+  --command '<agent 命令>'
+```
+
+主 Muse 用 `POST /api/tasks` 拆任务下发（写全 `context`、`required_capabilities`、`depends_on`、`acceptance`），各 Muse 按能力领取、心跳、回传，主 Muse 看 `/api/workers`、`/api/state`、`/api/summary` 汇总验收。只能发消息、不能常驻进程的 Muse 用 API 加入的提示词、聚合验证清单与排障见 [MULTI-MUSE.md](MULTI-MUSE.md)。
 
 编排演示：
 

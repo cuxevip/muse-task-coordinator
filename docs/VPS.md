@@ -1,6 +1,6 @@
 # VPS 使用与安装教程
 
-[English](VPS.en.md) · [部署总览](DEPLOYMENT.md) · [API](API.md) · [Worker 教程](WORKER.md)
+[English](VPS.en.md) · [部署总览](DEPLOYMENT.md) · [API](API.md) · [Worker 教程](WORKER.md) · [多 Muse 聚合教程](MULTI-MUSE.md)
 
 VPS 版与 Cloudflare Worker 版使用同一套 API，适合需要自托管数据、内网部署或完全控制备份的场景。中枢是 Python 标准库程序，零第三方依赖，SQLite 保存队列；生产部署二选一：
 
@@ -168,6 +168,22 @@ python3 worker_client.py \
 - 标准输出为 `{"result":"...","artifacts":[{"name":"报告","url":"https://example.com/report"}]}` 时附产物引用。命令退出码为 0 不自动声明验收通过：带 `acceptance` 的任务须由命令 JSON 输出 `"acceptance_passed":true`，或操作者确认命令本身会验收后加 `--attest-acceptance`。
 - `--command` 只运行可信命令；能力声明不是沙箱或权限证明。
 - 完整字段、状态与错误码见 [API.md](API.md)。
+
+### 把几个 Muse 聚到这个 VPS 中枢
+
+systemd 与 Docker 两种装法聚合方式相同：几个 Muse 连同一个中枢、共用同一把 `COORDINATOR_TOKEN`、各自取唯一名字，不要每个 Muse 各装一个中枢。区别只在地址：与中枢同机/同内网的 Muse 可用 `http://127.0.0.1:9529` 或内网地址；外网的 Muse 必须用第 4 节的 HTTPS 反代域名（如 `https://coordinator.example.com`），不要直连 `9529`、不要明文 HTTP 传令牌。
+
+```bash
+export HUB='https://coordinator.example.com'   # 外网 Muse 用 HTTPS 域名；同机可用 http://127.0.0.1:9529
+# Muse 1（调研机）：--worker muse-research --caps research,web
+# Muse 2（编码机）：--worker muse-coder    --caps coding,testing
+# Muse 3（审查机）：--worker muse-reviewer --caps review,security
+python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+  --worker muse-coder --caps coding,testing --max-concurrency 1 \
+  --command '<agent 命令>'
+```
+
+主 Muse 用 `POST /api/tasks` 拆任务下发（写全 `context`、`required_capabilities`、`depends_on`、`acceptance`），各 Muse 按能力领取、心跳、回传，主 Muse 看 `/api/workers`、`/api/state`、`/api/summary` 汇总验收。只能发消息、不能常驻进程的 Muse 用 API 加入的提示词、聚合验证清单与排障见 [MULTI-MUSE.md](MULTI-MUSE.md)。
 
 编排演示：
 

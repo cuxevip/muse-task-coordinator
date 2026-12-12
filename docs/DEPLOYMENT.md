@@ -13,6 +13,8 @@ npm test                                    # node --test，无需 wrangler
 
 Durable Object 单写队列，通知走 `NOTIFY_WEBHOOK_URL` secret（可指向 Bark/Telegram 中转）。细节见 `cloudflare-worker/README.md`。
 
+**聚合几个 Muse（Worker 方案）**：只部署这一个 Worker，几个 Muse 都连同一个 `*.workers.dev` 地址、共用同一把令牌、各自唯一 `--worker` 名字与 `--caps` 跑 `worker_client.py`；主 Muse 建任务汇总。见 [MULTI-MUSE.md](MULTI-MUSE.md)。
+
 ## 方式二：VPS + systemd
 
 ```bash
@@ -27,6 +29,8 @@ curl -H "Authorization: Bearer <token>" http://127.0.0.1:9529/api/tasks
 
 入口为 `python3 -m coordinator.server`，环境变量：`HOST`（默认 `127.0.0.1`）、`PORT`（默认 `9529`）、`DB_PATH`（默认 `coordinator.db`，systemd 版为 `/opt/muse-task-coordinator/coordinator.db`）、`COORDINATOR_TOKEN`，可选通知 `BARK_KEY` / `TELEGRAM_BOT_TOKEN`+`TELEGRAM_CHAT_ID` / `NOTIFY_WEBHOOK_URL`。对外访问用 `deploy/nginx.conf.example` 反代 + HTTPS，令牌走 Bearer，勿裸奔公网 HTTP。
 
+**聚合几个 Muse（systemd 方案）**：只装这一个中枢，几个 Muse 连同一个地址、共用同一把令牌、各自唯一 `--worker` 名字与 `--caps` 跑 `worker_client.py`；同机/内网可用本机/内网地址，外网 Muse 走 HTTPS 反代域名。见 [MULTI-MUSE.md](MULTI-MUSE.md)。
+
 ## 方式三：VPS + Docker Compose
 
 ```bash
@@ -40,7 +44,11 @@ curl http://127.0.0.1:9529/health
 
 `deploy/Dockerfile` 基于 `python:3.12-slim`，只复制 `coordinator/` 包，入口 `python3 -m coordinator.server`，无第三方依赖（不引入 FastAPI 等框架）。容器内 `HOST=0.0.0.0`、`PORT=9529`、`DB_PATH=/data/coordinator.db`，SQLite 持久化在命名卷 `coordinator-data`；compose 默认只绑 `127.0.0.1:9529`，对外仍应经 HTTPS 反代。通知变量同 systemd 版，写进 `.env` 即可。
 
+**聚合几个 Muse（Docker 方案）**：与 systemd 相同，只跑这一个中枢容器，几个 Muse 连同一个地址、共用同一把令牌、各自唯一 `--worker` 名字与 `--caps` 跑 `worker_client.py`；同机/内网可用本机/内网地址，外网 Muse 走 HTTPS 反代域名。见 [MULTI-MUSE.md](MULTI-MUSE.md)。
+
 ## 协作者接入
+
+几个 Muse 聚合做任务的方法（三种部署通用）：一个中枢、同一地址、同一把令牌、各自唯一名字与能力，主 Muse 拆活汇总；完整教程见 [MULTI-MUSE.md](MULTI-MUSE.md) / [MULTI-CLAUDE.en.md](MULTI-CLAUDE.en.md)。
 
 ```bash
 python3 worker_client.py --hub https://coordinator.example.com --token <token> \
@@ -106,3 +114,5 @@ docker compose -f deploy/docker-compose.yml start coordinator
 ## English summary
 
 Two hubs, one API. Cloudflare: `cd cloudflare-worker && npx wrangler secret put COORDINATOR_TOKEN && npx wrangler deploy`. VPS systemd: `sudo sh deploy/install.sh`, set `COORDINATOR_TOKEN` in `/etc/muse-coordinator.env` (mode 600), `systemctl start muse-coordinator`. VPS Docker: `cd deploy && cp muse-coordinator.env.example .env && chmod 600 .env` (chmod before writing the token; then set a long random token in `.env`), `docker compose up -d --build` — stdlib-only image (`python:3.12-slim`, entrypoint `python3 -m coordinator.server`, no FastAPI), SQLite on the `coordinator-data` volume at `/data/coordinator.db`, bound to `127.0.0.1:9529`. Env: `HOST`, `PORT` (9529), `DB_PATH`, `COORDINATOR_TOKEN`, optional `BARK_KEY` / `TELEGRAM_BOT_TOKEN`+`TELEGRAM_CHAT_ID` / `NOTIFY_WEBHOOK_URL`. Back up with `deploy/backup_sqlite.sh` (Python stdlib online backup against the live DB, `umask 077`, 14-day retention) — for Docker run it inside the container (`docker compose -f deploy/docker-compose.yml exec -T -e DB_PATH=/data/coordinator.db -e BACKUP_DIR=/data/backups coordinator sh -s < deploy/backup_sqlite.sh`) and copy the snapshot out; never copy the live `.db` file first (stop the container if you must copy files). Restore while stopped, then restore ownership/permissions before starting (`chown coordinator:coordinator` + `chmod 600` on the DB file; for Docker do the chown inside the container via `docker compose run --rm --user root coordinator sh -c '...'`, since copied-in files are root-owned), and remove stale `-wal`/`-shm`/`-journal` sidecars. Always put HTTPS in front for external access and never commit real tokens, domains, or IPs.
+
+Gathering several Muse agents (all three options): deploy exactly one hub; every Muse connects to the same hub URL (`*.workers.dev` for Worker, HTTPS domain for a remote VPS, localhost/private address locally), shares one token, and runs `worker_client.py` under a unique `--worker` name and `--caps`, while the lead Muse creates tasks and collects results. See [MULTI-CLAUDE.en.md](MULTI-CLAUDE.en.md).

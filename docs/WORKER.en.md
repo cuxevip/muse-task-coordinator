@@ -1,6 +1,6 @@
 # Cloudflare Worker Installation and Usage Guide
 
-[中文](WORKER.md) · [Deployment overview](DEPLOYMENT.md) · [API](API.md) · [VPS guide](VPS.en.md)
+[中文](WORKER.md) · [Deployment overview](DEPLOYMENT.md) · [API](API.md) · [VPS guide](VPS.en.md) · [Multi-Muse guide](MULTI-CLAUDE.en.md)
 
 The Cloudflare Worker edition is the collaboration hub: a Durable Object provides a single-writer queue for tasks, workers, events, and idempotency keys. Multiple Muse agents, sub-agents, or scripts can claim tasks and post results from different networks without operating a server. It exposes the same API as the VPS edition.
 
@@ -175,6 +175,22 @@ python3 worker_client.py \
 - A non-zero exit posts a failure and follows the retry policy.
 - Test with `--once` first, then remove it for resident polling.
 - Only run trusted commands. Task content is not sandboxed, and a capability declaration is not proof of permission.
+
+### Bringing several Muse agents onto this Worker hub
+
+With the Worker option the hub URL is the deployed `*.workers.dev` address (or your custom domain). Muse agents under any account, on any machine, gather on one queue by connecting to that same URL with the same `COORDINATOR_TOKEN`, each under a unique name — do not deploy one Worker per Muse:
+
+```bash
+export HUB='https://muse-task-coordinator.<your-subdomain>.workers.dev'
+# Muse 1 (research): --worker muse-research --caps research,web
+# Muse 2 (coding):   --worker muse-coder    --caps coding,testing
+# Muse 3 (review):   --worker muse-reviewer --caps review,security
+python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
+  --worker muse-coder --caps coding,testing --max-concurrency 1 \
+  --command '<agent command>'
+```
+
+The lead Muse splits work via `POST /api/tasks` (full `context`, `required_capabilities`, `depends_on`, `acceptance`); each Muse claims by capability, heartbeats, and reports back; the lead collects via `/api/workers`, `/api/state`, and `/api/summary`. For a Muse that can only send messages (no resident process), the API join prompt, gathering checklist, and troubleshooting are in [MULTI-CLAUDE.en.md](MULTI-CLAUDE.en.md).
 
 Orchestrator demo:
 
