@@ -70,7 +70,7 @@ python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
   --max-concurrency 1 --command '<agent command>'
 ```
 
-The client registers the capability card, claims tasks, heartbeats every 60 seconds, and posts results. `--command` is your local command that hands the task envelope JSON (stdin) to that Muse/agent and writes the result to stdout; its exact form depends on how you run your agent. Only run trusted commands. Test each with `--once` first, then drop it for resident polling. Several Muse agents on one machine just use different `--worker` names per process; Muse agents under different accounts or on different machines join the same queue as long as they can reach the same `$HUB` and hold the token.
+The client registers the capability card, claims tasks, heartbeats every 60 seconds, and posts results. `--command` is your local command that hands the task envelope JSON (stdin) to that Muse/agent and writes the result to stdout; its exact form depends on how you run your agent. Only run trusted commands. Test each with `--once` first, then drop it for resident polling. When a task sets `acceptance`, the agent must output a JSON result containing `"acceptance_passed": true` after actually verifying acceptance; plain text is rejected as not accepted (422) and retried. Use `--attest-acceptance` only when the command itself performs the acceptance check. Several Muse agents on one machine just use different `--worker` names per process; Muse agents under different accounts or on different machines join the same queue as long as they can reach the same `$HUB` and hold the token.
 
 ### Option B: Muse can only send messages, no resident process
 
@@ -82,7 +82,7 @@ Join the Muse Task Coordinator queue:
 - Your worker name is worker=<unique name, e.g. muse-research>, capabilities=<e.g. research,web>.
 - First POST $HUB/api/workers to register your capability card, then POST $HUB/api/claim to claim work (204 means nothing eligible yet; retry later).
 - After claiming, do only the task in the envelope: background is in context, upstream results in upstream_results; you share no memory with other Muse agents.
-- During long work, POST $HUB/api/message with a heartbeat every 60 seconds; if you need the owner's decision, send input_required and wait for approve.
+- During long work, POST $HUB/api/message with a heartbeat every 60 seconds; if you need the owner's decision, send input_required and stop (this releases your claim); after the owner approves, the task returns to pending, so claim it again and use the new envelope's claim_id — submitting under the old claim returns 409, and another capable worker may claim it first.
 - When done, POST $HUB/api/message with a result (ok, result, artifacts references; if the task has acceptance, include acceptance_passed:true only if truly verified).
 - Never put passwords, private keys, or tokens in results; pass large outputs as artifacts references.
 ```
@@ -117,7 +117,7 @@ curl -sS "$HUB/api/summary" -H "Authorization: Bearer $TOKEN"   # counts + Markd
 curl -sS "$HUB/api/export.md" -H "Authorization: Bearer $TOKEN" -o muse-summary-report.md
 ```
 
-Or open the board at `$HUB/`. A task stuck in `input_required` resumes after the owner calls `POST /api/tasks/{id}/approve`; stop a chain with `POST /api/tasks/{id}/cancel` (both need the owner token when one is set). Full fields: [API.md](API.md). One-shot DAG dispatch demo: `orchestrator_demo.py` ([EXAMPLES.md](EXAMPLES.md) section 5).
+Or open the board at `$HUB/`. A task in `input_required` returns to `pending` after the owner calls `POST /api/tasks/{id}/approve`; stop a chain with `POST /api/tasks/{id}/cancel` (both need the owner token when one is set). Full fields: [API.md](API.md). One-shot DAG dispatch demo: `orchestrator_demo.py` ([EXAMPLES.md](EXAMPLES.md) section 5).
 
 ## 5. Gathering verification checklist
 

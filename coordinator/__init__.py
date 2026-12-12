@@ -17,4 +17,4 @@ __all__ = ["Task", "TaskQueue", "TaskStatus", "Dispatcher", "summarize", "summar
            "register_msg", "apply_message", "apply_message_detailed",
            "apply_message_outcome", "InvalidTransition",
            "ResultRejected"]
-__version__ = "0.6.0"
+__version__ = "0.6.1"

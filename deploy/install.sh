@@ -34,17 +34,22 @@ mkdir -p "$(dirname "$ENV_FILE")"
 [ -f "$ENV_FILE" ] || cp deploy/muse-coordinator.env.example "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 cur_token="$(awk -F= '$1=="COORDINATOR_TOKEN"{print substr($0, index($0,"=")+1)}' "$ENV_FILE" | tail -n 1)"
+# systemd EnvironmentFile 会去掉外层引号：解析时同样去掉，避免空引号被当非空令牌
+case "$cur_token" in
+  \"*\") cur_token="${cur_token#\"}"; cur_token="${cur_token%\"}" ;;
+  \'*\') cur_token="${cur_token#\'}"; cur_token="${cur_token%\'}" ;;
+esac
 new_token=""
 if [ -n "${COORDINATOR_TOKEN:-}" ]; then
   new_token="$COORDINATOR_TOKEN"
 elif [ -z "$cur_token" ]; then
   new_token="$(gen_token)"
-elif printf '%s' "$cur_token" | grep -qiE 'change|replace|example|placeholder|your[-_]'; then
+elif case "$cur_token" in change-me|change-me-*|changeme|replace-me|replace-me-*|your-token|your_token|example-token|placeholder) true;; *) false;; esac; then
   new_token="$(gen_token)"
 fi
 if [ -n "$new_token" ] && [ "$new_token" != "$cur_token" ]; then
   tmp_env="$(mktemp)"
-  awk -v tok="$new_token" 'BEGIN{done=0} /^COORDINATOR_TOKEN=/{print "COORDINATOR_TOKEN=" tok; done=1; next} {print} END{if(!done) print "COORDINATOR_TOKEN=" tok}' \
+  TOK="$new_token" awk 'BEGIN{done=0; tok=ENVIRON["TOK"]} /^COORDINATOR_TOKEN=/{print "COORDINATOR_TOKEN=" tok; done=1; next} {print} END{if(!done) print "COORDINATOR_TOKEN=" tok}' \
     "$ENV_FILE" > "$tmp_env"
   cat "$tmp_env" > "$ENV_FILE"
   rm -f "$tmp_env"
@@ -61,7 +66,8 @@ if [ "$SKIP_SYSTEMD" = "1" ]; then
 fi
 
 chown -R coordinator:coordinator "$DST"
-cp deploy/muse-coordinator.service /etc/systemd/system/
+sed -e "s|/opt/muse-task-coordinator|$DST|g" -e "s|/etc/muse-coordinator.env|$ENV_FILE|g" \
+  deploy/muse-coordinator.service > /etc/systemd/system/muse-coordinator.service
 systemctl daemon-reload
 systemctl enable muse-coordinator >/dev/null
 systemctl restart muse-coordinator

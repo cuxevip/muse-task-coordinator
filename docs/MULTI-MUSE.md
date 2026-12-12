@@ -69,7 +69,7 @@ python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
   --max-concurrency 1 --command '<agent 命令>'
 ```
 
-客户端会自动注册能力卡、领取任务、每 60 秒发心跳、回传结果。`--command` 是本机把任务信封 JSON（stdin）交给该 Muse/agent 执行并把结果写到 stdout 的命令，具体形式取决于你的 agent 运行方式；只运行可信命令。先加 `--once` 各验一轮，再去掉常驻轮询。同一台机器开多个 Muse 时，每个进程用不同 `--worker` 名即可；不同账号/不同机器的 Muse 只要能访问同一个 `$HUB` 并持有令牌，就能聚到同一队列。
+客户端会自动注册能力卡、领取任务、每 60 秒发心跳、回传结果。`--command` 是本机把任务信封 JSON（stdin）交给该 Muse/agent 执行并把结果写到 stdout 的命令，具体形式取决于你的 agent 运行方式；只运行可信命令。先加 `--once` 各验一轮，再去掉常驻轮询。任务带 `acceptance` 时，agent 必须在确认验收后输出含 `"acceptance_passed": true` 的 JSON 结果；只输出普通文本会被判验收未过（422）重试。只有命令本身确实执行验收时才加 `--attest-acceptance`。同一台机器开多个 Muse 时，每个进程用不同 `--worker` 名即可；不同账号/不同机器的 Muse 只要能访问同一个 `$HUB` 并持有令牌，就能聚到同一队列。
 
 ### 方式 B：只能发消息、不能常驻进程的 Muse
 
@@ -81,7 +81,7 @@ python3 worker_client.py --hub "$HUB" --token "$TOKEN" \
 - 你的协作者名字 worker=<唯一名字，如 muse-research>，能力 capabilities=<如 research,web>。
 - 先 POST $HUB/api/workers 注册能力卡，再 POST $HUB/api/claim 领取任务（204 表示暂无可领，稍后重试）。
 - 领取后只做信封里的任务：背景在 context，上游结果在 upstream_results，你不共享其他 Muse 的记忆。
-- 长任务每 60 秒 POST $HUB/api/message 发 heartbeat；需要主人确认时发 input_required 并停下等 approve。
+- 长任务每 60 秒 POST $HUB/api/message 发 heartbeat；需要主人确认时发 input_required 并停下（当前领取随即释放）；主人 approve 后任务回到 pending，必须重新 claim 并使用新信封的 claim_id，不能用旧领取直接交结果（会 409），任务也可能被其他符合能力的协作者领走。
 - 完成时 POST $HUB/api/message 回传 result（ok、result、artifacts 引用；任务带 acceptance 时确已验收才带 acceptance_passed:true）。
 - 结果里不要放密码、私钥或令牌；大文件只传 artifacts 引用。
 ```
@@ -116,7 +116,7 @@ curl -sS "$HUB/api/summary" -H "Authorization: Bearer $TOKEN"   # 计数 + Markd
 curl -sS "$HUB/api/export.md" -H "Authorization: Bearer $TOKEN" -o muse-summary-report.md
 ```
 
-也可以打开看板 `$HUB/` 看队列。任务卡在 `input_required` 时由主人确认后 `POST /api/tasks/{id}/approve` 恢复；要停掉某条链用 `POST /api/tasks/{id}/cancel`（设了主人令牌时这两者须用主人令牌）。完整字段见 [API.md](API.md)，DAG 一键下发演示见 `orchestrator_demo.py`（[EXAMPLES.md](EXAMPLES.md) 第 5 节）。
+也可以打开看板 `$HUB/` 看队列。任务在 `input_required` 时主人 `POST /api/tasks/{id}/approve` 后回到 pending 待重新领取；要停掉某条链用 `POST /api/tasks/{id}/cancel`（设了主人令牌时这两者须用主人令牌）。完整字段见 [API.md](API.md)，DAG 一键下发演示见 `orchestrator_demo.py`（[EXAMPLES.md](EXAMPLES.md) 第 5 节）。
 
 ## 5. 聚合验证清单
 

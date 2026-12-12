@@ -38,6 +38,62 @@ Cloudflare Worker 版是协作中枢：Durable Object 单写队列保存任务�
 
 没配 Cloudflare 两个 Secret 时任务自动跳过部署（不报红）。注意：用令牌推送 `.github/workflows/` 文件需要令牌带 `workflow` 权限；没有该权限时，在 GitHub 网页端新建该文件（内容见仓库同路径文件）即可。
 
+
+<details>
+<summary>完整工作流文件（网页端创建 `.github/workflows/deploy-worker.yml` 时粘贴）</summary>
+
+令牌无 `workflow` 权限时无法用脚本推送该文件，用下面完整内容在 GitHub 网页端新建即可，之后自动部署照常触发。
+
+```yaml
+name: Deploy Worker
+# Auto-deploy the Cloudflare Worker hub.
+# Required repository secrets (Settings > Secrets and variables > Actions):
+#   CLOUDFLARE_API_TOKEN   (Workers Scripts: Edit)
+#   CLOUDFLARE_ACCOUNT_ID
+# Optional:
+#   COORDINATOR_TOKEN      (synced as Worker secret when set)
+# Without the Cloudflare secrets the job skips cleanly (no red CI).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["cloudflare-worker/**", ".github/workflows/deploy-worker.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare-worker
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      COORDINATOR_TOKEN: ${{ secrets.COORDINATOR_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test
+        run: npm test
+      - name: Deploy (skips when Cloudflare secrets are not configured)
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; skipping deploy. See docs/WORKER.md."
+            exit 0
+          fi
+          npx --yes wrangler@4 deploy
+          if [ -n "$COORDINATOR_TOKEN" ]; then
+            printf '%s' "$COORDINATOR_TOKEN" | npx --yes wrangler@4 secret put COORDINATOR_TOKEN
+          fi
+```
+
+</details>
+
 ### Workers Builds（Cloudflare 控制台连 Git）
 
 也可在 Cloudflare 控制台 Workers → 你的 Worker → Settings → Builds 连接 GitHub 仓库：根目录填 `cloudflare-worker`，部署命令 `npx wrangler deploy`。之后每次推送自动部署，无需 GitHub Actions。

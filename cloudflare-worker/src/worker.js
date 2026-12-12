@@ -9,7 +9,7 @@ const BODY_MAX_BYTES = 1024 * 1024;  // 请求正文上限 1MiB，读取时按�
 const EVENT_LIMIT = 10000;
 const EVENT_DETAIL_MAX_BYTES = 4096;  // 单条事件 detail 上限，超限只留摘要
 // ===== 配置区结束 =====
-const VERSION = "0.6.0";
+const VERSION = "0.6.1";
 
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
   status, headers: { "content-type": "application/json; charset=utf-8" },

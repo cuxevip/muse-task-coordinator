@@ -38,6 +38,62 @@ Cloudflare forks the repo to your GitHub, reads `cloudflare-worker/wrangler.toml
 
 Without the two Cloudflare secrets the job skips deployment cleanly. Note: pushing files under `.github/workflows/` with a token requires the `workflow` scope; without it, create the file in the GitHub web UI instead.
 
+
+<details>
+<summary>Full workflow file (paste when creating `.github/workflows/deploy-worker.yml` in the web UI)</summary>
+
+If your token lacks the `workflow` scope it cannot push this file; create it in the GitHub web UI with the full content below and auto-deployment will trigger as described.
+
+```yaml
+name: Deploy Worker
+# Auto-deploy the Cloudflare Worker hub.
+# Required repository secrets (Settings > Secrets and variables > Actions):
+#   CLOUDFLARE_API_TOKEN   (Workers Scripts: Edit)
+#   CLOUDFLARE_ACCOUNT_ID
+# Optional:
+#   COORDINATOR_TOKEN      (synced as Worker secret when set)
+# Without the Cloudflare secrets the job skips cleanly (no red CI).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["cloudflare-worker/**", ".github/workflows/deploy-worker.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare-worker
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      COORDINATOR_TOKEN: ${{ secrets.COORDINATOR_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test
+        run: npm test
+      - name: Deploy (skips when Cloudflare secrets are not configured)
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; skipping deploy. See docs/WORKER.md."
+            exit 0
+          fi
+          npx --yes wrangler@4 deploy
+          if [ -n "$COORDINATOR_TOKEN" ]; then
+            printf '%s' "$COORDINATOR_TOKEN" | npx --yes wrangler@4 secret put COORDINATOR_TOKEN
+          fi
+```
+
+</details>
+
 ### Workers Builds (git integration)
 
 Alternatively connect the repo in the Cloudflare dashboard (Worker → Settings → Builds): root directory `cloudflare-worker`, deploy command `npx wrangler deploy`. Every push then deploys automatically.

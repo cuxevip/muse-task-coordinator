@@ -171,7 +171,7 @@ python3 worker_client.py \
 
 ### 把几个 Muse 聚到这个 VPS 中枢
 
-systemd 与 Docker 两种装法聚合方式相同：几个 Muse 连同一个中枢、共用同一把 `COORDINATOR_TOKEN`、各自取唯一名字，不要每个 Muse 各装一个中枢。区别只在地址：与中枢同机/同内网的 Muse 可用 `http://127.0.0.1:9529` 或内网地址；外网的 Muse 必须用第 4 节的 HTTPS 反代域名（如 `https://coordinator.example.com`），不要直连 `9529`、不要明文 HTTP 传令牌。
+systemd 与 Docker 两种装法聚合方式相同：几个 Muse 连同一个中枢、共用同一把 `COORDINATOR_TOKEN`、各自取唯一名字，不要每个 Muse 各装一个中枢。区别只在地址：只有与中枢同机的 Muse 可用 `http://127.0.0.1:9529`；其他机器（包括内网机器）的 Muse 必须用第 4 节的 HTTPS 反代域名（如 `https://coordinator.example.com`），不要直连 `9529`、不要明文 HTTP 传令牌。
 
 ```bash
 export HUB='https://coordinator.example.com'   # 外网 Muse 用 HTTPS 域名；同机可用 http://127.0.0.1:9529

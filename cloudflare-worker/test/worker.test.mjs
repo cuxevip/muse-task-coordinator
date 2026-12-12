@@ -100,7 +100,7 @@ test("health, summary, events, idempotency, artifacts", async () => {
   const health = await h.fetch(new Request("https://hub/health"));  // no auth
   assert.equal(health.status, 200);
   const hj = await health.json();
-  assert.equal(hj.ok, true); assert.equal(hj.version, "0.6.0");
+  assert.equal(hj.ok, true); assert.equal(hj.version, "0.6.1");
   assert.equal((await h.fetch(new Request("https://hub/api/summary"))).status, 401);
   const auth = { authorization: "Bearer s3cret" };
   const r1 = await post(h, "/api/tasks",

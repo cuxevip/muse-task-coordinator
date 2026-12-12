@@ -173,7 +173,7 @@ python3 worker_client.py \
 
 ### Bringing several Muse agents onto this VPS hub
 
-Gathering works identically for the systemd and Docker installs: every Muse connects to the same hub with the same `COORDINATOR_TOKEN`, each under a unique name — do not install one hub per Muse. Only the URL differs: a Muse on the same host/private network may use `http://127.0.0.1:9529` or a private address; a Muse on another network must use the HTTPS reverse-proxy domain from section 4 (e.g. `https://coordinator.example.com`) — never `9529` directly and never the token over plain HTTP.
+Gathering works identically for the systemd and Docker installs: every Muse connects to the same hub with the same `COORDINATOR_TOKEN`, each under a unique name — do not install one hub per Muse. Only the URL differs: only a Muse on the same host may use `http://127.0.0.1:9529`; a Muse on any other machine (including the private network) must use the HTTPS reverse-proxy domain from section 4 (e.g. `https://coordinator.example.com`) — never `9529` directly and never the token over plain HTTP.
 
 ```bash
 export HUB='https://coordinator.example.com'   # remote Muse: HTTPS domain; same host: http://127.0.0.1:9529
