@@ -79,7 +79,7 @@ from .notify import (deliver_task_finished_detailed,
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
 from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
                     MAX_UPSTREAM_ENVELOPE_BYTES, sanitize_text_value,
-                    normalize_lone_surrogates)
+                    has_lone_surrogate, normalize_lone_surrogates)
 from .summary import summarize, summary_dict
 
 TEMPLATES = {
@@ -652,6 +652,19 @@ async function exportMarkdown() {{
                         return bool(claimed_by) \
                             and principal[1] == claimed_by
                     return self._owner_authorized(principal)
+                if body.get("type") == "result" and has_lone_surrogate(
+                        str(body.get("idempotency_key") or "")):
+                    # Refused before the claim_id gate below: a
+                    # lone-surrogate key is a 400 on both hubs,
+                    # never a dedup/recovery replay and never the
+                    # gate's 409. The protocol layer raises the
+                    # same refusal for direct callers; this check
+                    # only fixes the web status. (Create keys get
+                    # the identical refusal from queue.add, mapped
+                    # to 400 in the create route.)
+                    return self._send(400, json.dumps(
+                        {"error": "idempotency_key must not contain "
+                                  "lone surrogates"}))
                 if body.get("type") in ("result", "input_required", "heartbeat") \
                         and not body.get("claim_id") and not (
                             body.get("type") == "result"

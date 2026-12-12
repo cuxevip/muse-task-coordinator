@@ -4927,9 +4927,14 @@ class TestCodeRabbitPR4(unittest.TestCase):
         # crafted JSON escape -- create fields, artifacts,
         # capabilities, budget/ledgers (keys too), input_request,
         # result/error, owner approve/cancel/ledger writes, worker
-        # cards, event detail, idempotency keys, and legacy JSON
-        # columns on load. All normalize to U+FFFD before storage,
-        # so SQLite save/load and envelope encoding agree.
+        # cards, event detail, and legacy JSON columns on load.
+        # All normalize to U+FFFD before storage, so SQLite
+        # save/load and envelope encoding agree. Idempotency keys
+        # are the round-14 exception (an identity, never
+        # normalized into another key): the U+FFFD keys below are
+        # ordinary valid keys and replay as themselves; a
+        # lone-surrogate key is refused outright -- see
+        # test_lone_surrogate_idempotency_keys_refused.
         import json as _json, os, sqlite3, tempfile
         from coordinator import (SQLiteStore, claim_msg, result_msg,
                                  apply_message, apply_message_detailed,
@@ -4951,7 +4956,7 @@ class TestCodeRabbitPR4(unittest.TestCase):
             progress_ledger={"next_action": "na\ud800"},
             input_request={"question": "q\ud800"},
             depends_on=["dep\ud800"],
-            idempotency_key="create\ud800key")
+            idempotency_key="create\ufffdkey")
         self.assertEqual(task.title, "title\ufffd")
         self.assertEqual(task.prompt, "prompt\ufffd")
         self.assertEqual(task.context, "ctx\ufffd")
@@ -4969,9 +4974,9 @@ class TestCodeRabbitPR4(unittest.TestCase):
         self.assertEqual(task.depends_on, ["dep\ufffd"])
         self.assertEqual(task.idempotency_key, "create\ufffdkey")
         encodable(task_envelope(task, q))
-        # Create-key replay with the same raw key deduplicates.
+        # Create-key replay with the same valid key deduplicates.
         again = q.add("other", "p",
-                      idempotency_key="create\ud800key")
+                      idempotency_key="create\ufffdkey")
         self.assertEqual(again.id, task.id)
         with tempfile.TemporaryDirectory() as d:
             store = SQLiteStore(os.path.join(d, "hub.db"))
@@ -5008,14 +5013,14 @@ class TestCodeRabbitPR4(unittest.TestCase):
         apply_message(q3, result_msg(
             parent.id, "w", True, result="done \ud800",
             artifacts=[{"name": "r\ud800", "url": "https://x/r"}],
-            idempotency_key="res\ud800key",
+            idempotency_key="res\ufffdkey",
             claim_id=parent.claim_id))
         self.assertEqual(parent.result, "done \ufffd")
         self.assertEqual(parent.artifacts[0]["name"], "r\ufffd")
         _t, dedup = apply_message_detailed(q3, result_msg(
             parent.id, "w", True, result="done \ud800",
-            idempotency_key="res\ud800key"))
-        self.assertTrue(dedup)  # same raw key replays as dedup
+            idempotency_key="res\ufffdkey"))
+        self.assertTrue(dedup)  # same valid key replays as dedup
         child = q3.add("C", "p", depends_on=[parent.id])
         claimed = q3.claim_next("w2")
         self.assertEqual(claimed.id, child.id)
@@ -5120,6 +5125,252 @@ class TestCodeRabbitPR4(unittest.TestCase):
             self.assertEqual(code, 201)
             self.assertEqual(out["task"]["title"], "web\ufffd")
             self.assertEqual(out["task"]["prompt"], "p\ufffd")
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_lone_surrogate_idempotency_keys_refused(self):
+        # Round 14 #6/#8: an idempotency key is an identity, not
+        # text. Normalizing a lone surrogate to U+FFFD merged the
+        # lone-surrogate key into the distinct U+FFFD key: a second
+        # create returned the first task as deduplicated, and a
+        # success result after a keyed failure was swallowed as a
+        # replay while the task stayed running. Both hubs now
+        # refuse a lone-surrogate key outright (ValueError in the
+        # queue/protocol, 400 on the web), before any dedup lookup;
+        # ordinary Unicode keys, the U+FFFD key itself, a valid
+        # surrogate pair, and same-key replay keep working.
+        from coordinator import (claim_msg, result_msg, apply_message,
+                                 apply_message_detailed)
+        # Create: U+FFFD key stored, lone variant refused, no
+        # second task, stored key still replays as itself.
+        q = TaskQueue()
+        first = q.add("A", "p", idempotency_key="create\ufffdkey")
+        with self.assertRaises(ValueError):
+            q.add("B", "p", idempotency_key="create\ud800key")
+        self.assertEqual(len(q.all()), 1)
+        self.assertEqual(
+            q.add("A2", "p", idempotency_key="create\ufffdkey").id,
+            first.id)
+        # Lone key first: refused, nothing stored or consumed, so
+        # the U+FFFD key then creates normally.
+        q = TaskQueue()
+        with self.assertRaises(ValueError):
+            q.add("A", "p", idempotency_key="k\udfff")
+        self.assertEqual(q.all(), [])
+        self.assertEqual(
+            q.add("A", "p", idempotency_key="k\ufffd").title, "A")
+        # Ordinary Unicode and valid-pair keys: pair normalizes to
+        # its astral character and replays against it.
+        uni = q.add("U", "p", idempotency_key="键\U0001f600")
+        self.assertEqual(
+            q.add("U2", "p", idempotency_key="键\U0001f600").id,
+            uni.id)
+        pair = q.add("P", "p", idempotency_key="\ud83d\ude00key")
+        self.assertEqual(pair.idempotency_key, "\U0001f600key")
+        self.assertEqual(
+            q.add("P2", "p", idempotency_key="\U0001f600key").id,
+            pair.id)
+        # Result, the #6 sequence: keyed failure under the U+FFFD
+        # key, re-claim, success under the lone-surrogate key is
+        # refused with the lease intact and nothing applied; a
+        # corrected key then applies, and its replay dedups.
+        q = TaskQueue(); task = q.add("A", "p")
+        apply_message(q, claim_msg(task.id, "w"))
+        apply_message(q, result_msg(
+            task.id, "w", False, error="boom",
+            idempotency_key="res\ufffdkey", claim_id=task.claim_id))
+        self.assertEqual(task.status, TaskStatus.PENDING)
+        apply_message(q, claim_msg(task.id, "w"))
+        claim_id = task.claim_id
+        with self.assertRaises(ValueError):
+            apply_message(q, result_msg(
+                task.id, "w", True, result="ok",
+                idempotency_key="res\ud800key", claim_id=claim_id))
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        self.assertEqual(task.result, "")
+        self.assertEqual(task.claim_id, claim_id)
+        apply_message(q, result_msg(
+            task.id, "w", True, result="ok",
+            idempotency_key="res-ok", claim_id=claim_id))
+        self.assertEqual(task.status, TaskStatus.DONE)
+        _t, dedup = apply_message_detailed(q, result_msg(
+            task.id, "w", True, result="ok",
+            idempotency_key="res-ok"))
+        self.assertTrue(dedup)
+        # Queue key records: writing a lone-surrogate key raises;
+        # looking one up matches nothing, never the U+FFFD record.
+        q = TaskQueue()
+        self.assertTrue(q.mark_processed("k\ufffd"))
+        self.assertTrue(q.was_processed("k\ufffd"))
+        self.assertFalse(q.was_processed("k\ud800"))
+        self.assertIsNone(q.processed_attribution("k\ud800"))
+        with self.assertRaises(ValueError):
+            q.mark_processed("k\ud800")
+        with self.assertRaises(ValueError):
+            q.migrate_processed_key("k\ufffd", "k\ud800")
+        self.assertTrue(q.was_processed("k\ufffd"))
+        # Web: create and result both 400, including a claim-less
+        # result (never the claim gate's 409, never a dedup 200).
+        q = TaskQueue()
+        srv, base = self._srv(q, owner_token=self.OWNER)
+        try:
+            code, out = self._req(
+                base, "/api/tasks",
+                {"title": "A", "prompt": "p",
+                 "idempotency_key": "web\ufffdkey"}, self.OWNER)
+            self.assertEqual(code, 201)
+            task_id = out["task"]["id"]
+            code, _out = self._req(
+                base, "/api/tasks",
+                {"title": "B", "prompt": "p",
+                 "idempotency_key": "web\ud800key"}, self.OWNER)
+            self.assertEqual(code, 400)
+            self.assertEqual(len(q.all()), 1)
+            code, out = self._req(
+                base, "/api/tasks",
+                {"title": "A", "prompt": "p",
+                 "idempotency_key": "web\ufffdkey"}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertTrue(out["deduplicated"])
+            self.assertEqual(out["task"]["id"], task_id)
+            task = q.get(task_id)
+            apply_message(q, claim_msg(task.id, "w"))
+            for extra in ({"claim_id": task.claim_id}, {}):
+                code, _out = self._req(
+                    base, "/api/message",
+                    {"type": "result", "task_id": task.id,
+                     "worker": "w", "ok": True, "result": "ok",
+                     "idempotency_key": "web-res\ud800", **extra},
+                    self.OWNER)
+                self.assertEqual(code, 400)
+                self.assertEqual(task.status, TaskStatus.RUNNING)
+            code, out = self._req(
+                base, "/api/message",
+                {"type": "result", "task_id": task.id, "worker": "w",
+                 "ok": True, "result": "ok",
+                 "idempotency_key": "web-res",
+                 "claim_id": task.claim_id}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertEqual(task.status, TaskStatus.DONE)
+            code, out = self._req(
+                base, "/api/message",
+                {"type": "result", "task_id": task.id, "worker": "w",
+                 "ok": True, "result": "ok",
+                 "idempotency_key": "web-res"}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertTrue(out["deduplicated"])
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_object_key_normalization_collision_refused(self):
+        # Round 14 #7: two distinct object keys that normalize to
+        # the same key (U+FFFD vs a lone surrogate in the same
+        # position, or an astral character vs its surrogate-pair
+        # spelling) used to collapse silently, the later value
+        # overwriting the earlier in the stored budget/ledger.
+        # Every stored-object ingress now refuses the collision
+        # (ValueError, 400 on the web) before anything is written;
+        # a collision-free object still stores with its text
+        # values (and lone-surrogate keys) normalized to U+FFFD.
+        from coordinator import (claim_msg, result_msg, apply_message,
+                                 sanitize_text_value)
+        from coordinator.protocol import input_required_msg
+        collide = {"x\ufffd": 1, "x\ud800": 2}
+        with self.assertRaises(ValueError):
+            sanitize_text_value(collide)
+        with self.assertRaises(ValueError):
+            sanitize_text_value({"outer": [collide]})
+        with self.assertRaises(ValueError):
+            sanitize_text_value(
+                {"\U0001f600": 1, "\ud83d\ude00": 2})
+        with self.assertRaises(ValueError):
+            sanitize_text_value({("x\ufffd",): 1, ("x\ud800",): 2})
+        self.assertEqual(
+            sanitize_text_value({"x\ud800": "v\ud800", "y": 2}),
+            {"x\ufffd": "v\ufffd", "y": 2})
+        # Create ingresses: budget, ledgers, input_request. The
+        # refusal stores no task and consumes no idempotency key.
+        q = TaskQueue()
+        for kwargs in ({"budget": collide},
+                       {"budget": {"outer": collide}},
+                       {"task_ledger": collide},
+                       {"progress_ledger": collide},
+                       {"input_request": {"question": "q", **collide}}):
+            with self.assertRaises(ValueError):
+                q.add("A", "p", idempotency_key="collide-k", **kwargs)
+            self.assertEqual(q.all(), [])
+        task = q.add("A", "p", idempotency_key="collide-k",
+                     budget={"x\ud800": "v\ud800"})
+        self.assertEqual(task.budget, {"x\ufffd": "v\ufffd"})
+        # Result / input_required objects: refused with the lease
+        # intact and the result key unconsumed.
+        apply_message(q, claim_msg(task.id, "w"))
+        claim_id = task.claim_id
+        with self.assertRaises(ValueError):
+            apply_message(q, result_msg(
+                task.id, "w", True, result=dict(collide),
+                idempotency_key="res-collide", claim_id=claim_id))
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        self.assertEqual(task.claim_id, claim_id)
+        with self.assertRaises(ValueError):
+            apply_message(q, input_required_msg(
+                task.id, "w", {"question": "q", **collide},
+                claim_id=claim_id))
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        apply_message(q, result_msg(
+            task.id, "w", True, result={"x\ud800": "v\ud800"},
+            idempotency_key="res-collide", claim_id=claim_id))
+        self.assertEqual(task.status, TaskStatus.DONE)
+        self.assertEqual(task.result, {"x\ufffd": "v\ufffd"})
+        # Worker meta / owner ledger writes refuse before mutating.
+        q = TaskQueue(); task = q.add("A", "p")
+        card = q.register_worker("w", ["cap-a"], meta={"a": 1})
+        with self.assertRaises(ValueError):
+            q.register_worker("w", ["cap-b"], meta=dict(collide))
+        card = q.get_worker("w")
+        self.assertEqual(card["capabilities"], ["cap-a"])
+        self.assertEqual(card["meta"], {"a": 1})
+        with self.assertRaises(ValueError):
+            q.update_ledger(task.id, task_ledger=dict(collide))
+        self.assertNotIn("x\ufffd", task.task_ledger)
+        # Web: create budget, ledger route and worker meta are 400
+        # (the ledger route maps only "object" errors to 400), and
+        # a collision-free budget still creates normalized.
+        q = TaskQueue()
+        srv, base = self._srv(q, owner_token=self.OWNER)
+        try:
+            code, _out = self._req(
+                base, "/api/tasks",
+                {"title": "A", "prompt": "p", "budget": collide},
+                self.OWNER)
+            self.assertEqual(code, 400)
+            self.assertEqual(q.all(), [])
+            code, out = self._req(
+                base, "/api/tasks",
+                {"title": "A", "prompt": "p",
+                 "budget": {"x\ud800": "v\ud800"}}, self.OWNER)
+            self.assertEqual(code, 201)
+            self.assertEqual(out["task"]["budget"],
+                             {"x\ufffd": "v\ufffd"})
+            task_id = out["task"]["id"]
+            code, _out = self._req(
+                base, f"/api/tasks/{task_id}/ledger",
+                {"task_ledger": collide}, self.OWNER)
+            self.assertEqual(code, 400)
+            code, _out = self._req(
+                base, "/api/workers",
+                {"worker": "w-meta", "meta": collide}, self.OWNER)
+            self.assertEqual(code, 400)
+            self.assertIsNone(q.get_worker("w-meta"))
+            task = q.get(task_id)
+            apply_message(q, claim_msg(task.id, "w"))
+            code, _out = self._req(
+                base, "/api/message",
+                {"type": "result", "task_id": task_id, "worker": "w",
+                 "ok": True, "result": collide,
+                 "claim_id": task.claim_id}, self.OWNER)
+            self.assertEqual(code, 400)
+            self.assertEqual(task.status, TaskStatus.RUNNING)
         finally:
             srv.shutdown(); srv.server_close()
 

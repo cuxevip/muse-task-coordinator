@@ -377,18 +377,19 @@ def _idempotency_key(run_id, name):
     (and any separator/unicode inside either part) unambiguous, and
     the fixed-length hex digest stays within key length limits
     however long run_id/name are."""
-    try:
-        payload = json.dumps([str(run_id), str(name)],
-                             ensure_ascii=False,
-                             separators=(",", ":")).encode("utf-8")
-    except UnicodeEncodeError:
-        # Lone surrogate in run_id/name: the ASCII-escaped form
-        # keeps the pair unambiguous (and distinct from its
-        # U+FFFD form) instead of crashing enqueue. Valid text
-        # keeps its existing digest above.
-        payload = json.dumps([str(run_id), str(name)],
-                             ensure_ascii=True,
-                             separators=(",", ":")).encode("utf-8")
+    # ensure_ascii=False + surrogatepass: valid text keeps its
+    # existing UTF-8 digest, while a lone surrogate (or a valid
+    # pair spelled as two surrogate code points) encodes as its
+    # own bytes instead of crashing -- and instead of the
+    # ASCII-escaped form, which spelled an astral character and
+    # its surrogate-pair name identically, merging two distinct
+    # specs into one task whenever run_id carried a lone
+    # surrogate. The generated key is plain hex, so it never
+    # trips the queue's lone-surrogate key refusal.
+    payload = json.dumps([str(run_id), str(name)],
+                         ensure_ascii=False,
+                         separators=(",", ":")).encode(
+                             "utf-8", "surrogatepass")
     return "pattern-sha256:" + hashlib.sha256(payload).hexdigest()
 
 

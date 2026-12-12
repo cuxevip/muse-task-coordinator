@@ -4919,3 +4919,297 @@ test("terminal notification resend requires an authorized principal", async () =
     globalThis.fetch = origFetch;
   }
 });
+
+test("rollback: corrupt payload records block conversion, preserved", async () => {
+  // every field-missing / malformed shape the strict export
+  // rejects must also block the precheck and the conversion,
+  // with the original record left exactly as found
+  for (const rec of [{}, { result: "r", error: "" },
+                     { result: "r", artifacts: [] },
+                     { error: "e", artifacts: [] },
+                     { result: "", error: "", artifacts: "nope" },
+                     "junk"]) {
+    const store = new Map([
+      ["tasks", [spilledDone("a")]],
+      ["task-payload:a", rec],
+    ]);
+    const h = hubOfStore(store);
+    let report = await (await post(h,
+      "/api/maintenance/rollback-payloads", {})).json();
+    assert.equal(report.safe_to_rollback, false, JSON.stringify(rec));
+    assert.equal(report.convertible, false, JSON.stringify(rec));
+    assert.deepEqual(report.missing_payload_ids, ["a"]);
+    assert.deepEqual(report.corrupt_payload_ids, ["a"]);
+    assert.ok(report.blockers.includes("corrupt_payload_record"));
+    const res = await post(h, "/api/maintenance/rollback-payloads",
+      { convert: true });
+    assert.equal(res.status, 409, JSON.stringify(rec));
+    assert.equal((await res.json()).converted, false);
+    // nothing backfilled, nothing deleted: marker and the
+    // corrupt record survive for investigation
+    assert.equal(store.get("tasks")[0]._spilled_payload_v1, true);
+    assert.deepEqual(store.get("task-payload:a"), rec);
+  }
+  // archived corrupt record: same refusal, body untouched
+  const archivedBody = spilledDone("old");
+  let store = new Map([
+    ["archived:old", archivedBody],
+    ["archived-meta:old", { task_id: "old", status: "done",
+      depends_on: [], bytes: bytesOf(archivedBody) }],
+    ["task-payload:old", { error: "e", artifacts: [] }],
+    ["archived_count", 1],
+  ]);
+  let h = hubOfStore(store);
+  let report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.convertible, false);
+  assert.deepEqual(report.corrupt_payload_ids, ["old"]);
+  assert.equal((await post(h, "/api/maintenance/rollback-payloads",
+    { convert: true })).status, 409);
+  assert.equal(store.get("archived:old")._spilled_payload_v1, true);
+  assert.deepEqual(store.get("task-payload:old"),
+    { error: "e", artifacts: [] });
+
+  // a complete payload that is intentionally empty converts
+  const emptyBody = spilledDone("old");
+  store = new Map([
+    ["tasks", [spilledDone("a")]],
+    ["task-payload:a", { result: "", error: "", artifacts: [] }],
+    ["archived:old", emptyBody],
+    ["archived-meta:old", { task_id: "old", status: "done",
+      depends_on: [], bytes: bytesOf(emptyBody) }],
+    ["task-payload:old", { result: "", error: "", artifacts: [] }],
+    ["archived_count", 1],
+  ]);
+  h = hubOfStore(store);
+  report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.convertible, true);
+  assert.deepEqual(report.corrupt_payload_ids, []);
+  const res = await post(h, "/api/maintenance/rollback-payloads",
+    { convert: true });
+  assert.equal(res.status, 200);
+  report = await res.json();
+  assert.equal(report.converted, true);
+  assert.equal(report.safe_to_rollback, true);
+  assert.equal(store.has("task-payload:a"), false);
+  assert.equal(store.has("task-payload:old"), false);
+  assert.equal(store.get("tasks")[0].result, "");
+  assert.equal("_spilled_payload_v1" in store.get("tasks")[0], false);
+});
+
+test("retry-notifications skips lease reap, keeps rollback evidence",
+  async () => {
+  // expired running lease whose split payload is missing, plus
+  // a terminal task owed a notification: the retry must deliver
+  // the notification without reaping the lease (which would
+  // clear the split marker and hide the missing record from
+  // the rollback check that follows)
+  const store = new Map([["tasks", [
+    spilledDone("run", { status: "running", claimed_by: "w",
+      claim_id: "c1", finished_at: 0, notified: false,
+      heartbeat_at: Date.now() / 1000 - 10000 }),
+    baseTask({ id: "done1", status: "done", finished_at: 2000,
+      claimed_by: "w", result: "ok", notified: false }),
+  ]]]);
+  const h = hubOfStore(store,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  const origFetch = globalThis.fetch;
+  let sent = 0;
+  globalThis.fetch = async () => { sent++; return new Response("ok"); };
+  try {
+    const retry = await (await post(h,
+      "/api/maintenance/retry-notifications", {})).json();
+    assert.deepEqual(retry.delivered, ["done1"]);
+    assert.equal(sent, 1);
+    const run = store.get("tasks").find(t => t.id === "run");
+    assert.equal(run.status, "running");  // not reaped
+    assert.equal(run._spilled_payload_v1, true);
+    assert.equal(run.claimed_by, "w");
+    const report = await (await post(h,
+      "/api/maintenance/rollback-payloads", {})).json();
+    assert.equal(report.safe_to_rollback, false);
+    assert.deepEqual(report.missing_payload_ids, ["run"]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("lone surrogates: text normalized, keys refused, conflicts 400",
+  async () => {
+  const h = hub({ NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    sent.push(init.body);
+    return new Response("ok");
+  };
+  try {
+    // create: FFFD key and ordinary/valid-pair keys work and
+    // replay; the distinct lone-surrogate key is refused 400
+    // instead of merging into the FFFD key's task
+    let res = await post(h, "/api/tasks", { title: "A", prompt: "p",
+      idempotency_key: "k\uFFFD" });
+    assert.equal(res.status, 201);
+    const a = await res.json();
+    res = await post(h, "/api/tasks", { title: "B", prompt: "p",
+      idempotency_key: "k\uD800" });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /lone surrogates/);
+    res = await post(h, "/api/tasks", { title: "A", prompt: "p",
+      idempotency_key: "k\uFFFD" });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).task.id, a.task.id);
+    res = await post(h, "/api/tasks", { title: "C", prompt: "p",
+      idempotency_key: "k\u{1F600}é" });
+    assert.equal(res.status, 201);
+    const c = await res.json();
+    res = await post(h, "/api/tasks", { title: "C", prompt: "p",
+      idempotency_key: "k\u{1F600}é" });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).task.id, c.task.id);
+    assert.equal((await (await get(h, "/api/tasks")).json()).total, 2);
+
+    // object-key collision after normalization (create budget):
+    // 400, nothing stored, key not consumed; a lone key with no
+    // collision normalizes and stores
+    res = await post(h, "/api/tasks", { title: "D", prompt: "p",
+      budget: { "\uFFFD": 1, "\uD800": 2 },
+      idempotency_key: "conflict-1" });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /collide/);
+    assert.equal((await (await get(h, "/api/tasks")).json()).total, 2);
+    res = await post(h, "/api/tasks",
+      { title: "D\uD800x\u{1F600}", prompt: "p\uDC00",
+        budget: { "a\uD800": "v\uD800", plain: 1 },
+        idempotency_key: "conflict-1" });
+    assert.equal(res.status, 201);
+    const d = await res.json();
+    assert.equal(d.task.title, "D\uFFFDx\u{1F600}");
+    assert.deepEqual(d.task.budget, { "a\uFFFD": "v\uFFFD", plain: 1 });
+
+    // ledger endpoint: collision 400 and unchanged, then a
+    // no-collision lone key/value normalizes into storage
+    res = await post(h, `/api/tasks/${d.task.id}/ledger`,
+      { task_ledger: { "\uFFFD": 1, "\uD800": 2 } });
+    assert.equal(res.status, 400);
+    res = await post(h, `/api/tasks/${d.task.id}/ledger`,
+      { task_ledger: { "b\uD800": "w\uDC00" } });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).task_ledger["b\uFFFD"], "w\uFFFD");
+
+    // result key: FFFD-keyed failure retries, re-claim, then the
+    // distinct lone key must 400 -- not deduplicate against the
+    // FFFD key and swallow the success
+    await post(h, "/api/claim", { worker: "w" });  // claims A
+    res = await post(h, "/api/message", { type: "result",
+      task_id: a.task.id, worker: "w", ok: false, error: "boom",
+      idempotency_key: "r\uFFFD" });
+    assert.equal(res.status, 200);
+    await post(h, "/api/claim", { worker: "w" });  // re-claims A
+    res = await post(h, "/api/message", { type: "result",
+      task_id: a.task.id, worker: "w", ok: true, result: "done",
+      idempotency_key: "r\uD800" });
+    assert.equal(res.status, 400);
+    let listed = await (await get(h, "/api/tasks?limit=200")).json();
+    assert.equal(listed.tasks.find(t => t.id === a.task.id).status,
+      "running");
+    // input_request key collision: 400, lease kept; corrected
+    // question normalizes
+    res = await post(h, "/api/message", { type: "input_required",
+      task_id: a.task.id, worker: "w",
+      input_request: { question: "q", "\uFFFD": 1, "\uD800": 2 } });
+    assert.equal(res.status, 400);
+    res = await post(h, "/api/message", { type: "result",
+      task_id: a.task.id, worker: "w", ok: true,
+      result: "ok\uD800\u{1F600}",
+      artifacts: [{ name: "r", url: "https://example.com/r",
+                    "\uFFFD": 1, "\uD800": 2 }],
+      idempotency_key: "r-final" });
+    assert.equal(res.status, 400);  // artifacts object collision
+    res = await post(h, "/api/message", { type: "result",
+      task_id: a.task.id, worker: "w", ok: true,
+      result: "ok\uD800\u{1F600}", idempotency_key: "r-final" });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).status, "done");
+    listed = await (await get(h, "/api/tasks?limit=200")).json();
+    assert.equal(listed.tasks.find(t => t.id === a.task.id).result,
+      "ok\uFFFD\u{1F600}");
+    // notification carried the normalized text, valid pair
+    // intact, no lone-surrogate JSON escape on the wire
+    assert.equal(sent.length, 1);
+    assert.equal(JSON.parse(sent[0]).body, "ok\uFFFD\u{1F600}");
+    assert.ok(!sent[0].includes("\\ud800"));
+    // same ordinary result key still replays as deduplicated
+    res = await post(h, "/api/message", { type: "result",
+      task_id: a.task.id, worker: "w", ok: true, result: "again",
+      idempotency_key: "r-final" });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).deduplicated, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("9000 lone surrogates meter as U+FFFD; over-limit still 422",
+  async () => {
+  const h = hub();
+  const mk = async (title) => {
+    const t = await (await post(h, "/api/tasks",
+      { title, prompt: "p" })).json();
+    await post(h, "/api/claim", { worker: "w" });
+    return t.task.id;
+  };
+  // 9000 replacement characters serialize to ~27 KB, under the
+  // 50 KB cap on both hubs (raw \udXXX escapes would be ~54 KB)
+  const id1 = await mk("big-ok");
+  let res = await post(h, "/api/message", { type: "result",
+    task_id: id1, worker: "w", ok: true,
+    result: "\uD800".repeat(9000), idempotency_key: "big-1" });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).status, "done");
+  const listed = await (await get(h, "/api/tasks")).json();
+  assert.equal(listed.tasks.find(t => t.id === id1).result,
+    "\uFFFD".repeat(9000));
+  // genuinely over the cap after normalization: still refused,
+  // lease and key retained for a corrected resubmission
+  const id2 = await mk("big-over");
+  res = await post(h, "/api/message", { type: "result",
+    task_id: id2, worker: "w", ok: true,
+    result: "\uD800".repeat(17000), idempotency_key: "big-2" });
+  assert.equal(res.status, 422);
+  res = await post(h, "/api/message", { type: "result",
+    task_id: id2, worker: "w", ok: true, result: "small",
+    idempotency_key: "big-2" });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).status, "done");
+});
+
+test("legacy stored lone surrogates notify as U+FFFD", async () => {
+  const store = new Map([["tasks", [
+    baseTask({ id: "old", status: "done", finished_at: 2000,
+      title: "t\uDC00", claimed_by: "w", result: "ok\uD800",
+      notified: false }),
+  ]]]);
+  const h = hubOfStore(store,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  const origFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push(init.body);
+    return new Response("ok");
+  };
+  try {
+    const retry = await (await post(h,
+      "/api/maintenance/retry-notifications", {})).json();
+    assert.deepEqual(retry.delivered, ["old"]);
+    assert.equal(sent.length, 1);
+    const payload = JSON.parse(sent[0]);
+    assert.equal(payload.title, "t\uFFFD");
+    assert.equal(payload.body, "ok\uFFFD");
+    assert.ok(!sent[0].includes("\\ud800"));
+    assert.ok(!sent[0].includes("\\udc00"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

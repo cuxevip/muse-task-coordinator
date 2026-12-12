@@ -21,7 +21,8 @@ from .identity import valid_worker_name
 from .queue import (Task, TaskStatus, MAX_RETRIES, MAX_WORKERS,
                     merge_artifacts, default_progress_ledger,
                     UpstreamTooLarge, upstream_result_entry,
-                    check_upstream_envelope_size,
+                    check_upstream_envelope_size, has_lone_surrogate,
+                    validate_idempotency_key,
                     normalize_lone_surrogates, sanitize_text_value)
 
 PROTOCOL_VERSION = 1
@@ -195,7 +196,11 @@ def validate_result(task, msg):
     their lone-surrogate-normalized (U+FFFD) form -- the exact
     text the caller then stores -- so metering, credential scan
     and storage all judge the same encodable value. A rejected
-    payload's msg is left as presented for resubmission.
+    payload's msg is left as presented for resubmission. The one
+    exception to the return-a-reason contract: object keys that
+    collide after normalization raise ValueError (web 400, like
+    every other hub object ingress), before the key is consumed
+    or the task moves, so a corrected resubmission still applies.
     """
     if msg.get("artifacts") is not None and \
             not isinstance(msg.get("artifacts"), (list, tuple)):
@@ -449,6 +454,7 @@ def _legacy_result_verified(queue, t, worker, raw_key):
     record as a bare key would steal its dedup entry.
     """
     return bool(raw_key) and isinstance(raw_key, str) \
+        and not has_lone_surrogate(raw_key) \
         and len(raw_key) <= 256 and "\0" not in raw_key \
         and isinstance(worker, str) and bool(worker) \
         and t is not None \
@@ -505,6 +511,11 @@ def _terminal_notification_recovery(queue, t, worker, raw_key="",
     executor/owner/trusted mode is unchanged.
     """
     if not authorized:
+        return False
+    if isinstance(raw_key, str) and has_lone_surrogate(raw_key):
+        # A lone-surrogate key is refused outright (400), never a
+        # recovery replay -- not even via the marker path below,
+        # which needs no key at all.
         return False
     if t is None or not isinstance(worker, str) or not worker \
             or t.status not in (TaskStatus.DONE, TaskStatus.FAILED) \
@@ -689,8 +700,15 @@ def _apply_message_locked(queue, msg, identity_limits=None,
         t.updated_at = time.time()
         queue.record_event("input_required", t.id, worker=worker, detail=dict(req))
     elif typ == "result":
-        raw_key = normalize_lone_surrogates(
-            str(msg.get("idempotency_key") or ""))
+        # The key is an identity, not text: refuse a lone
+        # surrogate BEFORE the dedup/legacy/recovery checks below,
+        # never normalize it into the distinct U+FFFD key -- that
+        # merged the two keys and swallowed this result as a
+        # deduplicated replay. The task, its lease and the stored
+        # key record are all untouched, so a corrected key still
+        # applies. A valid pair normalizes to its astral form.
+        raw_key = normalize_lone_surrogates(validate_idempotency_key(
+            str(msg.get("idempotency_key") or "")))
         if len(raw_key) > 256:
             raise ValueError("idempotency_key too long")
         # Scoped to (task, worker): reusing a key on another task or as

@@ -235,6 +235,41 @@ class PatternsTest(unittest.TestCase):
         self.assertLessEqual(len(keys[0]), 256)
 
 
+    def test_enqueue_idempotency_key_surrogate_spellings(self):
+        # Round 14 #4: with a lone surrogate in run_id, the digest
+        # used to fall back to ASCII-escaped JSON, which spells an
+        # astral name and its surrogate-pair spelling identically
+        # -- the second spec deduplicated into the first task and
+        # was never created. ensure_ascii=False + surrogatepass
+        # keeps the two identities distinct (and a lone surrogate
+        # distinct from U+FFFD), while valid text keeps its
+        # existing digest byte for byte.
+        import hashlib, json
+        from coordinator.patterns import _idempotency_key
+        legal = hashlib.sha256(json.dumps(
+            ["run", "n"], ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8")).hexdigest()
+        self.assertEqual(_idempotency_key("run", "n"),
+                         "pattern-sha256:" + legal)
+        self.assertNotEqual(
+            _idempotency_key("run\ud800", "\U0001f600"),
+            _idempotency_key("run\ud800", "\ud83d\ude00"))
+        self.assertNotEqual(_idempotency_key("run\ud800", "n"),
+                            _idempotency_key("run\ufffd", "n"))
+        self.assertNotEqual(_idempotency_key("run", "n\ud800"),
+                            _idempotency_key("run", "n\ufffd"))
+        q = TaskQueue()
+        specs = [{"name": "\U0001f600", "title": "t1", "prompt": "p"},
+                 {"name": "\ud83d\ude00", "title": "t2", "prompt": "p"}]
+        ids = enqueue(q, specs, run_id="run\ud800")
+        self.assertEqual(len(q.all()), 2)
+        self.assertNotEqual(ids["\U0001f600"], ids["\ud83d\ude00"])
+        # Re-running the same plan still deduplicates each spec to
+        # its own task (the generated hex keys are unaffected by
+        # the queue's lone-surrogate key refusal).
+        self.assertEqual(enqueue(q, specs, run_id="run\ud800"), ids)
+        self.assertEqual(len(q.all()), 2)
+
     def test_input_validation(self):
         with self.assertRaises(ValueError):
             sequential([{"title": 123}])

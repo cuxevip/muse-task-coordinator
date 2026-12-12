@@ -78,6 +78,16 @@ const serializedBytes = (v) =>
 const TASK_TRANSITION_RESERVE_BYTES = 1024;
 const SPILLED_PAYLOAD_FIELD = "_spilled_payload_v1";
 const taskPayloadKey = (id) => "task-payload:" + id;
+// The one payload-integrity rule shared by the strict export,
+// the rollback precheck and the rollback conversion itself: a
+// split record is complete only when it carries all three
+// payload fields with artifacts an array. A complete record
+// with an empty result/error and no artifacts is valid; a {}
+// or field-missing record is corrupt, never an empty body to
+// backfill -- conversion must refuse it and leave the original
+// record untouched for investigation.
+const isCompletePayloadRecord = (rec) => isObj(rec) &&
+  "result" in rec && "error" in rec && Array.isArray(rec.artifacts);
 // SQLite Durable Object storage caps one get()/put()/delete()
 // call at 128 keys/pairs: every multi-key read below batches
 // at or under this (writes chunk at 100 in persist()).
@@ -106,6 +116,100 @@ function capJsonBytes(str, max) {
   }
   return chars.slice(0, lo).join("");
 }
+// Lone-surrogate handling, the shared two-hub rule (Python
+// parity). Text VALUES normalize lone surrogates to U+FFFD
+// before credential scanning, byte metering, storage and
+// notification sending -- a lone surrogate cannot be UTF-8
+// encoded, and metering the raw JSON escape (6 bytes) instead
+// of the replacement character (3 bytes) would make the hubs
+// disagree on the result-size guardrail. Valid surrogate
+// pairs (real non-BMP characters) are preserved untouched.
+// Idempotency KEYS are the exception: a key containing a lone
+// surrogate is refused 400, never normalized, so two distinct
+// keys can never merge into one. Object keys normalize like
+// text, but an object whose keys collide only after that
+// normalization (a U+FFFD key beside a lone-surrogate key in
+// the same position) is refused 400 whole -- silently keeping
+// one value would lose the other.
+function hasLoneSurrogate(str) {
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDBFF) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) i++;
+      else return true;
+    } else if (c >= 0xDC00 && c <= 0xDFFF) return true;
+  }
+  return false;
+}
+function sanitizeText(str) {
+  if (!hasLoneSurrogate(str)) return str;
+  let out = "", last = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDBFF) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) { i++; continue; }
+    } else if (!(c >= 0xDC00 && c <= 0xDFFF)) continue;
+    out += str.slice(last, i) + "\uFFFD";
+    last = i + 1;
+  }
+  return out + str.slice(last);
+}
+// Deep-normalize one inbound JSON value (iteratively, so a
+// deeply nested body cannot overflow the stack here): every
+// string value and object key passes sanitizeText, and any
+// object whose keys collide after normalization throws a
+// controlled 400 before anything is scanned, stored or
+// deduplicated. With preserveIdempotencyKey the top-level
+// idempotency_key string is left raw so the create/result
+// handlers can refuse a lone-surrogate key outright instead
+// of seeing it already merged into the U+FFFD spelling.
+function sanitizeInboundValue(root, preserveIdempotencyKey = false) {
+  if (typeof root === "string") return sanitizeText(root);
+  if (!root || typeof root !== "object") return root;
+  const rootOut = Array.isArray(root) ? [] : {};
+  const stack = [{ src: root, dst: rootOut, top: true }];
+  while (stack.length) {
+    const { src, dst, top } = stack.pop();
+    if (Array.isArray(src)) {
+      for (let i = 0; i < src.length; i++) {
+        const v = src[i];
+        if (typeof v === "string") dst[i] = sanitizeText(v);
+        else if (v && typeof v === "object") {
+          dst[i] = Array.isArray(v) ? [] : {};
+          stack.push({ src: v, dst: dst[i], top: false });
+        } else dst[i] = v;
+      }
+      continue;
+    }
+    const seen = new Set();
+    for (const [k, v] of Object.entries(src)) {
+      const nk = sanitizeText(k);
+      if (seen.has(nk)) {
+        const e = new Error("object keys collide after " +
+          "lone-surrogate normalization");
+        e.status = 400;
+        throw e;
+      }
+      seen.add(nk);
+      let out;
+      if (typeof v === "string")
+        out = top && preserveIdempotencyKey &&
+          k === "idempotency_key" ? v : sanitizeText(v);
+      else if (v && typeof v === "object") {
+        out = Array.isArray(v) ? [] : {};
+        stack.push({ src: v, dst: out, top: false });
+      } else out = v;
+      // defineProperty, not assignment: a "__proto__" key must
+      // land as an own data property, never mutate the copy's
+      // prototype and drop the field.
+      Object.defineProperty(dst, nk, { value: out,
+        enumerable: true, writable: true, configurable: true });
+    }
+  }
+  return rootOut;
+}
 // Heartbeat next_action truncation, the shared two-hub rule
 // (Python parity): lone surrogate code points are first
 // normalized to U+FFFD (they cannot be UTF-8 encoded, so
@@ -117,10 +221,7 @@ function capJsonBytes(str, max) {
 // the identical prefix (200 Han characters keep 170: 2 quote
 // bytes + 170*3 = 512).
 const capNextAction = (str) => capJsonBytes(
-  [...str].map(c => {
-    const cp = c.codePointAt(0);
-    return cp >= 0xD800 && cp <= 0xDFFF ? "\uFFFD" : c;
-  }).slice(0, 500).join(""), 512);
+  [...sanitizeText(str)].slice(0, 500).join(""), 512);
 // Explicit capacity error for a write that would enlarge the
 // active set past its byte budget. Raised BEFORE anything is
 // written (the whole commit -- tasks, events, workers, any
@@ -814,6 +915,12 @@ function validateResult(t, body) {
     return "artifacts capped at 100 references";
   if (body.ok && t.acceptance && body.acceptance_passed !== true)
     return "acceptance criteria require acceptance_passed=true";
+  // body arrived through sanitizeInboundValue: lone surrogates
+  // in result/error/artifacts are already U+FFFD, so this
+  // metering, the credential scan below and the stored values
+  // all measure the identical normalized text the Python hub
+  // measures (9000 lone surrogates meter as 9000 replacement
+  // characters on both hubs, not 6-byte JSON escapes here).
   const payload = { result: body.result ?? null,
     error: body.error ?? null, artifacts: body.artifacts ?? [] };
   const serialized = JSON.stringify(payload);
@@ -1069,19 +1176,18 @@ export class CoordinatorHub {
         chunk.map(t => taskPayloadKey(t.id)));
       for (const t of chunk) {
         const rec = records?.get?.(taskPayloadKey(t.id));
-        // Strict (export) path: the record must carry all three
-        // payload fields with artifacts an array -- a {} record
-        // is corrupt, not an empty body. A complete record with
+        // Strict path (export, rollback conversion): the shared
+        // isCompletePayloadRecord rule -- a {} record is
+        // corrupt, not an empty body. A complete record with
         // empty result/error and no artifacts stays valid.
-        if (requirePayloads && !(isObj(rec) &&
-            "result" in rec && "error" in rec &&
-            Array.isArray(rec.artifacts))) {
+        if (requirePayloads && !isCompletePayloadRecord(rec)) {
           const e = new Error(
             `spilled payload record for task ${t.id} is missing ` +
             "or corrupt; aborting instead of rendering an empty " +
             "body (a concurrent rollback conversion may have " +
             "deleted it) -- retry after the conversion finishes");
           e.code = "payload_missing";
+          e.status = 409;
           e.task_id = t.id;
           throw e;
         }
@@ -2207,11 +2313,21 @@ export class CoordinatorHub {
       "task-payload:", 8, async (key) => {
         payloadIds.add(key.slice("task-payload:".length));
       });
-    const missing = [], archivedOverLimit = [];
+    const missing = [], corrupt = [], archivedOverLimit = [];
     let inlinedActiveBytes = storageTasksBytes(tasks);
     for (const [id, ref] of referenced) {
       const rec = await this.state.storage.get(taskPayloadKey(id));
-      if (!isObj(rec)) { missing.push(id); continue; }
+      // Same integrity rule as the strict export: a present but
+      // field-missing/malformed record is corrupt, not an empty
+      // body conversion may backfill and delete. It blocks
+      // conversion (listed with the missing ids, and again in
+      // corrupt_payload_ids) and is left exactly as found; a
+      // complete empty payload converts normally.
+      if (!isCompletePayloadRecord(rec)) {
+        missing.push(id);
+        if (rec !== undefined) corrupt.push(id);
+        continue;
+      }
       const payload = { result: rec.result ?? "",
         error: rec.error ?? "", artifacts: rec.artifacts ?? [] };
       for (const t of ref.active) {
@@ -2238,6 +2354,7 @@ export class CoordinatorHub {
     if (!listOk) blockers.push("storage_list_unavailable");
     if (referenced.size) blockers.push("spilled_payloads_present");
     if (missing.length) blockers.push("missing_payload_record");
+    if (corrupt.length) blockers.push("corrupt_payload_record");
     if (orphans.length) blockers.push("orphan_payload_record");
     if (inlinedActiveBytes > ACTIVE_TASKS_MAX_BYTES)
       blockers.push("inlined_active_exceeds_budget");
@@ -2254,6 +2371,7 @@ export class CoordinatorHub {
       spilled_archived_count: listOk ? spilledArchived : null,
       payload_record_count: listOk ? payloadIds.size : null,
       missing_payload_ids: missing,
+      corrupt_payload_ids: corrupt,
       orphan_payload_ids: orphans,
       archived_over_limit_ids: archivedOverLimit,
       inlined_active_bytes: inlinedActiveBytes,
@@ -2306,10 +2424,14 @@ export class CoordinatorHub {
           !body[SPILLED_PAYLOAD_FIELD])
         continue;  // already inlined by an earlier partial run
       const rec = await this.state.storage.get(taskPayloadKey(id));
-      if (!isObj(rec)) {
+      // Re-read under the shared integrity rule, not just the
+      // precheck: a record that turned corrupt since the check
+      // aborts conversion with the original record (and this
+      // archived body) untouched, never backfilled and deleted.
+      if (!isCompletePayloadRecord(rec)) {
         const e = new Error(
-          `payload record for archived task ${id} is missing; ` +
-          "conversion aborted, retry the check");
+          `payload record for archived task ${id} is missing ` +
+          "or corrupt; conversion aborted, retry the check");
         e.status = 409;
         throw e;
       }
@@ -2330,7 +2452,11 @@ export class CoordinatorHub {
     }
     const activeSpilled = tasks.filter(t =>
       t && t[SPILLED_PAYLOAD_FIELD]);
-    await this.hydratePayloads(activeSpilled);
+    // Strict hydration: a missing/corrupt active payload aborts
+    // (409) with its record preserved, instead of clearing the
+    // marker over inline empties and deleting the evidence in
+    // the commit below.
+    await this.hydratePayloads(activeSpilled, true);
     for (const t of activeSpilled) {
       delete t[SPILLED_PAYLOAD_FIELD];
       this._hydratedPayloads.delete(t);
@@ -2464,8 +2590,17 @@ export class CoordinatorHub {
         headers: {"content-type":"application/json"},
         body: JSON.stringify({
           event: task.status === "done" ? "task_done" : "task_failed",
-          task_id: task.id, title: task.title,
-          body: displayText(task.result || task.error || "").slice(0,500) }) });
+          task_id: task.id,
+          // Same normalization as storage (Python parity): a
+          // stored legacy lone surrogate goes out as U+FFFD,
+          // never as a JSON \udXXX escape the receiver decodes
+          // back to a lone surrogate; valid pairs survive, and
+          // the 500 cut lands on code points so it cannot split
+          // a pair into a fresh lone surrogate.
+          title: sanitizeText(displayText(task.title)),
+          body: [...sanitizeText(
+            displayText(task.result || task.error || ""))]
+            .slice(0, 500).join("") }) });
       return !!res && res.status >= 200 && res.status < 300;
     } catch { return false; }
   }
@@ -2881,6 +3016,21 @@ export class CoordinatorHub {
         const err = this.identityGate(principal, cfg, body);
         if (err) return json({ error: err }, 403);
       }
+      // Inbound text normalization at the boundary, before the
+      // snapshot load / lease reap and every scan, meter, dedup
+      // lookup and store below: lone surrogates in text values
+      // and object keys become U+FFFD, an object whose keys
+      // collide only after that normalization is a 400 that
+      // stores nothing, and the create/result idempotency_key
+      // is left raw for its own outright lone-surrogate refusal.
+      try {
+        body = sanitizeInboundValue(body,
+          url.pathname === "/api/tasks" ||
+          url.pathname === "/api/message");
+      } catch (e) {
+        if (e.status) return json({ error: e.message }, e.status);
+        throw e;
+      }
     }
     const hubSecrets = [cfg.token, cfg.owner,
       ...Object.values(cfg.identities).map(x => x.token)].filter(Boolean);
@@ -2926,12 +3076,18 @@ export class CoordinatorHub {
     // check exists to report, and possibly answering
     // safe_to_rollback=true over a missing payload. The check
     // itself rewrites nothing; other routes keep reaping.
+    // Notification retry skips the reap for the same reason: it
+    // runs inside the rollback procedure, and a reap there
+    // would destroy the missing-record evidence a later payload
+    // check looks for -- retrying a terminal notification must
+    // never move a running lease.
     // Reap is a recovery transition (hard ceiling): an over-budget
     // legacy set must never make every route -- archive included --
     // fail before it can be shrunk.
     const skipReap = req.method === "POST" &&
       (url.pathname === "/api/maintenance/stalls" ||
-       url.pathname === "/api/maintenance/rollback-payloads");
+       url.pathname === "/api/maintenance/rollback-payloads" ||
+       url.pathname === "/api/maintenance/retry-notifications");
     if (!skipReap && await this.reap(tasks, events))
       await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
     if (req.method === "GET" && url.pathname === "/api/workers") {
@@ -3069,6 +3225,16 @@ export class CoordinatorHub {
     if (url.pathname === "/api/tasks") {
       if (!this.ownerAuthorized(principal))
         return json({ error: "owner token required" }, 403);
+      // A lone-surrogate idempotency key is refused outright,
+      // never normalized into the U+FFFD spelling where it
+      // would merge with a distinct key (Python parity); the
+      // refusal precedes dedup, so even a stored legacy key of
+      // that spelling does not replay. Ordinary Unicode keys
+      // and same-key replay are unaffected.
+      if (typeof body.idempotency_key === "string" &&
+          hasLoneSurrogate(body.idempotency_key))
+        return json({ error: "idempotency_key must not contain " +
+          "lone surrogates" }, 400);
       // Validate before dedup/storage (Python parity): a bad depends_on
       // or ledger/budget must not store a task or consume the key, so a
       // corrected retry with the same key can still create it.
@@ -3488,6 +3654,16 @@ export class CoordinatorHub {
                     progress_ledger: t.progress_ledger });
     }
     if (url.pathname === "/api/message") {
+      // Same outright refusal as create, before the credential
+      // precheck, dedup and notification-recovery paths: a
+      // lone-surrogate result key must never normalize into
+      // the U+FFFD key and deduplicate against a distinct
+      // earlier result, swallowing this submission.
+      if (body.type === "result" &&
+          typeof body.idempotency_key === "string" &&
+          hasLoneSurrogate(body.idempotency_key))
+        return json({ error: "idempotency_key must not contain " +
+          "lone surrogates" }, 400);
       // Normalize input_request first; the precheck below, the full
       // scan in the input_required branch, storage and the event
       // trace all use this same object.

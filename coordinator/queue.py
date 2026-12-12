@@ -62,13 +62,54 @@ def normalize_lone_surrogates(text):
             out.append(text[i]); i += 1
     return "".join(out)
 
+def has_lone_surrogate(text):
+    """True if text holds a surrogate that is not half of a valid
+    high+low pair (a pair is one astral character, JSON.parse
+    parity; anything else in D800-DFFF is lone)."""
+    if not isinstance(text, str) or not _SURROGATE_RE.search(text):
+        return False
+    i = 0; n = len(text)
+    while i < n:
+        code = ord(text[i])
+        if 0xD800 <= code <= 0xDBFF and i + 1 < n \
+                and 0xDC00 <= ord(text[i + 1]) <= 0xDFFF:
+            i += 2
+        elif 0xD800 <= code <= 0xDFFF:
+            return True
+        else:
+            i += 1
+    return False
+
+def validate_idempotency_key(key):
+    """Reject an idempotency key carrying a lone surrogate.
+
+    Unlike text fields, a key is an identity: normalizing a lone
+    surrogate to U+FFFD would merge two distinct keys (the U+FFFD
+    key and the lone-surrogate key) into one dedup record, silently
+    swallowing the second create/result. Both hubs therefore refuse
+    such a key outright (ValueError here, 400 at the web layer)
+    instead of normalizing it. Ordinary Unicode keys -- U+FFFD
+    itself, astral characters, a valid surrogate pair spelling one
+    -- pass and keep their replay behaviour. Returns the key."""
+    if has_lone_surrogate(key):
+        raise ValueError(
+            "idempotency_key must not contain lone surrogates")
+    return key
+
 def sanitize_text_value(value):
     """normalize_lone_surrogates over a JSON-like value, deep-copied.
 
     Every string (dict keys included) in dict/list/tuple/set/
     frozenset containers is normalized; other scalars pass
-    through. Iterative, so a deeply nested ledger/budget cannot
-    blow the recursion limit in the sanitizer itself, and shared
+    through. Two distinct object keys that normalize to the same
+    key (e.g. one carrying U+FFFD, one a lone surrogate in the
+    same position) raise ValueError instead of silently
+    overwriting: the object cannot be stored or shipped without
+    losing a field, so the caller is refused (400 at the web
+    layer for request ingress) and the original is preserved.
+    Text values still normalize. Iterative, so a deeply nested
+    ledger/budget cannot blow the recursion limit in the
+    sanitizer itself, and shared
     or cyclic dict/list references keep their sharing. A cycle
     routed through an immutable tuple/set cannot be rebuilt (and
     is not JSON-serializable anyway): the original container is
@@ -110,6 +151,10 @@ def sanitize_text_value(value):
             continue
         if isinstance(orig, dict):
             for i in range(0, len(acc), 2):
+                if acc[i] in new:
+                    raise ValueError(
+                        "object keys collide after lone-surrogate "
+                        "normalization")
                 new[acc[i]] = acc[i + 1]
             built = new
         elif isinstance(orig, list):
@@ -695,12 +740,14 @@ class TaskQueue:
         stopped by the terminal/claim check instead of the dedup
         record.
         """
-        # Keys are normalized at every entry point below (mark /
-        # was / attribution / migrate), so a key carrying a lone
-        # surrogate stores and replays as its U+FFFD form instead
-        # of failing the processed_keys SQLite binding.
-        key=normalize_lone_surrogates(key) \
-            if isinstance(key, str) else key
+        # A key is an identity, never normalized into another key:
+        # a lone surrogate anywhere in it is refused (see
+        # validate_idempotency_key) instead of merging with the
+        # U+FFFD key. A valid pair still normalizes to its astral
+        # character, the form the protocol scoped it in.
+        if isinstance(key, str):
+            validate_idempotency_key(key)
+            key=normalize_lone_surrogates(key)
         if not key: return True
         task_id=normalize_lone_surrogates(task_id) \
             if isinstance(task_id, str) else task_id
@@ -714,7 +761,11 @@ class TaskQueue:
                 del self._processed[next(iter(self._processed))]
             return True
     def was_processed(self, key):
+        # Lookup twin of mark_processed: a lone-surrogate key was
+        # never accepted, so it matches nothing -- in particular
+        # not the distinct U+FFFD key it used to normalize into.
         if isinstance(key, str):
+            if has_lone_surrogate(key): return False
             key=normalize_lone_surrogates(key)
         with self._lock: return bool(key) and key in self._processed
     def processed_attribution(self, key):
@@ -723,8 +774,10 @@ class TaskQueue:
         None means the record is absent or unattributed (a legacy
         bare key): it binds neither task nor executor and must never
         be migrated or used as a global dedup on separate evidence.
+        A lone-surrogate key binds nothing (see was_processed).
         """
         if isinstance(key, str):
+            if has_lone_surrogate(key): return None
             key=normalize_lone_surrogates(key)
         with self._lock:
             value=self._processed.get(key) if key else None
@@ -740,11 +793,15 @@ class TaskQueue:
         processed_attribution): the record's age (hence eviction
         order) is the original processing time, not the migration
         time, and its attribution rides along. False when old is
-        absent or new already present (nothing renamed).
+        absent or new already present (nothing renamed). A lone
+        surrogate in either key raises, like mark_processed: the
+        rename must never land on the U+FFFD key's record.
         """
         if isinstance(old, str):
+            validate_idempotency_key(old)
             old=normalize_lone_surrogates(old)
         if isinstance(new, str):
+            validate_idempotency_key(new)
             new=normalize_lone_surrogates(new)
         with self._lock:
             if old not in self._processed or new in self._processed:
@@ -759,7 +816,13 @@ class TaskQueue:
             role="general", expected_output="", acceptance="", budget=None,
             task_ledger=None, progress_ledger=None, stall_count=0,
             input_request=None, created_by=""):
-        key=normalize_lone_surrogates(str(idempotency_key or ""))
+        # The key is an identity, not text: a lone surrogate in it
+        # is refused before any dedup lookup, never normalized
+        # into the distinct U+FFFD key (which would return that
+        # key's task and swallow this create). A valid pair still
+        # normalizes to its astral character below.
+        key=normalize_lone_surrogates(validate_idempotency_key(
+            str(idempotency_key or "")))
         # No length check yet: a stored legacy key may exceed the
         # current 256-char limit, and an authorized replay of that
         # exact key must return the original task (below). The
@@ -896,9 +959,13 @@ class TaskQueue:
                                       "created_by":t.created_by})
             return t
     def get_by_idempotency_key(self, key):
+        # Lookup only: a lone-surrogate key was never accepted as
+        # a create key, so it matches nothing -- not the distinct
+        # U+FFFD key it used to normalize into (see was_processed).
+        key=str(key or "")
+        if has_lone_surrogate(key): return None
         with self._lock:
-            tid=self._idem.get(
-                normalize_lone_surrogates(str(key or "")))
+            tid=self._idem.get(normalize_lone_surrogates(key))
             if not tid: return None
             return self._tasks.get(tid) or self._archived.get(tid)
     def get(self, tid):
@@ -950,6 +1017,15 @@ class TaskQueue:
         value=w.get("max_concurrency",1)
         return value if type(value) is int and 1<=value<=32 else 1
     def _claim_locked(self, t, worker):
+        # Sanitize the ledger BEFORE minting the lease: a stored
+        # object whose keys collide after normalization is refused
+        # with the task still pending, never stranded running
+        # under a claim_id the caller never received.
+        ledger=sanitize_text_value(
+            {**default_progress_ledger(),
+             **t.progress_ledger,"stalled":False}) \
+            if isinstance(getattr(t,"progress_ledger",None),dict) \
+            else None
         t.status=TaskStatus.RUNNING; t.claimed_by=worker
         t.claim_id=uuid.uuid4().hex; t.notified=False
         t.notification_recovery_pending=False  # new attempt, new notice
@@ -957,10 +1033,8 @@ class TaskQueue:
         self._notification_unpersisted.pop(t.id, None)
         self._notification_channel_unpersisted.pop(t.id, None)
         t.heartbeat_at=t.updated_at=time.time()
-        if isinstance(getattr(t,"progress_ledger",None),dict):
-            t.progress_ledger=sanitize_text_value(
-                {**default_progress_ledger(),
-                 **t.progress_ledger,"stalled":False})
+        if ledger is not None:
+            t.progress_ledger=ledger
         self.record_event("task_claimed",t.id,worker=worker)
     def _upstream_total_locked(self, t, cache=None, stop_over_cap=False):
         """Exact upstream_results byte total for t, from per-dep
@@ -1633,6 +1707,11 @@ class TaskQueue:
                 raise ValueError("max_concurrency must be between 1 and 32")
         validate_weekly_quota(weekly_free_quota_percent,
                               weekly_free_quota_resets_at)
+        # Sanitize meta before touching the card: an object-key
+        # collision in it refuses the whole registration instead
+        # of leaving a half-updated card behind the 400.
+        clean_meta=sanitize_text_value(dict(meta or {})) \
+            if meta is not None else None
         now=time.time()
         with self._lock:
             is_new=name not in self._workers
@@ -1654,7 +1733,7 @@ class TaskQueue:
             w.setdefault("capabilities",[]); w.setdefault("tools",[])
             w.setdefault("model_tier","unknown"); w.setdefault("cost_level","unknown")
             w.setdefault("max_concurrency",1)
-            w.update(meta=sanitize_text_value(dict(meta or {}))
+            w.update(meta=clean_meta
                      if meta is not None else w.get("meta",{}),
                      last_seen=now)
             self._workers[name]=w; out=self._worker_dict_locked(w, now)
