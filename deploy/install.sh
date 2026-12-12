@@ -1,18 +1,129 @@
 #!/bin/sh
-# VPS 一键部署（Debian/Ubuntu）：装到 /opt，systemd 托管，SQLite 持久化。
-# 用法：sudo sh deploy/install.sh   （在仓库根目录执行）
+# VPS 一键部署 / 更新（Debian/Ubuntu）：装到 /opt，systemd 托管，SQLite 持久化。
+# 用法（仓库根目录）：sudo sh deploy/install.sh
+# 幂等：重复运行即更新程序文件并重启；已有真实令牌与数据库不覆盖。
+# 安全：程序代码归 root 只读，服务用户只能写 $DST/data（数据库）；
+# 协作者与主人令牌都自动生成 32 字节随机值（只显示一次），预置令牌
+# 必须 >=32 字符且两者不同，占位符/弱令牌拒绝。
+# 可选环境变量：COORDINATOR_TOKEN / COORDINATOR_OWNER_TOKEN 预置令牌；
+# MUSE_INSTALL_DIR / MUSE_ENV_FILE 覆盖路径；MUSE_SKIP_SYSTEMD=1 测试模式。
 set -eu
-SRC="$(pwd)"; DST=/opt/muse-task-coordinator
-id coordinator >/dev/null 2>&1 || useradd --system --home "$DST" --shell /usr/sbin/nologin coordinator
-mkdir -p "$DST"
-cp -r coordinator worker_client.py app.py "$DST"/
-chown -R coordinator:coordinator "$DST"
-if [ ! -f /etc/muse-coordinator.env ]; then
-  cp deploy/muse-coordinator.env.example /etc/muse-coordinator.env
-  chmod 600 /etc/muse-coordinator.env
-  echo "请编辑 /etc/muse-coordinator.env 设置 COORDINATOR_TOKEN 后再启动"
+umask 077
+DST="${MUSE_INSTALL_DIR:-/opt/muse-task-coordinator}"
+ENV_FILE="${MUSE_ENV_FILE:-/etc/muse-coordinator.env}"
+SKIP_SYSTEMD="${MUSE_SKIP_SYSTEMD:-0}"
+
+if [ "$SKIP_SYSTEMD" != "1" ] && [ "$(id -u)" -ne 0 ]; then
+  echo "请以 root 运行：sudo sh deploy/install.sh" >&2
+  exit 1
 fi
-cp deploy/muse-coordinator.service /etc/systemd/system/
+command -v python3 >/dev/null 2>&1 || { echo "缺少 python3，请先安装" >&2; exit 1; }
+
+if [ "$SKIP_SYSTEMD" != "1" ]; then
+  id coordinator >/dev/null 2>&1 || useradd --system --home "$DST/data" --shell /usr/sbin/nologin coordinator
+fi
+
+# 程序文件：先清旧程序再复制；数据库在 data/ 子目录，不受影响
+mkdir -p "$DST" "$DST/data"
+rm -rf "$DST/coordinator" "$DST/worker_client.py" "$DST/app.py" "$DST/orchestrator_demo.py"
+cp -r coordinator "$DST"/
+cp worker_client.py app.py orchestrator_demo.py "$DST"/
+find "$DST/coordinator" -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
+
+gen_token() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+get_env() {  # $1=key -> value (systemd EnvironmentFile strips outer quotes)
+  v="$(awk -F= -v k="$1" '$1==k{print substr($0, index($0,"=")+1)}' "$ENV_FILE" | tail -n 1)"
+  case "$v" in
+    \"*\") v="${v#\"}"; v="${v%\"}" ;;
+    \'*\') v="${v#\'}"; v="${v%\'}" ;;
+  esac
+  printf '%s' "$v"
+}
+set_env() {  # $1=key $2=value
+  tmp_env="$(mktemp)"
+  K="$1" V="$2" awk 'BEGIN{done=0} $0 ~ "^" ENVIRON["K"] "=" {print ENVIRON["K"] "=" ENVIRON["V"]; done=1; next} {print} END{if(!done) print ENVIRON["K"] "=" ENVIRON["V"]}' \
+    "$ENV_FILE" > "$tmp_env"
+  cat "$tmp_env" > "$ENV_FILE"
+  rm -f "$tmp_env"
+  chmod 600 "$ENV_FILE"
+}
+is_placeholder() {
+  case "$1" in change-me|change-me-*|changeme|replace-me|replace-me-*|your-token|your_token|example-token|placeholder) true;; *) false;; esac
+}
+# ensure_token KEY PRESET: generate when empty/placeholder, validate preset
+ensure_token() {
+  cur="$(get_env "$1")"
+  if [ -n "$2" ]; then
+    if is_placeholder "$2" || [ "${#2}" -lt 32 ]; then
+      echo "$1 预置令牌太弱：须 >=32 字符随机值（openssl rand -hex 32）" >&2
+      exit 1
+    fi
+    [ "$2" = "$cur" ] || set_env "$1" "$2"
+  elif [ -z "$cur" ] || is_placeholder "$cur"; then
+    new="$(gen_token)"
+    set_env "$1" "$new"
+    echo "已自动生成 $1（只显示这一次，请存入密码管理器）："
+    echo "  $new"
+  elif [ "${#cur}" -lt 32 ]; then
+    echo "$1 现有令牌太弱（<32 字符），请轮换为 openssl rand -hex 32 的值" >&2
+    exit 1
+  fi
+}
+
+mkdir -p "$(dirname "$ENV_FILE")"
+if [ ! -f "$ENV_FILE" ]; then
+  cp deploy/muse-coordinator.env.example "$ENV_FILE"
+  sed -i "s|^DB_PATH=.*|DB_PATH=$DST/data/coordinator.db|" "$ENV_FILE"
+fi
+chmod 600 "$ENV_FILE"
+
+# 旧版数据库在 $DST/coordinator.db：迁到 data/（代码目录将变只读）
+db_path="$(get_env DB_PATH)"
+if [ "$db_path" = "$DST/coordinator.db" ]; then
+  if [ -f "$DST/coordinator.db" ] && [ ! -f "$DST/data/coordinator.db" ]; then
+    mv "$DST/coordinator.db" "$DST/data/coordinator.db"
+    for suf in -wal -shm -journal; do
+      [ -f "$DST/coordinator.db$suf" ] && mv "$DST/coordinator.db$suf" "$DST/data/coordinator.db$suf"
+    done
+  fi
+  set_env DB_PATH "$DST/data/coordinator.db"
+fi
+
+ensure_token COORDINATOR_TOKEN "${COORDINATOR_TOKEN:-}"
+ensure_token COORDINATOR_OWNER_TOKEN "${COORDINATOR_OWNER_TOKEN:-}"
+if [ "$(get_env COORDINATOR_TOKEN)" = "$(get_env COORDINATOR_OWNER_TOKEN)" ]; then
+  echo "COORDINATOR_OWNER_TOKEN 与 COORDINATOR_TOKEN 相同，无权限分离；请改成不同令牌" >&2
+  exit 1
+fi
+
+if [ "$SKIP_SYSTEMD" = "1" ]; then
+  echo "已安装到 $DST（跳过 systemd）；配置 $ENV_FILE"
+  exit 0
+fi
+
+# 代码归 root 只读，服务用户只写 data/
+chown -R root:root "$DST"
+chmod 755 "$DST"
+chown coordinator:coordinator "$DST/data"
+chmod 700 "$DST/data"
+[ -f "$DST/data/coordinator.db" ] && { chown coordinator:coordinator "$DST/data/coordinator.db"; chmod 600 "$DST/data/coordinator.db"; }
+sed -e "s|/opt/muse-task-coordinator|$DST|g" -e "s|/etc/muse-coordinator.env|$ENV_FILE|g" \
+  deploy/muse-coordinator.service > /etc/systemd/system/muse-coordinator.service
 systemctl daemon-reload
-systemctl enable muse-coordinator
-echo "启动：systemctl start muse-coordinator；看板默认 http://127.0.0.1:9529（经 nginx 反代对外）"
+systemctl enable muse-coordinator >/dev/null
+systemctl restart muse-coordinator
+
+port="$(get_env PORT)"; port="${port:-9529}"
+case "$port" in *[!0-9]*) echo "PORT 不是数字：$port" >&2; exit 1;; esac
+i=0
+while [ "$i" -lt 15 ]; do
+  if PORT="$port" python3 -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ['PORT']+'/health', timeout=2)" 2>/dev/null; then
+    echo "部署完成：muse-coordinator 已启动，http://127.0.0.1:$port/health 正常"
+    echo "看板默认只监听本机；对外请按 docs/VPS.md 配 HTTPS 反向代理，不要直接开放 $port"
+    echo "协作者用 COORDINATOR_TOKEN 领取/回传；建任务/看板/汇总用 COORDINATOR_OWNER_TOKEN"
+    exit 0
+  fi
+  i=$((i + 1)); sleep 1
+done
+echo "服务已启动但健康检查未通过，请看日志：journalctl -u muse-coordinator -n 50" >&2
+exit 1

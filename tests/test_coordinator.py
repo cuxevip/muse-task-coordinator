@@ -77,7 +77,7 @@ class TestCollaboration(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
         q = TaskQueue(); q.add("A", "p")
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(q))
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(q, allow_no_auth=True))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{srv.server_address[1]}"
         def post(path, obj):
@@ -86,7 +86,7 @@ class TestCollaboration(unittest.TestCase):
             with urllib.request.urlopen(req) as r: return r.status, json.loads(r.read() or b"{}")
         code, env = post("/api/claim", {"worker": "muse-2"})
         self.assertEqual(code, 200); tid = env["task"]["id"]
-        code, _ = post("/api/message", {"type": "result", "task_id": tid, "worker": "muse-2", "ok": True, "result": "ok"})
+        code, _ = post("/api/message", {"type": "result", "task_id": tid, "worker": "muse-2", "ok": True, "result": "ok", "claim_id": env["task"]["claim_id"]})
         self.assertEqual(q.get(tid).status, TaskStatus.DONE)
         with urllib.request.urlopen(base + "/") as r: self.assertIn("任务看板", r.read().decode())
         srv.shutdown()
@@ -98,7 +98,7 @@ class TestHubDeployment(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
         q = TaskQueue(); q.add("A", "p")
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(q, token=token))
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(q, token=token, allow_no_auth=True))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         return q, srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def test_token_auth(self):
@@ -148,7 +148,7 @@ class TestV040(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
         q=TaskQueue(); q.add("low","p",priority=1); q.add("high","p",priority=9)
-        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q))
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q, allow_no_auth=True))
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         base=f"http://127.0.0.1:{srv.server_address[1]}"
         def post(path,obj):
@@ -166,7 +166,7 @@ class TestV050(unittest.TestCase):
         import threading
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
-        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token))
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token,allow_no_auth=True))
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         return srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def test_idempotency_key_dedup_queue_and_web(self):
@@ -211,7 +211,7 @@ class TestV050(unittest.TestCase):
         q=TaskQueue(); a=q.add("A","p",idempotency_key="k9")
         srv,base=self._srv(q,token="s3cret")
         with urllib.request.urlopen(base+"/health") as r:  # no auth needed
-            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.6.0")
+            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.6.1")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(base+"/api/summary")
         self.assertEqual(cm.exception.code,401)
@@ -219,7 +219,7 @@ class TestV050(unittest.TestCase):
         with urllib.request.urlopen(urllib.request.Request(base+"/api/summary",headers=auth)) as r:
             s=json.loads(r.read())
         self.assertEqual(s["counts"]["pending"],1); self.assertEqual(s["total"],1)
-        self.assertEqual(s["tasks"][0]["idempotency_key"],"k9"); self.assertIn("任务汇总",s["markdown"])
+        self.assertNotIn("idempotency_key",s["tasks"][0]); self.assertNotIn("claim_id",s["tasks"][0]); self.assertIn("任务汇总",s["markdown"])
         with urllib.request.urlopen(urllib.request.Request(
                 base+f"/api/events?task_id={a.id}&type=task_created",headers=auth)) as r:
             evs=json.loads(r.read())["events"]
@@ -270,7 +270,7 @@ class TestCapsStateExportDemo(unittest.TestCase):
         import threading
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
-        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token))
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token,allow_no_auth=True))
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         return srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def test_caps_claim_routing(self):
@@ -369,7 +369,7 @@ class TestFullMerge(unittest.TestCase):
         import threading
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
-        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token))
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token,allow_no_auth=True))
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         return srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def _post(self, base, path, obj):
@@ -550,11 +550,11 @@ class TestFullMerge(unittest.TestCase):
         code,env=self._post(base,"/api/claim",{"worker":"w"})
         tid=env["task"]["id"]
         code,err=self._post(base,"/api/message",{"type":"result","task_id":tid,
-            "worker":"w","ok":True,"result":"done"})  # no acceptance_passed
+            "worker":"w","ok":True,"result":"done","claim_id":env["task"]["claim_id"]})  # no acceptance_passed
         self.assertEqual(code,422); self.assertIn("acceptance_passed",err["error"])
         self.assertEqual(q.get(tid).status,TaskStatus.RUNNING)
         code,_=self._post(base,"/api/message",{"type":"result","task_id":tid,
-            "worker":"w","ok":True,"result":"done","acceptance_passed":True})
+            "worker":"w","ok":True,"result":"done","acceptance_passed":True,"claim_id":env["task"]["claim_id"]})
         self.assertEqual(code,200); self.assertEqual(q.get(tid).status,TaskStatus.DONE)
         code,_=self._post(base,"/api/tasks",{"title":"bad","prompt":"p","budget":[1]})
         self.assertEqual(code,400)
@@ -567,7 +567,8 @@ class TestFullMerge(unittest.TestCase):
         code,env=self._post(base,"/api/claim",{"worker":"w"})
         self.assertEqual(env["task"]["id"],a.id)
         code,_=self._post(base,"/api/message",{"type":"input_required",
-            "task_id":a.id,"worker":"w","input_request":{"question":"region?"}})
+            "task_id":a.id,"worker":"w","input_request":{"question":"region?"},
+            "claim_id":env["task"]["claim_id"]})
         self.assertEqual(code,200); self.assertEqual(a.status,TaskStatus.INPUT_REQUIRED)
         code,out=self._post(base,f"/api/tasks/{a.id}/approve",{"response":"Singapore"})
         self.assertEqual((code,out["status"]),(200,"pending"))
@@ -620,14 +621,14 @@ class TestFullMerge(unittest.TestCase):
             code,_=self._post(base,"/api/workers",{"worker":"x","max_concurrency":bad})
             self.assertEqual(code,400)
         code,env=self._post(base,"/api/claim",{"worker":"w"})
-        self.assertEqual(code,200); first=env["task"]["id"]
+        self.assertEqual(code,200); first=env["task"]["id"]; first_claim=env["task"]["claim_id"]
         code,env=self._post(base,"/api/claim",{"worker":"w"})
         self.assertEqual(code,204); self.assertIsNone(env)  # at max_concurrency
         code,workers=self._get(base,"/api/workers")
         card=[x for x in workers["workers"] if x["name"]=="w"][0]
         self.assertEqual(card["active_count"],1); self.assertEqual(card["max_concurrency"],1)
         self._post(base,"/api/message",{"type":"result","task_id":first,
-                                        "worker":"w","ok":True,"result":"ok"})
+                                        "worker":"w","ok":True,"result":"ok","claim_id":first_claim})
         code,env=self._post(base,"/api/claim",{"worker":"w"})
         self.assertEqual(code,200); self.assertNotEqual(env["task"]["id"],first)
         srv.shutdown()
@@ -717,7 +718,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
         srv=ThreadingHTTPServer(("127.0.0.1",0),
-                                make_handler(q,token=token,notifier=notifier))
+                                make_handler(q,token=token,notifier=notifier,allow_no_auth=True))
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         return srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def _post(self, base, path, obj):
@@ -818,7 +819,8 @@ class TestCodeRabbitPR1(unittest.TestCase):
             barrier.wait()
             results.append(self._post(base,"/api/message",
                 {"type":"result","task_id":a.id,"worker":"w","ok":True,
-                 "result":"ok","idempotency_key":"dup-web"}))
+                 "result":"ok","idempotency_key":"dup-web",
+                 "claim_id":env["task"]["claim_id"]}))
         threads=[threading.Thread(target=send) for _ in range(6)]
         for t in threads: t.start()
         for t in threads: t.join()
@@ -966,7 +968,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
         code,err=self._post(base,"/api/message",
             {"type":"result","task_id":a.id,"worker":"w","ok":True,
              "result":"late"})
-        self.assertEqual(code,409); self.assertIn("canceled",err["error"])
+        self.assertEqual(code,409); self.assertIn("claim_id",err["error"])
         srv.shutdown()
 
     def test_result_and_input_require_current_claim(self):
@@ -1058,7 +1060,7 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
         from coordinator.web import make_handler
         srv=ThreadingHTTPServer(("127.0.0.1",0),
             make_handler(q,token=token,notifier=notifier,
-                         owner_token=owner_token))
+                         owner_token=owner_token,allow_no_auth=True))
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         return srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def _post(self, base, path, obj, token=""):
@@ -1262,7 +1264,7 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
     def test_worker_client_compensation_rejection_is_reported(self):
         import worker_client
         calls=[]
-        def fake_call(hub,token,path,obj):
+        def fake_call(hub,token,path,obj,**kw):
             calls.append((path,obj.get("type")))
             if path=="/api/claim":
                 return 200,{"task":{"id":"t1","claim_id":"c1"}}
@@ -1292,3 +1294,96 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
         self.assertTrue(run_once(base,"","muse-2",cmd))
         self.assertEqual((a.status,a.result),(TaskStatus.DONE,"verified"))
         srv.shutdown()
+
+
+class TestNoAuthDeniedByDefault(unittest.TestCase):
+    def test_no_token_denied_by_default(self):
+        import urllib.request, urllib.error
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        q=TaskQueue()
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q))
+        import threading; threading.Thread(target=srv.serve_forever,daemon=True).start()
+        base=f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(base+"/api/tasks",timeout=5)
+            self.assertEqual(cm.exception.code,401)
+            self.assertEqual(urllib.request.urlopen(base+"/health",timeout=5).status,200)
+        finally:
+            srv.shutdown()
+
+
+class TestSecurityAudit(unittest.TestCase):
+    def _srv(self, q, **kw):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(q, **kw))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def _req(self, base, path, obj=None, token=""):
+        import json, urllib.request, urllib.error
+        req = urllib.request.Request(base + path,
+            data=json.dumps(obj).encode() if obj is not None else None,
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": f"Bearer {token}"} if token else {})},
+            method="POST" if obj is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read() or b"{}"), r.headers
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}"), e.headers
+    def test_owner_token_least_privilege_and_claim_nonce(self):
+        q = TaskQueue(); a = q.add("A", "p")
+        srv, base = self._srv(q, token="shared-token-0123456789abcdef",
+                              owner_token="owner-token-0123456789abcdef0")
+        try:
+            shared = "shared-token-0123456789abcdef"
+            owner = "owner-token-0123456789abcdef0"
+            # collaborator cannot inject tasks, read, or run maintenance
+            self.assertEqual(self._req(base, "/api/tasks", {"title": "x"}, shared)[0], 403)
+            self.assertEqual(self._req(base, "/api/tasks", None, shared)[0], 403)
+            self.assertEqual(self._req(base, "/api/state", None, shared)[0], 403)
+            self.assertEqual(self._req(base, "/", None, shared)[0], 403)
+            self.assertEqual(self._req(base, "/api/maintenance/stalls", {}, shared)[0], 403)
+            self.assertEqual(self._req(base, "/api/templates", None, shared)[0], 200)
+            # owner can create/read; list never exposes claim/idempotency
+            code, env, _ = self._req(base, "/api/tasks",
+                {"title": "B", "prompt": "p", "idempotency_key": "k-secret"}, owner)
+            self.assertEqual(code, 201); self.assertEqual(env["task"]["claim_id"], "")
+            code, listing, headers = self._req(base, "/api/tasks", None, owner)
+            self.assertEqual(code, 200)
+            for t in listing["tasks"]:
+                self.assertNotIn("claim_id", t)
+                self.assertNotIn("idempotency_key", t)
+            self.assertEqual(headers.get("Cache-Control"), "no-store")
+            self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+            # collaborator claims; forged result without nonce is rejected
+            code, env, _ = self._req(base, "/api/claim", {"worker": "w"}, shared)
+            self.assertEqual(code, 200)
+            tid, cid = env["task"]["id"], env["task"]["claim_id"]
+            self.assertTrue(cid)
+            code, _, _ = self._req(base, "/api/message",
+                {"type": "result", "task_id": tid, "worker": "w",
+                 "ok": True, "result": "forged"}, shared)
+            self.assertEqual(code, 409)
+            code, _, _ = self._req(base, "/api/message",
+                {"type": "result", "task_id": tid, "worker": "w",
+                 "ok": True, "result": "real", "claim_id": cid}, shared)
+            self.assertEqual(code, 200)
+        finally:
+            srv.shutdown()
+    def test_plaintext_hub_and_db_permissions(self):
+        import os, stat, tempfile
+        from worker_client import check_hub_url
+        with self.assertRaises(ValueError):
+            check_hub_url("http://hub.example.com")
+        self.assertTrue(check_hub_url("http://127.0.0.1:9529"))
+        self.assertTrue(check_hub_url("https://hub.example.com"))
+        from coordinator import SQLiteStore
+        fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd)
+        os.chmod(path, 0o644)
+        store = SQLiteStore(path); store.close()
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        os.unlink(path)

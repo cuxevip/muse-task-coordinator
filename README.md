@@ -1,6 +1,15 @@
 # Muse 任务协调器 Muse Task Coordinator
 
-当前版本 v0.6.0 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [示例](docs/EXAMPLES.md)
+[![版本](https://img.shields.io/github/v/release/jimu2000/muse-task-coordinator?label=%E7%89%88%E6%9C%AC&color=blue)](https://github.com/jimu2000/muse-task-coordinator/releases)
+[![许可证](https://img.shields.io/github/license/jimu2000/muse-task-coordinator?label=%E8%AE%B8%E5%8F%AF%E8%AF%81&color=green)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Cloudflare Worker](https://img.shields.io/badge/Cloudflare-Worker-F38020?logo=cloudflare&logoColor=white)](docs/WORKER.md)
+[![Stars](https://img.shields.io/github/stars/jimu2000/muse-task-coordinator?style=flat&color=yellow)](https://github.com/jimu2000/muse-task-coordinator/stargazers)
+[![问题](https://img.shields.io/github/issues/jimu2000/muse-task-coordinator?label=%E9%97%AE%E9%A2%98)](https://github.com/jimu2000/muse-task-coordinator/issues)
+[![讨论评论](https://img.shields.io/github/discussions/jimu2000/muse-task-coordinator?label=%E8%AE%A8%E8%AE%BA%E8%AF%84%E8%AE%BA&color=purple)](https://github.com/jimu2000/muse-task-coordinator/discussions)
+[![最后提交](https://img.shields.io/github/last-commit/jimu2000/muse-task-coordinator?label=%E6%9C%80%E5%90%8E%E6%8F%90%E4%BA%A4)](https://github.com/jimu2000/muse-task-coordinator/commits/main)
+
+当前版本 v0.6.1 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md) · [多 Muse 聚合教程](docs/MULTI-MUSE.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions) · 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
 多 Muse 任务自动化分发与共同协作：任务队列 + 并行子代理 + 协作协议 + Web 看板。
 
@@ -27,11 +36,16 @@ curl -X POST localhost:9529/api/claim -d '{"worker":"muse-2"}'
 curl -X POST localhost:9529/api/message -d '{"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"..."}'
 ```
 
+## 把几个 Muse 聚在一起
+只建一个中枢（Worker 或 VPS 二选一），几个 Muse 连同一个中枢地址、共用同一把协作者令牌、各自唯一 `--worker` 名字与 `--caps` 能力跑 `worker_client.py` 领取任务；主 Muse 建任务拆活（写全 `context`/`required_capabilities`/`depends_on`/`acceptance`），看 `/api/workers`、`/api/state`、`/api/summary` 汇总验收。不要每个 Muse 各建一个中枢。Worker 用 `*.workers.dev` 地址，VPS 外网用 HTTPS 域名（不要直连 9529）。完整教程（含只能发消息的 Muse 的加入提示词与验证清单）见 [docs/MULTI-MUSE.md](docs/MULTI-MUSE.md)。
+
 ## 部署中枢
-- Cloudflare Worker：`cloudflare-worker/`（wrangler deploy + secret 令牌，完整步骤见 [docs/WORKER.md](docs/WORKER.md)）
+- Cloudflare Worker 一键部署：[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker)（点按钮按提示填 `COORDINATOR_TOKEN` 即部署到自己的 Cloudflare 账号，Durable Object 自动开通；也可 GitHub Actions 自动部署，见 [docs/WORKER.md](docs/WORKER.md)）
+- VPS 一键自动部署：`curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh`（自动装依赖、生成令牌、启服务并健康检查；重跑即更新，见 [docs/VPS.md](docs/VPS.md)）
+- Cloudflare Worker 手动：`cloudflare-worker/`（wrangler deploy + secret 令牌，完整步骤见 [docs/WORKER.md](docs/WORKER.md)）
 - VPS：`sudo sh deploy/install.sh`（systemd 托管，完整步骤见 [docs/VPS.md](docs/VPS.md)）；或 Docker：`cd deploy && cp muse-coordinator.env.example .env && chmod 600 .env`（先收紧权限再改令牌，改完 `docker compose up -d --build`；标准库镜像，SQLite 命名卷）
 - 备份：`sh deploy/backup_sqlite.sh`（SQLite 在线备份，默认保留 14 天）；完整部署/备份/安全清单见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
-- 协作者：`python3 worker_client.py --hub <中枢地址> --token <令牌> --worker muse-2 --caps research,coding --command '<agent 命令>'`
+- 协作者：`COORDINATOR_TOKEN=<令牌> python3 worker_client.py --hub <https中枢地址> --worker muse-2 --caps research,coding --command '<agent 命令>'`（令牌走环境变量不进命令行；中枢须 HTTPS）
 - 编排演示：`MUSE_HUB_URL=<中枢地址> COORDINATOR_TOKEN=<令牌> python3 orchestrator_demo.py [--wait]`（DAG 下发，幂等可重跑）
 
 ## 快速开始

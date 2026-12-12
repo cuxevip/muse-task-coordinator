@@ -1,6 +1,6 @@
 # VPS Installation and Usage Guide
 
-[中文](VPS.md) · [Deployment overview](DEPLOYMENT.md) · [API](API.md) · [Worker guide](WORKER.en.md)
+[中文](VPS.md) · [Deployment overview](DEPLOYMENT.md) · [API](API.md) · [Worker guide](WORKER.en.md) · [Multi-Muse guide](MULTI-CLAUDE.en.md)
 
 The VPS edition exposes the same API as the Cloudflare Worker edition and suits self-hosted data, private-network deployment, or full control over backups. The hub is a Python standard-library program with zero third-party dependencies; SQLite stores the queue. Choose one production setup:
 
@@ -23,6 +23,22 @@ python3 -m unittest discover -s tests
 
 ## 2. Option A: systemd installation
 
+### One-click automatic deployment (recommended)
+
+Prefer not to run commands yourself? Copy a [one-click deploy prompt for Muse](DEPLOY-PROMPT.en.md) and send it to Muse; it will deploy and verify for you.
+
+One command as root on the VPS: installs git/python3, clones the source, generates a random token (shown once; save it in your password manager), installs and starts the systemd service, and health-checks it. Rerunning the same command updates in place; the existing token and database are kept:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh
+```
+
+
+You can also preset your own token via the COORDINATOR_TOKEN environment variable when running the command (never commit it). Sources are `deploy/bootstrap.sh` + `deploy/install.sh`; download and review first if you dislike piping to a shell. Then verify as below and put an HTTPS reverse proxy in front.
+
+### Manual install
+
+
 Run the installer from the repository root:
 
 ```bash
@@ -33,8 +49,8 @@ The script:
 
 - creates the `coordinator` system user with a nologin shell;
 - copies `coordinator/`, `worker_client.py`, and `app.py` to `/opt/muse-task-coordinator/`;
-- on first install, copies the example config to `/etc/muse-coordinator.env` with mode `600`;
-- installs and enables the `muse-coordinator` systemd service, without generating or filling in a token for you.
+- on first install, copies the example config to `/etc/muse-coordinator.env` with mode `600` and generates a random token (shown once) if it is empty or still a placeholder; an existing real token is kept;
+- installs, enables, and starts the `muse-coordinator` systemd service, then health-checks `/health`.
 
 Generate a long random token, save it in your password manager, and edit the config:
 
@@ -58,12 +74,12 @@ Optional notification variables go in the same file: `BARK_KEY`, `TELEGRAM_BOT_T
 Start and verify:
 
 ```bash
-sudo systemctl start muse-coordinator
+sudo systemctl restart muse-coordinator
 sudo systemctl status muse-coordinator --no-pager
 curl http://127.0.0.1:9529/health
 
-read -rsp 'Coordinator token: ' TOKEN; echo
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9529/api/tasks
+read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" http://127.0.0.1:9529/api/tasks
 ```
 
 Day-to-day commands:
@@ -129,9 +145,9 @@ Replace the domain and certificate paths with your own, test the nginx config, t
 
 ```bash
 export HUB='https://coordinator.example.com'
-read -rsp 'Coordinator token: ' TOKEN; echo
+read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN
 
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
   -X POST "$HUB/api/tasks" \
   -d '{"title":"Research","prompt":"Collect sources and summarize","context":"Background and acceptance criteria","priority":10}'
 ```
@@ -141,7 +157,7 @@ Workers run the client from any machine with `worker_client.py` and Python 3:
 ```bash
 python3 worker_client.py \
   --hub "$HUB" \
-  --token "$TOKEN" \
+  \
   --worker muse-2 \
   --caps research,coding \
   --tools git,web \
@@ -154,6 +170,22 @@ python3 worker_client.py \
 - Stdout of the form `{"result":"...","artifacts":[{"name":"Report","url":"https://example.com/report"}]}` attaches artifact references. Exit code 0 does not attest acceptance: a task with `acceptance` needs `"acceptance_passed":true` in the command's JSON output, or `--attest-acceptance` when the operator asserts the command itself verifies the criteria.
 - Only run trusted commands; a capability declaration is not a sandbox or proof of permission.
 - See [API.md](API.md) for all fields, states, and errors.
+
+### Bringing several Muse agents onto this VPS hub
+
+Gathering works identically for the systemd and Docker installs: every Muse connects to the same hub with the same `COORDINATOR_TOKEN`, each under a unique name — do not install one hub per Muse. Only the URL differs: only a Muse on the same host may use `http://127.0.0.1:9529`; a Muse on any other machine (including the private network) must use the HTTPS reverse-proxy domain from section 4 (e.g. `https://coordinator.example.com`) — never `9529` directly and never the token over plain HTTP.
+
+```bash
+export HUB='https://coordinator.example.com'   # remote Muse: HTTPS domain; same host: http://127.0.0.1:9529
+# Muse 1 (research): --worker muse-research --caps research,web
+# Muse 2 (coding):   --worker muse-coder    --caps coding,testing
+# Muse 3 (review):   --worker muse-reviewer --caps review,security
+python3 worker_client.py --hub "$HUB" \
+  --worker muse-coder --caps coding,testing --max-concurrency 1 \
+  --command '<agent command>'
+```
+
+The lead Muse splits work via `POST /api/tasks` (full `context`, `required_capabilities`, `depends_on`, `acceptance`); each Muse claims by capability, heartbeats, and reports back; the lead collects via `/api/workers`, `/api/state`, and `/api/summary`. For a Muse that can only send messages (no resident process), the API join prompt, gathering checklist, and troubleshooting are in [MULTI-CLAUDE.en.md](MULTI-CLAUDE.en.md).
 
 Orchestrator demo:
 
@@ -207,7 +239,7 @@ python3 -m unittest discover -s tests
 
 ## 9. Security checklist
 
-- Use a random `COORDINATOR_TOKEN` of at least 32 bytes; keep it only in a mode-`600` env file and a password manager. Optionally set `COORDINATOR_OWNER_TOKEN`: approve/cancel/ledger then require the owner token, so a worker token can only claim/report and cannot cancel or rewrite other tasks; without it the hub runs in trusted-collaborator mode.
+- Both tokens: >=32 random chars, different from each other, only in a mode-`600` env file and a password manager; install.sh generates both (shown once) and placeholder/weak tokens refuse to start. The worker token can only register/claim/report; creating tasks, board/summary reads and approve/cancel/ledger require the owner token. Program code is root-owned read-only, the service user writes only `data/`, and the DB is mode `600`.
 - Bind the hub to localhost or a private network; external access only over HTTPS; never open `9529` in the firewall.
 - Manage notification secrets like the token; keep passwords, private keys, and long-lived credentials out of tasks and results.
 - Back up regularly, verify restores, and back up before upgrades.

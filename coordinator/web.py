@@ -2,7 +2,7 @@
 
 GET  /health        liveness, no auth, no task data: {ok,version}
 GET  /              dashboard (queue board, auto-refresh)
-GET  /api/tasks     list tasks + counts (incl. artifacts, idempotency_key)
+GET  /api/tasks     list tasks + counts (owner-only when owner token set)
 POST /api/tasks     {"title":..,"prompt":..,"context":..,"depends_on":[..],
                      "idempotency_key":..}  same key -> 200 + deduplicated
 GET  /api/summary   counts + workers + tasks + Markdown summary
@@ -22,14 +22,20 @@ POST /api/tasks/{id}/ledger   merge task_ledger / progress_ledger
 GET  /api/templates role templates + SOPs
 POST /api/maintenance/stalls  mark running tasks past the stall timeout
 
-Auth: COORDINATOR_TOKEN is the shared collaborator token. When an owner
-token is configured (COORDINATOR_OWNER_TOKEN), approve/cancel/ledger
-additionally require it, so a collaborator token alone cannot cancel or
-rewrite other tasks; without it those routes accept the shared token
-(trusted-collaborator deployment). Request bodies over 1 MiB get 413,
-matching the Worker hub.
+Auth: COORDINATOR_TOKEN is the shared collaborator token (claim/report
+only). When an owner token is configured (COORDINATOR_OWNER_TOKEN),
+task creation, maintenance, approve/cancel/ledger, the board and every
+read route (tasks/summary/state/events/export/workers) require it, so a
+collaborator token alone cannot inject tasks for other workers to run,
+read other tasks' context/results, or cancel/rewrite them; without an
+owner token the shared token can call every route (trusted-collaborator
+deployment). Owner and collaborator tokens must differ. Result /
+input_required / heartbeat messages must echo the claim_id from the
+claim envelope (idempotent result replays excepted); claim_id and
+idempotency keys are never exposed in list/read outputs. Request bodies
+over 1 MiB get 413, matching the Worker hub.
 """
-import html, json, time
+import hmac, html, json, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from . import __version__
@@ -63,7 +69,6 @@ def _task_dict(t):
     return {"id": t.id, "title": t.title, "status": t.status.value,
             "claimed_by": t.claimed_by, "result": t.result, "error": t.error,
             "priority": t.priority, "retries": t.retries,
-            "idempotency_key": getattr(t, "idempotency_key", ""),
             "required_capabilities": list(getattr(t, "required_capabilities", []) or []),
             "depends_on": list(t.depends_on),
             "artifacts": list(getattr(t, "artifacts", []) or []),
@@ -76,11 +81,10 @@ def _task_dict(t):
             "stall_count": getattr(t, "stall_count", 0),
             "input_request": getattr(t, "input_request", None),
             "created_at": t.created_at, "finished_at": t.finished_at,
-            "claim_id": getattr(t, "claim_id", ""),
             "notified": bool(getattr(t, "notified", False)),
             "updated_at": getattr(t, "updated_at", t.created_at)}
 
-def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=300,
+def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=300, allow_no_auth=False,
                  owner_token=""):
     def persist():
         if store: store.save(queue)
@@ -89,22 +93,34 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         def _send(self, code, body, ctype="application/json", headers=None):
             data = body.encode() if isinstance(body, str) else body
             self.send_response(code); self.send_header("Content-Type", ctype)
+            # Task context/results are sensitive: never cache, sniff,
+            # frame, or leak the hub URL via Referer.
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if ctype.startswith("text/html"):
+                self.send_header("Content-Security-Policy",
+                    "default-src 'none'; script-src 'unsafe-inline'; "
+                    "style-src 'unsafe-inline'; base-uri 'none'; "
+                    "frame-ancestors 'none'; form-action 'none'")
             for k, v in (headers or {}).items(): self.send_header(k, v)
             self.send_header("Content-Length", str(len(data))); self.end_headers()
             self.wfile.write(data)
         def _json(self):
             n = int(self.headers.get("Content-Length", 0))
             return json.loads(self.rfile.read(n) or b"{}")
+        def _bearer_ok(self, expected):
+            auth = self.headers.get("Authorization") or ""
+            return bool(expected) and auth.startswith("Bearer ") and \
+                hmac.compare_digest(auth[7:], expected)
         def _authorized(self):
-            if not token and not owner_token: return True
-            auth = self.headers.get("Authorization")
-            return (bool(token) and auth == f"Bearer {token}") or \
-                (bool(owner_token) and auth == f"Bearer {owner_token}")
+            if not token and not owner_token: return allow_no_auth  # deny by default; local dev opts in explicitly
+            return self._bearer_ok(token) or self._bearer_ok(owner_token)
         def _owner_authorized(self):
             # Owner routes: shared token suffices only when no separate
             # owner token is configured (trusted collaborators).
-            return not owner_token or \
-                self.headers.get("Authorization") == f"Bearer {owner_token}"
+            return not owner_token or self._bearer_ok(owner_token)
         def do_GET(self):
             parsed = urlparse(self.path); path = parsed.path
             qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
@@ -112,6 +128,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._send(200, json.dumps(
                     {"ok": True, "status": "ok", "version": __version__, "ts": time.time()}))
             if not self._authorized(): return self._send(401, '{"error":"unauthorized"}')
+            if owner_token and path != "/api/templates" and \
+                    not self._owner_authorized():
+                return self._send(403, '{"error":"owner token required"}')
             queue.reap_stale(heartbeat_timeout)
             if path == "/api/workers":
                 self._send(200, json.dumps({"workers": queue.workers()}, ensure_ascii=False))
@@ -159,13 +178,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
 <button onclick="exportMarkdown()">导出汇总报告</button></p>
 <script>
 async function exportMarkdown() {{
+  // Export from the already-rendered summary: the bearer token is
+  // never stored in localStorage, where any XSS could steal it.
   let md = document.getElementById("summary").textContent;
-  try {{
-    const token = localStorage.getItem("muse_token") || "";
-    const res = await fetch("/api/export.md",
-      {{headers: token ? {{Authorization: "Bearer " + token}} : {{}}}});
-    if (res.ok) md = await res.text();
-  }} catch (e) {{}}
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([md], {{type: "text/markdown;charset=utf-8"}}));
   a.download = "muse-summary-report.md"; a.click();
@@ -178,8 +193,8 @@ async function exportMarkdown() {{
             path = urlparse(self.path).path
             if not self._authorized(): return self._send(401, '{"error":"unauthorized"}')
             try:
-                if int(self.headers.get("Content-Length", 0)) > BODY_MAX_BYTES:
-                    return self._send(413, '{"error":"request body exceeds 1 MiB"}')
+                if not 0 <= int(self.headers.get("Content-Length", 0)) <= BODY_MAX_BYTES:
+                    return self._send(413, '{"error":"bad or oversized request body"}')
             except (TypeError, ValueError):
                 return self._send(400, '{"error":"bad content-length"}')
             try: body = self._json()
@@ -199,6 +214,8 @@ async function exportMarkdown() {{
                     return self._send(400, json.dumps({"error": str(e)}))
                 persist(); self._send(201, json.dumps(w, ensure_ascii=False))
             elif path == "/api/tasks":
+                if not self._owner_authorized():
+                    return self._send(403, '{"error":"owner token required"}')
                 key = str(body.get("idempotency_key") or "")
                 try:
                     # Dedup flag read in the same critical section as the
@@ -222,6 +239,9 @@ async function exportMarkdown() {{
                     return self._send(400, json.dumps({"error": str(e)}))
                 persist()
                 env = task_envelope(t); env["deduplicated"] = dedup
+                # The claim nonce belongs only to the claiming worker;
+                # a deduplicated create must not leak a live claim_id.
+                env["task"]["claim_id"] = ""
                 self._send(200 if dedup else 201, json.dumps(env, ensure_ascii=False))
             elif path == "/api/claim":
                 worker = body.get("worker", "anon")
@@ -244,6 +264,15 @@ async function exportMarkdown() {{
                 self._send(200, json.dumps(task_envelope(t, queue),
                                            ensure_ascii=False))
             elif path == "/api/message":
+                if body.get("type") in ("result", "input_required", "heartbeat") \
+                        and not body.get("claim_id") and not (
+                            body.get("type") == "result"
+                            and body.get("idempotency_key")
+                            and queue.was_processed(str(body["idempotency_key"]))):
+                    # Worker names are visible to every token holder;
+                    # without the per-claim nonce anyone could forge a
+                    # result for another worker's running task.
+                    return self._send(409, '{"error":"claim_id required"}')
                 try: outcome = apply_message_outcome(queue, body)
                 except ResultRejected as e:  # acceptance/size/secret guard
                     persist()
@@ -272,10 +301,16 @@ async function exportMarkdown() {{
                             raise
                         queue.complete_notification(t.id)
                         persist()
-                self._send(200 if t else 404,
-                           json.dumps({"ok": bool(t), "deduplicated": dedup,
-                                       "status": snap.status.value if snap else None}))
+                out = {"ok": bool(t), "deduplicated": dedup,
+                       "status": snap.status.value if snap else None}
+                if body.get("type") == "claim" and snap is not None and \
+                        snap.status.value == "running" and \
+                        snap.claimed_by == body.get("worker"):
+                    out["claim_id"] = snap.claim_id  # only to the claimer
+                self._send(200 if t else 404, json.dumps(out))
             elif path == "/api/maintenance/stalls":
+                if not self._owner_authorized():
+                    return self._send(403, '{"error":"owner token required"}')
                 timeout = body.get("timeout_sec", body.get(
                     "stall_timeout_sec", STALL_TIMEOUT_SEC))
                 try: detected = queue.detect_stalls(float(timeout))
@@ -313,8 +348,8 @@ async function exportMarkdown() {{
             else: self._send(404, "{}")
     return H
 
-def serve(queue, host="127.0.0.1", port=9529, store=None, token="", notifier=None,
+def serve(queue, host="127.0.0.1", port=9529, store=None, token="", notifier=None, allow_no_auth=False,
           owner_token=""):
     ThreadingHTTPServer((host, port), make_handler(
-        queue, store, token, notifier=notifier,
+        queue, store, token, notifier=notifier, allow_no_auth=allow_no_auth,
         owner_token=owner_token)).serve_forever()

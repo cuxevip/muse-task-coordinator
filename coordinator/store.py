@@ -5,7 +5,7 @@ ledgers, stall/input state), workers (capability cards), the append-only
 event trace, and processed message keys, so dedup survives restarts.
 Older databases gain the new columns automatically on open.
 """
-import json, sqlite3, threading, time
+import json, os, sqlite3, threading, time
 from .queue import (Task, TaskQueue, TaskStatus, normalize_artifacts,
                     normalize_capabilities, repair_depends_on,
                     default_task_ledger, default_progress_ledger)
@@ -54,7 +54,15 @@ def _safe_depends_on(raw):
 class SQLiteStore:
     def __init__(self, path="coordinator.db"):
         self.path = path; self._lock = threading.Lock()
+        # Task prompts/results are plaintext in the DB: create/tighten
+        # to 0600 (and sidecars) instead of inheriting a 0644 umask.
+        if path != ":memory:" and not os.path.exists(path):
+            os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
         self._db = sqlite3.connect(path, check_same_thread=False)
+        if path != ":memory:":
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                try: os.chmod(path + suffix, 0o600)
+                except OSError: pass
         self._db.execute(SCHEMA); self._db.execute(WORKERS_SCHEMA)
         self._db.execute(EVENTS_SCHEMA); self._db.execute(PROCESSED_SCHEMA)
         cols=[r[1] for r in self._db.execute("PRAGMA table_info(tasks)")]

@@ -3,3 +3,16 @@ __pycache__/
 .wrangler/
 cloudflare-worker/.wrangler/
 config.py
+.dev.vars
+cloudflare-worker/.dev.vars
+.env
+deploy/.env
+*.db-wal
+*.db-shm
+*.db-journal
+muse-coordinator.env
+*.env
+!*.env.example
+*.pem
+*.key
+backups/

@@ -1,0 +1,7 @@
+# Deploy button / wrangler dev secrets. Fill real values only in the
+# Cloudflare setup page or a local .dev.vars (never commit .dev.vars).
+COORDINATOR_TOKEN=change-me-to-a-long-random-token # Required: Bearer token for the hub API (openssl rand -hex 32)
+# Optional, set later with: npx wrangler secret put COORDINATOR_OWNER_TOKEN
+#COORDINATOR_OWNER_TOKEN=
+# Optional completion/failure webhook:
+#NOTIFY_WEBHOOK_URL=

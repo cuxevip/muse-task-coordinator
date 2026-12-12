@@ -10,11 +10,13 @@ WEBHOOK_URL = ""                      # generic JSON webhook, empty disables
 Failures are swallowed: notification must never break task completion.
 """
 import json, urllib.request
+from .netguard import check_url, urlopen
 
 def _post(url, payload, headers=None):
+    check_url(url)  # Bark key / result text must not go plaintext
     req=urllib.request.Request(url, data=json.dumps(payload).encode(),
         headers={"Content-Type":"application/json", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=10) as r: r.read()
+    with urlopen(req, timeout=10) as r: r.read(65536)
 
 class Notifier:
     def __init__(self, bark_key=BARK_KEY, bark_server=BARK_SERVER,

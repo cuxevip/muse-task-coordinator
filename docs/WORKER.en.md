@@ -1,10 +1,122 @@
 # Cloudflare Worker Installation and Usage Guide
 
-[中文](WORKER.md) · [Deployment overview](DEPLOYMENT.md) · [API](API.md) · [VPS guide](VPS.en.md)
+## 🚀 One-click automatic deployment (click this button)
+
+<div align="center">
+
+<a href="https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare (one-click automatic deployment)" width="360"></a>
+
+**Click the button → sign in to Cloudflare → enter `COORDINATOR_TOKEN` → deployment finishes automatically; note your `*.workers.dev` URL.**
+
+</div>
+
+> Prefer not to click? Copy a [one-click deploy prompt for Muse](DEPLOY-PROMPT.en.md) and send it to Muse; it will deploy and verify for you. How the button works, GitHub Actions / Workers Builds auto-deployment, and manual deployment are covered from section 0 below.
+> Secure default: with no token configured the API returns 401 (except `/health`), so a first deploy is never open; only local development may explicitly set `ALLOW_NO_AUTH=1` — never set it in production.
+
+[中文](WORKER.md) · [Deployment overview](DEPLOYMENT.md) · [API](API.md) · [VPS guide](VPS.en.md) · [Multi-Muse guide](MULTI-CLAUDE.en.md)
 
 The Cloudflare Worker edition is the collaboration hub: a Durable Object provides a single-writer queue for tasks, workers, events, and idempotency keys. Multiple Muse agents, sub-agents, or scripts can claim tasks and post results from different networks without operating a server. It exposes the same API as the VPS edition.
 
 > Every value below is a placeholder. Store the real token only as a Cloudflare Secret; never commit it or put it in task content or chat logs.
+
+## 0. Automatic deployment (recommended)
+
+Prefer not to run commands yourself? Copy a [one-click deploy prompt for Muse](DEPLOY-PROMPT.en.md) and send it to Muse; it will deploy and verify for you.
+
+### One-click button
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker)
+
+Cloudflare forks the repo to your GitHub, reads `cloudflare-worker/wrangler.toml`, provisions the Durable Object automatically, and prompts for `COORDINATOR_TOKEN` on the setup page (declared in `cloudflare-worker/.dev.vars.example`; generate one with `openssl rand -hex 32`, save it in your password manager, never use the placeholder). Note the `*.workers.dev` URL and verify per section 5. Later updates to your fork redeploy via Workers Builds.
+
+### GitHub Actions
+
+First create `.github/workflows/deploy-worker.yml` in your repo from the full content below (every user must create it; the repo does not ship it). Once created, it runs the Worker tests and `wrangler deploy` on pushes to `main` touching `cloudflare-worker/**`, or on manual `workflow_dispatch`. Add under Settings → Secrets and variables → Actions:
+
+- `CLOUDFLARE_API_TOKEN`: Cloudflare API token with Workers Scripts: Edit on the target account.
+- `CLOUDFLARE_ACCOUNT_ID`: target Cloudflare account ID.
+- `COORDINATOR_TOKEN` (optional): synced as the Worker secret on each deploy; omit to keep the existing secret.
+
+Without the two Cloudflare secrets the job skips deployment cleanly. Note: pushing files under `.github/workflows/` with a token requires the `workflow` scope; without it, create the file in the GitHub web UI instead.
+
+
+<details>
+<summary>Full workflow file (paste when creating `.github/workflows/deploy-worker.yml` in the web UI)</summary>
+
+If your token lacks the `workflow` scope it cannot push this file; create it in the GitHub web UI with the full content below and auto-deployment will trigger as described.
+
+```yaml
+name: Deploy Worker
+# Auto-deploy the Cloudflare Worker hub.
+# Required repository secrets (Settings > Secrets and variables > Actions):
+#   CLOUDFLARE_API_TOKEN   (Workers Scripts: Edit)
+#   CLOUDFLARE_ACCOUNT_ID
+# Optional:
+#   COORDINATOR_TOKEN      (synced as Worker secret when set)
+# Without the Cloudflare secrets the job skips cleanly (no red CI).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["cloudflare-worker/**", ".github/workflows/deploy-worker.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare-worker
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test
+        run: npm test
+      - name: Deploy (skips when Cloudflare secrets are not configured)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          COORDINATOR_TOKEN: ${{ secrets.COORDINATOR_TOKEN }}
+          COORDINATOR_OWNER_TOKEN: ${{ secrets.COORDINATOR_OWNER_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; skipping deploy. See docs/WORKER.md."
+            exit 0
+          fi
+          # Secrets ride the deploy itself (no window where new code
+          # runs with a stale/missing token); file is 600 + removed.
+          secrets_file=""
+          if [ -n "$COORDINATOR_TOKEN" ] || [ -n "$COORDINATOR_OWNER_TOKEN" ]; then
+            secrets_file="$(mktemp)"
+            chmod 600 "$secrets_file"
+            [ -z "$COORDINATOR_TOKEN" ] || printf 'COORDINATOR_TOKEN=%s
+' "$COORDINATOR_TOKEN" >> "$secrets_file"
+            [ -z "$COORDINATOR_OWNER_TOKEN" ] || printf 'COORDINATOR_OWNER_TOKEN=%s
+' "$COORDINATOR_OWNER_TOKEN" >> "$secrets_file"
+          fi
+          if [ -n "$secrets_file" ]; then
+            npx --yes wrangler@4 deploy --secrets-file "$secrets_file"
+            rm -f "$secrets_file"
+          else
+            echo "::notice::COORDINATOR_TOKEN secret not set; deploying code only, existing Worker secrets kept."
+            npx --yes wrangler@4 deploy
+          fi
+```
+
+</details>
+
+### Workers Builds (git integration)
+
+Alternatively connect the repo in the Cloudflare dashboard (Worker → Settings → Builds): root directory `cloudflare-worker`, deploy command `npx wrangler deploy`. Every push then deploys automatically.
+
+Manual deployment is covered in sections 1-4 below.
 
 ## 1. Prerequisites
 
@@ -85,11 +197,11 @@ The hub posts to it when a task completes or ultimately fails. The receiver shou
 ```bash
 export HUB='https://muse-task-coordinator.<your-subdomain>.workers.dev'
 # Read it from your password manager; do not hard-code it in scripts or the repo
-read -rsp 'Coordinator token: ' TOKEN; echo
+read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN
 
 curl "$HUB/health"
-curl -H "Authorization: Bearer $TOKEN" "$HUB/api/tasks"
-curl -H "Authorization: Bearer $TOKEN" "$HUB/api/state"
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" "$HUB/api/tasks"
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" "$HUB/api/state"
 ```
 
 Expected results:
@@ -105,7 +217,7 @@ The browser board is at `$HUB/`. Treat it as sensitive as the API: do not expose
 Workers do not share memory, so put all required background in `context`:
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
   -X POST "$HUB/api/tasks" \
   -d '{"title":"Research","prompt":"Collect sources and summarize","context":"Background and acceptance criteria","priority":10}'
 ```
@@ -113,7 +225,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 Claim work:
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
   -X POST "$HUB/api/claim" \
   -d '{"worker":"muse-2","capabilities":["research"]}'
 ```
@@ -121,9 +233,9 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 A `204` response means no eligible task is available or the worker is at its concurrency limit. After a successful claim, keep the task `id` and post the result:
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
   -X POST "$HUB/api/message" \
-  -d '{"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"Done","acceptance_passed":true}'
+  -d '{"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"Done","acceptance_passed":true,"claim_id":"<claim_id from claim envelope>"}'
 ```
 
 Send heartbeats during long work; by default, a running task with no heartbeat for 300 seconds is requeued. See [API.md](API.md) for all fields, states, and errors.
@@ -136,7 +248,7 @@ From the repository root, `worker_client.py` registers a capability card, claims
 cd ..
 python3 worker_client.py \
   --hub "$HUB" \
-  --token "$TOKEN" \
+  \
   --worker muse-2 \
   --caps research,coding \
   --tools git,web \
@@ -149,6 +261,22 @@ python3 worker_client.py \
 - A non-zero exit posts a failure and follows the retry policy.
 - Test with `--once` first, then remove it for resident polling.
 - Only run trusted commands. Task content is not sandboxed, and a capability declaration is not proof of permission.
+
+### Bringing several Muse agents onto this Worker hub
+
+With the Worker option the hub URL is the deployed `*.workers.dev` address (or your custom domain). Muse agents under any account, on any machine, gather on one queue by connecting to that same URL with the same `COORDINATOR_TOKEN`, each under a unique name — do not deploy one Worker per Muse:
+
+```bash
+export HUB='https://muse-task-coordinator.<your-subdomain>.workers.dev'
+# Muse 1 (research): --worker muse-research --caps research,web
+# Muse 2 (coding):   --worker muse-coder    --caps coding,testing
+# Muse 3 (review):   --worker muse-reviewer --caps review,security
+python3 worker_client.py --hub "$HUB" \
+  --worker muse-coder --caps coding,testing --max-concurrency 1 \
+  --command '<agent command>'
+```
+
+The lead Muse splits work via `POST /api/tasks` (full `context`, `required_capabilities`, `depends_on`, `acceptance`); each Muse claims by capability, heartbeats, and reports back; the lead collects via `/api/workers`, `/api/state`, and `/api/summary`. For a Muse that can only send messages (no resident process), the API join prompt, gathering checklist, and troubleshooting are in [MULTI-CLAUDE.en.md](MULTI-CLAUDE.en.md).
 
 Orchestrator demo:
 
@@ -169,7 +297,7 @@ curl "$HUB/health"
 
 - `npm test` uses Node's built-in test runner and does not require deployment.
 - To roll back, select a previous healthy version in the Worker's version history in the Cloudflare dashboard, or check out the old commit and run `npx wrangler deploy` again. Rolling back code does not roll back Durable Object data; check compatibility before data-shape changes.
-- To rotate the token, run `npx wrangler secret put COORDINATOR_TOKEN` with a new value, then update every worker. The old token stops working once the new Secret takes effect, so allow a short cutover window; verify the old token then gets `401` on `/api/tasks`. Optionally set `COORDINATOR_OWNER_TOKEN` via `npx wrangler secret put COORDINATOR_OWNER_TOKEN`: approve/cancel/ledger then require the owner token, so a worker token cannot cancel or rewrite other tasks.
+- To rotate the token, run `npx wrangler secret put COORDINATOR_TOKEN` with a new value, then update every worker. The old token stops working once the new Secret takes effect, so allow a short cutover window; verify the old token then gets `401` on `/api/tasks`. Strongly recommended: also set `COORDINATOR_OWNER_TOKEN` via `npx wrangler secret put COORDINATOR_OWNER_TOKEN` (different from the worker token, >=32 random chars): creating tasks, board/summary reads and approve/cancel/ledger then require the owner token, and a worker token can only register/claim/report — it cannot inject tasks or read other tasks' context.
 - Use `npx wrangler tail` for logs. Never log tokens, credentials from tasks, or full sensitive results.
 
 ## 9. Troubleshooting

@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
 """Orchestrator demo: lead Muse posts a dependent DAG to a hub.
 
-  MUSE_HUB_URL=http://127.0.0.1:9529 COORDINATOR_TOKEN=T \\
+  MUSE_HUB_URL=http://127.0.0.1:9529 COORDINATOR_OWNER_TOKEN=T \\
       python3 orchestrator_demo.py [--wait] [--timeout 600]
 
 Tasks carry idempotency_keys, so re-running the demo never duplicates the
 DAG; required_capabilities route each task to a capable collaborator
 (worker_client.py --caps research / --caps coding / --caps review).
 --wait polls /api/state until all tasks finish, then prints /api/summary.
+Creating tasks / reading state are owner routes: the token is read from
+COORDINATOR_OWNER_TOKEN (falling back to COORDINATOR_TOKEN for hubs
+without a separate owner token). Hub must be https or loopback.
 """
 import argparse, json, os, sys, time, urllib.request
 
 HUB = os.getenv("MUSE_HUB_URL", "http://127.0.0.1:9529").rstrip("/")
-TOKEN = os.getenv("COORDINATOR_TOKEN", "")
+TOKEN = os.getenv("COORDINATOR_OWNER_TOKEN") or os.getenv("COORDINATOR_TOKEN", "")
 
 def call(method, path, payload=None):
+    from coordinator.netguard import check_url, urlopen
+    check_url(HUB)
     req = urllib.request.Request(
         HUB + path, method=method,
         data=json.dumps(payload).encode() if payload is not None else None,
         headers={"Content-Type": "application/json",
                  **({"Authorization": f"Bearer {TOKEN}"} if TOKEN else {})})
-    with urllib.request.urlopen(req, timeout=15) as r:
+    with urlopen(req, timeout=15) as r:
         return json.loads(r.read().decode() or "{}")
 
 def post_task(key, title, prompt, context, priority, caps, depends_on=()):

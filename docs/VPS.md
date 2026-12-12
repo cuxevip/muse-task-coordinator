@@ -1,6 +1,6 @@
 # VPS 使用与安装教程
 
-[English](VPS.en.md) · [部署总览](DEPLOYMENT.md) · [API](API.md) · [Worker 教程](WORKER.md)
+[English](VPS.en.md) · [部署总览](DEPLOYMENT.md) · [API](API.md) · [Worker 教程](WORKER.md) · [多 Muse 聚合教程](MULTI-MUSE.md)
 
 VPS 版与 Cloudflare Worker 版使用同一套 API，适合需要自托管数据、内网部署或完全控制备份的场景。中枢是 Python 标准库程序，零第三方依赖，SQLite 保存队列；生产部署二选一：
 
@@ -23,7 +23,21 @@ python3 -m unittest discover -s tests
 
 ## 2. 方式一：systemd 安装
 
-在仓库根目录运行一键安装脚本：
+### 一键自动部署（推荐）
+
+不想自己操作？把 [发给 Muse 的一键部署提示词](DEPLOY-PROMPT.md) 整段复制发给 Muse，它会替你部署并验证。
+
+在 VPS 上以 root 运行一条命令即可：自动装 git/python3、克隆源码、生成随机令牌（只显示一次，请存入密码管理器）、安装并启动 systemd 服务、做健康检查。再次运行同一条命令即更新（拉最新代码、重装、重启），已有令牌与数据库不覆盖：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh
+```
+
+也可运行命令时用环境变量 COORDINATOR_TOKEN 预置自己的令牌（不要写进脚本或仓库）。脚本源码在 `deploy/bootstrap.sh` + `deploy/install.sh`，介意管道执行可先下载审阅再运行。部署后按下面「启动并验证」检查，并配 HTTPS 反向代理对外。
+
+### 手动安装
+
+在仓库根目录运行安装脚本：
 
 ```bash
 sudo sh deploy/install.sh
@@ -33,8 +47,8 @@ sudo sh deploy/install.sh
 
 - 创建系统用户 `coordinator`（无登录 shell）；
 - 把 `coordinator/`、`worker_client.py` 与 `app.py` 复制到 `/opt/muse-task-coordinator/`；
-- 首次安装时把示例配置复制为 `/etc/muse-coordinator.env` 并设为 `600`；
-- 安装并启用 `muse-coordinator` systemd 服务，但不会替你生成或填入令牌。
+- 首次安装时把示例配置复制为 `/etc/muse-coordinator.env` 并设为 `600`，令牌为空/占位符时自动生成随机令牌并只显示一次（已有真实令牌保留）；
+- 安装、启用并启动 `muse-coordinator` systemd 服务，最后做 `/health` 健康检查。
 
 生成随机长令牌并存入密码管理器，再编辑配置：
 
@@ -58,12 +72,12 @@ COORDINATOR_TOKEN=<your-random-token>
 启动并验证：
 
 ```bash
-sudo systemctl start muse-coordinator
+sudo systemctl restart muse-coordinator
 sudo systemctl status muse-coordinator --no-pager
 curl http://127.0.0.1:9529/health
 
-read -rsp 'Coordinator token: ' TOKEN; echo
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9529/api/tasks
+read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" http://127.0.0.1:9529/api/tasks
 ```
 
 常用运维命令：
@@ -129,9 +143,9 @@ server {
 
 ```bash
 export HUB='https://coordinator.example.com'
-read -rsp 'Coordinator token: ' TOKEN; echo
+read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN
 
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
   -X POST "$HUB/api/tasks" \
   -d '{"title":"调研","prompt":"查资料并汇总","context":"任务背景与验收标准","priority":10}'
 ```
@@ -141,7 +155,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 ```bash
 python3 worker_client.py \
   --hub "$HUB" \
-  --token "$TOKEN" \
+  \
   --worker muse-2 \
   --caps research,coding \
   --tools git,web \
@@ -154,6 +168,22 @@ python3 worker_client.py \
 - 标准输出为 `{"result":"...","artifacts":[{"name":"报告","url":"https://example.com/report"}]}` 时附产物引用。命令退出码为 0 不自动声明验收通过：带 `acceptance` 的任务须由命令 JSON 输出 `"acceptance_passed":true`，或操作者确认命令本身会验收后加 `--attest-acceptance`。
 - `--command` 只运行可信命令；能力声明不是沙箱或权限证明。
 - 完整字段、状态与错误码见 [API.md](API.md)。
+
+### 把几个 Muse 聚到这个 VPS 中枢
+
+systemd 与 Docker 两种装法聚合方式相同：几个 Muse 连同一个中枢、共用同一把 `COORDINATOR_TOKEN`、各自取唯一名字，不要每个 Muse 各装一个中枢。区别只在地址：只有与中枢同机的 Muse 可用 `http://127.0.0.1:9529`；其他机器（包括内网机器）的 Muse 必须用第 4 节的 HTTPS 反代域名（如 `https://coordinator.example.com`），不要直连 `9529`、不要明文 HTTP 传令牌。
+
+```bash
+export HUB='https://coordinator.example.com'   # 外网 Muse 用 HTTPS 域名；同机可用 http://127.0.0.1:9529
+# Muse 1（调研机）：--worker muse-research --caps research,web
+# Muse 2（编码机）：--worker muse-coder    --caps coding,testing
+# Muse 3（审查机）：--worker muse-reviewer --caps review,security
+python3 worker_client.py --hub "$HUB" \
+  --worker muse-coder --caps coding,testing --max-concurrency 1 \
+  --command '<agent 命令>'
+```
+
+主 Muse 用 `POST /api/tasks` 拆任务下发（写全 `context`、`required_capabilities`、`depends_on`、`acceptance`），各 Muse 按能力领取、心跳、回传，主 Muse 看 `/api/workers`、`/api/state`、`/api/summary` 汇总验收。只能发消息、不能常驻进程的 Muse 用 API 加入的提示词、聚合验证清单与排障见 [MULTI-MUSE.md](MULTI-MUSE.md)。
 
 编排演示：
 
@@ -207,7 +237,7 @@ python3 -m unittest discover -s tests
 
 ## 9. 安全清单
 
-- `COORDINATOR_TOKEN` 至少 32 字节随机值，只放 `600` 的 env 文件与密码管理器。可选再设 `COORDINATOR_OWNER_TOKEN`：设置后 approve/cancel/ledger 必须用主人令牌，协作者令牌只能领取/回传，不能取消或改写他人任务；不设置则为可信协作者模式。
+- 两把令牌都至少 32 字符随机、互不相同，只放 `600` 的 env 文件与密码管理器；install.sh 自动生成双令牌并只显示一次，占位符/弱令牌拒绝启动。协作者令牌只能注册/领取/回传；建任务、看板/汇总、approve/cancel/ledger 必须用主人令牌。程序代码归 root 只读、服务用户只写 `data/`，数据库 `600`。
 - 中枢只绑本机或内网，对外一律 HTTPS；防火墙不开放 `9529`。
 - 通知密钥与令牌同等管理；任务与结果中不放密码、私钥或长期凭据。
 - 定期备份并验证可恢复；升级前先备份。

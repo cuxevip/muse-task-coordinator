@@ -1,6 +1,15 @@
 # Muse Task Coordinator
 
-Current version v0.6.0 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Examples](docs/EXAMPLES.md)
+[![Release](https://img.shields.io/github/v/release/jimu2000/muse-task-coordinator?label=release&color=blue)](https://github.com/jimu2000/muse-task-coordinator/releases)
+[![License](https://img.shields.io/github/license/jimu2000/muse-task-coordinator?label=license&color=green)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Cloudflare Worker](https://img.shields.io/badge/Cloudflare-Worker-F38020?logo=cloudflare&logoColor=white)](docs/WORKER.en.md)
+[![Stars](https://img.shields.io/github/stars/jimu2000/muse-task-coordinator?style=flat&color=yellow)](https://github.com/jimu2000/muse-task-coordinator/stargazers)
+[![Issues](https://img.shields.io/github/issues/jimu2000/muse-task-coordinator?label=issues)](https://github.com/jimu2000/muse-task-coordinator/issues)
+[![Discussions](https://img.shields.io/github/discussions/jimu2000/muse-task-coordinator?label=discussions&color=purple)](https://github.com/jimu2000/muse-task-coordinator/discussions)
+[![Last commit](https://img.shields.io/github/last-commit/jimu2000/muse-task-coordinator?label=last%20commit)](https://github.com/jimu2000/muse-task-coordinator/commits/main)
+
+Current version v0.6.1 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Deploy prompts for Muse](docs/DEPLOY-PROMPT.en.md) · [Multi-Muse guide](docs/MULTI-CLAUDE.en.md) · [Examples](docs/EXAMPLES.md) · [Discussions](https://github.com/jimu2000/muse-task-coordinator/discussions) · Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
 Automated multi-Muse task dispatch and collaboration: queue + parallel sub-agents + protocol + web board.
 
@@ -25,11 +34,16 @@ curl -X POST localhost:9529/api/claim -d '{"worker":"muse-2"}'
 curl -X POST localhost:9529/api/message -d '{"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"..."}'
 ```
 
+## Bringing several Muse agents together
+Deploy exactly one hub (Worker or VPS); every Muse connects to the same hub URL, shares one worker token, and runs `worker_client.py` under a unique `--worker` name and `--caps` to claim tasks. The lead Muse creates tasks (full `context`/`required_capabilities`/`depends_on`/`acceptance`) and collects via `/api/workers`, `/api/state`, and `/api/summary`. Do not deploy one hub per Muse. Worker uses the `*.workers.dev` URL; a remote VPS hub uses its HTTPS domain (never `9529` directly). Full guide, including the join prompt for a message-only Muse and the verification checklist: [docs/MULTI-CLAUDE.en.md](docs/MULTI-CLAUDE.en.md).
+
 ## Deploy a hub
-- Cloudflare Worker: `cloudflare-worker/` (wrangler deploy + secret token; full guide in [docs/WORKER.en.md](docs/WORKER.en.md))
+- Cloudflare Worker one-click: [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker) (fill in `COORDINATOR_TOKEN` on the setup page; the Durable Object is provisioned automatically. GitHub Actions auto-deploy is also supported, see [docs/WORKER.en.md](docs/WORKER.en.md))
+- VPS one-click: `curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh` (installs deps, generates a token, starts the service, health-checks; rerun to update, see [docs/VPS.en.md](docs/VPS.en.md))
+- Cloudflare Worker manual: `cloudflare-worker/` (wrangler deploy + secret token; full guide in [docs/WORKER.en.md](docs/WORKER.en.md))
 - VPS: `sudo sh deploy/install.sh` (systemd; full guide in [docs/VPS.en.md](docs/VPS.en.md)); or Docker: `cd deploy && cp muse-coordinator.env.example .env && chmod 600 .env` (chmod before writing the token; then edit `.env` and run `docker compose up -d --build`; stdlib-only image, SQLite named volume)
 - Backup: `sh deploy/backup_sqlite.sh` (SQLite online backup, 14-day retention); full deployment/backup/security guide in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
-- Collaborator: `python3 worker_client.py --hub <hub> --token <token> --worker muse-2 --caps research,coding --command '<agent command>'`
+- Collaborator: `COORDINATOR_TOKEN=<token> python3 worker_client.py --hub <https-hub> --worker muse-2 --caps research,coding --command '<agent command>'` (token via env, not argv; hub must be HTTPS)
 - Orchestrator demo: `MUSE_HUB_URL=<hub> COORDINATOR_TOKEN=<token> python3 orchestrator_demo.py [--wait]` (idempotent DAG, safe to rerun)
 
 ## Quick start
@@ -48,3 +62,15 @@ Merged from the Node build: event trace, idempotency_key dedup, artifact referen
 
 ## v0.4.0 collaboration
 Priority claiming, collaborator registry with online status, heartbeat requeue (300s), Bark/Telegram/webhook completion notifications. See [DESIGN.en.md](DESIGN.en.md).
+
+## Roadmap
+- [x] Muse sub-agent worker adapter
+- [x] Task persistence (SQLite) with crash resume
+- [x] Web board: queue board + collaboration API
+- [x] Cloudflare Worker / VPS hub deployment
+- [x] Bark/Telegram/webhook completion notifications
+- [x] Priority claiming, heartbeat requeue, collaborator registry and online status
+- [x] Capability-based claiming, artifact references, event trace, idempotency dedup
+- [x] Docs & deployment: API/architecture/deployment/examples, SOP templates, Docker Compose, SQLite backup script
+- [x] Role/acceptance/budget fields, result guardrails, `input_required`/`canceled`, dual ledgers, capability cards, stall detection
+- [ ] Multi-hub federation

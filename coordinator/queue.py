@@ -198,7 +198,7 @@ class TaskQueue:
                 existing=self.get_by_idempotency_key(key)
                 if existing is not None:
                     self.record_event("task_deduplicated", existing.id,
-                                      detail={"idempotency_key":key})
+                                      detail={"deduplicated":True})
                     return existing
             t=Task(title=title,prompt=prompt,**fields)
             t.updated_at=t.created_at
@@ -206,8 +206,7 @@ class TaskQueue:
             if key: self._idem[key]=t.id
             self.record_event("task_created", t.id,
                               detail={"title":t.title,"priority":t.priority,
-                                      "depends_on":list(t.depends_on),
-                                      **({"idempotency_key":key} if key else {})})
+                                      "depends_on":list(t.depends_on)})
             return t
     def get_by_idempotency_key(self, key):
         with self._lock:

@@ -28,7 +28,6 @@ def summary_dict(queue, version=""):
             "tasks": [{"id": t.id, "title": t.title, "status": t.status.value,
                        "claimed_by": t.claimed_by, "priority": t.priority,
                        "retries": t.retries, "result": t.result, "error": t.error,
-                       "idempotency_key": getattr(t, "idempotency_key", ""),
                        "required_capabilities": list(getattr(t, "required_capabilities", []) or []),
                        "artifacts": list(getattr(t, "artifacts", []) or []),
                        "role": getattr(t, "role", "general"),

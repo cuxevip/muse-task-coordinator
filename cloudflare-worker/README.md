@@ -19,7 +19,7 @@ curl -H "Authorization: Bearer $TOKEN" -X POST $HUB/api/tasks -d '{"title":"调�
 curl -H "Authorization: Bearer $TOKEN" -X POST $HUB/api/claim -d '{"worker":"muse-2"}'
 curl -H "Authorization: Bearer $TOKEN" -X POST $HUB/api/message -d '{"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"..."}'
 # 看板：浏览器打开 $HUB/（需带令牌的反代或本地开发时无令牌）
-python3 ../worker_client.py --hub $HUB --token $TOKEN --worker muse-2 --command 'cat'
+python3 ../worker_client.py --hub $HUB --worker muse-2 --command 'cat'
 ```
 
 ## API

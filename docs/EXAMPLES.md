@@ -4,7 +4,8 @@
 
 ```bash
 export HUB=https://coordinator.example.com   # 或本机 http://127.0.0.1:9529
-export TOKEN=<your-token>
+export TOKEN=<owner-token>          # 建任务/读状态用主人令牌
+export COORDINATOR_TOKEN=<worker-token>  # 协作者领取/回传用
 ```
 
 ## 1. 建任务（带验收标准与能力要求）
@@ -33,12 +34,12 @@ curl -sS "$HUB/api/workers" -H "Authorization: Bearer $TOKEN"
 ## 3. 领取、心跳、回传（裸 API）
 
 ```bash
-curl -sS -X POST "$HUB/api/claim" -H "Authorization: Bearer $TOKEN" \
+curl -sS -X POST "$HUB/api/claim" -H "Authorization: Bearer $COORDINATOR_TOKEN" \
   -d '{"worker":"coder-1","capabilities":["research","coding"]}'  # 204 = 暂无可领任务
-curl -sS -X POST "$HUB/api/message" -H "Authorization: Bearer $TOKEN" \
-  -d '{"type":"heartbeat","task_id":"<id>","worker":"coder-1"}'
-curl -sS -X POST "$HUB/api/message" -H "Authorization: Bearer $TOKEN" \
-  -d '{"type":"result","task_id":"<id>","worker":"coder-1","ok":true,"acceptance_passed":true,"result":"结论……","artifacts":[{"name":"report.md","url":"https://example.com/report.md"}],"idempotency_key":"<新键>"}'
+curl -sS -X POST "$HUB/api/message" -H "Authorization: Bearer $COORDINATOR_TOKEN" \
+  -d '{"type":"heartbeat","task_id":"<id>","worker":"coder-1","claim_id":"<领取信封的claim_id>"}'
+curl -sS -X POST "$HUB/api/message" -H "Authorization: Bearer $COORDINATOR_TOKEN" \
+  -d '{"type":"result","task_id":"<id>","worker":"coder-1","ok":true,"acceptance_passed":true,"result":"结论……","artifacts":[{"name":"report.md","url":"https://example.com/report.md"}],"idempotency_key":"<新键>","claim_id":"<领取信封的claim_id>"}'
 ```
 
 任务顶层 `acceptance` 非空时，成功结果须带 `acceptance_passed:true`（确已通过验收才声明），缺失返回 422、任务状态不变。
@@ -46,7 +47,7 @@ curl -sS -X POST "$HUB/api/message" -H "Authorization: Bearer $TOKEN" \
 ## 4. 协作者常驻领取（worker_client.py）
 
 ```bash
-python3 worker_client.py --hub "$HUB" --token "$TOKEN" --worker coder-1 \
+python3 worker_client.py --hub "$HUB" --worker coder-1 \
   --caps research,coding --command '<agent 命令>'
 ```
 
