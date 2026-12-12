@@ -66,7 +66,8 @@ from .protocol import (task_envelope, apply_message_outcome,
                        normalize_input_request, is_legacy_result_replay,
                        is_terminal_notification_recovery)
 from .identity import parse_worker_tokens, check_token_strength, valid_worker_name
-from .notify import deliver_task_finished_detailed
+from .notify import (deliver_task_finished_detailed,
+                     notifier_has_custom_entry)
 
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
 from .queue import STALL_TIMEOUT_SEC
@@ -162,16 +163,20 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             return True
     def persist():
         if not store:
-            # Nothing to commit to: in-memory completion is final.
+            # Nothing to commit to: in-memory state is final.
             queue.mark_notifications_persisted()
+            queue.mark_notification_channels_persisted()
             return
-        # Capture unpersisted notification completions BEFORE the
-        # save and forget exactly those once it commits; a failed
-        # save keeps them tracked so the next retry re-saves
-        # (补存) instead of skipping them as already_notified.
+        # Capture unpersisted notification completions and partial
+        # channel acks BEFORE the save and forget exactly those
+        # once it commits; a failed save keeps them tracked so the
+        # next retry re-saves (补存) instead of skipping them as
+        # already_notified / re-sending a delivered channel.
         pending = list(queue.notification_unpersisted())
+        channel_pending = queue.notification_channel_unpersisted()
         store.save(queue)
         queue.mark_notifications_persisted(pending)
+        queue.mark_notification_channels_persisted(channel_pending)
     def secret_rejection(value, noun, patterns=True):
         """422 error text if value holds a credential / hub token, or
         nests too deeply to scan completely; None when clean. Deep
@@ -686,8 +691,15 @@ async function exportMarkdown() {{
                 # only once that commit succeeds.
                 unpersisted_before = queue.notification_unpersisted()
                 explicit_ids = body.get("task_ids")
+                # Partial channel acks from an earlier attempt
+                # ride the same scope for persistence_pending
+                # reporting (they are not completions, so the
+                # resave loop below never reports them delivered).
                 resave_scope = [
-                    tid for tid in unpersisted_before
+                    tid for tid in list(unpersisted_before) + [
+                        tid for tid in queue
+                        .notification_channel_unpersisted()
+                        if tid not in unpersisted_before]
                     if explicit_ids is None or tid in explicit_ids]
                 delivered=[]; settled=[]; failed=[]
                 skipped=dict(selection["skipped"])
@@ -705,10 +717,15 @@ async function exportMarkdown() {{
                     channels = getattr(notifier, "configured_channels",
                                        None)
                     if not notifier or (channels is not None
-                                        and not list(channels)):
-                        # No channel configured: nothing to send,
+                                        and not list(channels)
+                                        and not notifier_has_custom_entry(
+                                            notifier)):
+                        # No channel configured and no custom/
+                        # legacy entry that might send through
+                        # its own channel: nothing to send,
                         # settle so archiving unblocks -- reported
-                        # as settled, never as delivered.
+                        # as settled, never as delivered. A custom
+                        # entry is called below instead.
                         queue.complete_notification(
                             tid, outcome="settled")
                         settled.append(tid); outcome="settled"
@@ -781,7 +798,13 @@ async function exportMarkdown() {{
                           "persistence_pending": [],
                           "pending_count":
                               queue.notification_pending_count()}
-                if retried:
+                # Persist when anything was attempted/re-saved, or
+                # when an earlier partial channel ack in scope is
+                # still unconfirmed (this retry is the flush even
+                # if the task itself was limit/in-progress skipped).
+                if retried or any(
+                        tid in queue.notification_channel_unpersisted()
+                        for tid in resave_scope):
                     try:
                         persist()
                     except Exception:
@@ -794,10 +817,24 @@ async function exportMarkdown() {{
                         # for the next retry. After a restart the
                         # still-pending flags resend (at-least-once).
                         result["ok"] = False
+                        # Completions AND partial channel acks:
+                        # a bark-delivered/webhook-failed task is
+                        # still un-notified, but its channel ack
+                        # is exactly what this failed save was
+                        # supposed to commit -- report it, never
+                        # an empty list. Scope is this request's
+                        # attempted/resave set plus earlier acks
+                        # in the request's resave scope.
+                        pending_ids = list(
+                            queue.notification_unpersisted())
+                        for tid in queue \
+                                .notification_channel_unpersisted():
+                            if tid not in pending_ids:
+                                pending_ids.append(tid)
                         result["persistence_pending"] = [
-                            tid for tid in
-                            queue.notification_unpersisted()
-                            if tid in attempted or tid in resave]
+                            tid for tid in pending_ids
+                            if tid in attempted or tid in resave
+                            or tid in resave_scope]
                         result["error"] = (
                             "persistence failed; delivered "
                             "notifications may be resent after restart")

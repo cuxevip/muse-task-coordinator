@@ -421,6 +421,16 @@ class TaskQueue:
         # Insertion-ordered; cleared by a confirmed save (store /
         # web persist wrapper), never by the send alone.
         self._notification_unpersisted={}
+        # task_id -> [channels] for PARTIAL deliveries: channels
+        # that delivered while another configured channel failed,
+        # recorded in memory but not yet confirmed saved. Without
+        # this, a failed save after a partial send reported an
+        # empty persistence_pending, and a restart before any
+        # successful save re-sent the delivered channel. The task
+        # itself stays un-notified (still owed the failed channel)
+        # until complete_notification settles it, which supersedes
+        # this tracking with _notification_unpersisted above.
+        self._notification_channel_unpersisted={}
 
     # ---- event trace (append-only) ----
     def record_event(self, type, task_id="", worker="", detail=None):
@@ -685,6 +695,7 @@ class TaskQueue:
         t.notification_recovery_pending=False  # new attempt, new notice
         t.notification_delivered_channels=[]  # ...owed on every channel
         self._notification_unpersisted.pop(t.id, None)
+        self._notification_channel_unpersisted.pop(t.id, None)
         t.heartbeat_at=t.updated_at=time.time()
         if isinstance(getattr(t,"progress_ledger",None),dict):
             t.progress_ledger={**default_progress_ledger(),
@@ -923,6 +934,11 @@ class TaskQueue:
                 self._notification_unpersisted[tid]=(
                     outcome if outcome in ("delivered", "settled")
                     else "delivered")
+                # Completion tracking supersedes any partial
+                # channel tracking: the same save must confirm
+                # both, and persistence_pending reports the task
+                # once, under the completion outcome.
+                self._notification_channel_unpersisted.pop(tid, None)
             self._notification_claims.discard(tid)
     def notification_unpersisted(self):
         """{task_id: outcome} completed in memory, save unconfirmed."""
@@ -941,6 +957,37 @@ class TaskQueue:
             else:
                 for tid in task_ids:
                     self._notification_unpersisted.pop(tid, None)
+    def notification_channel_unpersisted(self):
+        """{task_id: [channels]} partial channel acknowledgements
+        recorded in memory, save unconfirmed (see fail_notification).
+        The task is still un-notified; only the delivered-channel
+        record is at risk if the process restarts before a save."""
+        with self._lock:
+            return {tid: list(channels) for tid, channels in
+                    self._notification_channel_unpersisted.items()}
+    def mark_notification_channels_persisted(self, acked=None):
+        """A save committed: forget channel acks it held.
+
+        acked=None clears all (no store: in-memory is final). A
+        {task_id: [channels]} mapping forgets exactly those
+        channels -- the store passes the snapshot rows it just
+        committed, so a channel ack that landed after the snapshot
+        (not in the committed row) stays tracked; a caller that
+        captured the mapping before saving passes that capture.
+        """
+        with self._lock:
+            if acked is None:
+                self._notification_channel_unpersisted.clear()
+                return
+            for tid, channels in acked.items():
+                tracked=self._notification_channel_unpersisted.get(tid)
+                if not tracked:
+                    continue
+                remaining=[c for c in tracked if c not in channels]
+                if remaining:
+                    self._notification_channel_unpersisted[tid]=remaining
+                else:
+                    self._notification_channel_unpersisted.pop(tid, None)
     def release_notification(self, tid):
         with self._lock: self._notification_claims.discard(tid)
     def fail_notification(self, tid, delivered_channels=None):
@@ -957,15 +1004,31 @@ class TaskQueue:
         Channels that DID deliver in a partial failure are recorded
         on the task, so the retry skips them and only the failed
         channels are re-sent; `notified` settles only once every
-        configured channel is delivered (or deconfigured).
+        configured channel is delivered (or deconfigured). Newly
+        recorded channel acks are tracked as unpersisted until a
+        save confirms them (notification_channel_unpersisted): if
+        that save fails the caller reports the task in
+        persistence_pending instead of an empty list, and the
+        tracking survives until a commit lands, so a restart
+        cannot silently re-send a delivered channel. A failure
+        that adds no new channel ack tracks nothing new.
         """
         with self._lock:
             t=self._tasks.get(tid)
             if t is not None and t.status in (TaskStatus.DONE,
                                               TaskStatus.FAILED) \
                     and not getattr(t, "notified", False):
-                self._record_delivered_channels_locked(
+                before=list(getattr(
+                    t, "notification_delivered_channels", []) or [])
+                merged=self._record_delivered_channels_locked(
                     t, delivered_channels)
+                new=[c for c in merged if c not in before]
+                if new:
+                    tracked=self._notification_channel_unpersisted \
+                        .setdefault(tid, [])
+                    for channel in new:
+                        if channel not in tracked:
+                            tracked.append(channel)
                 t.notification_recovery_pending=True
             self._notification_claims.discard(tid)
     def notification_pending_count(self):
@@ -1355,7 +1418,50 @@ class TaskQueue:
                     for nxt in required_by[u]:
                         if nxt not in blocked_units:
                             blocked_units.add(nxt); stack.append(nxt)
+            # Exact closure of every unblocked unit as a task
+            # bitset, computed ONCE in prerequisite-first order:
+            # closure_bits[ui] = own tasks | union of prereq
+            # closures. Judging a root against the remaining
+            # limit is then one AND + bit_count over at most
+            # MAX_TASKS bits, instead of re-walking its closure.
+            # The naive per-root walk is quadratic on a long
+            # terminal chain (10000 tasks, limit 5000: each of
+            # the first 5000 roots walks 5001 units before
+            # proving itself over limit, all under the queue
+            # lock). The bitset is the reusable over-limit
+            # bound -- exact, not just a lower bound -- and
+            # masking out archived_bits re-judges it against
+            # both the shrinking remaining slots and closures
+            # shrunk by units archived earlier in this batch, so
+            # a smaller downstream unit still moves in the same
+            # call. Blocked units need no bitset: blocking
+            # propagated to every requirer, so no unblocked
+            # unit's closure contains a blocked one.
+            closure_bits=[0]*len(units)
+            if units:
+                task_bit={tid:1<<i for i,tid in enumerate(eligible)}
+                remaining_prereqs=[0]*len(units)
+                required_by=[[] for _ in units]
+                for ui, pre in enumerate(prereq_units):
+                    if ui in blocked_units: continue
+                    remaining_prereqs[ui]=len(pre)
+                    for p in pre: required_by[p].append(ui)
+                ready=[ui for ui in range(len(units))
+                       if ui not in blocked_units
+                       and not remaining_prereqs[ui]]
+                while ready:
+                    u=ready.pop()
+                    bits=0
+                    for tid in units[u]: bits|=task_bit[tid]
+                    for p in prereq_units[u]:
+                        bits|=closure_bits[p]
+                    closure_bits[u]=bits
+                    for nxt in required_by[u]:
+                        remaining_prereqs[nxt]-=1
+                        if not remaining_prereqs[nxt]:
+                            ready.append(nxt)
             archived=[]; archived_units=set(); limit_skipped=set()
+            archived_bits=0
             slots=limit
             def closure(ui):
                 """(kind, unit_set, size): everything that must
@@ -1378,15 +1484,25 @@ class TaskQueue:
             for ui in range(len(units)):
                 if ui in archived_units or ui in blocked_units:
                     continue
+                # Over-limit roots are judged from the precomputed
+                # closure bitset (archived units masked out), not
+                # by re-walking the chain for every root. Only
+                # this root is limit-skipped, for the
+                # skipped-reason report: the units inside its
+                # closure are NOT marked blocked or limit-skipped
+                # -- a smaller dependent unit may still archive
+                # on its own later in this same call, and nothing
+                # here is permanent beyond the call.
+                if (closure_bits[ui] & ~archived_bits).bit_count() \
+                        > slots:
+                    limit_skipped.add(ui); continue
+                # The closure fits: enumerate it for the move.
+                # Every unit enumerated here archives in this
+                # batch, so total enumeration across fitting
+                # roots is O(units + prereq edges), never the
+                # quadratic over-limit re-walk.
                 kind, members, size=closure(ui)
-                if kind=="limit":
-                    # Only this root is limit-skipped, for the
-                    # skipped-reason report: the units inside its
-                    # (partial) closure are NOT marked blocked or
-                    # limit-skipped -- a smaller dependent unit
-                    # may still archive on its own later in this
-                    # same call, and nothing here is permanent
-                    # beyond the call.
+                if kind=="limit":  # unreachable; bitset is exact
                     limit_skipped.add(ui); continue
                 # Archive the closure dependent-first (a unit
                 # before the units it depends on), priority order
@@ -1409,6 +1525,7 @@ class TaskQueue:
                         indegree[nxt]-=1
                         if not indegree[nxt]:
                             ready.append(nxt); ready.sort()
+                archived_bits|=closure_bits[ui]
                 slots-=size
             skipped={}
             if explicit:
@@ -1580,6 +1697,7 @@ class TaskQueue:
                         t.notification_recovery_pending=False
                         t.notification_delivered_channels=[]
                         self._notification_unpersisted.pop(t.id, None)
+                        self._notification_channel_unpersisted.pop(t.id, None)
                         failed.append((t.id,pid)); queue.append(t.id)
             for tid,pid in failed:
                 self.record_event("dependency_failed", tid,

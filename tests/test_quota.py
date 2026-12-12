@@ -124,6 +124,35 @@ class TestWeeklyQuotaDispatch(unittest.TestCase):
         q.claim_next("w", weekly_free_quota_percent=80,
                      weekly_free_quota_resets_at=now - 10)
         self.assertEqual(q.get_worker("w")["quota_tier"], "unknown")
+    def test_resets_at_upper_bound(self):
+        # Round 9 #9: the accepted range's top end, for Worker
+        # parity -- QUOTA_RESETS_AT_MAX itself is accepted and
+        # stored, one second past it is a caller error on both
+        # the register and claim paths.
+        from coordinator.queue import (QUOTA_RESETS_AT_MAX,
+                                       validate_weekly_quota)
+        self.assertEqual(QUOTA_RESETS_AT_MAX, 253402300799)
+        validate_weekly_quota(resets_at=QUOTA_RESETS_AT_MAX)
+        with self.assertRaises(ValueError):
+            validate_weekly_quota(resets_at=QUOTA_RESETS_AT_MAX + 1)
+        q = TaskQueue()
+        q.register_worker(
+            "w", ["coding"], weekly_free_quota_percent=80,
+            weekly_free_quota_resets_at=QUOTA_RESETS_AT_MAX)
+        self.assertEqual(
+            q.get_worker("w")["weekly_free_quota_resets_at"],
+            QUOTA_RESETS_AT_MAX)
+        with self.assertRaises(ValueError):
+            q.register_worker(
+                "w", ["coding"], weekly_free_quota_percent=80,
+                weekly_free_quota_resets_at=QUOTA_RESETS_AT_MAX + 1)
+        with self.assertRaises(ValueError):
+            q.claim_next(
+                "w", weekly_free_quota_resets_at=QUOTA_RESETS_AT_MAX + 1)
+        # the rejected reports did not overwrite the stored value
+        self.assertEqual(
+            q.get_worker("w")["weekly_free_quota_resets_at"],
+            QUOTA_RESETS_AT_MAX)
     def test_worker_client_reports_startup_quota_only_at_registration(self):
         # Regression: resident polling must not re-send the startup
         # quota on every claim, or quota_reported_at refreshes

@@ -29,6 +29,48 @@ const ACTIVE_TASKS_HARD_MAX_BYTES =
   DO_KEY_VALUE_MAX_BYTES - "tasks".length;
 const serializedBytes = (v) =>
   new TextEncoder().encode(JSON.stringify(v)).length;
+// Admission reserve per non-terminal task (create/unarchive and
+// other enlarging owner writes must leave it free): the bounded
+// non-payload growth of claiming and completing one task --
+// claimed_by (<=64) + claim_id (36) + timestamps, heartbeat
+// progress (next_action JSON capped at 512 bytes below), stall
+// fields, finished_at/status/retries, or a cascade-failure error
+// on a dependent -- stays under 1024 bytes. The result/error/
+// artifacts payload itself is NOT charged to the reserve: when a
+// claim/result/heartbeat commit would push the single "tasks"
+// value past its budget, persist() spills the largest payloads
+// to per-task task-payload:<id> records in the same atomic
+// commit (load() hydrates them back), so an accepted pending
+// task can always be claimed and completed -- sequentially, in
+// dependency chains, with no archive/cancel needed to make room
+// -- while admission only ever holds back this small reserve.
+const TASK_TRANSITION_RESERVE_BYTES = 1024;
+const SPILLED_PAYLOAD_FIELD = "_spilled_payload_v1";
+const taskPayloadKey = (id) => "task-payload:" + id;
+const nonTerminalCount = (tasks) => tasks.filter(t =>
+  !["done", "failed", "canceled"].includes(t.status)).length;
+const reserveBytesFor = (tasks) =>
+  nonTerminalCount(tasks) * TASK_TRANSITION_RESERVE_BYTES;
+// Storage form of one task: a spilled task keeps only a marker
+// inline; result/error/artifacts live in its payload record.
+const storageTask = (t) => t[SPILLED_PAYLOAD_FIELD]
+  ? { ...t, result: "", error: "", artifacts: [] } : t;
+const storageTasksBytes = (tasks) =>
+  serializedBytes(tasks.map(storageTask));
+// Truncate a string so its JSON serialization fits `max` bytes
+// (heartbeat next_action: the reserve bound above charges the
+// stored JSON size, and control characters escape to 6 bytes).
+function capJsonBytes(str, max) {
+  if (serializedBytes(str) <= max) return str;
+  const chars = [...str];
+  let lo = 0, hi = chars.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (serializedBytes(chars.slice(0, mid).join("")) <= max) lo = mid;
+    else hi = mid - 1;
+  }
+  return chars.slice(0, lo).join("");
+}
 // Explicit capacity error for a write that would enlarge the
 // active set past its byte budget. Raised BEFORE anything is
 // written (the whole commit -- tasks, events, workers, any
@@ -38,18 +80,27 @@ const serializedBytes = (v) =>
 // set, then retry. Shrinking or same-size writes are never
 // refused by the budget, so that recovery always stays open
 // even when a legacy active set already sits over budget.
-function tasksCapacityError(bytes, budgetBytes) {
+function tasksCapacityError(bytes, budgetBytes, reservedBytes = 0,
+                            reservedTasks = 0) {
   const e = new Error(
     `active tasks storage budget exceeded (${bytes} bytes > ` +
-    `${budgetBytes} byte budget for the single "tasks" value); ` +
-    "archive terminal tasks via POST /api/maintenance/archive " +
-    "to free space, then retry -- this change was not stored " +
+    `${budgetBytes} byte budget for the single "tasks" value` +
+    (reservedBytes
+      ? `, including ${reservedBytes} bytes reserved for ` +
+        `claim/result transitions of ${reservedTasks} ` +
+        "non-terminal task(s)"
+      : "") +
+    "); archive terminal tasks via " +
+    "POST /api/maintenance/archive to free space, then retry" +
+    (reservedBytes ? " (or let pending tasks finish first)" : "") +
+    " -- this change was not stored " +
     "and no idempotency key was consumed");
   e.status = 507;
   e.code = "tasks_storage_limit";
   e.recovery = "archive_terminal_tasks_then_retry";
   e.bytes = bytes;
   e.budgetBytes = budgetBytes;
+  e.reservedBytes = reservedBytes;
   return e;
 }
 const MAX_ARTIFACTS = 100;  // unique artifact references per task (after dedup)
@@ -59,6 +110,7 @@ const QUOTA_HIGH_PERCENT = 50;      // weekly free quota >= this = high tier
 const QUOTA_YIELD_FRESH_SEC = 900;  // high-quota worker seen this recently claims first
 const QUOTA_REPORT_MAX_AGE_SEC = 7 * 86400;  // older/reset-passed = unknown, ask again
 const QUOTA_URGENT_PRIORITY = 900;  // owner-marked urgent bypasses quota yielding
+const QUOTA_RESETS_AT_MAX = 253402300799;  // 9999-12-31 epoch seconds (Python parity)
 const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
@@ -322,7 +374,8 @@ function parseWeeklyQuota(card) {
     out.weekly_free_quota_percent = v;
   }
   if (card.weekly_free_quota_resets_at != null) {
-    const v = validQuotaValue(card.weekly_free_quota_resets_at, null);
+    const v = validQuotaValue(card.weekly_free_quota_resets_at,
+                              QUOTA_RESETS_AT_MAX);
     if (v == null) {
       const e = new Error("weekly_free_quota_resets_at must be epoch seconds");
       e.status = 400; throw e;
@@ -350,11 +403,17 @@ function activeCounts(tasks) {
 // right now: in identity mode (identities != null) that means a
 // currently configured identity -- a stale registry card for a
 // revoked/never-configured worker never attracts a yield -- with
-// the identity's assigned capabilities (a stale card claiming
-// more does not count) and the identity concurrency ceiling
-// folded into the card's limit. In shared/anon mode
-// (identities == null) the registered card alone decides, as
-// before. `counts` is the caller's once-per-claim activeCounts().
+// the INTERSECTION of its registered capabilities and the
+// identity's assigned ceiling: a stale card claiming more than
+// the ceiling does not count, and neither does a ceiling wider
+// than what the worker actually registered/declares (a worker
+// whose card and claims only declare "review" can never take a
+// "coding" task, however wide its identity ceiling is, so
+// yielding to it would strand the task while its polls keep
+// last_seen fresh). No assigned ceiling: the registered card
+// alone decides, as in shared/anon mode (identities == null).
+// The identity concurrency ceiling folds into the card's limit.
+// `counts` is the caller's once-per-claim activeCounts().
 function quotaYieldReason(worker, task, workers, counts, identities) {
   if ((task.priority || 0) >= QUOTA_URGENT_PRIORITY) return null;
   const tier = quotaTier(workers[worker] || {});
@@ -371,7 +430,9 @@ function quotaYieldReason(worker, task, workers, counts, identities) {
         Math.floor(Number(other.max_concurrency)) || 1)),
       spec?.max_concurrency ?? Infinity);
     if ((counts.get(name) || 0) >= cap) continue;
-    const caps = spec?.capabilities ?? other.capabilities ?? [];
+    const registered = other.capabilities ?? [];
+    const caps = spec?.capabilities == null ? registered
+      : registered.filter(c => spec.capabilities.includes(c));
     if (required.every(c => caps.includes(c)))
       return "quota_priority";
   }
@@ -815,16 +876,57 @@ export class CoordinatorHub {
     this._persistedEventSeqs = new Set();  // seqs stored as event:<seq> records
     this._legacyEventSeqs = new Set();     // seqs still only in the old array
     this._legacyEventsPending = false;
-    this._pendingWorkers = null;  // worker card write riding the next persist
     this._notifyClaims = new Set();  // in-flight terminal notifications
     this._rate = new Map();  // per-principal rate limit windows (in-memory)
-    // Serialized size of the active set as loaded for the current
-    // request (updated after every committed tasks write): the
-    // baseline persist() compares against to tell an enlarging
-    // write from a shrinking/same-size recovery write.
-    this._tasksBaselineBytes = null;
+    // Byte-budget baselines keyed by the loaded tasks ARRAY
+    // itself (storage-form bytes + reserve-effective bytes as
+    // loaded, refreshed after every committed write of that
+    // array): request-scoped by construction, so a request
+    // waiting on its body or a webhook can never inherit or
+    // clobber another request's baseline -- the same isolation
+    // the worker-card write gets by riding each caller's own
+    // commit entries instead of a shared pending slot.
+    this._tasksBaselines = new WeakMap();
   }
-  async load() { return (await this.state.storage.get("tasks")) || []; }
+  setTasksBaseline(tasks) {
+    const bytes = storageTasksBytes(tasks);
+    this._tasksBaselines.set(tasks,
+      { bytes, effective: bytes + reserveBytesFor(tasks) });
+  }
+  // Restore a spilled task's result/error/artifacts from its
+  // task-payload:<id> record (marker stays set in memory, so
+  // the next persist strips and rewrites the record in the same
+  // commit). A missing/corrupt record clears the marker: the
+  // inline empties are all that remains either way, and keeping
+  // the marker would rewrite an empty record forever.
+  async hydratePayload(t) {
+    if (!t || !t[SPILLED_PAYLOAD_FIELD]) return t;
+    const rec = await this.state.storage.get(taskPayloadKey(t.id));
+    if (isObj(rec)) {
+      t.result = rec.result ?? "";
+      t.error = rec.error ?? "";
+      t.artifacts = rec.artifacts ?? [];
+    } else delete t[SPILLED_PAYLOAD_FIELD];
+    return t;
+  }
+  async load() {
+    const tasks = (await this.state.storage.get("tasks")) || [];
+    this.setTasksBaseline(tasks);
+    const marked = tasks.filter(t => t && t[SPILLED_PAYLOAD_FIELD]);
+    if (marked.length) {
+      const records = await this.state.storage.get(
+        marked.map(t => taskPayloadKey(t.id)));
+      for (const t of marked) {
+        const rec = records?.get?.(taskPayloadKey(t.id));
+        if (isObj(rec)) {
+          t.result = rec.result ?? "";
+          t.error = rec.error ?? "";
+          t.artifacts = rec.artifacts ?? [];
+        } else delete t[SPILLED_PAYLOAD_FIELD];
+      }
+    }
+    return tasks;
+  }
   async loadWorkers() {
     const stored = (await this.state.storage.get("workers")) || {};
     const w = Object.create(null);  // __proto__ etc. can never pollute
@@ -885,30 +987,85 @@ export class CoordinatorHub {
   // A write that shrinks or holds the active set is never
   // refused, however far over budget a legacy set already sits,
   // so archive recovery always stays open. `capacityMode`:
-  // "budget" (default, the margin budget) or "hard" (the
-  // physical pair ceiling, for recovery transitions -- reap,
-  // cancel, notification markers -- that must stay possible
-  // while over budget and are refused only when unstorable).
+  // - "reserve": admissions and enlarging owner writes (create,
+  //   unarchive, ledger, approve, input_required) must leave
+  //   TASK_TRANSITION_RESERVE_BYTES free per non-terminal task:
+  //   storage bytes + reserve <= budget. They may not spill
+  //   payloads to fit -- the reserve is what guarantees every
+  //   accepted pending task can be claimed and completed.
+  // - "budget" (default): claim/result/heartbeat/stall/dedup
+  //   transitions may use the reserve up to the margin budget,
+  //   spilling result/error/artifacts payloads to per-task
+  //   records (same commit) when the payload itself is what
+  //   pushes the value over.
+  // - "hard": recovery transitions (reap, cancel, notification
+  //   markers) against the physical pair ceiling, spill allowed,
+  //   refused only when truly unstorable.
+  // The worker-card write rides the caller's own `entries`
+  // ({workers}) -- never a shared pending slot -- so a refused
+  // claim's card cannot leak into a concurrent request's commit
+  // and occupy a registration slot for a lease never granted;
+  // a successful claim commits card and lease atomically.
   async persist(events, entries = {}, deletes = [], verify = null,
                 capacityMode = "budget") {
     const kept = events.slice(-EVENT_LIMIT);
     const out = { ...entries };
-    let tasksBytes = null;
+    let tasksArray = null, tasksBytes = null, effectiveBytes = null;
     if (out.tasks !== undefined) {
-      tasksBytes = serializedBytes(out.tasks);
+      tasksArray = out.tasks;
+      let stored = tasksArray.map(storageTask);
+      tasksBytes = serializedBytes(stored);
+      const reserve = reserveBytesFor(tasksArray);
+      effectiveBytes = tasksBytes + reserve;
       const budget = capacityMode === "hard"
         ? ACTIVE_TASKS_HARD_MAX_BYTES : ACTIVE_TASKS_MAX_BYTES;
-      if (tasksBytes > budget) {
-        let baseline = this._tasksBaselineBytes;
-        if (baseline == null) {
-          const stored = await this.state.storage.get("tasks");
-          baseline = stored ? serializedBytes(stored) : 2;
-        }
-        if (tasksBytes > baseline)
-          throw tasksCapacityError(tasksBytes, budget);
+      let baseline = this._tasksBaselines.get(tasksArray);
+      if (!baseline) {
+        const raw = (await this.state.storage.get("tasks")) || [];
+        const rawBytes = serializedBytes(raw);
+        baseline = { bytes: rawBytes,
+                     effective: rawBytes + reserveBytesFor(raw) };
       }
+      const overBudget = () => capacityMode === "reserve"
+        ? effectiveBytes > budget &&
+          effectiveBytes > baseline.effective
+        : tasksBytes > budget && tasksBytes > baseline.bytes;
+      if (overBudget() && capacityMode !== "reserve") {
+        // Spill the largest payloads first until the value fits:
+        // the payload records ride this same commit, so a result
+        // and its spilled payload land atomically or not at all.
+        const candidates = [];
+        tasksArray.forEach((t, i) => {
+          if (t[SPILLED_PAYLOAD_FIELD]) return;
+          if (!t.result && !t.error && !(t.artifacts || []).length)
+            return;
+          const stripped = { ...t, [SPILLED_PAYLOAD_FIELD]: true,
+                             result: "", error: "", artifacts: [] };
+          const saving = serializedBytes(t) - serializedBytes(stripped);
+          if (saving > 0) candidates.push({ t, i, stripped, saving });
+        });
+        candidates.sort((a, b) => b.saving - a.saving);
+        for (const c of candidates) {
+          if (tasksBytes <= budget) break;
+          c.t[SPILLED_PAYLOAD_FIELD] = true;
+          stored[c.i] = c.stripped;
+          tasksBytes -= c.saving;
+          effectiveBytes -= c.saving;
+        }
+      }
+      if (overBudget())
+        throw tasksCapacityError(
+          capacityMode === "reserve" ? effectiveBytes : tasksBytes,
+          budget,
+          capacityMode === "reserve" ? reserve : 0,
+          capacityMode === "reserve"
+            ? nonTerminalCount(tasksArray) : 0);
+      out.tasks = stored;
+      for (const t of tasksArray)
+        if (t[SPILLED_PAYLOAD_FIELD])
+          out[taskPayloadKey(t.id)] = { result: t.result ?? "",
+            error: t.error ?? "", artifacts: t.artifacts ?? [] };
     }
-    if (this._pendingWorkers) out.workers = this._pendingWorkers;
     for (const ev of kept)
       if (!this._persistedEventSeqs.has(ev.seq) &&
           !this._legacyEventSeqs.has(ev.seq))
@@ -938,9 +1095,9 @@ export class CoordinatorHub {
     for (const ev of kept)
       if (!this._legacyEventSeqs.has(ev.seq))
         this._persistedEventSeqs.add(ev.seq);
-    if (tasksBytes != null) this._tasksBaselineBytes = tasksBytes;
-    if (out.workers && out.workers === this._pendingWorkers)
-      this._pendingWorkers = null;
+    if (tasksArray)
+      this._tasksBaselines.set(tasksArray,
+        { bytes: tasksBytes, effective: effectiveBytes });
     await this.cleanupEvents(kept);
     return kept;
   }
@@ -973,7 +1130,9 @@ export class CoordinatorHub {
       }
     } catch { /* retried on the next persist; the main commit already landed */ }
   }
-  async saveEvents(events) { return this.persist(events); }
+  async saveEvents(events, entries = {}) {
+    return this.persist(events, entries);
+  }
   async saveTasksAndEvents(tasks, events, extra = {}, deletes = [],
                            verify = null, capacityMode = "budget") {
     return this.persist(events, { tasks, ...extra }, deletes, verify,
@@ -1051,6 +1210,7 @@ export class CoordinatorHub {
           task.idempotency_key !== key)
         continue;
       normalizeTask(task);
+      await this.hydratePayload(task);
       if (task.created_by !== creator &&
           !(operator && (task.created_by === null ||
                          OPERATOR_SCOPES.includes(task.created_by))))
@@ -1300,11 +1460,15 @@ export class CoordinatorHub {
       // archived, and commits in the same persist as the body.
       const existing = await this.state.storage.get(archivedTaskKey(t.id));
       if (!existing) {
-        entries[archivedTaskKey(t.id)] = t;
+        // A spilled task archives in storage form (marker only);
+        // its task-payload:<id> record stays and is hydrated
+        // back on replay/unarchive, so the archived body pair
+        // never re-inflates past the single-value limit.
+        entries[archivedTaskKey(t.id)] = storageTask(t);
         totalArchived += 1;
       }
       entries[archivedMetaKey(t.id)] =
-        archivedMetaOf(normalizeTask(existing || t));
+        archivedMetaOf(storageTask(normalizeTask(existing || t)));
       const key = t.idempotency_key || "";
       if (!key) continue;
       const scope = t.created_by ?? "";
@@ -1361,7 +1525,8 @@ export class CoordinatorHub {
       let body = await this.state.storage.get(archivedTaskKey(tid));
       if (body && body.id === tid)
         metaById.set(tid,
-          { meta: archivedMetaOf(normalizeTask(body)), persisted: false });
+          { meta: archivedMetaOf(storageTask(normalizeTask(body))),
+            persisted: false });
       body = null;
     }
     // Which dependencies are currently archived outside the batch
@@ -1408,6 +1573,11 @@ export class CoordinatorHub {
       unit.dependencies = new Set();
       unit.bytes = unit.ids.reduce(
         (sum, id) => sum + metaById.get(id).meta.bytes, 0);
+      // A restored non-terminal task (legacy archive) needs its
+      // own transition reserve, like a newly created one.
+      unit.reserve = unit.ids.filter(id =>
+        !TERMINAL_STATUSES.has(metaById.get(id).meta.status)).length *
+        TASK_TRANSITION_RESERVE_BYTES;
       unit.blockedOutside = unit.ids.some(id =>
         metaById.get(id).meta.depends_on
           .some(d => archivedOutside.has(d)));
@@ -1444,11 +1614,13 @@ export class CoordinatorHub {
     // count quota and the storable size of the single "tasks"
     // value, charged from metadata bytes: restoring must never
     // commit an active set past the Durable Object key+value
-    // limit. Quota exhaustion is "quota", byte exhaustion
+    // limit, nor consume the transition reserve of the
+    // non-terminal tasks already active (or restored here).
+    // Quota exhaustion is "quota", byte exhaustion
     // "storage_limit", an unrestored dependency
     // "dependency_archived" -- one reason for the whole unit.
     const capacity = Math.max(0, MAX_TASKS - tasks.length);
-    let activeBytes = serializedBytes(tasks);
+    let activeBytes = storageTasksBytes(tasks) + reserveBytesFor(tasks);
     let restoredCount = 0;
     const selectedUnits = new Set();
     const skipReason = new Map();
@@ -1466,11 +1638,11 @@ export class CoordinatorHub {
         // active set is empty).
         const commas = unit.ids.length -
           (tasks.length + restoredCount === 0 ? 1 : 0);
-        if (activeBytes + unit.bytes + commas >
+        if (activeBytes + unit.bytes + unit.reserve + commas >
             ACTIVE_TASKS_MAX_BYTES)
           reason = "storage_limit";
         else {
-          activeBytes += unit.bytes + commas;
+          activeBytes += unit.bytes + unit.reserve + commas;
           restoredCount += unit.ids.length;
           selectedUnits.add(i);
         }
@@ -1512,10 +1684,12 @@ export class CoordinatorHub {
         e.status = 409;
         throw e;
       }
+      await this.hydratePayload(body);
       restored.push(body);
     }
     const active = [...tasks, ...restored];
-    if (serializedBytes(active) > ACTIVE_TASKS_MAX_BYTES) {
+    if (storageTasksBytes(active) + reserveBytesFor(active) >
+        ACTIVE_TASKS_MAX_BYTES) {
       // Metadata byte counts drifted past the margin: refuse the
       // batch whole instead of committing an over-limit value.
       const e = new Error(
@@ -1560,7 +1734,7 @@ export class CoordinatorHub {
       { archived_count: totalArchived },
       restoredIds.flatMap(id =>
         [archivedTaskKey(id), archivedMetaKey(id)]),
-      verify);
+      verify, "reserve");
     return { restored, skipped, active, totalArchived };
   }
   // Append to the trace; caller persists via saveEvents/saveTasksAndEvents.
@@ -1651,12 +1825,13 @@ export class CoordinatorHub {
       w.weekly_free_quota_resets_at = quota.weekly_free_quota_resets_at;
     w.last_seen = now();
     workers[name] = w;
-    // Persisted by the caller's next persist(), atomically with its
-    // tasks/events, instead of a separate write here.
-    this._pendingWorkers = workers;
     if (isNew && events) this.record(events, "worker_registered", "", name,
                                      { capabilities: w.capabilities });
-    return w;
+    // The caller persists `workers` in its OWN commit entries,
+    // atomically with its tasks/events: request-scoped, so a
+    // refused claim's card is discarded with the request and can
+    // never ride a concurrent request's commit into storage.
+    return { card: w, workers };
   }
   // True only when the original webhook POST itself is answered
   // 2xx. Redirects are manual and never followed (Python netguard
@@ -1867,6 +2042,7 @@ export class CoordinatorHub {
     // concurrent commit can interleave into this one.
     const freshTasks = await this.load();
     freshTasks.forEach(normalizeTask);
+    this.setTasksBaseline(freshTasks);
     const freshEvents = await this.loadEvents();
     if (typeof this.state.storage.list === "function") {
       notifiedIds = new Set(
@@ -2009,7 +2185,8 @@ export class CoordinatorHub {
       if (e?.code === "tasks_storage_limit")
         return json({ error: e.message, code: e.code,
                       recovery: e.recovery, bytes: e.bytes,
-                      budget_bytes: e.budgetBytes }, 507);
+                      budget_bytes: e.budgetBytes,
+                      reserved_bytes: e.reservedBytes || 0 }, 507);
       throw e;
     }
   }
@@ -2045,7 +2222,6 @@ export class CoordinatorHub {
           return json({ error: "cross-origin request refused" }, 403);
       }
     }
-    this._pendingWorkers = null;
     // POST: read and parse the body BEFORE loading the task snapshot. The
     // Durable Object input gate only blocks other requests during storage
     // operations, so awaiting the body after loading would let a concurrent
@@ -2077,15 +2253,26 @@ export class CoordinatorHub {
       const recovery = await this.state.storage.list(
         { prefix: "notification-recovery:" });
       for (const t of tasks) {
-        if (notified.has("notified:" + t.id)) t.notified = true;
-        if (!t.notified && recovery.has("notification-recovery:" + t.id))
+        if (notified.has("notified:" + t.id)) {
+          // Delivery record is authoritative: a recovery-pending
+          // flag left in the stored snapshot from before delivery
+          // (the executor's replay writes the record and deletes
+          // the recovery record without re-saving the tasks array)
+          // must not contradict it in outputs.
+          t.notified = true;
+          t.notification_recovery_pending = false;
+        } else if (t.notified) {
+          t.notification_recovery_pending = false;
+        } else if (recovery.has("notification-recovery:" + t.id)) {
           t.notification_recovery_pending = true;
+        }
       }
     }
-    // Byte-budget baseline for this request: the active set as
-    // loaded (normalized, delivery flags reflected). persist()
+    // Byte-budget baseline for this request's tasks array: the
+    // active set as loaded (normalized, delivery flags
+    // reflected, spilled payloads in storage form). persist()
     // refuses only writes that enlarge past the budget from here.
-    this._tasksBaselineBytes = serializedBytes(tasks);
+    this.setTasksBaseline(tasks);
     const events = await this.loadEvents();
     // Stall maintenance must see running tasks before heartbeat reap
     // requeues them (stall timeout > heartbeat timeout by default), so it
@@ -2172,14 +2359,15 @@ export class CoordinatorHub {
     }
     if (req.method !== "POST") return json({ error: "not found" }, 404);
     if (url.pathname === "/api/workers") {
-      let w;
-      try { w = await this.register(body.worker || "anon", body, events); }
-      catch (e) {
+      let registered;
+      try {
+        registered = await this.register(body.worker || "anon", body, events);
+      } catch (e) {
         if (e.status) return json({ error: e.message }, e.status);
         throw e;
       }
-      await this.saveEvents(events);
-      return json(workerDict(w, tasks), 201);
+      await this.saveEvents(events, { workers: registered.workers });
+      return json(workerDict(registered.card, tasks), 201);
     }
     if (url.pathname === "/api/tasks") {
       if (!this.ownerAuthorized(principal))
@@ -2290,11 +2478,12 @@ export class CoordinatorHub {
         if (migrated) {
           archivedTask.created_by = creator;
           entry.created_by = creator;
-          extra[archivedTaskKey(archivedTask.id)] = archivedTask;
+          extra[archivedTaskKey(archivedTask.id)] =
+            storageTask(archivedTask);
           // Metadata describes the rewritten body (byte count
           // moved with created_by) in the same commit.
           extra[archivedMetaKey(archivedTask.id)] =
-            archivedMetaOf(archivedTask);
+            archivedMetaOf(storageTask(archivedTask));
           extra[entryKey] = entry;
         }
         this.record(events, "task_deduplicated", archivedTask.id, "",
@@ -2351,7 +2540,10 @@ export class CoordinatorHub {
       tasks.push(t);
       this.record(events, "task_created", t.id, "",
         { title: t.title, priority: t.priority, depends_on: t.depends_on, role: t.role });
-      await this.saveTasksAndEvents(tasks, events);
+      // Admission: the new pending task's transition reserve
+      // (and every existing non-terminal task's) must stay free.
+      await this.saveTasksAndEvents(tasks, events, {}, [], null,
+                                    "reserve");
       return json({ ...envelope(t), deduplicated: false,
                     archived: false }, 201);
     }
@@ -2378,9 +2570,11 @@ export class CoordinatorHub {
         throw e;
       }
       const { max_concurrency: _claimCeiling, ...card } = body;
-      let w;
-      try { w = await this.register(worker, card, events); }  // card fields optional
-      catch (e) {
+      let w, workers;
+      try {
+        ({ card: w, workers } =
+          await this.register(worker, card, events));  // card fields optional
+      } catch (e) {
         if (e.status) return json({ error: e.message }, e.status);
         throw e;
       }
@@ -2389,10 +2583,10 @@ export class CoordinatorHub {
       const effectiveMaxConcurrency = Math.min(w.max_concurrency,
         requestedCap, identityCap ?? Infinity);
       if (activeCount(tasks, worker) >= effectiveMaxConcurrency) {
-        await this.saveEvents(events);
+        await this.saveEvents(events, { workers });
         return new Response(null, { status: 204 });  // concurrency full
       }
-      const allWorkers = this._pendingWorkers || await this.loadWorkers();
+      const allWorkers = workers;
       // One running-count tally for the whole claim scan, and
       // yielding only to a currently eligible high-quota worker
       // (identity-configured, assigned caps, free slot).
@@ -2400,14 +2594,19 @@ export class CoordinatorHub {
       const identities = cfg.identitiesConfigured ? cfg.identities : null;
       const next = ready(tasks, caps).find(t =>
         !quotaYieldReason(worker, t, allWorkers, counts, identities));
-      if (!next) { await this.saveEvents(events); return new Response(null, { status: 204 }); }
+      if (!next) {
+        await this.saveEvents(events, { workers });
+        return new Response(null, { status: 204 });
+      }
       next.status = "running"; next.claimed_by = worker;
       next.claim_id = crypto.randomUUID(); next.notified = false;
       next.cascade_failed = false;
       next.heartbeat_at = now(); next.updated_at = now();
       next.progress_ledger = { ...next.progress_ledger, stalled: false };
       this.record(events, "task_claimed", next.id, next.claimed_by);
-      await this.saveTasksAndEvents(tasks, events);
+      // Card and lease commit atomically; a capacity refusal
+      // discards both (the card never reaches storage).
+      await this.saveTasksAndEvents(tasks, events, { workers });
       return json(envelopeWithUpstream(next, tasks));
     }
     if (url.pathname === "/api/maintenance/archive" ||
@@ -2501,7 +2700,10 @@ export class CoordinatorHub {
         t.updated_at = now();
         t.context = (t.context || "") + `\n\nOwner response:\n${JSON.stringify(body)}`;
         this.record(events, "owner_approved", t.id, "", body);
-        await this.saveTasksAndEvents(tasks, events);
+        // The appended owner response may not eat the reserve
+        // that guarantees pending tasks can claim/complete.
+        await this.saveTasksAndEvents(tasks, events, {}, [], null,
+                                      "reserve");
         return json({ ok: true, status: t.status });
       }
       if (action === "cancel") {
@@ -2527,7 +2729,8 @@ export class CoordinatorHub {
       t.progress_ledger = mergeLedger(t.progress_ledger, body.progress_ledger);
       t.updated_at = now();
       this.record(events, "ledger_updated", t.id, "", body);
-      await this.saveTasksAndEvents(tasks, events);
+      await this.saveTasksAndEvents(tasks, events, {}, [], null,
+                                    "reserve");
       return json({ ok: true, task_ledger: t.task_ledger,
                     progress_ledger: t.progress_ledger });
     }
@@ -2564,12 +2767,17 @@ export class CoordinatorHub {
           archivedTaskKey(body.task_id));
         if (archivedTask && archivedTask.id === body.task_id) {
           t = normalizeTask(archivedTask);
+          await this.hydratePayload(t);
           isArchived = true;
         }
       }
       if (!t) return json({ ok: false }, 404);
       let deduplicated = false;
       let extraEntries = {};  // e.g. processed idempotency key, same commit
+      // Worker-card write for THIS request only (direct-claim
+      // registration / terminal counter), committed explicitly
+      // below; a refused commit discards it with the request.
+      let pendingWorkers = null;
       // Only the current claim may move a running task: a late message from
       // a superseded/canceled claim must not reopen or finish the task.
       // claim_id must match the current claim's nonce, so a stale
@@ -2592,7 +2800,10 @@ export class CoordinatorHub {
                 Number.isFinite(body.progress.completion))
               prog.completion = Math.max(0, Math.min(100, body.progress.completion));
             if (typeof body.progress.next_action === "string")
-              prog.next_action = body.progress.next_action.slice(0, 500);
+              // 500 chars, and JSON <=512 bytes so the transition
+              // reserve bound holds for escaped/control text too.
+              prog.next_action = capJsonBytes(
+                body.progress.next_action.slice(0, 500), 512);
             t.progress_ledger = { ...t.progress_ledger, ...prog };
           }
           if (t.progress_ledger.stalled)
@@ -2637,12 +2848,15 @@ export class CoordinatorHub {
           this.record(events, "task_claim_rejected", t.id, "",
                       { reason: "worker_required" });
         } else {
-          let w;
-          try { w = await this.register(body.worker, body, events, false); }
-          catch (e) {
+          let w, workers;
+          try {
+            ({ card: w, workers } =
+              await this.register(body.worker, body, events, false));
+          } catch (e) {
             if (e.status) return json({ error: e.message }, e.status);
             throw e;
           }
+          pendingWorkers = workers;
           const caps = normalizeCaps(
             body.capabilities ?? body.caps ?? w.capabilities ?? []);
           // Server-side ceiling: a direct claim only reads the card
@@ -2667,7 +2881,7 @@ export class CoordinatorHub {
           // (one running-count tally); the branch and its trace
           // event below share this value.
           const yieldReason = quotaYieldReason(w.name, t,
-            this._pendingWorkers || {}, activeCounts(tasks),
+            workers, activeCounts(tasks),
             cfg.identitiesConfigured ? cfg.identities : null);
           if (isArchived) {
             this.record(events, "task_claim_rejected", t.id, body.worker,
@@ -2799,13 +3013,19 @@ export class CoordinatorHub {
             const w = workers[body.worker || ""];
             if (w) { w[t.status === "done" ? "tasks_done" : "tasks_failed"] =
                        (w[t.status === "done" ? "tasks_done" : "tasks_failed"] || 0) + 1;
-                     this._pendingWorkers = workers; }
+                     pendingWorkers = workers; }
           }
           if (key) extraEntries[entryKey] =
             { key, task_id: t.id, worker: body.worker || "", ts: now() };
         }
       } else return json({ error: "unknown message type" }, 400);
-      await this.saveTasksAndEvents(tasks, events, extraEntries);
+      if (pendingWorkers) extraEntries.workers = pendingWorkers;
+      // input_required's question may not eat the transition
+      // reserve; claim/result/heartbeat may use it (payload
+      // spill keeps a maximal result committable).
+      await this.saveTasksAndEvents(tasks, events, extraEntries,
+        [], null,
+        body.type === "input_required" ? "reserve" : "budget");
       // Notify after the commit; a deduplicated replay re-triggers
       // delivery only when no notified record exists yet (crash between
       // commit and notify), never a second send.

@@ -12,7 +12,7 @@ Both bind to `127.0.0.1:9529` on the host by default. Put an HTTPS reverse proxy
 ## 1. Prerequisites
 
 - A Debian/Ubuntu VPS with `sudo` access.
-- Python 3 for the systemd setup, or Docker Engine with the Compose plugin for Docker.
+- Python 3.12+ for the systemd setup (matching the README badge and the Docker image; the credential scan's possessive quantifiers alone need 3.11+); `deploy/install.sh` checks the interpreter the systemd `ExecStart` actually uses before replacing any program files, and aborts leaving the old service untouched if it is too old. Docker needs Docker Engine with the Compose plugin.
 - A domain pointing at the VPS and an HTTPS certificate if the hub must be reachable externally.
 
 ```bash

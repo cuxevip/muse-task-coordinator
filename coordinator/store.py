@@ -313,6 +313,16 @@ class SQLiteStore:
                     [t.id for t in snap["tasks"]
                      + (snap.get("archived") or [])
                      if getattr(t, "notified", False)])
+                # Same for partial channel acks: forget exactly
+                # the channels the committed snapshot rows carry,
+                # so an ack that landed after the snapshot stays
+                # tracked until a save actually holds it.
+                queue.mark_notification_channels_persisted(
+                    {t.id: list(getattr(
+                        t, "notification_delivered_channels", [])
+                        or [])
+                     for t in snap["tasks"]
+                     + (snap.get("archived") or [])})
             except Exception:
                 self._db.rollback()
                 raise

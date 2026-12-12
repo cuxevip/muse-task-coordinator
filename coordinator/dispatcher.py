@@ -25,13 +25,16 @@ class Dispatcher:
         self.queue=queue; self.worker=worker; self.max_parallel=max_parallel; self.store=store; self.notifier=notifier
     def _persist(self):
         if not self.store: return
-        # Capture unpersisted notification completions BEFORE the
-        # save; only those the save actually held are forgotten
-        # when it commits (a failed save keeps them tracked so a
-        # later retry re-saves instead of skipping the task).
+        # Capture unpersisted notification completions and partial
+        # channel acks BEFORE the save; only those the save
+        # actually held are forgotten when it commits (a failed
+        # save keeps them tracked so a later retry re-saves
+        # instead of skipping the task / re-sending a channel).
         pending=list(self.queue.notification_unpersisted())
+        channel_pending=self.queue.notification_channel_unpersisted()
         self.store.save(self.queue)
         self.queue.mark_notifications_persisted(pending)
+        self.queue.mark_notification_channels_persisted(channel_pending)
     def _still_mine_locked(self, task, claim_id):
         return (task.status==TaskStatus.RUNNING
                 and task.claimed_by=="dispatcher"
@@ -60,6 +63,7 @@ class Dispatcher:
             task.notification_recovery_pending=False  # new attempt
             task.notification_delivered_channels=[]
             self.queue._notification_unpersisted.pop(task.id, None)
+            self.queue._notification_channel_unpersisted.pop(task.id, None)
             self.queue.record_event("task_claimed", task.id, worker="dispatcher")
         committed_terminal=False
         try:

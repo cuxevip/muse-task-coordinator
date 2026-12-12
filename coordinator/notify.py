@@ -22,7 +22,7 @@ of re-sending to them, re-attempting only the channels still owed.
 `notified` settles only when every currently-configured channel is
 on the delivered record (a deconfigured channel is no longer owed).
 """
-import json, urllib.request
+import inspect, json, urllib.request
 from .netguard import check_url, urlopen
 
 def _post(url, payload, headers=None):
@@ -108,6 +108,71 @@ class Notifier:
     def task_finished(self, task):
         return self.task_finished_detailed(task)["sent"]
 
+def _overridden(notifier, name):
+    """True when a Notifier subclass/instance replaces `name`."""
+    try:
+        if name in vars(notifier):
+            return True
+    except TypeError:
+        pass  # __slots__ subclass without an instance dict
+    return getattr(type(notifier), name, None) is not getattr(Notifier, name)
+
+def _custom_entry(notifier):
+    """Which custom entry point a notifier provides, if any.
+
+    "detailed": an explicit task_finished_detailed (or a
+    notify_detailed override feeding the inherited one) -- the
+    per-channel contract. "task_finished" / "notify": a legacy
+    override from before the detailed API; the inherited detailed
+    path would bypass it entirely (it calls notify_detailed
+    directly), so delivery must route through the override
+    instead. None: the plain built-in channels. A duck-typed
+    notifier's detailed method wins over its task_finished, as
+    before; without one, task_finished is its legacy entry.
+    """
+    if isinstance(notifier, Notifier):
+        if _overridden(notifier, "task_finished_detailed"):
+            return "detailed"
+        if _overridden(notifier, "task_finished"):
+            return "task_finished"
+        if _overridden(notifier, "notify_detailed"):
+            return "detailed"
+        if _overridden(notifier, "notify"):
+            return "notify"
+        return None
+    if callable(getattr(notifier, "task_finished_detailed", None)):
+        return "detailed"
+    if callable(getattr(notifier, "task_finished", None)):
+        return "task_finished"
+    return None
+
+def notifier_has_custom_entry(notifier):
+    """True when delivery must call into the notifier even with no
+    built-in channel configured (a legacy/custom entry may send
+    through a channel configured_channels does not list). Callers
+    must not settle such a task as "nothing configured" without
+    calling deliver_task_finished_detailed first."""
+    return _custom_entry(notifier) is not None
+
+def _call_legacy_notify(notifier, task):
+    """Route a task through a legacy notify() override, with the
+    same title/body/event the built-in path would send. Overrides
+    written against the older notify(title, body) signature keep
+    working: event/task_id are passed only when accepted."""
+    ok = task.status.value == "done"
+    title = f"{'✅' if ok else '❌'} {task.title}"
+    body = (task.result or task.error or "")[:500]
+    kwargs = {"event": "task_done" if ok else "task_failed",
+              "task_id": task.id}
+    try:
+        params = inspect.signature(notifier.notify).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if params and not any(p.kind == inspect.Parameter.VAR_KEYWORD
+                          for p in params.values()):
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
+    return notifier.notify(title, body, **kwargs)
+
 def deliver_task_finished_detailed(notifier, task):
     """Send task's terminal notification -> outcome dict.
 
@@ -121,26 +186,44 @@ def deliver_task_finished_detailed(notifier, task):
     un-notified/recoverable, so the next retry skips the delivered
     channels and re-attempts only the rest. A custom notifier
     without the detailed API is read by its return value: an empty
-    sent list is a failure unless it declares no configured
-    channels; None keeps the legacy "no exception means delivered"
-    meaning for notifiers written before the sent-list contract.
-    Exceptions propagate to the caller (also not delivered).
+    sent list is a failure (its own channel is not in
+    configured_channels, so an empty built-in list never settles
+    it sight unseen); None keeps the legacy "no exception means
+    delivered" meaning for notifiers written before the sent-list
+    contract. A Notifier subclass overriding only task_finished()
+    or only notify() keeps that legacy entry -- the inherited
+    detailed path would bypass both -- while an explicit
+    task_finished_detailed/notify_detailed override keeps the
+    per-channel contract. Exceptions propagate to the caller
+    (also not delivered).
     """
     already=[c for c in (getattr(
         task, "notification_delivered_channels", []) or [])
         if isinstance(c, str) and c]
     configured=getattr(notifier, "configured_channels", None)
     configured=list(configured) if configured is not None else None
-    if configured is not None and all(c in already for c in configured):
+    entry=_custom_entry(notifier)
+    if configured is not None and all(c in already for c in configured) \
+            and (configured or entry is None
+                 or (already and entry in ("task_finished", "notify"))):
         # Everything currently configured already delivered on an
-        # earlier attempt (or nothing is configured): settle
-        # without sending anything again.
+        # earlier attempt: settle without sending anything again.
+        # An empty configured list settles only the plain built-in
+        # notifier (or a legacy entry whose delivered record is
+        # already non-empty) -- a custom entry may still have a
+        # channel of its own to send through, and an explicit
+        # detailed entry's real channel set lives in its outcome,
+        # so both are called below.
         return {"settled":True, "configured":configured, "sent":[],
                 "failed":[], "skipped":list(configured),
                 "delivered_channels":list(already)}
     detailed=getattr(notifier, "task_finished_detailed", None)
     sent=[]; failed=[]; skipped=[]
-    if callable(detailed):
+    if entry == "task_finished":
+        sent=notifier.task_finished(task)
+    elif entry == "notify":
+        sent=_call_legacy_notify(notifier, task)
+    elif callable(detailed):
         outcome=detailed(task)
         if isinstance(outcome, dict):
             sent=list(outcome.get("sent") or [])
@@ -172,12 +255,14 @@ def deliver_task_finished_detailed(notifier, task):
             if isinstance(channel, str) and channel \
                     and channel not in delivered:
                 delivered.append(channel)
-        if configured is not None:
-            settled=all(c in delivered for c in configured) \
-                and bool(configured or delivered or sent)
-            if not configured:
-                settled=True  # nothing configured: nothing owed
+        if configured:
+            settled=all(c in delivered for c in configured)
         else:
+            # No built-in channel configured (or none declared):
+            # a legacy/custom entry settles only by reporting a
+            # send; an empty list is its failure signal, never
+            # "nothing owed" -- that case settled above without
+            # reaching here.
             settled=bool(sent)
         task.notification_delivered_channels=delivered
         return {"settled":settled, "configured":configured or [],

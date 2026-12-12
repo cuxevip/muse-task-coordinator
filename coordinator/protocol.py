@@ -32,20 +32,29 @@ MAX_RESULT_BYTES = 50000  # 50 KB; larger output travels as artifact reference
 # eyJ-prefixed segment run with no valid third segment -- each
 # segment length was retried against the following dot/boundary --
 # and this scan runs under the queue lock on the result path, so a
-# crafted payload stalled every other worker. Possessive segments
-# lose no matches: the classes are word characters, so a \b can
-# only sit at the segment's real end, never inside it.
+# crafted payload stalled every other worker.
+#
+# The trailing delimiter is NOT \b: token bodies may end in "-",
+# a non-word character, so after a possessive quantifier eats a
+# trailing hyphen there is no word boundary before the following
+# space/punctuation/end, and no backtracking can find the boundary
+# before the hyphen that the old plain quantifier matched -- a
+# credential ending in "-" slipped through. The delimiter is
+# defined explicitly instead: the body ends where a character
+# outside the body class (or end of text) follows,
+# (?![A-Za-z0-9_-]). After the possessive maximal munch that
+# lookahead is constant-time, so the scan stays linear.
 SECRET_PATTERNS = [
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
     re.compile(r"(?i)bearer\s++[A-Za-z0-9._~+/=-]{16,}+"),
-    re.compile(r"\b(?:ghp|github_pat|xox[baprs]|sk_live|sk_test)_[A-Za-z0-9_-]{12,}+\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}+\b"),
+    re.compile(r"\b(?:ghp|github_pat|xox[baprs]|sk_live|sk_test)_[A-Za-z0-9_-]{12,}+(?![A-Za-z0-9_-])"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}+(?![A-Za-z0-9_-])"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     # assignment-shaped secrets: password=..., api_key: "...", token = ...
     re.compile(r"(?i)\b(?:password|passwd|api[_-]?key|secret|access[_-]?token|"
                r"auth[_-]?token|bark[_-]?key)\s*+[:=]\s*+['\"]?[^\s'\"]{8,}+"),
-    re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{30,}+\b"),          # Telegram bot token
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\b"),  # JWT
+    re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{30,}+(?![A-Za-z0-9_-])"),  # Telegram bot token
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+(?![A-Za-z0-9_-])"),  # JWT
 ]
 
 MAX_SCAN_DEPTH = 32  # containers nested deeper cannot be scanned fully

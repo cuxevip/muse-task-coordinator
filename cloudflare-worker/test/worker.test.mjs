@@ -3249,10 +3249,11 @@ test("bulk ring archive, quota-bound ring restore, no-channel retry", async () =
 
   // quota: one active slot left, ring of two skipped whole as
   // quota, later independent archived task takes the slot
+  // (active set is terminal: 9999 pending would itself violate
+  // the per-task transition-reserve admission invariant)
   store = new Map([
     ["tasks", Array.from({ length: 9999 }, (_, i) =>
-      ({ ...base, id: `active-${i}`, status: "pending",
-        finished_at: 0 }))],
+      ({ ...base, id: `active-${i}` }))],
     ["archived:r1", { ...base, id: "r1", depends_on: ["r2"] }],
     ["archived:r2", { ...base, id: "r2", depends_on: ["r1"] }],
     ["archived:solo", { ...base, id: "solo" }],
@@ -3332,7 +3333,7 @@ const hubOfStore = (store, env = {}) => {
   return h;
 };
 
-test("enlarging writes past the tasks byte budget: 507 + archive recovery", async () => {
+test("enlarging writes past the tasks byte budget: reserve, spill, 507", async () => {
   // create: refused whole, key not consumed; archive frees space,
   // the identical retry then creates
   let store = new Map([["tasks", seedNearBudget(
@@ -3348,6 +3349,7 @@ test("enlarging writes past the tasks byte budget: 507 + archive recovery", asyn
   assert.match(body.error, /archive terminal tasks/);
   assert.match(body.error, /no idempotency key was consumed/);
   assert.ok(body.bytes > body.budget_bytes);
+  assert.equal(body.reserved_bytes, 1024);  // new pending task's reserve
   assert.deepEqual(store.get("tasks").map(t => t.id), ["old"]);
   res = await post(h, "/api/maintenance/archive", { task_ids: ["old"] });
   assert.deepEqual((await res.json()).archived, ["old"]);
@@ -3355,8 +3357,9 @@ test("enlarging writes past the tasks byte budget: 507 + archive recovery", asyn
   assert.equal(res.status, 201);
   assert.equal((await res.json()).deduplicated, false);
 
-  // result: refused whole (task still running, key unconsumed),
-  // identical resubmission succeeds after archiving
+  // result: the payload spills to a per-task record in the same
+  // commit instead of 507ing -- completion never needs an
+  // archive/cancel first, and reads hydrate the payload back
   store = new Map([["tasks", seedNearBudget([
     baseTask({ id: "old", status: "done", finished_at: 2000 }),
     baseTask({ id: "run", status: "running", claimed_by: "w",
@@ -3367,19 +3370,35 @@ test("enlarging writes past the tasks byte budget: 507 + archive recovery", asyn
     claim_id: "c1", ok: true, result: "y".repeat(20000),
     idempotency_key: "res-cap" };
   res = await post(h, "/api/message", resultBody);
-  assert.equal(res.status, 507);
-  assert.equal(store.get("tasks").find(t => t.id === "run").status,
-    "running");
-  assert.ok(![...store.keys()].some(k => k.startsWith("processed:")));
-  await post(h, "/api/maintenance/archive", { task_ids: ["old"] });
-  res = await post(h, "/api/message", resultBody);
   assert.equal(res.status, 200);
   body = await res.json();
   assert.equal(body.deduplicated, false);
   assert.equal(body.status, "done");
+  const storedRun = store.get("tasks").find(t => t.id === "run");
+  assert.equal(storedRun.result, "");  // spilled out of the tasks value
+  assert.equal(storedRun._spilled_payload_v1, true);
+  assert.equal(store.get("task-payload:run").result.length, 20000);
+  assert.ok(bytesOf(store.get("tasks")) <= BUDGET_BYTES);
+  let listed = await (await get(h, "/api/tasks")).json();
+  assert.equal(listed.tasks.find(t => t.id === "run").result.length,
+    20000);
+  // replay deduplicates; archive keeps the payload record and
+  // stores the body stripped; unarchive hydrates it back
+  res = await post(h, "/api/message", resultBody);
+  assert.equal((await res.json()).deduplicated, true);
+  res = await post(h, "/api/maintenance/archive", { task_ids: ["run"] });
+  assert.deepEqual((await res.json()).archived, ["run"]);
+  assert.equal(store.get("archived:run").result, "");
+  assert.equal(store.get("task-payload:run").result.length, 20000);
+  res = await post(h, "/api/maintenance/unarchive",
+    { task_ids: ["run"] });
+  assert.deepEqual((await res.json()).restored, ["run"]);
+  listed = await (await get(h, "/api/tasks")).json();
+  assert.equal(listed.tasks.find(t => t.id === "run").result.length,
+    20000);
 
-  // ledger, approve, input_required, claim: every other enlarging
-  // path is refused the same way and leaves state untouched
+  // ledger, approve, input_required: enlarging owner/worker
+  // writes may not eat the transition reserve, refused whole
   store = new Map([["tasks", seedNearBudget(
     [baseTask({ id: "p" })], 5000)]]);
   h = hubOfStore(store);
@@ -3528,6 +3547,16 @@ test("quota yield only to a currently eligible high-quota worker", async () => {
   // identity without assigned caps/ceiling: the card decides
   h = scenario({ low: lowSpec, high: HIGH }, card("high"));
   assert.equal((await post(h, "/api/claim", {}, low)).status, 204);
+
+  // ceiling wider than the registered card: high's identity
+  // allows coding+review but its card (and claims) only declare
+  // review, so it can never take the coding task -- low must
+  // not yield to the ceiling alone (intersection, Python parity)
+  h = scenario({ low: lowSpec,
+      high: { token: HIGH, capabilities: ["coding", "review"] } },
+    card("high", { capabilities: ["review"] }));
+  assert.equal((await post(h, "/api/claim", {}, low)).status, 200);
+  assert.equal(h.store.get("tasks")[0].claimed_by, "low");
 });
 
 test("notification retry never writes back the pre-wait snapshot", async () => {
@@ -3577,13 +3606,23 @@ test("in-progress notification: not re-sent, still pending_count", async () => {
   const origFetch = globalThis.fetch;
   globalThis.fetch = () => {
     calls++;
+    // Only the first send blocks. A duplicate send (the bug
+    // this guards) returns immediately so the calls===1
+    // assertion below fails instead of the test hanging on a
+    // second never-released promise.
+    if (calls > 1) return Promise.resolve(new Response("ok"));
     return new Promise(resolve => {
       release = () => resolve(new Response("ok"));
     });
   };
   try {
     const first = post(h, "/api/maintenance/retry-notifications", {});
-    while (!release) await new Promise(r => setTimeout(r, 1));
+    const deadline = Date.now() + 5000;
+    while (!release) {
+      assert.ok(Date.now() < deadline,
+        "first notification send never reached the webhook");
+      await new Promise(r => setTimeout(r, 1));
+    }
     // explicit: skipped in_progress, no second send, counted
     let retry = await (await post(h,
       "/api/maintenance/retry-notifications",
@@ -3603,6 +3642,7 @@ test("in-progress notification: not re-sent, still pending_count", async () => {
     assert.equal(retry.pending_count, 0);
     assert.equal(calls, 1);
   } finally {
+    release?.();  // never leave the first send blocked on failure
     globalThis.fetch = origFetch;
   }
 });
@@ -3643,4 +3683,166 @@ test("unarchive transaction: delete failure rolls back landed puts", async () =>
   assert.equal(store.has("archived:ok"), false);
   assert.equal(store.has("archived-meta:ok"), false);
   assert.equal(store.get("archived_count"), 0);
+});
+
+test("admission reserve: accepted pending tasks claim and complete at capacity", async () => {
+  // Two pending tasks (b depends on a) admitted under the
+  // invariant storage bytes + 1024/non-terminal <= budget,
+  // padded to just under it (slack covers normalize backfill).
+  const tasks = [baseTask({ id: "a" }),
+                 baseTask({ id: "b", depends_on: ["a"] })];
+  const target = BUDGET_BYTES - 2 * 1024 - 1500;
+  tasks[0].context = "x".repeat(target - bytesOf(tasks));
+  const store = new Map([
+    ["tasks", tasks],
+    ["archived:old", baseTask({ id: "old", status: "done",
+      finished_at: 2000, context: "x".repeat(5000) })],
+    ["archived_count", 1],
+  ]);
+  const h = hubOfStore(store);
+
+  // Creating another task would eat the reserve: refused whole,
+  // key unconsumed. Restoring a terminal task may not eat it
+  // either: skipped storage_limit, still archived.
+  let res = await post(h, "/api/tasks",
+    { title: "new", prompt: "p", idempotency_key: "reserve-1" });
+  assert.equal(res.status, 507);
+  assert.equal((await res.json()).reserved_bytes, 3 * 1024);
+  assert.deepEqual(store.get("tasks").map(t => t.id), ["a", "b"]);
+  res = await (await post(h, "/api/maintenance/unarchive",
+    { task_ids: ["old"] })).json();
+  assert.deepEqual(res.restored, []);
+  assert.deepEqual(res.skipped, { old: "storage_limit" });
+  assert.equal(store.has("archived:old"), true);
+
+  // a claims (reserve covers lease fields), heartbeats with a
+  // worst-case escaped next_action, and completes with a near-
+  // maximal result+artifacts payload (spilled, same commit).
+  const claimA = await (await post(h, "/api/claim",
+    { worker: "w1" })).json();
+  assert.equal(claimA.task.id, "a");
+  res = await post(h, "/api/message", { type: "heartbeat",
+    task_id: "a", worker: "w1",
+    progress: { completion: 50, next_action: "\u0001".repeat(500) } });
+  assert.equal(res.status, 200);
+  const storedA = store.get("tasks").find(t => t.id === "a");
+  assert.ok(bytesOf(storedA.progress_ledger.next_action) <= 512);
+  res = await post(h, "/api/message", { type: "result",
+    task_id: "a", worker: "w1", ok: true,
+    result: "y".repeat(45000),
+    artifacts: [{ name: "r",
+                  url: "https://example.com/" + "u".repeat(4000) }] });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).status, "done");
+
+  // b claims next in the chain -- a is terminal but NOT
+  // archived (b depended on it) and nothing was canceled --
+  // and completes with another maximal payload.
+  const claimB = await (await post(h, "/api/claim",
+    { worker: "w1" })).json();
+  assert.equal(claimB.task.id, "b");
+  res = await post(h, "/api/message", { type: "result",
+    task_id: "b", worker: "w1", ok: true,
+    result: "z".repeat(45000) });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).status, "done");
+  assert.ok(bytesOf(store.get("tasks")) <= BUDGET_BYTES);
+  const listed = await (await get(h, "/api/tasks")).json();
+  assert.equal(listed.tasks.find(t => t.id === "a").result.length, 45000);
+  assert.equal(listed.tasks.find(t => t.id === "a")
+    .artifacts[0].url.length, 4020);
+  assert.equal(listed.tasks.find(t => t.id === "b").result.length, 45000);
+
+  // Reserves released with the terminal tasks: the refused
+  // create now fits under its original idempotency key.
+  res = await post(h, "/api/tasks",
+    { title: "new", prompt: "p", idempotency_key: "reserve-1" });
+  assert.equal(res.status, 201);
+  assert.equal((await res.json()).deduplicated, false);
+});
+
+test("refused claim card cannot leak into a concurrent archive commit", async () => {
+  // Archive request B starts and waits for its body; claim A
+  // then stages a new worker card but is refused 507 (legacy
+  // set seeded at the budget, no reserve). B's commit must not
+  // carry A's card into storage / occupy a registration slot.
+  const store = new Map([["tasks", seedNearBudget([
+    baseTask({ id: "old", status: "done", finished_at: 2000 }),
+    baseTask({ id: "p" }),
+  ], 10)]]);
+  const h = hubOfStore(store);
+  let controller;
+  const stream = new ReadableStream({ start(c) { controller = c; } });
+  const archivePromise = h.fetch(new Request(
+    "https://localhost/api/maintenance/archive",
+    { method: "POST", headers: { "content-type": "application/json" },
+      body: stream, duplex: "half" }));
+  await new Promise(r => setTimeout(r, 10));  // B is waiting on body
+  const claim = await post(h, "/api/claim", { worker: "newcomer" });
+  assert.equal(claim.status, 507);
+  assert.equal(store.get("tasks").find(t => t.id === "p").status,
+    "pending");
+  assert.equal(store.has("workers"), false);
+  controller.enqueue(new TextEncoder().encode(
+    JSON.stringify({ task_ids: ["old"] })));
+  controller.close();
+  const archive = await (await archivePromise).json();
+  assert.deepEqual(archive.archived, ["old"]);
+  assert.equal(store.has("workers"), false);  // A's card discarded
+  // Space freed: the same claim now succeeds and commits the
+  // card atomically with the lease.
+  const retry = await (await post(h, "/api/claim",
+    { worker: "newcomer" })).json();
+  assert.equal(retry.task.id, "p");
+  assert.ok(store.get("workers").newcomer);
+  assert.equal(store.get("tasks").find(t => t.id === "p").claimed_by,
+    "newcomer");
+});
+
+test("delivered notification clears recovery-pending in outputs", async () => {
+  const store = new Map([
+    ["tasks", [
+      // executor replay delivered after owner retry failed:
+      // notified record exists, stored flag still pending
+      baseTask({ id: "a", status: "done", finished_at: 2000,
+                 notified: false, notification_recovery_pending: true,
+                 claimed_by: "w" }),
+      // genuinely undelivered: recovery record, no delivery
+      baseTask({ id: "b", status: "done", finished_at: 2000,
+                 notified: false, notification_recovery_pending: true,
+                 claimed_by: "w" }),
+      baseTask({ id: "c", status: "done", finished_at: 2000,
+                 notified: true, notification_recovery_pending: true }),
+    ]],
+    ["notified:a", { task_id: "a", ts: 3000 }],
+    ["notification-recovery:b", { task_id: "b", ts: 3000 }],
+  ]);
+  const h = hubOfStore(store);
+  const listed = await (await get(h, "/api/tasks")).json();
+  const byId = Object.fromEntries(listed.tasks.map(t => [t.id, t]));
+  assert.equal(byId.a.notified, true);
+  assert.equal(byId.a.notification_recovery_pending, false);
+  assert.equal(byId.b.notified, false);
+  assert.equal(byId.b.notification_recovery_pending, true);
+  assert.equal(byId.c.notified, true);
+  assert.equal(byId.c.notification_recovery_pending, false);
+});
+
+test("weekly quota reset bound matches Python (max ok, max+1 rejected)", async () => {
+  const h = hub();
+  const MAX = 253402300799;  // coordinator/queue.py QUOTA_RESETS_AT_MAX
+  let res = await post(h, "/api/workers",
+    { worker: "w", weekly_free_quota_percent: 80,
+      weekly_free_quota_resets_at: MAX });
+  assert.equal(res.status, 201);
+  assert.equal((await res.json()).weekly_free_quota_resets_at, MAX);
+  res = await post(h, "/api/workers",
+    { worker: "w", weekly_free_quota_percent: 80,
+      weekly_free_quota_resets_at: MAX + 1 });
+  assert.equal(res.status, 400);
+  assert.equal(h.store.get("workers").w.weekly_free_quota_resets_at, MAX);
+  res = await post(h, "/api/workers",
+    { worker: "w2", weekly_free_quota_resets_at: MAX + 1 });
+  assert.equal(res.status, 400);
+  assert.equal("w2" in h.store.get("workers"), false);
 });

@@ -1614,7 +1614,16 @@ class TestCodeRabbitPR4(unittest.TestCase):
     once and limit-skipped units are not permanently blocked,
     notification retry skips already-delivered channels per task,
     and a save-failed completion is re-saved by the next retry
-    with recovery reported only after the commit."""
+    with recovery reported only after the commit.
+    Round 9 (Python): legacy Notifier task_finished/notify entries
+    still called (explicit detailed keeps per-channel retry),
+    install.sh checks the ExecStart interpreter is Python 3.12+
+    before overwriting, credential patterns keep trailing-hyphen
+    detection with a bounded scan, quota resets_at upper bound
+    pinned for Worker parity, archive over-limit roots judged
+    from a precomputed closure bitset instead of quadratic
+    re-walks, and partial channel acks tracked as
+    persistence_pending until a save commits."""
     OWNER = "owner-token-0123456789abcdef01234"
     SHARED = "shared-token-0123456789abcdef0123"
     W2 = "worker2-token-0123456789abcdef012"
@@ -4687,5 +4696,298 @@ class TestCodeRabbitPR4(unittest.TestCase):
             self.assertEqual(out["settled"], [task.id])
             self.assertEqual(out["delivered"], [])
             self.assertEqual(out["persistence_pending"], [])
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_legacy_notifier_entries_still_called(self):
+        # Round 9 #6: a Notifier subclass overriding only
+        # task_finished() or only notify() keeps that entry; the
+        # inherited detailed path must not bypass it, and an empty
+        # built-in channel list must not settle it sight unseen.
+        from coordinator import Notifier
+        from coordinator.notify import deliver_task_finished_detailed
+        q = TaskQueue(); task = q.add("T", "p")
+        task.status = TaskStatus.DONE; task.result = "ok"
+
+        class LegacyFinished(Notifier):
+            def __init__(self, **kw):
+                super().__init__(**kw); self.calls = []
+            def task_finished(self, t):
+                self.calls.append(t.id); return ["custom"]
+        legacy = LegacyFinished()  # no built-in channel configured
+        outcome = deliver_task_finished_detailed(legacy, task)
+        self.assertTrue(outcome["settled"])
+        self.assertEqual(outcome["sent"], ["custom"])
+        self.assertEqual(legacy.calls, [task.id])
+        # already delivered on record: not called again
+        outcome = deliver_task_finished_detailed(legacy, task)
+        self.assertTrue(outcome["settled"])
+        self.assertEqual(legacy.calls, [task.id])
+
+        # legacy entry reporting no send is a failure, not settled
+        class LegacyEmpty(Notifier):
+            def task_finished(self, t):
+                return []
+        task2 = q.add("T2", "p"); task2.status = TaskStatus.DONE
+        self.assertFalse(
+            deliver_task_finished_detailed(LegacyEmpty(), task2)["settled"])
+
+        # built-in channel configured: the override still wins and
+        # the built-in sender is never invoked
+        def boom(url, payload, headers=None):
+            raise AssertionError("built-in sender must not run")
+        legacy = LegacyFinished(
+            webhook_url="https://example.com/hook", sender=boom)
+        legacy.task_finished = lambda t: ["webhook"]
+        task3 = q.add("T3", "p"); task3.status = TaskStatus.DONE
+        outcome = deliver_task_finished_detailed(legacy, task3)
+        self.assertTrue(outcome["settled"])
+        self.assertEqual(outcome["delivered_channels"], ["webhook"])
+
+        # notify()-only override, current and older signatures
+        class LegacyNotify(Notifier):
+            def __init__(self):
+                super().__init__(); self.calls = []
+            def notify(self, title, body, event="task", task_id=""):
+                self.calls.append((title, body, event, task_id))
+                return ["custom"]
+        notifier = LegacyNotify()
+        task4 = q.add("T4", "p"); task4.status = TaskStatus.DONE
+        task4.result = "done-body"
+        outcome = deliver_task_finished_detailed(notifier, task4)
+        self.assertTrue(outcome["settled"])
+        self.assertEqual(notifier.calls[0][1:], ("done-body", "task_done",
+                                                 task4.id))
+        class LegacyNotifyOld(Notifier):
+            def notify(self, title, body):
+                return ["custom"]
+        task5 = q.add("T5", "p"); task5.status = TaskStatus.DONE
+        self.assertTrue(deliver_task_finished_detailed(
+            LegacyNotifyOld(), task5)["settled"])
+
+        # explicit detailed override keeps per-channel retry: the
+        # second call sees the first call's delivered record
+        class Detailed(Notifier):
+            def __init__(self):
+                super().__init__(); self.seen = []
+            def task_finished_detailed(self, t):
+                self.seen.append(
+                    list(t.notification_delivered_channels))
+                if not self.seen[-1]:
+                    return {"configured": ["bark", "webhook"],
+                            "sent": ["bark"], "failed": ["webhook"],
+                            "skipped": []}
+                return {"configured": ["bark", "webhook"],
+                        "sent": ["webhook"], "failed": [],
+                        "skipped": ["bark"]}
+        detailed = Detailed()
+        task6 = q.add("T6", "p"); task6.status = TaskStatus.DONE
+        self.assertFalse(
+            deliver_task_finished_detailed(detailed, task6)["settled"])
+        self.assertTrue(
+            deliver_task_finished_detailed(detailed, task6)["settled"])
+        self.assertEqual(detailed.seen, [[], ["bark"]])
+
+        # owner retry route: legacy entry with no built-in channel
+        # is called and reported delivered, never settled unseen
+        q = TaskQueue(); task = q.add("T", "p")
+        task.status = TaskStatus.DONE
+        legacy = LegacyFinished()
+        srv, base = self._srv(q, owner_token=self.OWNER, notifier=legacy)
+        try:
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertEqual(out["delivered"], [task.id])
+            self.assertEqual(out["settled"], [])
+            self.assertTrue(task.notified)
+            self.assertEqual(legacy.calls, [task.id])
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_credential_trailing_hyphen_still_detected(self):
+        # Round 9 #8: token bodies ending in "-" (a non-word char)
+        # must still match; the possessive quantifier eats the
+        # hyphen, so a trailing \b would never be found. Fake
+        # credential shapes only.
+        from coordinator.protocol import contains_secret, validate_result
+        samples = [
+            "ghp_" + "a" * 12 + "-",
+            "github_pat_" + "a" * 12 + "-",
+            "sk_live_" + "a" * 12 + "-",
+            "sk-" + "a" * 20 + "-",
+            "12345678:AA" + "a" * 30 + "-",
+            "eyJ" + "a" * 10 + "." + "b" * 10 + "." + "c" * 10 + "-",
+        ]
+        for sample in samples:
+            for suffix in ("", " ", ".", ")", "\nnext"):
+                self.assertTrue(contains_secret(sample + suffix),
+                                sample[:16] + repr(suffix))
+        # below the body-length floor even counting the hyphen:
+        # still clean
+        self.assertFalse(contains_secret("ghp_" + "a" * 10 + "-"))
+        self.assertFalse(contains_secret("sk-" + "a" * 18 + "-"))
+        # result guard rejects the trailing-hyphen shape too
+        q = TaskQueue(); t = q.add("T", "p")
+        reason = validate_result(
+            t, {"ok": True, "result": "leaked " + samples[0]})
+        self.assertIn("credential", reason)
+
+    def test_install_checks_execstart_python_before_overwriting(self):
+        # Round 9 #7: install.sh checks the ExecStart interpreter
+        # (not PATH python3) for Python >= 3.12 BEFORE touching
+        # the install dir; a too-old interpreter leaves the old
+        # program and env untouched.
+        import os, shutil, subprocess, tempfile
+        from pathlib import Path
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            src, dst, env_file = tmp / "src", tmp / "dst", tmp / "env"
+            (src / "deploy").mkdir(parents=True)
+            shutil.copytree(root / "coordinator", src / "coordinator",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            for name in ("worker_client.py", "app.py",
+                         "orchestrator_demo.py"):
+                shutil.copy(root / name, src / name)
+            for name in ("install.sh", "muse-coordinator.service",
+                         "muse-coordinator.env.example"):
+                shutil.copy(root / "deploy" / name, src / "deploy" / name)
+            (dst / "coordinator").mkdir(parents=True)
+            sentinel = dst / "coordinator" / "old-program.txt"
+            sentinel.write_text("old")
+            fake = tmp / "fake-python"
+            service = src / "deploy" / "muse-coordinator.service"
+            service.write_text(service.read_text().replace(
+                "ExecStart=/usr/bin/python3",
+                f"ExecStart={fake}"))
+            env = {**os.environ, "MUSE_SKIP_SYSTEMD": "1",
+                   "MUSE_INSTALL_DIR": str(dst),
+                   "MUSE_ENV_FILE": str(env_file),
+                   "COORDINATOR_TOKEN": "t" * 40,
+                   "COORDINATOR_OWNER_TOKEN": "o" * 40}
+            # too-old interpreter: refuses, nothing overwritten
+            fake.write_text("#!/bin/sh\n"
+                            "if [ \"$1\" = \"--version\" ]; then\n"
+                            "  echo 'Python 3.9.25'; exit 0; fi\n"
+                            "exit 1\n")
+            fake.chmod(0o755)
+            run = subprocess.run(["sh", "deploy/install.sh"], cwd=src,
+                                 env=env, capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("3.12", run.stderr)
+            self.assertTrue(sentinel.exists())
+            self.assertFalse(env_file.exists())
+            # acceptable interpreter: install proceeds and replaces
+            fake.write_text("#!/bin/sh\nexit 0\n")
+            fake.chmod(0o755)
+            run = subprocess.run(["sh", "deploy/install.sh"], cwd=src,
+                                 env=env, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertFalse(sentinel.exists())
+            self.assertTrue((dst / "coordinator" / "notify.py").exists())
+
+    def test_archive_long_chain_limit_not_quadratic(self):
+        # Round 9 #10: 10000-task terminal chain, limit 5000.
+        # Over-limit roots are judged from the precomputed closure
+        # bitset, not by re-walking 5001 units per root under the
+        # queue lock (the old walk took ~14s in isolation).
+        import time as _time
+        q = TaskQueue(); ids = []; prev = None
+        for i in range(10000):
+            t = q.add(f"T{i}", "p",
+                      depends_on=[prev] if prev else None)
+            t.status = TaskStatus.DONE; t.notified = True
+            t.finished_at = 1000.0 + i
+            ids.append(t.id); prev = t.id
+        start = _time.monotonic()
+        out = q.archive_terminal(limit=5000)
+        self.assertLess(_time.monotonic() - start, 2.0)
+        # downstream half archives whole; upstream half stays
+        self.assertEqual(set(out["archived"]), set(ids[5000:]))
+        self.assertEqual(out["active_count"], 5000)
+        self.assertEqual(out["archived_count"], 5000)
+        # smaller downstream unit still moves in the same call,
+        # and a closure shrunk by an earlier archive re-judges
+        q = TaskQueue()
+        p = q.add("P", "p"); a = q.add("A", "p", depends_on=[p.id])
+        b = q.add("B", "p", depends_on=[a.id])
+        for t in (p, a, b):
+            t.status = TaskStatus.DONE; t.notified = True
+        out = q.archive_terminal(limit=1, task_ids=[p.id, a.id, b.id])
+        self.assertEqual(out["archived"], [b.id])
+        self.assertEqual(out["skipped"],
+                         {p.id: "limit", a.id: "limit"})
+        q = TaskQueue()
+        v = q.add("V", "p"); a = q.add("A", "p", depends_on=[v.id])
+        for t in (v, a):
+            t.status = TaskStatus.DONE; t.notified = True
+        out = q.archive_terminal(limit=2, task_ids=[a.id, v.id])
+        self.assertEqual(out["archived"], [a.id, v.id])
+
+    def test_partial_channel_ack_is_persistence_pending(self):
+        # Round 9 #11: bark delivered, webhook failed, save fails
+        # -> 500 with the task in persistence_pending (not []),
+        # task still un-notified; tracking clears only after a
+        # commit lands, and bark is never re-sent meanwhile.
+        from coordinator import Notifier
+        attempts = []; state = {"webhook_down": True}
+        def sender(url, payload, headers=None):
+            channel = "webhook" if "example.com" in url else "bark"
+            attempts.append(channel)
+            if channel == "webhook" and state["webhook_down"]:
+                raise OSError("503")
+        class FlakyStore:
+            fail = True
+            def save(self, queue):
+                if FlakyStore.fail:
+                    raise OSError("disk full")
+        q = TaskQueue(); task = q.add("T", "p")
+        task.status = TaskStatus.DONE; task.claimed_by = "w"
+        srv, base = self._srv(
+            q, store=FlakyStore(), owner_token=self.OWNER,
+            notifier=Notifier(bark_key="k",
+                              webhook_url="https://example.com/hook",
+                              sender=sender))
+        try:
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual(code, 500)
+            self.assertEqual(out["failed"], [task.id])
+            self.assertEqual(out["persistence_pending"], [task.id])
+            self.assertFalse(task.notified)
+            self.assertEqual(task.notification_delivered_channels,
+                             ["bark"])
+            self.assertEqual(q.notification_channel_unpersisted(),
+                             {task.id: ["bark"]})
+            self.assertEqual(attempts, ["bark", "webhook"])
+            # save still failing, webhook still down: only webhook
+            # is re-attempted, ack stays tracked and reported
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual(code, 500)
+            self.assertEqual(out["persistence_pending"], [task.id])
+            self.assertEqual(attempts, ["bark", "webhook", "webhook"])
+            # disk recovers while webhook is still down: the ack
+            # commits, tracking clears, task stays pending
+            FlakyStore.fail = False
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual((code, out["failed"]), (200, [task.id]))
+            self.assertEqual(out["persistence_pending"], [])
+            self.assertEqual(q.notification_channel_unpersisted(), {})
+            self.assertFalse(task.notified)
+            # webhook recovers: only webhook sent, now settled
+            state["webhook_down"] = False
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual((code, out["delivered"]), (200, [task.id]))
+            self.assertTrue(task.notified)
+            self.assertEqual(attempts.count("bark"), 1)
         finally:
             srv.shutdown(); srv.server_close()

@@ -12,7 +12,7 @@ VPS 版与 Cloudflare Worker 版使用同一套 API，适合需要自托管数�
 ## 1. 准备
 
 - 一台 Debian/Ubuntu VPS，具备 `sudo` 权限。
-- systemd 方式需要 Python 3；Docker 方式需要 Docker Engine 与 Compose 插件。
+- systemd 方式需要 Python 3.12+（与 README 徽章、Docker 镜像一致；凭据扫描的占有量词本身需 3.11+）；`deploy/install.sh` 会在覆盖旧程序前检查 systemd `ExecStart` 实际使用的解释器版本，不合格直接退出、旧服务原样保留。Docker 方式需要 Docker Engine 与 Compose 插件。
 - 若对外提供服务，准备已解析到 VPS 的域名与 HTTPS 证书。
 
 ```bash
