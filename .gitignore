@@ -3,3 +3,7 @@ __pycache__/
 .wrangler/
 cloudflare-worker/.wrangler/
 config.py
+.dev.vars
+cloudflare-worker/.dev.vars
+.env
+deploy/.env

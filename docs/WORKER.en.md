@@ -6,6 +6,30 @@ The Cloudflare Worker edition is the collaboration hub: a Durable Object provide
 
 > Every value below is a placeholder. Store the real token only as a Cloudflare Secret; never commit it or put it in task content or chat logs.
 
+## 0. Automatic deployment (recommended)
+
+### One-click button
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker)
+
+Cloudflare forks the repo to your GitHub, reads `cloudflare-worker/wrangler.toml`, provisions the Durable Object automatically, and prompts for `COORDINATOR_TOKEN` on the setup page (declared in `cloudflare-worker/.dev.vars.example`; generate one with `openssl rand -hex 32`, save it in your password manager, never use the placeholder). Note the `*.workers.dev` URL and verify per section 5. Later updates to your fork redeploy via Workers Builds.
+
+### GitHub Actions
+
+`.github/workflows/deploy-worker.yml` runs the Worker tests and `wrangler deploy` on pushes to `main` touching `cloudflare-worker/**`, or on manual `workflow_dispatch`. Add under Settings → Secrets and variables → Actions:
+
+- `CLOUDFLARE_API_TOKEN`: Cloudflare API token with Workers Scripts: Edit on the target account.
+- `CLOUDFLARE_ACCOUNT_ID`: target Cloudflare account ID.
+- `COORDINATOR_TOKEN` (optional): synced as the Worker secret on each deploy; omit to keep the existing secret.
+
+Without the two Cloudflare secrets the job skips deployment cleanly. Note: pushing files under `.github/workflows/` with a token requires the `workflow` scope; without it, create the file in the GitHub web UI instead.
+
+### Workers Builds (git integration)
+
+Alternatively connect the repo in the Cloudflare dashboard (Worker → Settings → Builds): root directory `cloudflare-worker`, deploy command `npx wrangler deploy`. Every push then deploys automatically.
+
+Manual deployment is covered in sections 1-4 below.
+
 ## 1. Prerequisites
 
 - A Cloudflare account with Workers enabled.

@@ -1,1 +1,20 @@
-{"name":"muse-task-coordinator-worker","private":true,"type":"module","scripts":{"test":"node --test test/*.test.mjs","dev":"wrangler dev","deploy":"wrangler deploy"}}
+{
+  "name": "muse-task-coordinator-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "cloudflare": {
+    "bindings": {
+      "COORDINATOR_TOKEN": {
+        "description": "Required. Long random Bearer token for the hub API, e.g. output of `openssl rand -hex 32`. Save it in your password manager."
+      },
+      "MAX_RETRIES": {
+        "description": "Optional. Max task retries (default 2)."
+      }
+    }
+  }
+}

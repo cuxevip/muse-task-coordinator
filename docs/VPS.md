@@ -23,7 +23,19 @@ python3 -m unittest discover -s tests
 
 ## 2. 方式一：systemd 安装
 
-在仓库根目录运行一键安装脚本：
+### 一键自动部署（推荐）
+
+在 VPS 上以 root 运行一条命令即可：自动装 git/python3、克隆源码、生成随机令牌（只显示一次，请存入密码管理器）、安装并启动 systemd 服务、做健康检查。再次运行同一条命令即更新（拉最新代码、重装、重启），已有令牌与数据库不覆盖：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh
+```
+
+也可运行命令时用环境变量 COORDINATOR_TOKEN 预置自己的令牌（不要写进脚本或仓库）。脚本源码在 `deploy/bootstrap.sh` + `deploy/install.sh`，介意管道执行可先下载审阅再运行。部署后按下面「启动并验证」检查，并配 HTTPS 反向代理对外。
+
+### 手动安装
+
+在仓库根目录运行安装脚本：
 
 ```bash
 sudo sh deploy/install.sh
@@ -33,8 +45,8 @@ sudo sh deploy/install.sh
 
 - 创建系统用户 `coordinator`（无登录 shell）；
 - 把 `coordinator/`、`worker_client.py` 与 `app.py` 复制到 `/opt/muse-task-coordinator/`；
-- 首次安装时把示例配置复制为 `/etc/muse-coordinator.env` 并设为 `600`；
-- 安装并启用 `muse-coordinator` systemd 服务，但不会替你生成或填入令牌。
+- 首次安装时把示例配置复制为 `/etc/muse-coordinator.env` 并设为 `600`，令牌为空/占位符时自动生成随机令牌并只显示一次（已有真实令牌保留）；
+- 安装、启用并启动 `muse-coordinator` systemd 服务，最后做 `/health` 健康检查。
 
 生成随机长令牌并存入密码管理器，再编辑配置：
 

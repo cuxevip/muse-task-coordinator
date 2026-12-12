@@ -6,6 +6,30 @@ Cloudflare Worker 版是协作中枢：Durable Object 单写队列保存任务�
 
 > 下文全部使用占位符。真实令牌只能放在 Cloudflare Secret 中，不要写进仓库、任务内容或聊天记录。
 
+## 0. 自动部署（推荐）
+
+### 一键按钮
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker)
+
+点按钮后 Cloudflare 会把仓库 fork 到你的 GitHub、读 `cloudflare-worker/wrangler.toml` 自动开通 Durable Object，并在设置页提示填写 `COORDINATOR_TOKEN`（来自 `cloudflare-worker/.dev.vars.example`；先用 `openssl rand -hex 32` 生成并存入密码管理器，不要用示例占位符）。部署完成后记下 `*.workers.dev` 地址，按第 5 节验证。之后 fork 仓库更新会经 Workers Builds 自动重新部署。
+
+### GitHub Actions 自动部署
+
+仓库自备 `.github/workflows/deploy-worker.yml`：推送 `main` 且 `cloudflare-worker/**` 有变更、或手动 `workflow_dispatch` 时，先跑 Worker 测试再 `wrangler deploy`。在仓库 Settings → Secrets and variables → Actions 添加：
+
+- `CLOUDFLARE_API_TOKEN`：Cloudflare API Token，权限 Workers Scripts: Edit（只给目标账号）。
+- `CLOUDFLARE_ACCOUNT_ID`：目标 Cloudflare 账号 ID。
+- `COORDINATOR_TOKEN`（可选）：设置后每次部署同步为 Worker Secret；不设置则保留控制台已有 Secret。
+
+没配 Cloudflare 两个 Secret 时任务自动跳过部署（不报红）。注意：用令牌推送 `.github/workflows/` 文件需要令牌带 `workflow` 权限；没有该权限时，在 GitHub 网页端新建该文件（内容见仓库同路径文件）即可。
+
+### Workers Builds（Cloudflare 控制台连 Git）
+
+也可在 Cloudflare 控制台 Workers → 你的 Worker → Settings → Builds 连接 GitHub 仓库：根目录填 `cloudflare-worker`，部署命令 `npx wrangler deploy`。之后每次推送自动部署，无需 GitHub Actions。
+
+手动部署见下面第 1–4 节。
+
 ## 1. 准备
 
 - 一个 Cloudflare 账号，并已开通 Workers。

@@ -1,6 +1,6 @@
 # Muse Task Coordinator
 
-Current version v0.6.0 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Examples](docs/EXAMPLES.md)
+Current version v0.6.1 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Examples](docs/EXAMPLES.md)
 
 Automated multi-Muse task dispatch and collaboration: queue + parallel sub-agents + protocol + web board.
 
@@ -26,7 +26,9 @@ curl -X POST localhost:9529/api/message -d '{"type":"result","task_id":"<id>","w
 ```
 
 ## Deploy a hub
-- Cloudflare Worker: `cloudflare-worker/` (wrangler deploy + secret token; full guide in [docs/WORKER.en.md](docs/WORKER.en.md))
+- Cloudflare Worker one-click: [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker) (fill in `COORDINATOR_TOKEN` on the setup page; the Durable Object is provisioned automatically. GitHub Actions auto-deploy is also supported, see [docs/WORKER.en.md](docs/WORKER.en.md))
+- VPS one-click: `curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh` (installs deps, generates a token, starts the service, health-checks; rerun to update, see [docs/VPS.en.md](docs/VPS.en.md))
+- Cloudflare Worker manual: `cloudflare-worker/` (wrangler deploy + secret token; full guide in [docs/WORKER.en.md](docs/WORKER.en.md))
 - VPS: `sudo sh deploy/install.sh` (systemd; full guide in [docs/VPS.en.md](docs/VPS.en.md)); or Docker: `cd deploy && cp muse-coordinator.env.example .env && chmod 600 .env` (chmod before writing the token; then edit `.env` and run `docker compose up -d --build`; stdlib-only image, SQLite named volume)
 - Backup: `sh deploy/backup_sqlite.sh` (SQLite online backup, 14-day retention); full deployment/backup/security guide in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 - Collaborator: `python3 worker_client.py --hub <hub> --token <token> --worker muse-2 --caps research,coding --command '<agent command>'`

@@ -23,6 +23,20 @@ python3 -m unittest discover -s tests
 
 ## 2. Option A: systemd installation
 
+### One-click automatic deployment (recommended)
+
+One command as root on the VPS: installs git/python3, clones the source, generates a random token (shown once; save it in your password manager), installs and starts the systemd service, and health-checks it. Rerunning the same command updates in place; the existing token and database are kept:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh
+```
+
+
+You can also preset your own token via the COORDINATOR_TOKEN environment variable when running the command (never commit it). Sources are `deploy/bootstrap.sh` + `deploy/install.sh`; download and review first if you dislike piping to a shell. Then verify as below and put an HTTPS reverse proxy in front.
+
+### Manual install
+
+
 Run the installer from the repository root:
 
 ```bash
@@ -33,8 +47,8 @@ The script:
 
 - creates the `coordinator` system user with a nologin shell;
 - copies `coordinator/`, `worker_client.py`, and `app.py` to `/opt/muse-task-coordinator/`;
-- on first install, copies the example config to `/etc/muse-coordinator.env` with mode `600`;
-- installs and enables the `muse-coordinator` systemd service, without generating or filling in a token for you.
+- on first install, copies the example config to `/etc/muse-coordinator.env` with mode `600` and generates a random token (shown once) if it is empty or still a placeholder; an existing real token is kept;
+- installs, enables, and starts the `muse-coordinator` systemd service, then health-checks `/health`.
 
 Generate a long random token, save it in your password manager, and edit the config:
 
