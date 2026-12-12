@@ -20,13 +20,16 @@ class Task:
     created_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
     depends_on: list = field(default_factory=list)
+    context: str = ""        # self-contained background for collaborators
+    claimed_by: str = ""
+    heartbeat_at: float = 0.0
 
 class TaskQueue:
     """Thread-safe task queue with dependency gating."""
     def __init__(self):
         self._tasks={}; self._lock=threading.Lock()
-    def add(self, title, prompt, depends_on=None):
-        t=Task(title=title,prompt=prompt,depends_on=depends_on or [])
+    def add(self, title, prompt, depends_on=None, context=""):
+        t=Task(title=title,prompt=prompt,depends_on=depends_on or [],context=context)
         with self._lock: self._tasks[t.id]=t
         return t
     def get(self, tid):

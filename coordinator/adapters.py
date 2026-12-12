@@ -1,0 +1,49 @@
+"""Worker adapters: plug any executor into the dispatcher.
+
+- EchoAdapter: local demo.
+- SubagentAdapter: spawn_fn(envelope)->handle, poll_fn(handle)->(done, ok, text).
+  Wire spawn_fn to Muse subagent.spawn / any agent runtime; the envelope is
+  self-contained (title+prompt+context) because collaborators share no memory.
+- CommandAdapter: run a shell command, task JSON on stdin, stdout = result.
+- HttpAdapter: POST envelope to a collaborator endpoint, expect result message JSON.
+"""
+import json, subprocess, time, urllib.request
+from .protocol import task_envelope, decode
+
+class EchoAdapter:
+    def __call__(self, task): return f"[{task.title}] {task.prompt}"
+
+class SubagentAdapter:
+    def __init__(self, spawn_fn, poll_fn, poll_interval=2.0, timeout=3600):
+        self.spawn_fn, self.poll_fn = spawn_fn, poll_fn
+        self.poll_interval, self.timeout = poll_interval, timeout
+    def __call__(self, task):
+        handle = self.spawn_fn(task_envelope(task))
+        deadline = time.time() + self.timeout
+        while time.time() < deadline:
+            done, ok, text = self.poll_fn(handle)
+            if done:
+                if ok: return text
+                raise RuntimeError(text or "subagent failed")
+            time.sleep(self.poll_interval)
+        raise TimeoutError(f"subagent timeout: {task.id}")
+
+class CommandAdapter:
+    def __init__(self, command, timeout=3600):
+        self.command, self.timeout = command, timeout
+    def __call__(self, task):
+        p = subprocess.run(self.command, shell=True, input=json.dumps(task_envelope(task)),
+                           capture_output=True, text=True, timeout=self.timeout)
+        if p.returncode != 0: raise RuntimeError(p.stderr.strip() or f"exit {p.returncode}")
+        return p.stdout.strip()
+
+class HttpAdapter:
+    def __init__(self, url, timeout=3600, headers=None):
+        self.url, self.timeout, self.headers = url, timeout, headers or {}
+    def __call__(self, task):
+        req = urllib.request.Request(self.url, data=json.dumps(task_envelope(task)).encode(),
+            headers={"Content-Type": "application/json", **self.headers})
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            msg = decode(r.read().decode())
+        if not msg.get("ok"): raise RuntimeError(msg.get("error", "remote worker failed"))
+        return msg.get("result", "")

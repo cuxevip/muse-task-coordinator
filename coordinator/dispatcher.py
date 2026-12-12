@@ -12,8 +12,8 @@ class Dispatcher:
     worker(task) -> str result. Plug in a Muse subagent spawner,
     an API call, or any callable. Retries failed tasks up to MAX_RETRIES.
     """
-    def __init__(self, queue, worker, max_parallel=MAX_PARALLEL):
-        self.queue=queue; self.worker=worker; self.max_parallel=max_parallel
+    def __init__(self, queue, worker, max_parallel=MAX_PARALLEL, store=None):
+        self.queue=queue; self.worker=worker; self.max_parallel=max_parallel; self.store=store
     def _run_one(self, task):
         task.status=TaskStatus.RUNNING
         try:
@@ -24,6 +24,7 @@ class Dispatcher:
             task.status=TaskStatus.PENDING if task.retries<=MAX_RETRIES else TaskStatus.FAILED
         finally:
             task.finished_at=time.time()
+            if self.store: self.store.save(self.queue)
     def run_all(self, timeout=3600):
         """Run until no pending/running tasks remain. Returns counts."""
         deadline=time.time()+timeout
