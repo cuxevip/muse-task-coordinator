@@ -46,6 +46,10 @@ class HttpAdapter:
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             msg = decode(r.read().decode())
         if not msg.get("ok"): raise RuntimeError(msg.get("error", "remote worker failed"))
-        if msg.get("artifacts"):
-            return {"result": msg.get("result", ""), "artifacts": msg["artifacts"]}
+        if msg.get("artifacts") or "acceptance_passed" in msg:
+            # Dispatcher re-checks the result guardrails (credentials in
+            # artifacts, acceptance attestation) before storing anything.
+            return {"result": msg.get("result", ""),
+                    "artifacts": msg.get("artifacts") or [],
+                    "acceptance_passed": msg.get("acceptance_passed")}
         return msg.get("result", "")

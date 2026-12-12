@@ -169,7 +169,7 @@ curl "$HUB/health"
 
 - 本地测试：`npm test` 使用 Node 内置测试运行器，不需要先部署。
 - 需要回滚时，在 Cloudflare 控制台的 Worker 版本记录中选择上一个正常版本，或检出旧提交后重新 `npx wrangler deploy`。回滚代码不会自动回滚 Durable Object 数据，涉及数据结构变更时先确认兼容性。
-- 轮换令牌：再次运行 `npx wrangler secret put COORDINATOR_TOKEN` 写入新令牌，然后逐个更新协作者；旧令牌在新 Secret 生效后失效，切换时预留短暂停机窗口。
+- 轮换令牌：再次运行 `npx wrangler secret put COORDINATOR_TOKEN` 写入新令牌，然后逐个更新协作者；旧令牌在新 Secret 生效后失效，切换时预留短暂停机窗口。轮换后用旧令牌请求 `/api/tasks` 验证返回 `401`。可选 `npx wrangler secret put COORDINATOR_OWNER_TOKEN`：设置后 approve/cancel/ledger 必须用主人令牌，协作者令牌不能取消或改写他人任务。
 - 查看日志可用 `npx wrangler tail`；日志中不要打印令牌、任务中的凭据或完整敏感结果。
 
 ## 9. 常见问题

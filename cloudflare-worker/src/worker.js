@@ -44,12 +44,37 @@ const mergeArtifacts = (a, b) => normalizeArtifacts([...(a || []), ...(b || [])]
 // Capability / tool labels: list or comma string -> deduped list.
 function normalizeCaps(caps) {
   if (typeof caps === "string") caps = caps.split(",");
-  const out = [];
+  if (!Array.isArray(caps)) caps = [];
+  const out = [], seen = new Set();
   for (const c of caps || []) {
     const v = String(c).trim();
-    if (v && !out.includes(v)) out.push(v);
+    if (v && !seen.has(v)) { seen.add(v); out.push(v); }
   }
   return out;
+}
+// depends_on for NEW tasks: a list of non-empty task-id strings, deduped.
+// Anything else is a caller error rejected before the task or its
+// idempotency key is stored, matching the Python hub's 400.
+function validateDependsOn(v) {
+  if (v == null) return [];
+  if (!Array.isArray(v) ||
+      v.some(d => typeof d !== "string" || !d.trim())) {
+    const e = new Error("depends_on must be a list of task ids");
+    e.status = 400;
+    throw e;
+  }
+  return [...new Set(v.map(d => d.trim()))];
+}
+// Legacy stored depends_on, repaired: keep every valid parent id so the
+// child stays gated until that parent finishes (dropping the whole list
+// would silently un-gate it); junk entries are dropped, a bare string id
+// is kept as a single dependency, other non-lists become no dependencies
+// instead of breaking ready() for every other task.
+function repairDependsOn(v) {
+  if (typeof v === "string") return v.trim() ? [v.trim()] : [];
+  if (!Array.isArray(v)) return [];
+  return [...new Set(v.filter(d => typeof d === "string" && d.trim())
+                      .map(d => d.trim()))];
 }
 const defaultTaskLedger = () => ({ known_facts: [], unknowns: [], assumptions: [], plan: [] });
 const defaultProgressLedger = () => ({ completion: 0, stalled: false, next_action: "" });
@@ -68,9 +93,11 @@ function normalizeTask(t) {
   t.approved_at = t.approved_at ?? null;
   t.created_at = t.created_at || now();
   t.updated_at = t.updated_at || t.created_at;
-  t.depends_on = t.depends_on || [];
+  t.depends_on = repairDependsOn(t.depends_on);
   t.artifacts = t.artifacts || [];
   t.required_capabilities = t.required_capabilities || [];
+  t.claim_id = t.claim_id || "";
+  t.notified = !!t.notified;
   return t;
 }
 function normalizeWorker(w) {
@@ -100,9 +127,8 @@ function workerDict(w, tasks) {
 // A fractional cap (1.5) would admit an extra claim (1 < 1.5); out-of-range
 // values are rejected, not clamped, matching the Python hub's 400.
 function parseMaxConcurrency(v) {
-  let n = NaN;
-  if (typeof v === "string" && /^[+-]?\d+$/.test(v.trim())) n = Number(v.trim());
-  else if (typeof v === "number") n = v;
+  // JSON number only: "2" is rejected, matching the Python hub's 400.
+  const n = typeof v === "number" ? v : NaN;
   if (!Number.isInteger(n) || n < 1 || n > 32) {
     const e = new Error("max_concurrency must be an integer between 1 and 32");
     e.status = 400;
@@ -116,11 +142,18 @@ function parseMaxConcurrency(v) {
 // event record stays far below the Durable Object per-value size limit.
 function capEventDetail(detail) {
   const obj = isObj(detail) ? detail : { value: detail };
+  const enc = new TextEncoder();
   let bytes;
-  try { bytes = new TextEncoder().encode(JSON.stringify(obj)).length; }
+  try { bytes = enc.encode(JSON.stringify(obj)).length; }
   catch { return { truncated: true, reason: "unserializable detail" }; }
   if (bytes <= EVENT_DETAIL_MAX_BYTES) return obj;
-  return { truncated: true, bytes, keys: Object.keys(obj).slice(0, 20) };
+  const keys = Object.keys(obj);
+  const summary = { truncated: true, bytes, keys: keys.slice(0, 20) };
+  // The summary itself must fit the cap: long key names can blow past it
+  // even with few keys, so fall back to size + key count only.
+  if (enc.encode(JSON.stringify(summary)).length > EVENT_DETAIL_MAX_BYTES)
+    return { truncated: true, bytes, key_count: keys.length };
+  return summary;
 }
 
 // Processed idempotency keys live in per-key records (no ever-growing array
@@ -187,12 +220,24 @@ function validateResult(t, body) {
     return "artifacts must be an array";
   if (body.ok && t.acceptance && body.acceptance_passed !== true)
     return "acceptance criteria require acceptance_passed=true";
-  const serialized = JSON.stringify({ result: body.result ?? null,
-    error: body.error ?? null, artifacts: body.artifacts ?? [] });
+  const payload = { result: body.result ?? null,
+    error: body.error ?? null, artifacts: body.artifacts ?? [] };
+  const serialized = JSON.stringify(payload);
   if (new TextEncoder().encode(serialized).length > RESULT_MAX_BYTES)
     return "result payload exceeds 50 KB; upload large output as an artifact and send its URI";
-  if (SECRET_PATTERNS.some(p => p.test(serialized)))
-    return "result appears to contain a credential or private key; redact it before submission";
+  // Scan the raw strings, not the JSON serialization: escaping turns a
+  // newline/tab after "Bearer" into a literal backslash sequence, which
+  // would slip past the credential patterns (Python hub does the same).
+  const stack = [payload];
+  while (stack.length) {
+    const v = stack.pop();
+    if (typeof v === "string") {
+      if (SECRET_PATTERNS.some(p => p.test(v)))
+        return "result appears to contain a credential or private key; redact it before submission";
+    } else if (Array.isArray(v)) stack.push(...v);
+    else if (v && typeof v === "object")
+      for (const [k, val] of Object.entries(v)) stack.push(k, val);
+  }
   return null;
 }
 
@@ -206,6 +251,7 @@ function envelope(t) {
     budget: t.budget, task_ledger: t.task_ledger, progress_ledger: t.progress_ledger,
     stall_count: t.stall_count, input_request: t.input_request,
     idempotency_key: t.idempotency_key || "", artifacts: t.artifacts || [],
+    claim_id: t.claim_id || "",
     required_capabilities: t.required_capabilities || [] } };
 }
 function envelopeWithUpstream(t, tasks) {
@@ -227,6 +273,7 @@ function taskDict(t) {
     stall_count: t.stall_count, input_request: t.input_request,
     approved_at: t.approved_at, created_at: t.created_at, updated_at: t.updated_at,
     finished_at: t.finished_at || 0,
+    claim_id: t.claim_id || "", notified: !!t.notified,
     idempotency_key: t.idempotency_key || "", artifacts: t.artifacts || [],
     required_capabilities: t.required_capabilities || [],
     depends_on: t.depends_on || [] };
@@ -241,7 +288,7 @@ function ready(tasks, capabilities) {
   const byId = new Map(tasks.map(t => [t.id, t]));
   const caps = capabilities == null ? null : new Set(normalizeCaps(capabilities));
   return tasks.filter(t => t.status === "pending" &&
-    t.depends_on.every(d => byId.get(d)?.status === "done") &&
+    repairDependsOn(t.depends_on).every(d => byId.get(d)?.status === "done") &&
     (caps === null || (t.required_capabilities || []).every(c => caps.has(c))))
     .sort((a,b) => (b.priority||0)-(a.priority||0) || a.created_at-b.created_at);
 }
@@ -276,6 +323,7 @@ export class CoordinatorHub {
     this._legacyEventSeqs = new Set();     // seqs still only in the old array
     this._legacyEventsPending = false;
     this._pendingWorkers = null;  // worker card write riding the next persist
+    this._notifyClaims = new Set();  // in-flight terminal notifications
   }
   async load() { return (await this.state.storage.get("tasks")) || []; }
   async loadWorkers() {
@@ -398,23 +446,29 @@ export class CoordinatorHub {
     for (const t of tasks) if (t.status === "running" && t.heartbeat_at && now() - t.heartbeat_at > timeout) {
       this.record(events, "task_requeued", t.id, t.claimed_by, { reason: "heartbeat_expired" });
       t.status = "pending"; t.error = "heartbeat expired, requeued"; t.claimed_by = "";
-      t.heartbeat_at = 0; t.updated_at = now(); changed = true;
+      t.heartbeat_at = 0; t.claim_id = ""; t.updated_at = now(); changed = true;
     }
     return changed;
   }
   // Dependents of a failed/canceled task can never run: fail them transitively.
   cascade(tasks, events, parentId) {
+    // input_required dependents fail too (Python parity): approving one
+    // after its parent failed/canceled must not resurrect it to a
+    // pending state the ready gate can never select.
     for (const t of tasks)
-      if (t.status === "pending" && (t.depends_on || []).includes(parentId)) {
+      if ((t.status === "pending" || t.status === "input_required") &&
+          repairDependsOn(t.depends_on).includes(parentId)) {
         t.status = "failed"; t.error = `dependency ${parentId} failed`;
         t.finished_at = now(); t.updated_at = now();
+        t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
+        t.input_request = null;
         this.record(events, "dependency_failed", t.id, "", { dependency: parentId });
         this.cascade(tasks, events, t.id);
       }
   }
   // Capability card: only fields actually provided overwrite the stored card,
   // so a bare claim never resets a registered max_concurrency / tools / tier.
-  async register(name, card, events) {
+  async register(name, card, events, updateCard = true) {
     card = isObj(card) ? card : {};
     // Validate before touching storage so a rejected card changes nothing.
     const maxConcurrency = card.max_concurrency != null
@@ -423,14 +477,19 @@ export class CoordinatorHub {
     const isNew = !workers[name];
     const w = normalizeWorker(workers[name] ||
       { name, registered_at: now(), tasks_done: 0, tasks_failed: 0 });
-    const caps = card.capabilities ?? card.caps;
-    if (caps != null) w.capabilities = normalizeCaps(caps);
-    if (card.tools != null) w.tools = normalizeCaps(card.tools);
-    if (card.model_tier != null) w.model_tier = String(card.model_tier);
-    if (card.cost_level != null) w.cost_level = String(card.cost_level);
-    if (maxConcurrency !== undefined) w.max_concurrency = maxConcurrency;
-    if (card.meta != null) w.meta = card.meta;
-    if (card.metadata != null) w.metadata = card.metadata;
+    // A direct claim message only reads the card (Python parity): its
+    // capabilities field scopes that one claim and must not overwrite
+    // the registered card -- an explicit [] would erase it.
+    if (updateCard) {
+      const caps = card.capabilities ?? card.caps;
+      if (caps != null) w.capabilities = normalizeCaps(caps);
+      if (card.tools != null) w.tools = normalizeCaps(card.tools);
+      if (card.model_tier != null) w.model_tier = String(card.model_tier);
+      if (card.cost_level != null) w.cost_level = String(card.cost_level);
+      if (maxConcurrency !== undefined) w.max_concurrency = maxConcurrency;
+      if (card.meta != null) w.meta = card.meta;
+      if (card.metadata != null) w.metadata = card.metadata;
+    }
     w.last_seen = now();
     workers[name] = w;
     // Persisted by the caller's next persist(), atomically with its
@@ -447,10 +506,39 @@ export class CoordinatorHub {
         task_id: task.id, title: task.title,
         body: displayText(task.result || task.error || "").slice(0,500) }) }); } catch {}
   }
+  // At-least-once terminal notification without duplicates: delivery is
+  // recorded in a notified:<task_id> record AFTER notify() runs, so a
+  // crash between the result commit and delivery leaves no record and
+  // an idempotent replay re-triggers it; the in-memory claim keeps
+  // concurrent copies to a single send.
+  async notifyOnce(task) {
+    if (!this.env.NOTIFY_WEBHOOK_URL) return;
+    if (task.notified || this._notifyClaims.has(task.id)) return;
+    const key = "notified:" + task.id;
+    if (await this.state.storage.get(key)) { task.notified = true; return; }
+    if (this._notifyClaims.has(task.id)) return;
+    this._notifyClaims.add(task.id);
+    try {
+      await this.notify(task);
+      task.notified = true;
+      await this.state.storage.put(key, { task_id: task.id, ts: now() });
+    } finally {
+      this._notifyClaims.delete(task.id);
+    }
+  }
   authorized(req) {
     const token = this.env.COORDINATOR_TOKEN;
-    if (!token) return true; // local dev only; set secret in production
-    return req.headers.get("authorization") === `Bearer ${token}`;
+    const owner = this.env.COORDINATOR_OWNER_TOKEN;
+    if (!token && !owner) return true; // local dev only; set secret in production
+    const auth = req.headers.get("authorization");
+    return (!!token && auth === `Bearer ${token}`) ||
+      (!!owner && auth === `Bearer ${owner}`);
+  }
+  // Owner routes (approve/cancel/ledger): the shared collaborator token
+  // suffices only when no separate owner token is configured.
+  ownerAuthorized(req) {
+    const owner = this.env.COORDINATOR_OWNER_TOKEN;
+    return !owner || req.headers.get("authorization") === `Bearer ${owner}`;
   }
   async fetch(req) {
     const url = new URL(req.url);
@@ -475,6 +563,14 @@ export class CoordinatorHub {
     }
     const tasks = await this.load();
     tasks.forEach(normalizeTask);
+    if (req.method === "GET" &&
+        typeof this.state.storage.list === "function") {
+      // notified:<id> records are the delivery authority (written after
+      // notify, outside the tasks snapshot); reflect them in outputs.
+      const notified = await this.state.storage.list({ prefix: "notified:" });
+      for (const t of tasks)
+        if (notified.has("notified:" + t.id)) t.notified = true;
+    }
     const events = await this.loadEvents();
     // Stall maintenance must see running tasks before heartbeat reap
     // requeues them (stall timeout > heartbeat timeout by default), so it
@@ -561,6 +657,21 @@ export class CoordinatorHub {
       return json(workerDict(w, tasks), 201);
     }
     if (url.pathname === "/api/tasks") {
+      // Validate before dedup/storage (Python parity): a bad depends_on
+      // or ledger/budget must not store a task or consume the key, so a
+      // corrected retry with the same key can still create it.
+      let dependsOn;
+      try {
+        dependsOn = validateDependsOn(body.depends_on);
+        for (const f of ["budget", "task_ledger", "progress_ledger"])
+          if (body[f] != null && !isObj(body[f])) {
+            const e = new Error(`${f} must be an object`); e.status = 400;
+            throw e;
+          }
+      } catch (e) {
+        if (e.status === 400) return json({ error: e.message }, 400);
+        throw e;
+      }
       const key = String(body.idempotency_key || "");
       const existing = key && tasks.find(t => t.idempotency_key === key);
       if (existing) {
@@ -571,7 +682,8 @@ export class CoordinatorHub {
       const ts = now();
       const t = { id: uid(), title: body.title || "task", prompt: body.prompt || "",
         status: "pending", result: "", error: "", retries: 0, created_at: ts,
-        updated_at: ts, finished_at: 0, depends_on: body.depends_on || [],
+        updated_at: ts, finished_at: 0, depends_on: dependsOn,
+        claim_id: "", notified: false,
         context: body.context || "",
         claimed_by: "", heartbeat_at: 0, priority: Number(body.priority || 0),
         role: String(body.role || "general"),
@@ -608,6 +720,7 @@ export class CoordinatorHub {
       const next = ready(tasks, caps)[0];
       if (!next) { await this.saveEvents(events); return new Response(null, { status: 204 }); }
       next.status = "running"; next.claimed_by = worker;
+      next.claim_id = crypto.randomUUID(); next.notified = false;
       next.heartbeat_at = now(); next.updated_at = now();
       next.progress_ledger = { ...next.progress_ledger, stalled: false };
       this.record(events, "task_claimed", next.id, next.claimed_by);
@@ -631,6 +744,8 @@ export class CoordinatorHub {
     }
     const actionMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/(approve|cancel|ledger)$/);
     if (actionMatch) {
+      if (!this.ownerAuthorized(req))
+        return json({ error: "owner token required" }, 403);
       const t = tasks.find(x => x.id === decodeURIComponent(actionMatch[1]));
       if (!t) return json({ error: "task not found" }, 404);
       const action = actionMatch[2];
@@ -638,7 +753,8 @@ export class CoordinatorHub {
         if (t.status !== "input_required")
           return json({ error: "task is not awaiting input" }, 409);
         t.status = "pending"; t.input_request = null; t.approved_at = now();
-        t.claimed_by = ""; t.heartbeat_at = 0; t.updated_at = now();
+        t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
+        t.updated_at = now();
         t.context = (t.context || "") + `\n\nOwner response:\n${JSON.stringify(body)}`;
         this.record(events, "owner_approved", t.id, "", body);
         await this.saveTasksAndEvents(tasks, events);
@@ -648,13 +764,16 @@ export class CoordinatorHub {
         if (["done", "failed", "canceled"].includes(t.status))
           return json({ error: "task is already terminal" }, 409);
         t.status = "canceled"; t.claimed_by = ""; t.heartbeat_at = 0;
-        t.finished_at = now(); t.updated_at = now();
+        t.claim_id = ""; t.finished_at = now(); t.updated_at = now();
         this.record(events, "task_canceled", t.id, "", {});
         this.cascade(tasks, events, t.id);
         await this.saveTasksAndEvents(tasks, events);
         return json({ ok: true, status: t.status });
       }
-      // ledger: shallow-merge both ledgers
+      // ledger: shallow-merge both ledgers (non-object is a 400, as Python)
+      for (const f of ["task_ledger", "progress_ledger"])
+        if (body[f] != null && !isObj(body[f]))
+          return json({ error: "ledger must be an object" }, 400);
       t.task_ledger = mergeLedger(t.task_ledger, body.task_ledger);
       t.progress_ledger = mergeLedger(t.progress_ledger, body.progress_ledger);
       t.updated_at = now();
@@ -670,14 +789,22 @@ export class CoordinatorHub {
       let extraEntries = {};  // e.g. processed idempotency key, same commit
       // Only the current claim may move a running task: a late message from
       // a superseded/canceled claim must not reopen or finish the task.
+      // A presented claim_id must match the current claim's nonce, so a
+      // stale attempt cannot move a task re-claimed by the same worker
+      // name; messages without claim_id keep the name+status check.
+      const claimIdOk = !body.claim_id || body.claim_id === t.claim_id;
       const isCurrentClaim = t.status === "running" && !!body.worker &&
-        body.worker === t.claimed_by;
+        body.worker === t.claimed_by && claimIdOk;
       if (body.type === "heartbeat") {
-        t.heartbeat_at = now(); t.updated_at = now();
-        if (isObj(body.progress))
-          t.progress_ledger = { ...t.progress_ledger, ...body.progress };
-        if (t.progress_ledger.stalled)
-          t.progress_ledger = { ...t.progress_ledger, stalled: false };
+        // Only the current claim refreshes the lease/progress/stall flag:
+        // a superseded worker's late heartbeat is a harmless no-op.
+        if (isCurrentClaim) {
+          t.heartbeat_at = now(); t.updated_at = now();
+          if (isObj(body.progress))
+            t.progress_ledger = { ...t.progress_ledger, ...body.progress };
+          if (t.progress_ledger.stalled)
+            t.progress_ledger = { ...t.progress_ledger, stalled: false };
+        }
       } else if (body.type === "input_required") {
         if (!isCurrentClaim) {
           this.record(events, "input_required_rejected", t.id, body.worker || "",
@@ -689,34 +816,54 @@ export class CoordinatorHub {
         }
         t.status = "input_required";
         t.input_request = body.input_request ?? {};
-        t.claimed_by = ""; t.heartbeat_at = 0;  // lease released while waiting
+        t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
+        // lease released while waiting
         t.updated_at = now();
         this.record(events, "input_required", t.id, body.worker || "",
                     isObj(t.input_request) ? t.input_request
                                            : { input_request: t.input_request });
       } else if (body.type === "claim") {
+        // Same rules as /api/claim and the Python hub: worker required,
+        // capabilities fall back to the registered card when the field
+        // is omitted (explicit [] stays empty), dependencies must be
+        // done, and max_concurrency is always enforced.
         const required = t.required_capabilities || [];
-        let w = null;
-        if (body.worker) {
-          try { w = await this.register(body.worker, body, events); }
+        if (!body.worker) {
+          this.record(events, "task_claim_rejected", t.id, "",
+                      { reason: "worker_required" });
+        } else {
+          let w;
+          try { w = await this.register(body.worker, body, events, false); }
           catch (e) {
             if (e.status === 400) return json({ error: e.message }, 400);
             throw e;
           }
-        }
-        if (required.length && body.capabilities != null &&
-            !required.every(c => normalizeCaps(body.capabilities).includes(c))) {
-          this.record(events, "task_claim_rejected", t.id, body.worker || "",
-                      { required_capabilities: required });
-        } else if (w && activeCount(tasks, w.name) >= w.max_concurrency &&
-                   !(t.status === "running" && t.claimed_by === w.name)) {
-          this.record(events, "task_claim_rejected", t.id, body.worker || "",
-                      { reason: "max_concurrency" });
-        } else if (t.status === "pending") {
-          t.status = "running"; t.claimed_by = body.worker || "";
-          t.heartbeat_at = now(); t.updated_at = now();
-          t.progress_ledger = { ...t.progress_ledger, stalled: false };
-          this.record(events, "task_claimed", t.id, t.claimed_by);
+          const caps = normalizeCaps(
+            body.capabilities ?? body.caps ?? w.capabilities ?? []);
+          const byId = new Map(tasks.map(x => [x.id, x]));
+          const depsDone = repairDependsOn(t.depends_on)
+            .every(d => byId.get(d)?.status === "done");
+          if (!required.every(c => caps.includes(c))) {
+            this.record(events, "task_claim_rejected", t.id, body.worker,
+                        { required_capabilities: required });
+          } else if (t.status === "running" && t.claimed_by === w.name) {
+            // re-claiming own running task: harmless no-op, holds claim
+          } else if (t.status !== "pending") {
+            // not claimable; status reported back unchanged
+          } else if (!depsDone) {
+            this.record(events, "task_claim_rejected", t.id, body.worker,
+                        { reason: "dependencies_unmet",
+                          depends_on: repairDependsOn(t.depends_on) });
+          } else if (activeCount(tasks, w.name) >= w.max_concurrency) {
+            this.record(events, "task_claim_rejected", t.id, body.worker,
+                        { reason: "max_concurrency" });
+          } else {
+            t.status = "running"; t.claimed_by = w.name;
+            t.claim_id = crypto.randomUUID(); t.notified = false;
+            t.heartbeat_at = now(); t.updated_at = now();
+            t.progress_ledger = { ...t.progress_ledger, stalled: false };
+            this.record(events, "task_claimed", t.id, t.claimed_by);
+          }
         }
       } else if (body.type === "result") {
         const key = String(body.idempotency_key || "");
@@ -763,7 +910,7 @@ export class CoordinatorHub {
             t.status = t.retries <= max ? "pending" : "failed";
             ev = t.status === "pending" ? "task_retry" : "task_failed";
             if (t.status === "pending") {  // retry: free the worker slot
-              t.claimed_by = ""; t.heartbeat_at = 0;
+              t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
             }
           }
           t.finished_at = now(); t.updated_at = now();
@@ -783,8 +930,12 @@ export class CoordinatorHub {
         }
       } else return json({ error: "unknown message type" }, 400);
       await this.saveTasksAndEvents(tasks, events, extraEntries);
-      if (!deduplicated && body.type === "result" &&
-          (t.status === "done" || t.status === "failed")) await this.notify(t);
+      // Notify after the commit; a deduplicated replay re-triggers
+      // delivery only when no notified record exists yet (crash between
+      // commit and notify), never a second send.
+      if (body.type === "result" &&
+          (t.status === "done" || t.status === "failed"))
+        await this.notifyOnce(t);
       return json({ ok: true, deduplicated, status: t.status });
     }
     return json({ error: "not found" }, 404);

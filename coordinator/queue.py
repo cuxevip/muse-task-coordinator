@@ -59,10 +59,12 @@ def merge_artifacts(existing, new):
 def normalize_capabilities(caps):
     """Accept list or comma string -> deduped capability labels."""
     if isinstance(caps, str): caps=caps.split(",")
-    out=[]
+    if caps is not None and not isinstance(caps, (list, tuple, set)):
+        raise ValueError("capabilities must be a list or comma string")
+    out=[]; seen=set()
     for c in caps or []:
         c=str(c).strip()
-        if c and c not in out: out.append(c)
+        if c and c not in seen: seen.add(c); out.append(c)
     return out
 
 def normalize_depends_on(depends_on):
@@ -75,13 +77,34 @@ def normalize_depends_on(depends_on):
     if depends_on is None: return []
     if not isinstance(depends_on, (list, tuple)):
         raise ValueError("depends_on must be a list of task ids")
-    out=[]
+    out=[]; seen=set()
     for dep in depends_on:
         if not isinstance(dep, str) or not dep.strip():
             raise ValueError("depends_on must be a list of task ids")
         dep=dep.strip()
-        if dep not in out: out.append(dep)
+        if dep not in seen: seen.add(dep); out.append(dep)
     return out
+
+def repair_depends_on(value):
+    """Legacy stored depends_on -> (kept_ids, dropped_count).
+
+    Rows written before validation may mix a valid parent id with junk
+    (numbers, nulls). Keep every valid parent so the child stays gated
+    until that parent finishes; dropping the whole list would silently
+    un-gate it. A bare string id is kept as a single dependency.
+    """
+    if value is None: return [], 0
+    if isinstance(value, str):
+        return ([value.strip()], 0) if value.strip() else ([], 1)
+    if not isinstance(value, (list, tuple)): return [], 1
+    out=[]; seen=set(); dropped=0
+    for dep in value:
+        if isinstance(dep, str) and dep.strip():
+            dep=dep.strip()
+            if dep not in seen: seen.add(dep); out.append(dep)
+        else:
+            dropped+=1
+    return out, dropped
 
 @dataclass
 class Task:
@@ -111,6 +134,8 @@ class Task:
     stall_count: int = 0
     input_request: dict = None     # set while status == input_required
     updated_at: float = field(default_factory=time.time)
+    claim_id: str = ""      # nonce of the current claim; stale attempts differ
+    notified: bool = False  # terminal notification delivered (at-least-once)
 
 class TaskQueue:
     """Thread-safe task queue with dependency gating, event trace, dedup."""
@@ -119,6 +144,7 @@ class TaskQueue:
         self._events=[]; self._event_seq=0
         self._idem={}          # idempotency_key -> task_id
         self._processed=set()  # processed message idempotency keys
+        self._notification_claims=set()  # in-flight terminal notifications
 
     # ---- event trace (append-only) ----
     def record_event(self, type, task_id="", worker="", detail=None):
@@ -219,6 +245,7 @@ class TaskQueue:
         return value if type(value) is int and 1<=value<=32 else 1
     def _claim_locked(self, t, worker):
         t.status=TaskStatus.RUNNING; t.claimed_by=worker
+        t.claim_id=uuid.uuid4().hex; t.notified=False
         t.heartbeat_at=t.updated_at=time.time()
         if isinstance(getattr(t,"progress_ledger",None),dict):
             t.progress_ledger={**default_progress_ledger(),
@@ -239,6 +266,10 @@ class TaskQueue:
         with self._lock:
             t=self._tasks.get(tid)
             if t is None: return None,False,None
+            if not worker:
+                self.record_event("task_claim_rejected",t.id,
+                                  detail={"reason":"worker_required"})
+                return t,False,"worker_required"
             if capabilities is None:
                 card=self._workers.get(worker) or {}
                 caps=set(normalize_capabilities(card.get("capabilities")))
@@ -253,6 +284,15 @@ class TaskQueue:
                 return t,True,None
             if t.status!=TaskStatus.PENDING:
                 return t,False,None
+            # Direct claim obeys the same dependency gate as claim_next:
+            # every parent must be done before this task may run.
+            if not all(self._tasks.get(d) and
+                       self._tasks[d].status==TaskStatus.DONE
+                       for d in (t.depends_on or [])):
+                self.record_event("task_claim_rejected",t.id,worker=worker,
+                                  detail={"reason":"dependencies_unmet",
+                                          "depends_on":list(t.depends_on or [])})
+                return t,False,"dependencies_unmet"
             if self._active_count_locked(worker)>=self._max_concurrency_locked(worker):
                 self.record_event("task_claim_rejected",t.id,worker=worker,
                                   detail={"reason":"max_concurrency"})
@@ -268,6 +308,7 @@ class TaskQueue:
         registered card; an explicit value overrides it.
         """
         with self._lock:
+            if not worker: return None
             if capabilities is None:
                 card=self._workers.get(worker) or {}
                 caps=set(normalize_capabilities(card.get("capabilities")))
@@ -293,6 +334,32 @@ class TaskQueue:
                                for w in self._workers.values()],
                     "events":copy.deepcopy(self._events),
                     "processed":set(self._processed)}
+
+    # ---- terminal notification (at-least-once, no duplicates) ----
+    def claim_notification(self, tid):
+        """Reserve the terminal notification for tid; snapshot or None.
+
+        Returns a deep copy to notify from, or None when the task is not
+        terminal, already notified, or another thread is notifying now.
+        The persisted `notified` flag is only set by complete_notification
+        after delivery, so a crash before delivery leaves the flag clear
+        and an idempotent replay re-triggers the notification.
+        """
+        with self._lock:
+            t=self._tasks.get(tid)
+            if t is None or t.status not in (TaskStatus.DONE, TaskStatus.FAILED):
+                return None
+            if getattr(t,"notified",False) or tid in self._notification_claims:
+                return None
+            self._notification_claims.add(tid)
+            return copy.deepcopy(t)
+    def complete_notification(self, tid):
+        with self._lock:
+            t=self._tasks.get(tid)
+            if t is not None: t.notified=True
+            self._notification_claims.discard(tid)
+    def release_notification(self, tid):
+        with self._lock: self._notification_claims.discard(tid)
 
     # ---- collaborator registry ----
     def register_worker(self, name, capabilities=None, meta=None, tools=None,
@@ -369,7 +436,8 @@ class TaskQueue:
                         t.status=TaskStatus.FAILED
                         t.error=f"dependency {pid} {reason}"
                         t.finished_at=now; t.updated_at=now
-                        t.claimed_by=""; t.heartbeat_at=0.0
+                        t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
+                        t.input_request=None
                         failed.append((t.id,pid)); queue.append(t.id)
             for tid,pid in failed:
                 self.record_event("dependency_failed", tid,
@@ -390,7 +458,8 @@ class TaskQueue:
             text=response if isinstance(response, str) else json.dumps(response or {}, ensure_ascii=False)
             t.context=(t.context or "")+"\n\nOwner response:\n"+text
             t.status=TaskStatus.PENDING; t.input_request=None
-            t.claimed_by=""; t.heartbeat_at=0.0; t.updated_at=time.time()
+            t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
+            t.updated_at=time.time()
             self.record_event("owner_approved", t.id, detail={"response":response})
             return t
     def cancel_task(self, tid, reason=""):
@@ -406,7 +475,7 @@ class TaskQueue:
             worker=t.claimed_by
             t.status=TaskStatus.CANCELED; t.finished_at=time.time(); t.updated_at=t.finished_at
             if reason: t.error=str(reason)
-            t.claimed_by=""; t.heartbeat_at=0.0
+            t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
             self.record_event("task_canceled", t.id, worker=worker,
                               detail={"reason":str(reason or "")})
             self.cascade_failed(t.id, reason="canceled")
@@ -454,7 +523,8 @@ class TaskQueue:
                 if t.status==TaskStatus.RUNNING and t.heartbeat_at and now-t.heartbeat_at>timeout:
                     t.status=TaskStatus.PENDING; t.error="heartbeat expired, requeued"
                     t.updated_at=now
-                    out.append((t.id,t.claimed_by)); t.claimed_by=""; t.heartbeat_at=0.0
+                    out.append((t.id,t.claimed_by)); t.claimed_by=""
+                    t.heartbeat_at=0.0; t.claim_id=""
             for tid,worker in out:
                 self.record_event("task_requeued", tid, worker=worker,
                                   detail={"reason":"heartbeat_expired"})

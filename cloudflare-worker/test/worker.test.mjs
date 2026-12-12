@@ -643,3 +643,235 @@ test("cascade recording over 128 events commits in one transaction", async () =>
   const eventKeys = [...h.store.keys()].filter(k => k.startsWith("event:"));
   assert.equal(eventKeys.length, 131 + 1 + 130);
 });
+
+// ---- PR #1 second review regressions (head b689f2e) ----
+
+test("max_concurrency string is rejected like the Python hub", async () => {
+  const h = hub();
+  await post(h, "/api/tasks", { title: "A", prompt: "p" });
+  await post(h, "/api/tasks", { title: "B", prompt: "p" });
+  const bad = await post(h, "/api/workers",
+    { worker: "duo", max_concurrency: "2" });
+  assert.equal(bad.status, 400);
+  const workers = await (await get(h, "/api/workers")).json();
+  assert.equal(workers.workers.some(w => w.name === "duo"), false);
+  // JSON number 2 still admits exactly two concurrent claims
+  assert.equal((await post(h, "/api/workers",
+    { worker: "duo", max_concurrency: 2 })).status, 201);
+  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
+  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
+});
+
+test("event detail summary itself respects the byte cap", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks",
+    { title: "A", prompt: "p" })).json();
+  const longKey = "键".repeat(2048);
+  await post(h, `/api/tasks/${a.task.id}/ledger`,
+    { task_ledger: { plan: ["x"] }, [longKey]: 1 });
+  const enc = new TextEncoder();
+  for (const [k, v] of h.store)
+    if (k.startsWith("event:"))
+      assert.ok(enc.encode(JSON.stringify(v.detail)).length <= 4096, k);
+  const evs = await (await get(h, "/api/events?type=ledger_updated")).json();
+  assert.equal(evs.events[0].detail.truncated, true);
+  assert.equal(evs.events[0].detail.key_count, 2);
+});
+
+test("credential scan runs on raw strings, not JSON escapes", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  for (const sep of ["\n", "\t", " "]) {
+    const res = await post(h, "/api/message", { type: "result",
+      task_id: a.task.id, worker: "w", ok: true,
+      result: "Bearer" + sep + "A".repeat(20),
+      idempotency_key: "raw-1" });
+    assert.equal(res.status, 422, JSON.stringify(sep));
+  }
+  const nested = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "ok",
+    artifacts: [{ name: "Bearer\n" + "B".repeat(20), url: "x" }],
+    idempotency_key: "raw-1" });
+  assert.equal(nested.status, 422);
+  const ok = await (await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "ordinary result",
+    idempotency_key: "raw-1" })).json();
+  assert.equal(ok.status, "done");  // key was not consumed by rejections
+});
+
+test("depends_on validated before store; legacy bad rows do not block", async () => {
+  const h = hub();
+  for (const bad of [1, "some-id", [1], [null], [""], { a: 1 }]) {
+    const res = await post(h, "/api/tasks",
+      { title: "A", prompt: "p", depends_on: bad, idempotency_key: "k-dep" });
+    assert.equal(res.status, 400, JSON.stringify(bad));
+  }
+  const fixed = await post(h, "/api/tasks",
+    { title: "A", prompt: "p", depends_on: [], idempotency_key: "k-dep" });
+  assert.equal(fixed.status, 201);
+  assert.equal((await fixed.json()).deduplicated, false);
+  assert.equal((await post(h, "/api/tasks",
+    { title: "B", prompt: "p", budget: "nope" })).status, 400);
+
+  // legacy rows: non-list depends_on must not break claiming others, and
+  // a mixed list keeps its valid parent gate
+  const store = new Map([["tasks", [
+    { id: "bad1", title: "bad", prompt: "p", status: "pending", result: "",
+      error: "", retries: 0, created_at: 1, depends_on: 1, claimed_by: "",
+      heartbeat_at: 0, priority: 0 },
+    { id: "parent", title: "parent", prompt: "p", status: "pending",
+      result: "", error: "", retries: 0, created_at: 2, depends_on: [],
+      claimed_by: "", heartbeat_at: 0, priority: 0 },
+    { id: "child", title: "child", prompt: "p", status: "pending",
+      result: "", error: "", retries: 0, created_at: 3,
+      depends_on: ["parent", 1], claimed_by: "", heartbeat_at: 0,
+      priority: 0 },
+  ]]]);
+  const h2 = new CoordinatorHub(makeState(store), {});
+  h2.store = store;
+  const claim1 = await (await post(h2, "/api/claim", { worker: "w1" })).json();
+  assert.equal(claim1.task.id, "bad1");  // bad row claimable, no crash
+  const claim2 = await (await post(h2, "/api/claim", { worker: "w2" })).json();
+  assert.equal(claim2.task.id, "parent");  // child still gated by parent
+  assert.equal((await post(h2, "/api/claim", { worker: "w3" })).status, 204);
+});
+
+test("stale heartbeat cannot refresh another worker's lease", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  const before = h.store.get("tasks")[0];
+  await post(h, "/api/message", { type: "heartbeat", task_id: a.task.id,
+    worker: "other", progress: { completion: 99 } });
+  let stored = h.store.get("tasks")[0];
+  assert.equal(stored.heartbeat_at, before.heartbeat_at);
+  assert.equal(stored.progress_ledger.completion, 0);
+  await post(h, "/api/message", { type: "heartbeat", task_id: a.task.id,
+    worker: "w", progress: { completion: 40 } });
+  stored = h.store.get("tasks")[0];
+  assert.equal(stored.progress_ledger.completion, 40);
+});
+
+test("direct claim uses card caps, dependency gate, worker required", async () => {
+  const h = hub();
+  await post(h, "/api/workers", { worker: "coder", capabilities: ["coding"] });
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p",
+    required_capabilities: ["review"] })).json();
+  await post(h, "/api/message", { type: "claim", task_id: a.task.id,
+    worker: "coder" });  // no capabilities field -> card [coding]
+  let list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].status, "pending");
+  await post(h, "/api/workers", { worker: "rev", capabilities: ["review"] });
+  await post(h, "/api/message", { type: "claim", task_id: a.task.id,
+    worker: "rev", capabilities: [] });  // explicit [] overrides card
+  list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].status, "pending");
+  await post(h, "/api/message", { type: "claim", task_id: a.task.id,
+    worker: "rev" });
+  list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].status, "running");
+
+  const h2 = hub();
+  const p = await (await post(h2, "/api/tasks", { title: "P", prompt: "p" })).json();
+  const c = await (await post(h2, "/api/tasks", { title: "C", prompt: "p",
+    depends_on: [p.task.id] })).json();
+  await post(h2, "/api/message", { type: "claim", task_id: c.task.id,
+    worker: "w" });  // parent still pending
+  await post(h2, "/api/message", { type: "claim", task_id: p.task.id });
+  list = await (await get(h2, "/api/tasks")).json();
+  assert.equal(list.counts.pending, 2);  // neither claim took effect
+  const evs = await (await get(h2, "/api/events?type=task_claim_rejected")).json();
+  assert.deepEqual(evs.events.map(e => e.detail.reason),
+    ["dependencies_unmet", "worker_required"]);
+  await post(h2, "/api/claim", { worker: "w" });
+  await post(h2, "/api/message", { type: "result", task_id: p.task.id,
+    worker: "w", ok: true, result: "ok" });
+  await post(h2, "/api/message", { type: "claim", task_id: c.task.id,
+    worker: "w" });
+  list = await (await get(h2, "/api/tasks")).json();
+  assert.equal(list.tasks.find(t => t.id === c.task.id).status, "running");
+});
+
+test("cascade fails input_required dependents", async () => {
+  const store = new Map([["tasks", [
+    { id: "parent", title: "P", prompt: "p", status: "pending", result: "",
+      error: "", retries: 0, created_at: 1, depends_on: [], claimed_by: "",
+      heartbeat_at: 0, priority: 0 },
+    { id: "child", title: "C", prompt: "p", status: "input_required",
+      result: "", error: "", retries: 0, created_at: 2,
+      depends_on: ["parent"], claimed_by: "", heartbeat_at: 0, priority: 0,
+      input_request: { question: "?" } },
+  ]]]);
+  const h = new CoordinatorHub(makeState(store), {});
+  h.store = store;
+  await post(h, "/api/tasks/parent/cancel", {});
+  const list = await (await get(h, "/api/tasks")).json();
+  const child = list.tasks.find(t => t.id === "child");
+  assert.equal(child.status, "failed");
+  assert.equal(child.input_request, null);
+  assert.equal((await post(h, "/api/tasks/child/approve", {})).status, 409);
+});
+
+test("stale claim_id cannot move a re-claimed task", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  const claim1 = await (await post(h, "/api/claim", { worker: "w" })).json();
+  assert.ok(claim1.task.claim_id);
+  await post(h, "/api/message", { type: "result", task_id: a.task.id,
+    worker: "w", ok: false, error: "boom", claim_id: claim1.task.claim_id });
+  const claim2 = await (await post(h, "/api/claim", { worker: "w" })).json();
+  assert.notEqual(claim2.task.claim_id, claim1.task.claim_id);
+  const stale = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "stale",
+    claim_id: claim1.task.claim_id });
+  assert.equal(stale.status, 409);
+  const fresh = await (await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "fresh",
+    claim_id: claim2.task.claim_id })).json();
+  assert.equal(fresh.status, "done");
+});
+
+test("owner token guards approve/cancel/ledger", async () => {
+  const h = hub({ COORDINATOR_TOKEN: "shared",
+                  COORDINATOR_OWNER_TOKEN: "owner" });
+  const shared = { authorization: "Bearer shared" };
+  const owner = { authorization: "Bearer owner" };
+  const a = await (await post(h, "/api/tasks",
+    { title: "A", prompt: "p" }, shared)).json();
+  assert.equal((await post(h, "/api/claim", { worker: "w" }, shared)).status, 200);
+  assert.equal((await post(h, `/api/tasks/${a.task.id}/cancel`, {}, shared)).status, 403);
+  assert.equal((await post(h, `/api/tasks/${a.task.id}/ledger`,
+    { task_ledger: { plan: ["x"] } }, shared)).status, 403);
+  assert.equal((await post(h, `/api/tasks/${a.task.id}/ledger`,
+    { task_ledger: "nope" }, owner)).status, 400);
+  assert.equal((await post(h, `/api/tasks/${a.task.id}/cancel`, {}, owner)).status, 200);
+});
+
+test("terminal notification replay after crash, never twice", async () => {
+  const h = hub({ NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  let sent = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => { sent++; return new Response("ok"); };
+  try {
+    const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+    await post(h, "/api/claim", { worker: "w" });
+    const msg = { type: "result", task_id: a.task.id, worker: "w",
+      ok: true, result: "done", idempotency_key: "notify-1" };
+    await post(h, "/api/message", msg);
+    assert.equal(sent, 1);
+    await post(h, "/api/message", msg);  // replay: no second send
+    assert.equal(sent, 1);
+    // crash between commit and delivery leaves no notified record:
+    // the replay must deliver, then stop
+    h.store.delete("notified:" + a.task.id);
+    await post(h, "/api/message", msg);
+    assert.equal(sent, 2);
+    await post(h, "/api/message", msg);
+    assert.equal(sent, 2);
+    const list = await (await get(h, "/api/tasks")).json();
+    assert.equal(list.tasks[0].notified, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

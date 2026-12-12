@@ -2,7 +2,7 @@
 
 当前版本 v0.6.0。Python 中枢（`coordinator/server.py`，标准库零依赖）与 Cloudflare Worker 中枢（`cloudflare-worker/`）暴露同一套 API。
 
-鉴权：设置 `COORDINATOR_TOKEN` 后，除 `GET /health` 外所有路由都要带 `Authorization: Bearer <令牌>`，否则返回 `401 {"error":"unauthorized"}`。未设置令牌时不鉴权，仅限本机/内网调试，生产必须设置。
+鉴权：设置 `COORDINATOR_TOKEN` 后，除 `GET /health` 外所有路由都要带 `Authorization: Bearer <令牌>`，否则返回 `401 {"error":"unauthorized"}`。未设置令牌时不鉴权，仅限本机/内网调试，生产必须设置。可选 `COORDINATOR_OWNER_TOKEN`：设置后 approve/cancel/ledger 必须带主人令牌（协作者令牌返回 403），不设置则共享令牌可调用全部路由（可信协作者模式）。请求正文超过 1 MiB 返回 413。
 
 ## 路由总览
 
@@ -41,7 +41,7 @@
 ```
 
 - `title`/`prompt` 必填（缺省为 `"task"`/`""`，不建议省略）；`context` 只写背景与约束。`role`、`expected_output`、`acceptance`、`budget`、`task_ledger`、`progress_ledger` 是建任务的顶层结构化字段（模板见 [SOP_TEMPLATES.json](SOP_TEMPLATES.json) 与 [EXAMPLES.md](EXAMPLES.md)），验收标准必须写进顶层 `acceptance`——只写进 `context` 不会启用结果护栏，未声明 `acceptance_passed:true` 的成功结果也能完成任务。
-- `depends_on` 为已有任务 id 列表；依赖全部 `done` 后任务才可领取。依赖失败会级联标记。
+- `depends_on` 必须是已有任务 id 的字符串列表（非列表/非字符串项返回 400 且不占用幂等键）；依赖全部 `done` 后任务才可领取，按 id 直接领取（`{"type":"claim"}`）同样受依赖门控。依赖失败/取消会级联标记（含 `input_required` 的下游）。
 - `priority` 整数，大的先领；同级按创建时间 FIFO。
 - `required_capabilities`：领取者能力必须全部覆盖（别名 `caps` 亦可）；不满足的任务不会被领走。
 - `idempotency_key`：同键重复建任务只生效一次，返回原任务信封 + `deduplicated:true`（HTTP 200）。编排脚本重跑安全。
@@ -84,7 +84,7 @@
 
 失败：`{"type":"result","task_id":"<id>","worker":"muse-2","ok":false,"error":"失败原因"}`。
 
-- 返回 `{ok, deduplicated}`；任务不存在 404，未知 `type` 400。
+- 返回 `{ok, deduplicated, status}`；任务不存在 404，未知 `type` 400。领取信封带 `claim_id`，heartbeat/result/input_required 回传同一 `claim_id` 可防旧尝试在同名协作者重领后误动任务（不带时按 worker 名+running 状态校验）。`worker_client.py` 自动回传。
 - 结果带 `idempotency_key` 时重复回传只生效一次（Trace 记 `message_deduplicated`），重试不会重复计数。
 - 失败自动重试：`MAX_RETRIES=2`，即首次失败后最多再试 2 次（共 3 次尝试），超限置 `failed`；依赖它的任务级联失败。
 - `result` 只放结论与证据摘要，大产物走 `artifacts` 引用，不要把凭据/私钥写进结果或产物。任务顶层 `acceptance` 非空时，成功结果须带 `acceptance_passed:true`（确已通过验收才声明），否则返回 422。
@@ -97,8 +97,8 @@
 
 ## v0.6 任务契约与审批（已实现）
 
-建任务可带 `role`、`expected_output`、`acceptance`、`budget`、`task_ledger`、`progress_ledger`；注册可带能力卡 `tools`、`model_tier`、`cost_level`、`max_concurrency`（并发满时 claim 返回 204）。状态含 `input_required`/`canceled`：协作者发 `{"type":"input_required","task_id":..,"worker":..,"input_request":{..}}` 等主人确认，主人 `POST /api/tasks/{id}/approve` 恢复 pending；`POST /api/tasks/{id}/cancel` 取消并级联依赖；`POST /api/tasks/{id}/ledger` 合并双账本；`GET /api/templates` 角色/SOP 模板；`POST /api/maintenance/stalls` 停滞检测。结果护栏：`acceptance` 非空且 ok 时须 `acceptance_passed:true`，载荷 >50KB 或含疑似凭据模式返回 422 拒绝。heartbeat 可带 `progress` 合并进度账本。
+建任务可带 `role`、`expected_output`、`acceptance`、`budget`、`task_ledger`、`progress_ledger`（`budget`/账本须为对象，否则 400）；注册可带能力卡 `tools`、`model_tier`、`cost_level`、`max_concurrency`（须为 1–32 的 JSON 整数，字符串 `"2"` 返回 400；并发满时 claim 返回 204）。状态含 `input_required`/`canceled`：协作者发 `{"type":"input_required","task_id":..,"worker":..,"input_request":{..}}` 等主人确认，主人 `POST /api/tasks/{id}/approve` 恢复 pending；`POST /api/tasks/{id}/cancel` 取消并级联依赖；`POST /api/tasks/{id}/ledger` 合并双账本；`GET /api/templates` 角色/SOP 模板；`POST /api/maintenance/stalls` 停滞检测。结果护栏：`acceptance` 非空且 ok 时须 `acceptance_passed:true`（`worker_client.py` 退出码 0 不自动声明，须命令 JSON 声明或 `--attest-acceptance`），载荷 >50KB 或含疑似凭据模式返回 422 拒绝；本地 Dispatcher 同样过护栏。heartbeat 可带 `progress` 合并进度账本，仅当前领取者有效。
 
 ## English summary
 
-Both hubs (Python stdlib `coordinator/server.py` and Cloudflare Worker) expose the same API. With `COORDINATOR_TOKEN` set, every route except `GET /health` requires `Authorization: Bearer <token>` (401 otherwise). Create tasks with `POST /api/tasks` (`title`, `prompt`, self-contained `context`, `depends_on`, `priority`, `required_capabilities`, `artifacts`, `idempotency_key`, plus top-level `role`/`expected_output`/`acceptance`/`budget`/ledgers — acceptance criteria belong in top-level `acceptance`, not only in `context`, or the result guardrail stays off; duplicates return 200 + `deduplicated:true`). Register workers via `POST /api/workers`, claim atomically via `POST /api/claim` (200 + envelope with `upstream_results`, or 204 when nothing eligible is ready), and post `heartbeat`/`result` messages to `POST /api/message`. Statuses: `pending`/`running`/`done`/`failed`/`input_required`/`canceled`; failures retry up to `MAX_RETRIES=2`, stale heartbeats (300s) requeue. Status: `/api/tasks`, `/api/summary`, `/api/state`, `/api/events`, `/api/export.md`, board at `/`. v0.6 adds role/expected_output/acceptance/budget, dual ledgers, capability cards with max_concurrency, approve/cancel/ledger/templates/stalls endpoints, and result guardrails (acceptance_passed, 50KB cap, credential-pattern rejection, HTTP 422).
+Both hubs (Python stdlib `coordinator/server.py` and Cloudflare Worker) expose the same API. With `COORDINATOR_TOKEN` set, every route except `GET /health` requires `Authorization: Bearer <token>` (401 otherwise). Optional `COORDINATOR_OWNER_TOKEN`: approve/cancel/ledger then require the owner token (worker token gets 403); unset means trusted-collaborator mode. Bodies over 1 MiB get 413. `depends_on` must be a list of task-id strings (400 otherwise, idempotency key not consumed) and gates direct claim messages too; `max_concurrency` must be a JSON integer 1-32. Claim envelopes carry `claim_id`; echoing it in heartbeat/result/input_required rejects stale attempts after a same-name re-claim. Create tasks with `POST /api/tasks` (`title`, `prompt`, self-contained `context`, `depends_on`, `priority`, `required_capabilities`, `artifacts`, `idempotency_key`, plus top-level `role`/`expected_output`/`acceptance`/`budget`/ledgers — acceptance criteria belong in top-level `acceptance`, not only in `context`, or the result guardrail stays off; duplicates return 200 + `deduplicated:true`). Register workers via `POST /api/workers`, claim atomically via `POST /api/claim` (200 + envelope with `upstream_results`, or 204 when nothing eligible is ready), and post `heartbeat`/`result` messages to `POST /api/message`. Statuses: `pending`/`running`/`done`/`failed`/`input_required`/`canceled`; failures retry up to `MAX_RETRIES=2`, stale heartbeats (300s) requeue. Status: `/api/tasks`, `/api/summary`, `/api/state`, `/api/events`, `/api/export.md`, board at `/`. v0.6 adds role/expected_output/acceptance/budget, dual ledgers, capability cards with max_concurrency, approve/cancel/ledger/templates/stalls endpoints, and result guardrails (acceptance_passed, 50KB cap, credential-pattern rejection, HTTP 422).

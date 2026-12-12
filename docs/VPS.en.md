@@ -151,7 +151,7 @@ python3 worker_client.py \
 
 - The client registers its capability card, claims tasks, heartbeats every 60 seconds, and posts results. Test with `--once` first.
 - The command receives the task envelope JSON on stdin; stdout becomes the result. A non-zero exit posts a failure and triggers retries.
-- Stdout of the form `{"result":"...","artifacts":[{"name":"Report","url":"https://example.com/report"}]}` attaches artifact references.
+- Stdout of the form `{"result":"...","artifacts":[{"name":"Report","url":"https://example.com/report"}]}` attaches artifact references. Exit code 0 does not attest acceptance: a task with `acceptance` needs `"acceptance_passed":true` in the command's JSON output, or `--attest-acceptance` when the operator asserts the command itself verifies the criteria.
 - Only run trusted commands; a capability declaration is not a sandbox or proof of permission.
 - See [API.md](API.md) for all fields, states, and errors.
 
@@ -192,7 +192,7 @@ python3 -m unittest discover -s tests
 
 - systemd: re-run `sudo sh deploy/install.sh` to refresh program files (an existing `/etc/muse-coordinator.env` is preserved), then `sudo systemctl restart muse-coordinator` and check `/health`. The installer resets ownership of the program directory to `coordinator`; the database stays in place.
 - Docker: run `docker compose up -d --build` from `deploy/` to rebuild and restart; volume data is preserved. Then check `/health` and the logs.
-- Token rotation: replace `COORDINATOR_TOKEN` in the env file with a new random value, restart the hub, then update every worker. The old token stops working at restart, so allow a short cutover window.
+- Token rotation: replace `COORDINATOR_TOKEN` in the env file with a new random value, then update every worker; allow a short cutover window. For systemd, `sudo systemctl restart muse-coordinator` applies it. For Docker you must recreate the container from `deploy/` with `docker compose up -d --force-recreate coordinator` — `docker compose restart` does not refresh the container environment, so the old token would keep working. Verify afterwards: the old token gets `401` on `/api/tasks`, the new one gets `200`.
 
 ## 8. Troubleshooting
 
@@ -207,7 +207,7 @@ python3 -m unittest discover -s tests
 
 ## 9. Security checklist
 
-- Use a random `COORDINATOR_TOKEN` of at least 32 bytes; keep it only in a mode-`600` env file and a password manager.
+- Use a random `COORDINATOR_TOKEN` of at least 32 bytes; keep it only in a mode-`600` env file and a password manager. Optionally set `COORDINATOR_OWNER_TOKEN`: approve/cancel/ledger then require the owner token, so a worker token can only claim/report and cannot cancel or rewrite other tasks; without it the hub runs in trusted-collaborator mode.
 - Bind the hub to localhost or a private network; external access only over HTTPS; never open `9529` in the firewall.
 - Manage notification secrets like the token; keep passwords, private keys, and long-lived credentials out of tasks and results.
 - Back up regularly, verify restores, and back up before upgrades.

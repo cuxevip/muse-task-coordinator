@@ -151,7 +151,7 @@ python3 worker_client.py \
 
 - 客户端自动注册能力卡、领取任务、每 60 秒发心跳并回传结果；先加 `--once` 验证单轮。
 - 命令从标准输入读取任务信封 JSON，标准输出作为结果；非零退出回传失败并触发重试。
-- 标准输出为 `{"result":"...","artifacts":[{"name":"报告","url":"https://example.com/report"}]}` 时附产物引用。
+- 标准输出为 `{"result":"...","artifacts":[{"name":"报告","url":"https://example.com/report"}]}` 时附产物引用。命令退出码为 0 不自动声明验收通过：带 `acceptance` 的任务须由命令 JSON 输出 `"acceptance_passed":true`，或操作者确认命令本身会验收后加 `--attest-acceptance`。
 - `--command` 只运行可信命令；能力声明不是沙箱或权限证明。
 - 完整字段、状态与错误码见 [API.md](API.md)。
 
@@ -192,7 +192,7 @@ python3 -m unittest discover -s tests
 
 - systemd：重新运行 `sudo sh deploy/install.sh` 覆盖程序文件（已有 `/etc/muse-coordinator.env` 不会被覆盖），然后 `sudo systemctl restart muse-coordinator` 并检查 `/health`。注意安装脚本会把程序目录属主重置为 `coordinator`，数据库文件保留在原目录。
 - Docker：在 `deploy/` 运行 `docker compose up -d --build` 重建并滚动重启，命名卷数据保留；随后检查 `/health` 与日志。
-- 轮换令牌：把 env 文件中的 `COORDINATOR_TOKEN` 改为新随机值，重启中枢，再逐个更新协作者。旧令牌在重启后失效，预留短暂停机窗口。
+- 轮换令牌：把 env 文件中的 `COORDINATOR_TOKEN` 改为新随机值，再逐个更新协作者，预留短暂停机窗口。systemd 版执行 `sudo systemctl restart muse-coordinator` 即生效；Docker 版必须在 `deploy/` 执行 `docker compose up -d --force-recreate coordinator` 重建容器——`docker compose restart` 不会更新容器环境变量，旧令牌会继续有效。轮换后验证：用旧令牌请求 `/api/tasks` 应返回 `401`，用新令牌应返回 `200`。
 
 ## 8. 常见问题
 
@@ -207,7 +207,7 @@ python3 -m unittest discover -s tests
 
 ## 9. 安全清单
 
-- `COORDINATOR_TOKEN` 至少 32 字节随机值，只放 `600` 的 env 文件与密码管理器。
+- `COORDINATOR_TOKEN` 至少 32 字节随机值，只放 `600` 的 env 文件与密码管理器。可选再设 `COORDINATOR_OWNER_TOKEN`：设置后 approve/cancel/ledger 必须用主人令牌，协作者令牌只能领取/回传，不能取消或改写他人任务；不设置则为可信协作者模式。
 - 中枢只绑本机或内网，对外一律 HTTPS；防火墙不开放 `9529`。
 - 通知密钥与令牌同等管理；任务与结果中不放密码、私钥或长期凭据。
 - 定期备份并验证可恢复；升级前先备份。

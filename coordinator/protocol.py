@@ -16,7 +16,7 @@ payload over 50 KB is rejected (send an artifact reference instead), and
 payloads that look like credentials/private keys are rejected. A rejected
 result raises ResultRejected and leaves the task running for resubmission.
 """
-import json, re, time
+import copy, json, re, time
 from .queue import (Task, TaskStatus, MAX_RETRIES, merge_artifacts,
                     default_progress_ledger)
 
@@ -46,6 +46,9 @@ class InvalidTransition(ValueError):
 
 def validate_result(task, msg):
     """Return a rejection reason, or None if the result may be applied."""
+    if msg.get("artifacts") is not None and \
+            not isinstance(msg.get("artifacts"), (list, tuple)):
+        return "artifacts must be an array"
     if msg.get("ok") and str(getattr(task, "acceptance", "") or "").strip() \
             and msg.get("acceptance_passed") is not True:
         return "acceptance criteria require acceptance_passed=true"
@@ -93,6 +96,7 @@ def task_envelope(task, queue=None):
         "task_ledger": dict(getattr(task, "task_ledger", {}) or {}),
         "progress_ledger": dict(getattr(task, "progress_ledger", {}) or {}),
         "stall_count": getattr(task, "stall_count", 0),
+        "claim_id": getattr(task, "claim_id", ""),
         "input_request": getattr(task, "input_request", None),
         "updated_at": getattr(task, "updated_at", task.created_at)}}
     if queue is not None:  # upstream results ride along; no shared memory needed
@@ -121,22 +125,26 @@ def register_msg(worker, capabilities=None, tools=None, model_tier=None,
                  ("cost_level", cost_level), ("max_concurrency", max_concurrency)):
         if v is not None: msg[k] = v
     return msg
-def heartbeat_msg(task_id, worker, progress=None):
+def heartbeat_msg(task_id, worker, progress=None, claim_id=""):
     msg = {"protocol": PROTOCOL_VERSION, "type": "heartbeat", "task_id": task_id,
            "worker": worker, "ts": time.time()}
     if progress is not None: msg["progress"] = progress
+    if claim_id: msg["claim_id"] = claim_id
     return msg
-def input_required_msg(task_id, worker, input_request=None):
-    return {"protocol": PROTOCOL_VERSION, "type": "input_required",
+def input_required_msg(task_id, worker, input_request=None, claim_id=""):
+    msg = {"protocol": PROTOCOL_VERSION, "type": "input_required",
             "task_id": task_id, "worker": worker,
             "input_request": input_request or {}, "ts": time.time()}
+    if claim_id: msg["claim_id"] = claim_id
+    return msg
 def result_msg(task_id, worker, ok, result="", error="", artifacts=None,
-               idempotency_key="", acceptance_passed=None):
+               idempotency_key="", acceptance_passed=None, claim_id=""):
     msg = {"protocol": PROTOCOL_VERSION, "type": "result", "task_id": task_id,
            "worker": worker, "ok": bool(ok), "result": result, "error": error,
            "artifacts": list(artifacts or []),
            "idempotency_key": idempotency_key or "", "ts": time.time()}
     if acceptance_passed is not None: msg["acceptance_passed"] = bool(acceptance_passed)
+    if claim_id: msg["claim_id"] = claim_id
     return msg
 
 def apply_message(queue, msg):
@@ -161,11 +169,37 @@ def apply_message_detailed(queue, msg):
     the outcome must use this instead of reading was_processed() before
     applying: a concurrent duplicate could win in between.
     """
-    with queue._lock:
-        return _apply_message_locked(queue, msg)
+    outcome = apply_message_outcome(queue, msg)
+    return outcome["task"], outcome["deduplicated"]
 
-def _require_claim(t, worker, typ):
-    if t.status != TaskStatus.RUNNING or t.claimed_by != worker:
+def apply_message_outcome(queue, msg):
+    """Apply a message; return {task, deduplicated, snapshot}.
+
+    `snapshot` is a deep copy of the task captured inside the queue lock
+    at the moment this message was applied. Notification/reporting must
+    read the snapshot, not the live task: a retry result leaves the task
+    pending, and a concurrent re-claim + success must not make the retry
+    handler also see (and notify) `done`.
+    """
+    with queue._lock:
+        task, deduplicated = _apply_message_locked(queue, msg)
+        snapshot = copy.deepcopy(task) if task is not None else None
+    return {"task": task, "deduplicated": deduplicated, "snapshot": snapshot}
+
+def _claim_id_matches(t, msg):
+    """A presented claim_id must be the current claim's nonce.
+
+    Messages without claim_id stay accepted for older clients (worker
+    name + running status still required); clients that echo the
+    envelope claim_id -- worker_client does -- get stale-attempt
+    protection even when the same worker name re-claims the task.
+    """
+    presented = str(msg.get("claim_id") or "")
+    return not presented or presented == getattr(t, "claim_id", "")
+
+def _require_claim(t, worker, typ, msg=None):
+    if t.status != TaskStatus.RUNNING or t.claimed_by != worker \
+            or (msg is not None and not _claim_id_matches(t, msg)):
         raise InvalidTransition(
             f"{typ} rejected: task is {t.status.value}"
             + (f" claimed by {t.claimed_by}" if t.claimed_by else "")
@@ -198,7 +232,8 @@ def _apply_message_locked(queue, msg):
         # refresh it; a late/stale ping is a harmless no-op. Any accepted
         # heartbeat clears `stalled` (stall_count is kept), so a later
         # stall is detected and counted again.
-        if t.status == TaskStatus.RUNNING and t.claimed_by == worker:
+        if t.status == TaskStatus.RUNNING and t.claimed_by == worker \
+                and _claim_id_matches(t, msg):
             t.heartbeat_at = t.updated_at = time.time()
             progress = msg.get("progress")
             merged = {**default_progress_ledger(),
@@ -208,13 +243,14 @@ def _apply_message_locked(queue, msg):
             merged["stalled"] = False
             t.progress_ledger = merged
     elif typ == "input_required":
-        _require_claim(t, worker, typ)
+        _require_claim(t, worker, typ, msg)
         req = msg.get("input_request")
         if isinstance(req, str): req = {"question": req}
         elif not isinstance(req, dict):
             req = {"question": str(msg.get("question") or "")}
         t.status = TaskStatus.INPUT_REQUIRED; t.input_request = req
-        t.claimed_by = ""; t.heartbeat_at = 0.0; t.updated_at = time.time()
+        t.claimed_by = ""; t.heartbeat_at = 0.0; t.claim_id = ""
+        t.updated_at = time.time()
         queue.record_event("input_required", t.id, worker=worker, detail=dict(req))
     elif typ == "result":
         key = str(msg.get("idempotency_key") or "")
@@ -222,7 +258,7 @@ def _apply_message_locked(queue, msg):
             queue.record_event("message_deduplicated", t.id, worker=worker,
                                detail={"idempotency_key": key})
             return t, True
-        _require_claim(t, worker, typ)
+        _require_claim(t, worker, typ, msg)
         reason = validate_result(t, msg)
         if reason:
             queue.record_event("result_rejected", t.id, worker=worker,
@@ -245,7 +281,7 @@ def _apply_message_locked(queue, msg):
             ev = "task_retry" if t.status == TaskStatus.PENDING else "task_failed"
         t.finished_at = t.updated_at = time.time()
         if t.status == TaskStatus.PENDING:  # retry: free the worker slot
-            t.claimed_by = ""; t.heartbeat_at = 0.0
+            t.claimed_by = ""; t.heartbeat_at = 0.0; t.claim_id = ""
         queue.record_event(ev, t.id, worker=worker,
                            detail={"retries": t.retries, "error": t.error,
                                    "artifacts": len(getattr(t, "artifacts", []) or [])})

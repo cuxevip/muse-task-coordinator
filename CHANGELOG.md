@@ -1,5 +1,6 @@
 # 更新日志
 ## v0.6.0
+- PR #1 第二轮 CodeRabbit 审查修复（16 条 inline + 架构审查，Python 与 Worker 同步）：`max_concurrency` 只收 JSON 整数（字符串 `"2"` 两端 400）；事件 detail 摘要本身限 4096 字节；Worker 凭据扫描改原始字符串（换行/制表分隔的 Bearer 不再绕过）；Worker `depends_on` 建任务前校验、旧坏记录保留有效父依赖不阻断他人；旧协作者心跳不能刷新新领取租约；直接领取补能力卡回退、依赖门控、worker 必填且不覆盖能力卡；本地 Dispatcher 结果过同一护栏（产物凭据/验收/超限）、取消后迟到结果不覆盖、等待审批的依赖链不判失败；通知按锁内快照发送、崩溃后重放补发且不重复；领取信封带 `claim_id` 防同名重领后旧尝试误动；可选 `COORDINATOR_OWNER_TOKEN` 保护 approve/cancel/ledger；`worker_client.py` 退出码 0 不再自动声明验收（命令 JSON 声明或 `--attest-acceptance`）、413 与 422 同样回传脱敏失败并核验补偿提交；Docker 轮换令牌文档改 `--force-recreate` 并验证旧令牌 401。Python 测试 66/66，Worker 测试 33/33。
 - 新增双语安装使用教程：`docs/WORKER.md` / `docs/WORKER.en.md`（Cloudflare 登录、配置、Secret、部署、验证、协作者接入、更新回滚与排障）与 `docs/VPS.md` / `docs/VPS.en.md`（systemd/Docker 安装、HTTPS 反代、协作者接入、备份恢复、更新与排障）；README 中英入口同步。
 - 文档与部署（合并 FULL 包优点，按本项目 API 改写）：新增 `docs/API.md`（中英双语，路由/信封/状态/事件全表，含 v0.6 新接口）、`docs/ARCHITECTURE.md`（中枢边界、单写语义、编排模式）、`docs/DEPLOYMENT.md`（中英双语，Worker/systemd/Docker 三种部署、备份恢复、安全清单）、`docs/EXAMPLES.md`、`docs/SOP_TEMPLATES.json`（角色/SOP/双账本约定模板）。
 - Docker 部署：`deploy/Dockerfile`（python:3.12-slim，非 root，/health 健康检查）+ `deploy/docker-compose.yml`（入口 `coordinator/server.py`，`DB_PATH=/data/coordinator.db` 命名卷，只绑 127.0.0.1:9529），标准库零依赖，不引入 FastAPI。

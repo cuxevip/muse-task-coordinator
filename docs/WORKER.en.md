@@ -169,7 +169,7 @@ curl "$HUB/health"
 
 - `npm test` uses Node's built-in test runner and does not require deployment.
 - To roll back, select a previous healthy version in the Worker's version history in the Cloudflare dashboard, or check out the old commit and run `npx wrangler deploy` again. Rolling back code does not roll back Durable Object data; check compatibility before data-shape changes.
-- To rotate the token, run `npx wrangler secret put COORDINATOR_TOKEN` with a new value, then update every worker. The old token stops working once the new Secret takes effect, so allow a short cutover window.
+- To rotate the token, run `npx wrangler secret put COORDINATOR_TOKEN` with a new value, then update every worker. The old token stops working once the new Secret takes effect, so allow a short cutover window; verify the old token then gets `401` on `/api/tasks`. Optionally set `COORDINATOR_OWNER_TOKEN` via `npx wrangler secret put COORDINATOR_OWNER_TOKEN`: approve/cancel/ledger then require the owner token, so a worker token cannot cancel or rewrite other tasks.
 - Use `npx wrangler tail` for logs. Never log tokens, credentials from tasks, or full sensitive results.
 
 ## 9. Troubleshooting

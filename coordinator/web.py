@@ -21,13 +21,22 @@ POST /api/tasks/{id}/cancel   non-terminal -> canceled, dependents fail
 POST /api/tasks/{id}/ledger   merge task_ledger / progress_ledger
 GET  /api/templates role templates + SOPs
 POST /api/maintenance/stalls  mark running tasks past the stall timeout
+
+Auth: COORDINATOR_TOKEN is the shared collaborator token. When an owner
+token is configured (COORDINATOR_OWNER_TOKEN), approve/cancel/ledger
+additionally require it, so a collaborator token alone cannot cancel or
+rewrite other tasks; without it those routes accept the shared token
+(trusted-collaborator deployment). Request bodies over 1 MiB get 413,
+matching the Worker hub.
 """
 import html, json, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from . import __version__
-from .protocol import (task_envelope, apply_message_detailed,
+from .protocol import (task_envelope, apply_message_outcome,
                        ResultRejected, InvalidTransition)
+
+BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
 from .queue import STALL_TIMEOUT_SEC
 from .summary import summarize, summary_dict
 
@@ -67,9 +76,12 @@ def _task_dict(t):
             "stall_count": getattr(t, "stall_count", 0),
             "input_request": getattr(t, "input_request", None),
             "created_at": t.created_at, "finished_at": t.finished_at,
+            "claim_id": getattr(t, "claim_id", ""),
+            "notified": bool(getattr(t, "notified", False)),
             "updated_at": getattr(t, "updated_at", t.created_at)}
 
-def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=300):
+def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=300,
+                 owner_token=""):
     def persist():
         if store: store.save(queue)
     class H(BaseHTTPRequestHandler):
@@ -84,7 +96,15 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             n = int(self.headers.get("Content-Length", 0))
             return json.loads(self.rfile.read(n) or b"{}")
         def _authorized(self):
-            return not token or self.headers.get("Authorization") == f"Bearer {token}"
+            if not token and not owner_token: return True
+            auth = self.headers.get("Authorization")
+            return (bool(token) and auth == f"Bearer {token}") or \
+                (bool(owner_token) and auth == f"Bearer {owner_token}")
+        def _owner_authorized(self):
+            # Owner routes: shared token suffices only when no separate
+            # owner token is configured (trusted collaborators).
+            return not owner_token or \
+                self.headers.get("Authorization") == f"Bearer {owner_token}"
         def do_GET(self):
             parsed = urlparse(self.path); path = parsed.path
             qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
@@ -157,8 +177,14 @@ async function exportMarkdown() {{
         def do_POST(self):
             path = urlparse(self.path).path
             if not self._authorized(): return self._send(401, '{"error":"unauthorized"}')
+            try:
+                if int(self.headers.get("Content-Length", 0)) > BODY_MAX_BYTES:
+                    return self._send(413, '{"error":"request body exceeds 1 MiB"}')
+            except (TypeError, ValueError):
+                return self._send(400, '{"error":"bad content-length"}')
             try: body = self._json()
             except Exception: return self._send(400, '{"error":"bad json"}')
+            if not isinstance(body, dict): body = {"value": body}
             if path != "/api/maintenance/stalls":
                 queue.reap_stale(heartbeat_timeout)
             if path == "/api/workers":
@@ -218,7 +244,7 @@ async function exportMarkdown() {{
                 self._send(200, json.dumps(task_envelope(t, queue),
                                            ensure_ascii=False))
             elif path == "/api/message":
-                try: t, dedup = apply_message_detailed(queue, body)
+                try: outcome = apply_message_outcome(queue, body)
                 except ResultRejected as e:  # acceptance/size/secret guard
                     persist()
                     return self._send(422, json.dumps({"error": str(e)}))
@@ -226,12 +252,29 @@ async function exportMarkdown() {{
                     return self._send(409, json.dumps({"error": str(e)}))
                 except ValueError as e:
                     return self._send(400, json.dumps({"error": str(e)}))
+                t, dedup, snap = (outcome["task"], outcome["deduplicated"],
+                                  outcome["snapshot"])
                 persist()
-                if t and not dedup and notifier and body.get("type") == "result" \
-                        and t.status.value in ("done", "failed"):
-                    notifier.task_finished(t)
+                # Notify from the snapshot taken under the queue lock when
+                # THIS message applied -- never the live task, whose state
+                # a concurrent re-claim may already have moved on. A
+                # deduplicated replay also notifies when the terminal
+                # notification was never delivered (crash before notify);
+                # claim_notification keeps concurrent copies to one send.
+                if t and notifier and body.get("type") == "result" and snap \
+                        and snap.status.value in ("done", "failed"):
+                    notify_snap = queue.claim_notification(t.id)
+                    if notify_snap is not None:
+                        try:
+                            notifier.task_finished(notify_snap)
+                        except Exception:
+                            queue.release_notification(t.id)
+                            raise
+                        queue.complete_notification(t.id)
+                        persist()
                 self._send(200 if t else 404,
-                           json.dumps({"ok": bool(t), "deduplicated": dedup}))
+                           json.dumps({"ok": bool(t), "deduplicated": dedup,
+                                       "status": snap.status.value if snap else None}))
             elif path == "/api/maintenance/stalls":
                 timeout = body.get("timeout_sec", body.get(
                     "stall_timeout_sec", STALL_TIMEOUT_SEC))
@@ -244,6 +287,8 @@ async function exportMarkdown() {{
                     ("approve", "cancel", "ledger"):
                 parts = path.strip("/").split("/")
                 if len(parts) != 4: return self._send(404, "{}")
+                if not self._owner_authorized():
+                    return self._send(403, '{"error":"owner token required"}')
                 tid, action = parts[2], parts[3]
                 try:
                     if action == "approve":
@@ -268,5 +313,8 @@ async function exportMarkdown() {{
             else: self._send(404, "{}")
     return H
 
-def serve(queue, host="127.0.0.1", port=9529, store=None, token="", notifier=None):
-    ThreadingHTTPServer((host, port), make_handler(queue, store, token, notifier=notifier)).serve_forever()
+def serve(queue, host="127.0.0.1", port=9529, store=None, token="", notifier=None,
+          owner_token=""):
+    ThreadingHTTPServer((host, port), make_handler(
+        queue, store, token, notifier=notifier,
+        owner_token=owner_token)).serve_forever()

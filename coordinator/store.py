@@ -7,7 +7,7 @@ Older databases gain the new columns automatically on open.
 """
 import json, sqlite3, threading, time
 from .queue import (Task, TaskQueue, TaskStatus, normalize_artifacts,
-                    normalize_capabilities, normalize_depends_on,
+                    normalize_capabilities, repair_depends_on,
                     default_task_ledger, default_progress_ledger)
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
@@ -19,7 +19,8 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
  role TEXT DEFAULT 'general', expected_output TEXT DEFAULT '',
  acceptance TEXT DEFAULT '', budget TEXT DEFAULT '{}',
  task_ledger TEXT DEFAULT '{}', progress_ledger TEXT DEFAULT '{}',
- stall_count INTEGER DEFAULT 0, input_request TEXT, updated_at REAL DEFAULT 0)"""
+ stall_count INTEGER DEFAULT 0, input_request TEXT, updated_at REAL DEFAULT 0,
+ claim_id TEXT DEFAULT '', notified INTEGER DEFAULT 0)"""
 WORKERS_SCHEMA = """CREATE TABLE IF NOT EXISTS workers(name TEXT PRIMARY KEY, data TEXT)"""
 EVENTS_SCHEMA = """CREATE TABLE IF NOT EXISTS events(
  seq INTEGER PRIMARY KEY, ts REAL, type TEXT, task_id TEXT, worker TEXT, detail TEXT)"""
@@ -27,22 +28,28 @@ PROCESSED_SCHEMA = """CREATE TABLE IF NOT EXISTS processed_keys(key TEXT PRIMARY
 COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
         "depends_on,context,claimed_by,heartbeat_at,priority,idempotency_key,artifacts,"
         "required_capabilities,role,expected_output,acceptance,budget,task_ledger,"
-        "progress_ledger,stall_count,input_request,updated_at")
+        "progress_ledger,stall_count,input_request,updated_at,claim_id,notified")
 NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT ''"),
             ("artifacts","TEXT DEFAULT '[]'"), ("required_capabilities","TEXT DEFAULT '[]'"),
             ("role","TEXT DEFAULT 'general'"), ("expected_output","TEXT DEFAULT ''"),
             ("acceptance","TEXT DEFAULT ''"), ("budget","TEXT DEFAULT '{}'"),
             ("task_ledger","TEXT DEFAULT '{}'"), ("progress_ledger","TEXT DEFAULT '{}'"),
             ("stall_count","INTEGER DEFAULT 0"), ("input_request","TEXT"),
-            ("updated_at","REAL DEFAULT 0"))
+            ("updated_at","REAL DEFAULT 0"), ("claim_id","TEXT DEFAULT ''"),
+            ("notified","INTEGER DEFAULT 0"))
 
 def _safe_depends_on(raw):
-    """Stored depends_on, repaired: legacy rows may hold a non-list
-    (written before validation); treat those as no dependencies."""
+    """Stored depends_on, repaired -> (kept_ids, dropped_count).
+
+    Legacy rows may mix a valid parent id with junk written before
+    validation; keep the valid parents so the child stays gated, and
+    report how many entries were dropped (recorded as an event on load
+    instead of silently un-gating the task). Unparseable JSON drops all.
+    """
     try:
-        return normalize_depends_on(json.loads(raw or "[]"))
+        return repair_depends_on(json.loads(raw or "[]"))
     except Exception:
-        return []
+        return [], 1
 
 class SQLiteStore:
     def __init__(self, path="coordinator.db"):
@@ -86,7 +93,9 @@ class SQLiteStore:
                          int(getattr(t, "stall_count", 0) or 0),
                          json.dumps(t.input_request, ensure_ascii=False)
                          if getattr(t, "input_request", None) is not None else None,
-                         getattr(t, "updated_at", 0.0) or t.created_at))
+                         getattr(t, "updated_at", 0.0) or t.created_at,
+                         getattr(t, "claim_id", "") or "",
+                         1 if getattr(t, "notified", False) else 0))
                 for w in snap["workers"]:
                     self._db.execute("INSERT OR REPLACE INTO workers VALUES (?,?)",
                                      (w["name"], json.dumps(w, ensure_ascii=False)))
@@ -112,14 +121,20 @@ class SQLiteStore:
                 "SELECT seq,ts,type,task_id,worker,detail FROM events ORDER BY seq").fetchall()
             key_rows = self._db.execute("SELECT key FROM processed_keys").fetchall()
             worker_rows = self._db.execute("SELECT name,data FROM workers").fetchall()
+        repairs = []
         for r in rows:
             status = TaskStatus(r[3])
-            if resume and status == TaskStatus.RUNNING: status = TaskStatus.PENDING
+            resumed = bool(resume and status == TaskStatus.RUNNING)
+            if resumed: status = TaskStatus.PENDING
+            deps, dropped = _safe_depends_on(r[9])
+            if dropped: repairs.append((r[0], deps, dropped))
             t = Task(title=r[1], prompt=r[2], id=r[0], status=status, result=r[4] or "",
                      error=r[5] or "", retries=r[6] or 0, created_at=r[7] or time.time(),
-                     finished_at=r[8] or 0.0, depends_on=_safe_depends_on(r[9]),
-                     context=r[10] or "", claimed_by=r[11] or "",
-                     heartbeat_at=r[12] or 0.0, priority=r[13] or 0,
+                     finished_at=r[8] or 0.0, depends_on=deps,
+                     context=r[10] or "",
+                     claimed_by="" if resumed else (r[11] or ""),
+                     heartbeat_at=0.0 if resumed else (r[12] or 0.0),
+                     priority=r[13] or 0,
                      idempotency_key=r[14] or "",
                      artifacts=normalize_artifacts(json.loads(r[15] or "[]")),
                      required_capabilities=normalize_capabilities(
@@ -132,7 +147,9 @@ class SQLiteStore:
                                       **json.loads(r[22] or "{}")},
                      stall_count=r[23] or 0,
                      input_request=json.loads(r[24]) if r[24] else None,
-                     updated_at=r[25] or r[7] or time.time())
+                     updated_at=r[25] or r[7] or time.time(),
+                     claim_id="" if resumed else (r[26] or ""),
+                     notified=bool(r[27]))
             q._tasks[t.id] = t
             if t.idempotency_key: q._idem[t.idempotency_key] = t.id
         for name, data in worker_rows:
@@ -148,5 +165,8 @@ class SQLiteStore:
                     "worker":r[4] or "","detail":json.loads(r[5] or "{}")} for r in ev_rows]
         q._event_seq=q._events[-1]["seq"] if q._events else 0
         q._processed={r[0] for r in key_rows}
+        for tid, deps, dropped in repairs:
+            q.record_event("depends_on_repaired", tid,
+                           detail={"kept": deps, "dropped": dropped})
         return q
     def close(self): self._db.close()
