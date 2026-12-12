@@ -1,0 +1,214 @@
+# VPS Installation and Usage Guide
+
+[中文](VPS.md) · [Deployment overview](DEPLOYMENT.md) · [API](API.md) · [Worker guide](WORKER.en.md)
+
+The VPS edition exposes the same API as the Cloudflare Worker edition and suits self-hosted data, private-network deployment, or full control over backups. The hub is a Python standard-library program with zero third-party dependencies; SQLite stores the queue. Choose one production setup:
+
+- **systemd**: install directly on a Debian/Ubuntu VPS and run as a system user.
+- **Docker Compose**: run in a container with SQLite on a named volume.
+
+Both bind to `127.0.0.1:9529` on the host by default. Put an HTTPS reverse proxy in front for external access; never expose a tokenless or plain-HTTP hub to the internet. All values below are placeholders — never commit real tokens, domains, or IPs.
+
+## 1. Prerequisites
+
+- A Debian/Ubuntu VPS with `sudo` access.
+- Python 3 for the systemd setup, or Docker Engine with the Compose plugin for Docker.
+- A domain pointing at the VPS and an HTTPS certificate if the hub must be reachable externally.
+
+```bash
+git clone https://github.com/jimu2000/muse-task-coordinator.git
+cd muse-task-coordinator
+python3 -m unittest discover -s tests
+```
+
+## 2. Option A: systemd installation
+
+Run the installer from the repository root:
+
+```bash
+sudo sh deploy/install.sh
+```
+
+The script:
+
+- creates the `coordinator` system user with a nologin shell;
+- copies `coordinator/`, `worker_client.py`, and `app.py` to `/opt/muse-task-coordinator/`;
+- on first install, copies the example config to `/etc/muse-coordinator.env` with mode `600`;
+- installs and enables the `muse-coordinator` systemd service, without generating or filling in a token for you.
+
+Generate a long random token, save it in your password manager, and edit the config:
+
+```bash
+openssl rand -hex 32   # example only; never paste the output into chat or Git
+sudoedit /etc/muse-coordinator.env
+sudo chmod 600 /etc/muse-coordinator.env
+```
+
+Example config (replace the placeholder with your token):
+
+```ini
+HOST=127.0.0.1
+PORT=9529
+DB_PATH=/opt/muse-task-coordinator/coordinator.db
+COORDINATOR_TOKEN=<your-random-token>
+```
+
+Optional notification variables go in the same file: `BARK_KEY`, `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`, and `NOTIFY_WEBHOOK_URL`. Treat them as secrets and never commit them.
+
+Start and verify:
+
+```bash
+sudo systemctl start muse-coordinator
+sudo systemctl status muse-coordinator --no-pager
+curl http://127.0.0.1:9529/health
+
+read -rsp 'Coordinator token: ' TOKEN; echo
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9529/api/tasks
+```
+
+Day-to-day commands:
+
+```bash
+sudo systemctl restart muse-coordinator
+sudo journalctl -u muse-coordinator -f
+sudo systemctl stop muse-coordinator
+```
+
+The service runs as `coordinator` with hardening such as `NoNewPrivileges`, `ProtectSystem=strict`, and `PrivateTmp`; only `/opt/muse-task-coordinator` is writable. After a restart, tasks that were `running` return to `pending` for re-claiming.
+
+## 3. Option B: Docker Compose installation
+
+```bash
+cd deploy
+cp muse-coordinator.env.example .env
+chmod 600 .env
+# Then edit .env and replace COORDINATOR_TOKEN with a long random token; never commit .env
+docker compose up -d --build
+docker compose ps
+curl http://127.0.0.1:9529/health
+```
+
+Notes:
+
+- Run `chmod 600 .env` before writing the token so it never sits in a loosely permissioned file.
+- The image is based on `python:3.12-slim`, entrypoint `python3 -m coordinator.server`, runs as non-root, and has zero third-party dependencies.
+- Inside the container it listens on `0.0.0.0:9529`, but Compose publishes only host `127.0.0.1:9529`. SQLite lives at `/data/coordinator.db` on the `coordinator-data` named volume.
+- Notification variables use the same names as the systemd setup and go in `.env`.
+
+Day-to-day commands (from `deploy/`):
+
+```bash
+docker compose logs -f coordinator
+docker compose restart coordinator
+docker compose down        # stops containers; the named volume is kept
+```
+
+Do not use `docker compose down -v` unless you intend to delete the SQLite volume.
+
+## 4. External access: HTTPS reverse proxy
+
+The hub listens on localhost only. For workers on other networks, terminate HTTPS in nginx or another reverse proxy. The example in `deploy/nginx.conf.example` is:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name coordinator.example.com;
+    ssl_certificate     /etc/letsencrypt/live/coordinator.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/coordinator.example.com/privkey.pem;
+    location / {
+        proxy_pass http://127.0.0.1:9529;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+    }
+}
+```
+
+Replace the domain and certificate paths with your own, test the nginx config, then reload. The firewall should expose only SSH and HTTPS — do not open `9529` publicly. The board is as sensitive as the API; never put the token in a URL, and add separate access control for long-lived browser access.
+
+## 5. Create tasks and connect workers
+
+```bash
+export HUB='https://coordinator.example.com'
+read -rsp 'Coordinator token: ' TOKEN; echo
+
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -X POST "$HUB/api/tasks" \
+  -d '{"title":"Research","prompt":"Collect sources and summarize","context":"Background and acceptance criteria","priority":10}'
+```
+
+Workers run the client from any machine with `worker_client.py` and Python 3:
+
+```bash
+python3 worker_client.py \
+  --hub "$HUB" \
+  --token "$TOKEN" \
+  --worker muse-2 \
+  --caps research,coding \
+  --tools git,web \
+  --max-concurrency 1 \
+  --command '<agent command>'
+```
+
+- The client registers its capability card, claims tasks, heartbeats every 60 seconds, and posts results. Test with `--once` first.
+- The command receives the task envelope JSON on stdin; stdout becomes the result. A non-zero exit posts a failure and triggers retries.
+- Stdout of the form `{"result":"...","artifacts":[{"name":"Report","url":"https://example.com/report"}]}` attaches artifact references. Exit code 0 does not attest acceptance: a task with `acceptance` needs `"acceptance_passed":true` in the command's JSON output, or `--attest-acceptance` when the operator asserts the command itself verifies the criteria.
+- Only run trusted commands; a capability declaration is not a sandbox or proof of permission.
+- See [API.md](API.md) for all fields, states, and errors.
+
+Orchestrator demo:
+
+```bash
+MUSE_HUB_URL="$HUB" COORDINATOR_TOKEN="$TOKEN" python3 orchestrator_demo.py --wait
+```
+
+## 6. Backup and restore
+
+Use the online backup script; never copy the live `.db` file while the service is running:
+
+```bash
+# systemd setup (defaults to /opt/muse-task-coordinator/coordinator.db)
+sudo sh deploy/backup_sqlite.sh
+
+# Docker setup: back up inside the container, then copy the snapshot out
+docker compose -f deploy/docker-compose.yml exec -T \
+  -e DB_PATH=/data/coordinator.db -e BACKUP_DIR=/data/backups \
+  coordinator sh -s < deploy/backup_sqlite.sh
+docker compose -f deploy/docker-compose.yml cp \
+  coordinator:/data/backups ./muse-coordinator-backups
+```
+
+The script uses Python's stdlib online backup API for a consistent snapshot, keeps 14 days by default (`BACKUP_KEEP_DAYS` adjusts this), and tightens backup permissions. Schedule it daily with cron or a systemd timer and copy backups off-host; a backup that only exists on the same machine is not a backup.
+
+Restore only while stopped, then restore ownership and mode `600` and remove stale `-wal`/`-shm`/`-journal` sidecars. Full systemd and Docker restore commands are in [DEPLOYMENT.md](DEPLOYMENT.md). Back up before upgrades and rehearse a restore at least once.
+
+## 7. Updates and token rotation
+
+Back up first, then pull and test:
+
+```bash
+git pull
+python3 -m unittest discover -s tests
+```
+
+- systemd: re-run `sudo sh deploy/install.sh` to refresh program files (an existing `/etc/muse-coordinator.env` is preserved), then `sudo systemctl restart muse-coordinator` and check `/health`. The installer resets ownership of the program directory to `coordinator`; the database stays in place.
+- Docker: run `docker compose up -d --build` from `deploy/` to rebuild and restart; volume data is preserved. Then check `/health` and the logs.
+- Token rotation: replace `COORDINATOR_TOKEN` in the env file with a new random value, then update every worker; allow a short cutover window. For systemd, `sudo systemctl restart muse-coordinator` applies it. For Docker you must recreate the container from `deploy/` with `docker compose up -d --force-recreate coordinator` — `docker compose restart` does not refresh the container environment, so the old token would keep working. Verify afterwards: the old token gets `401` on `/api/tasks`, the new one gets `200`.
+
+## 8. Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Service will not start | `journalctl -u muse-coordinator` or `docker compose logs coordinator`; common causes are a missing env file, unchanged placeholder token, port in use, or an unwritable database directory |
+| `/health` works but the API is unauthorized | Header must be `Authorization: Bearer <token>`; token must match the env file; restart after editing |
+| Hub unreachable from outside | Localhost-only binding is expected; check the HTTPS proxy, DNS, certificate, and firewall — do not open `9529` directly |
+| Claim returns `204` | No pending task satisfies dependencies/capabilities, or the worker is at its concurrency limit |
+| A task keeps being requeued | Missing heartbeats, execution timeout, or a guardrail-rejected result; inspect `/api/events` and task state |
+| Database will not open after restore | Restored file ownership/permissions are wrong; restore `coordinator` ownership and mode `600` and clear stale sidecars per the deployment guide |
+
+## 9. Security checklist
+
+- Use a random `COORDINATOR_TOKEN` of at least 32 bytes; keep it only in a mode-`600` env file and a password manager. Optionally set `COORDINATOR_OWNER_TOKEN`: approve/cancel/ledger then require the owner token, so a worker token can only claim/report and cannot cancel or rewrite other tasks; without it the hub runs in trusted-collaborator mode.
+- Bind the hub to localhost or a private network; external access only over HTTPS; never open `9529` in the firewall.
+- Manage notification secrets like the token; keep passwords, private keys, and long-lived credentials out of tasks and results.
+- Back up regularly, verify restores, and back up before upgrades.
+- Use the [Worker guide](WORKER.en.md) if you prefer not to operate a server.

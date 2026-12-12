@@ -1,6 +1,6 @@
 # 完整方案：多 Muse 共同创作协作系统
 
-当前版本 v0.4.0 · [English](DESIGN.en.md)
+当前版本 v0.6.0 · [English](DESIGN.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md)
 
 ## 目标
 把多个 Muse（子代理、其他账号、脚本、远程 agent）组织成一支可自动化分工的队伍：主 Muse 拆任务，中枢排队，协作者领取执行，结果自动汇总通知。任何协作者不需要共享记忆，任务自带完整背景。
@@ -31,12 +31,13 @@
 | 持久化 | Worker 用 DO storage；VPS 用 SQLite，崩溃后 running 回 pending |
 
 ## 协作协议（JSON 信封）
-- 建任务：`POST /api/tasks {title,prompt,context,depends_on,priority}`
+- 建任务：`POST /api/tasks {title,prompt,context,depends_on,priority,idempotency_key,required_capabilities,artifacts}`（同 idempotency_key 重复返回原任务）
+- 状态：`GET /health`（免鉴权）、`/api/summary`、`/api/state`、`/api/events?task_id=&type=&since=`、`/api/export.md`
 - 注册：`POST /api/workers {worker,capabilities}` / `GET /api/workers`
-- 领取：`POST /api/claim {worker}` → task 信封或 204
+- 领取：`POST /api/claim {worker,capabilities}` → task 信封（含 upstream_results）或 204；只领 required_capabilities 齐备的任务
 - 心跳：`POST /api/message {type:"heartbeat",task_id,worker}`
-- 结果：`POST /api/message {type:"result",task_id,worker,ok,result|error}`
-- 规划字段（v0.5 起，未实现前勿依赖）：建任务加 `role,expected_output,acceptance,budget,idempotency_key`；注册加能力卡 `tools,model_tier,max_concurrency`；结果加 `artifacts[]` 产物引用；状态加 `input_required,canceled`
+- 结果：`POST /api/message {type:"result",task_id,worker,ok,result|error,artifacts,idempotency_key}`
+- 任务契约字段（v0.6 已实现）：建任务 `role,expected_output,acceptance,budget,task_ledger,progress_ledger`；注册能力卡 `tools,model_tier,cost_level,max_concurrency`；状态 `input_required,canceled`；接口 approve/cancel/ledger/templates/maintenance-stalls
 
 ## 共同创作流程
 1. 主 Muse 把大目标拆成带依赖与优先级的子任务，context 写清背景、约束、验收标准。
@@ -86,8 +87,10 @@
 - [x] 协作协议/适配器/SQLite/Web 看板
 - [x] Worker/VPS 中枢部署
 - [x] 优先级、heartbeat 重派、协作者注册、完成通知
-- [ ] v0.5：角色与 SOP 模板、验收标准/期望产出字段、结果护栏校验、`input_required`/`canceled` 状态、事件日志与 trace、幂等键、双账本格式
-- [ ] v0.6：能力卡与能力匹配领取、产物（artifact）引用与大结果外置、停滞反思重规划、多方独立方案聚合模式
+- [x] v0.5：事件日志与 trace、幂等键、产物（artifact）引用、能力匹配领取、/health 与 /api/summary、/api/state、看板导出 Markdown、orchestrator_demo
+- [x] v0.6（文档与部署）：API/架构/部署/示例文档（docs/）、角色与 SOP 模板及双账本格式约定（docs/SOP_TEMPLATES.json，role/expected_output/acceptance/budget/双账本为建任务顶层字段）、Docker Compose 部署与 SQLite 备份脚本（deploy/）
+- [x] v0.6（代码）：验收标准/期望产出结构化字段、结果护栏校验、`input_required`/`canceled` 状态、双账本结构化字段、能力卡与并发校验、停滞检测
+- [ ] 停滞反思重规划（自动改计划）、多方独立方案聚合模式
 - [ ] v0.7：补偿任务（Saga）、多中枢联邦与任务迁移、A2A 兼容层评估
 
 ## 参考来源

@@ -2,11 +2,54 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { CoordinatorHub } from "../src/worker.js";
 
+// Durable Object storage double: values are structured-cloned in and out
+// (like the real thing, so unsaved mutations never leak into the store),
+// put() accepts an entries object, list/delete work by prefix/key list.
+// store.failPutWhen(entries) may be set to make matching puts throw.
+function makeState(store) {
+  return { storage: {
+    get: async k => Array.isArray(k)
+      ? new Map(k.filter(x => store.has(x))
+          .map(x => [x, structuredClone(store.get(x))]))
+      : structuredClone(store.get(k)),
+    put: async (k, v) => {
+      const entries = typeof k === "object" ? k : { [k]: v };
+      if (Object.keys(entries).length > 128)
+        throw new RangeError("put supports up to 128 pairs");
+      if (store.failPutWhen && store.failPutWhen(entries))
+        throw new Error("injected storage failure");
+      for (const [key, value] of Object.entries(entries))
+        store.set(key, structuredClone(value));
+    },
+    delete: async k => {
+      const keys = Array.isArray(k) ? k : [k];
+      if (keys.length > 128)
+        throw new RangeError("delete supports up to 128 keys");
+      let n = 0;
+      for (const key of keys)
+        if (store.delete(key)) n++;
+      return n;
+    },
+    transaction: async fn => {
+      const snapshot = new Map(
+        [...store.entries()].map(([k, v]) => [k, structuredClone(v)]));
+      try { return await fn(makeState(store).storage); }
+      catch (e) {
+        for (const k of [...store.keys()]) store.delete(k);
+        for (const [k, v] of snapshot) store.set(k, v);
+        throw e;
+      }
+    },
+    list: async ({ prefix = "" } = {}) => new Map(
+      [...store.entries()].filter(([k]) => k.startsWith(prefix)).sort()
+        .map(([k, v]) => [k, structuredClone(v)])),
+  } };
+}
 function hub(env = {}) {
   const store = new Map();
-  const state = { storage: {
-    get: async k => store.get(k), put: async (k, v) => store.set(k, v) } };
-  return new CoordinatorHub(state, env);
+  const h = new CoordinatorHub(makeState(store), env);
+  h.store = store;
+  return h;
 }
 const post = (h, path, body, headers = {}) => h.fetch(new Request("https://hub" + path, {
   method: "POST", headers: { "content-type": "application/json", ...headers },
@@ -33,7 +76,7 @@ test("auth and retry", async () => {
   const auth = { authorization: "Bearer secret-token" };
   const x = await (await post(h, "/api/tasks", { title: "X", prompt: "p" }, auth)).json();
   await post(h, "/api/claim", { worker: "w" }, auth);
-  await post(h, "/api/message", { type: "result", task_id: x.task.id, ok: false, error: "boom" }, auth);
+  await post(h, "/api/message", { type: "result", task_id: x.task.id, worker: "w", ok: false, error: "boom" }, auth);
   const list = await (await h.fetch(new Request("https://hub/api/tasks", { headers: auth }))).json();
   assert.equal(list.counts.failed, 1);
 });
@@ -50,4 +93,785 @@ test("priority, registry, heartbeat requeue", async () => {
   await new Promise(r => setTimeout(r, 1100));
   const list = await (await h.fetch(new Request("https://hub/api/tasks"))).json();
   assert.equal(list.counts.pending, 2); assert.equal(list.counts.running, 0);
+});
+
+test("health, summary, events, idempotency, artifacts", async () => {
+  const h = hub({ COORDINATOR_TOKEN: "s3cret" });
+  const health = await h.fetch(new Request("https://hub/health"));  // no auth
+  assert.equal(health.status, 200);
+  const hj = await health.json();
+  assert.equal(hj.ok, true); assert.equal(hj.version, "0.6.0");
+  assert.equal((await h.fetch(new Request("https://hub/api/summary"))).status, 401);
+  const auth = { authorization: "Bearer s3cret" };
+  const r1 = await post(h, "/api/tasks",
+    { title: "A", prompt: "p", idempotency_key: "k1" }, auth);
+  const a = await r1.json();
+  assert.equal(r1.status, 201); assert.equal(a.deduplicated, false);
+  const r2 = await post(h, "/api/tasks",
+    { title: "A", prompt: "p", idempotency_key: "k1" }, auth);
+  const a2 = await r2.json();
+  assert.equal(r2.status, 200); assert.equal(a2.deduplicated, true);
+  assert.equal(a2.task.id, a.task.id);
+  await post(h, "/api/claim", { worker: "muse-2" }, auth);
+  const msg = { type: "result", task_id: a.task.id, worker: "muse-2", ok: true,
+    result: "done", idempotency_key: "res-1",
+    artifacts: [{ name: "报告", url: "https://example.com/r.md" },
+                { name: "报告", url: "https://example.com/r.md" }] };
+  assert.equal((await (await post(h, "/api/message", msg, auth)).json()).deduplicated, false);
+  const dup = await (await post(h, "/api/message",
+    { ...msg, ok: false, error: "boom" }, auth)).json();
+  assert.equal(dup.deduplicated, true);  // retry applied once, still done
+  const summary = await (await h.fetch(
+    new Request("https://hub/api/summary", { headers: auth }))).json();
+  assert.equal(summary.counts.done, 1); assert.equal(summary.total, 1);
+  assert.equal(summary.workers.online, 1);
+  assert.deepEqual(summary.tasks[0].artifacts,
+    [{ name: "报告", url: "https://example.com/r.md" }]);
+  assert.match(summary.markdown, /\[报告\]\(https:\/\/example\.com\/r\.md\)/);
+  const events = await (await h.fetch(new Request(
+    `https://hub/api/events?task_id=${a.task.id}`, { headers: auth }))).json();
+  assert.deepEqual(events.events.map(e => e.type),
+    ["task_created", "task_deduplicated", "task_claimed", "task_done",
+     "message_deduplicated"]);
+  const since = events.events.at(-2).seq;
+  const tail = await (await h.fetch(new Request(
+    `https://hub/api/events?since=${since}`, { headers: auth }))).json();
+  assert.deepEqual(tail.events.map(e => e.type), ["message_deduplicated"]);
+});
+
+test("caps claim, state, export.md, upstream_results", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks",
+    { title: "research-task", prompt: "p", priority: 9,
+      required_capabilities: ["research"] })).json();
+  await post(h, "/api/tasks", { title: "any-task", prompt: "p", priority: 1 });
+  // no caps: research task skipped despite higher priority
+  const claim1 = await (await post(h, "/api/claim", { worker: "plain" })).json();
+  assert.equal(claim1.task.title, "any-task");
+  const claim2 = await (await post(h, "/api/claim",
+    { worker: "scholar", caps: "research,coding" })).json();
+  assert.equal(claim2.task.title, "research-task");
+  assert.deepEqual(claim2.task.required_capabilities, ["research"]);
+  await post(h, "/api/message", { type: "result", task_id: a.task.id,
+    worker: "scholar", ok: true, result: "A-out",
+    artifacts: [{ name: "r", url: "https://example.com/r" }] });
+  const b = await (await post(h, "/api/tasks",
+    { title: "B", prompt: "p", depends_on: [a.task.id] })).json();
+  // registered caps survive claim without caps field; upstream rides along
+  const claim3 = await (await post(h, "/api/claim", { worker: "scholar" })).json();
+  assert.equal(claim3.task.id, b.task.id);
+  assert.equal(claim3.upstream_results[a.task.id].result, "A-out");
+  assert.equal(claim3.upstream_results[a.task.id].artifacts[0].name, "r");
+  const state = await (await h.fetch(new Request("https://hub/api/state"))).json();
+  assert.equal(state.counts.done, 1);
+  assert.equal(state.tasks[a.task.id].status, "done");
+  assert.equal(state.workers.scholar.online, true);
+  assert.deepEqual(state.workers.scholar.capabilities, ["research", "coding"]);
+  assert.ok(state.events.some(e => e.type === "task_done"));
+  const exp = await h.fetch(new Request("https://hub/api/export.md"));
+  assert.match(exp.headers.get("content-type"), /text\/markdown/);
+  assert.match(exp.headers.get("content-disposition"), /muse-summary-report\.md/);
+  const md = await exp.text();
+  assert.match(md, /A-out/); assert.match(md, /\[r\]\(https:\/\/example\.com\/r\)/);
+  const board = await (await h.fetch(new Request("https://hub/"))).text();
+  assert.match(board, /导出汇总报告/); assert.match(board, /exportMarkdown/);
+});
+
+const get = (h, path) => h.fetch(new Request("https://hub" + path));
+
+test("task contract fields, defaults, templates", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p",
+    role: "review", expected_output: "findings", acceptance: "tests pass",
+    budget: { max_rounds: 2 }, task_ledger: { plan: ["read"] } })).json();
+  assert.equal(a.task.role, "review");
+  assert.equal(a.task.expected_output, "findings");
+  assert.equal(a.task.acceptance, "tests pass");
+  assert.deepEqual(a.task.budget, { max_rounds: 2 });
+  assert.deepEqual(a.task.task_ledger,
+    { known_facts: [], unknowns: [], assumptions: [], plan: ["read"] });
+  assert.deepEqual(a.task.progress_ledger,
+    { completion: 0, stalled: false, next_action: "" });
+  assert.equal(a.task.stall_count, 0); assert.equal(a.task.input_request, null);
+  assert.equal(a.task.updated_at, a.task.created_at);
+  const b = await (await post(h, "/api/tasks", { title: "B", prompt: "p" })).json();
+  assert.equal(b.task.role, "general"); assert.equal(b.task.acceptance, "");
+  assert.deepEqual(b.task.budget, {});
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.input_required, 0); assert.equal(list.counts.canceled, 0);
+  assert.equal(list.tasks[0].role, "review");
+  const tpl = await (await get(h, "/api/templates")).json();
+  assert.deepEqual(tpl.roles,
+    ["research", "implementation", "review", "synthesis", "general"]);
+  assert.equal(tpl.sops[0].id, "research-implement-review");
+  assert.deepEqual(tpl.sops[0].steps,
+    ["research", "implementation", "review", "synthesis"]);
+});
+
+test("worker capability card and claim concurrency", async () => {
+  const h = hub();
+  const ids = [];
+  for (const title of ["A", "B", "C"])
+    ids.push((await (await post(h, "/api/tasks", { title, prompt: "p" })).json()).task.id);
+  const reg = await (await post(h, "/api/workers", { worker: "solo",
+    capabilities: ["code"], tools: ["git", "node"], model_tier: "high",
+    cost_level: "medium", max_concurrency: 1 })).json();
+  assert.deepEqual(reg.tools, ["git", "node"]);
+  assert.equal(reg.model_tier, "high"); assert.equal(reg.cost_level, "medium");
+  assert.equal(reg.max_concurrency, 1); assert.equal(reg.active_count, 0);
+  await post(h, "/api/claim", { worker: "solo" });  // bare claim keeps the card
+  assert.equal((await post(h, "/api/claim", { worker: "solo" })).status, 204);
+  // direct message-claim cannot bypass the concurrency cap either
+  await post(h, "/api/message",
+    { type: "claim", task_id: ids[1], worker: "solo" });
+  const afterBypass = await (await get(h, "/api/tasks")).json();
+  assert.equal(afterBypass.tasks.find(t => t.id === ids[1]).status, "pending");
+  let workers = await (await get(h, "/api/workers")).json();
+  const solo = workers.workers.find(w => w.name === "solo");
+  assert.equal(solo.active_count, 1); assert.equal(solo.max_concurrency, 1);
+  assert.deepEqual(solo.tools, ["git", "node"]);
+  // a second worker with room for two takes the rest
+  await post(h, "/api/workers", { worker: "duo", max_concurrency: 2 });
+  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
+  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
+  workers = await (await get(h, "/api/workers")).json();
+  assert.equal(workers.workers.find(w => w.name === "duo").active_count, 2);
+  const state = await (await get(h, "/api/state")).json();
+  assert.equal(state.workers.duo.active_count, 2);
+  assert.equal(state.workers.duo.model_tier, "unknown");
+});
+
+test("result guardrails: acceptance, size, credentials", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p",
+    acceptance: "tests pass" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  const msg = { type: "result", task_id: a.task.id, worker: "w", ok: true,
+    result: "done", idempotency_key: "res-guard" };
+  const noAttest = await post(h, "/api/message", msg);
+  assert.equal(noAttest.status, 422);
+  assert.match((await noAttest.json()).error, /acceptance_passed/);
+  const big = await post(h, "/api/message",
+    { ...msg, acceptance_passed: true, result: "x".repeat(51000) });
+  assert.equal(big.status, 422);
+  assert.match((await big.json()).error, /50 KB/);
+  const leaked = await post(h, "/api/message", { ...msg, acceptance_passed: true,
+    result: "token ghp_" + "A".repeat(20) });
+  assert.equal(leaked.status, 422);
+  assert.match((await leaked.json()).error, /credential/);
+  const keyLeak = await post(h, "/api/message", { ...msg, acceptance_passed: true,
+    result: "-----BEGIN " + "PRIVATE KEY-----" });
+  assert.equal(keyLeak.status, 422);
+  // rejections leave the task running and do not consume the idempotency key
+  let list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.running, 1); assert.equal(list.counts.done, 0);
+  const okRes = await (await post(h, "/api/message",
+    { ...msg, acceptance_passed: true })).json();
+  assert.equal(okRes.deduplicated, false); assert.equal(okRes.status, "done");
+  const events = await (await get(h, `/api/events?task_id=${a.task.id}`)).json();
+  assert.equal(events.events.filter(e => e.type === "result_rejected").length, 4);
+});
+
+test("heartbeat progress, input_required, approve resume", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks",
+    { title: "A", prompt: "p", context: "bg" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  await post(h, "/api/message", { type: "heartbeat", task_id: a.task.id,
+    worker: "w", progress: { completion: 40, next_action: "ask owner" } });
+  let list = await (await get(h, "/api/tasks")).json();
+  assert.deepEqual(list.tasks[0].progress_ledger,
+    { completion: 40, stalled: false, next_action: "ask owner" });
+  const ask = await (await post(h, "/api/message", { type: "input_required",
+    task_id: a.task.id, worker: "w",
+    input_request: { question: "Proceed?" } })).json();
+  assert.equal(ask.status, "input_required");
+  list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.input_required, 1);
+  assert.deepEqual(list.tasks[0].input_request, { question: "Proceed?" });
+  const workers = await (await get(h, "/api/workers")).json();
+  assert.equal(workers.workers[0].active_count, 0);  // lease released
+  assert.equal((await post(h, "/api/claim", { worker: "w2" })).status, 204);
+  const approved = await (await post(h,
+    `/api/tasks/${a.task.id}/approve`, { answer: "yes" })).json();
+  assert.deepEqual(approved, { ok: true, status: "pending" });
+  assert.equal((await post(h, `/api/tasks/${a.task.id}/approve`, {})).status, 409);
+  const claim = await (await post(h, "/api/claim", { worker: "w2" })).json();
+  assert.equal(claim.task.id, a.task.id);
+  assert.match(claim.task.context, /Owner response:\n\{"answer":"yes"\}/);
+  assert.equal(claim.task.input_request, null);
+  assert.equal((await post(h, "/api/tasks/nope/approve", {})).status, 404);
+  const events = await (await get(h, `/api/events?task_id=${a.task.id}`)).json();
+  assert.ok(events.events.some(e => e.type === "input_required"));
+  assert.ok(events.events.some(e => e.type === "owner_approved"));
+});
+
+test("cancel cascades to dependents, ledger merge", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  const b = await (await post(h, "/api/tasks",
+    { title: "B", prompt: "p", depends_on: [a.task.id] })).json();
+  const c = await (await post(h, "/api/tasks",
+    { title: "C", prompt: "p", depends_on: [b.task.id] })).json();
+  const ledger = await (await post(h, `/api/tasks/${a.task.id}/ledger`,
+    { task_ledger: { known_facts: ["f1"] },
+      progress_ledger: { completion: 10 } })).json();
+  assert.equal(ledger.ok, true);
+  assert.deepEqual(ledger.task_ledger.known_facts, ["f1"]);
+  assert.deepEqual(ledger.task_ledger.plan, []);  // defaults survive merge
+  assert.equal(ledger.progress_ledger.completion, 10);
+  assert.equal(ledger.progress_ledger.next_action, "");
+  assert.equal((await post(h, "/api/tasks/nope/ledger", {})).status, 404);
+  const canceled = await (await post(h, `/api/tasks/${a.task.id}/cancel`, {})).json();
+  assert.deepEqual(canceled, { ok: true, status: "canceled" });
+  assert.equal((await post(h, `/api/tasks/${a.task.id}/cancel`, {})).status, 409);
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.canceled, 1); assert.equal(list.counts.failed, 2);
+  const byId = Object.fromEntries(list.tasks.map(t => [t.id, t]));
+  assert.equal(byId[b.task.id].error, `dependency ${a.task.id} failed`);
+  assert.equal(byId[c.task.id].status, "failed");
+  const events = await (await get(h, "/api/events")).json();
+  assert.ok(events.events.some(e => e.type === "task_canceled"));
+  assert.equal(events.events.filter(e => e.type === "dependency_failed").length, 2);
+  assert.ok(events.events.some(e => e.type === "ledger_updated"));
+  // canceling a running task frees the worker's concurrency slot
+  const d = await (await post(h, "/api/tasks", { title: "D", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  await post(h, `/api/tasks/${d.task.id}/cancel`, {});
+  const workers = await (await get(h, "/api/workers")).json();
+  assert.equal(workers.workers.find(w => w.name === "w").active_count, 0);
+});
+
+test("stall detection marks once until heartbeat resumes", async () => {
+  const h = hub({ STALL_TIMEOUT_SEC: "0" });
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  await new Promise(r => setTimeout(r, 10));
+  const first = await (await post(h, "/api/maintenance/stalls", {})).json();
+  assert.deepEqual(first, { ok: true, detected: [a.task.id] });
+  let list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].stall_count, 1);
+  assert.equal(list.tasks[0].progress_ledger.stalled, true);
+  assert.ok(list.tasks[0].progress_ledger.stall_detected_at > 0);
+  const second = await (await post(h, "/api/maintenance/stalls", {})).json();
+  assert.deepEqual(second.detected, []);  // already marked
+  await post(h, "/api/message", { type: "heartbeat", task_id: a.task.id,
+    worker: "w", progress: { completion: 50 } });
+  list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].progress_ledger.stalled, false);
+  await new Promise(r => setTimeout(r, 10));
+  const third = await (await post(h, "/api/maintenance/stalls", {})).json();
+  assert.deepEqual(third.detected, [a.task.id]);
+  list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].stall_count, 2);
+  const events = await (await get(h, "/api/events?type=stall_detected")).json();
+  assert.equal(events.events.length, 2);
+});
+
+test("legacy stored tasks and workers get new-field defaults", async () => {
+  const store = new Map([
+    ["tasks", [{ id: "old1", title: "old", prompt: "p", status: "running",
+      result: "", error: "", retries: 0, created_at: 1000, finished_at: 0,
+      depends_on: [], context: "", claimed_by: "w", heartbeat_at: Date.now() / 1000,
+      priority: 0, idempotency_key: "", artifacts: [], required_capabilities: [] }]],
+    ["workers", { w: { name: "w", registered_at: 1000, tasks_done: 3,
+      tasks_failed: 1, capabilities: ["code"], last_seen: Date.now() / 1000 } }],
+  ]);
+  const h = new CoordinatorHub(makeState(store), {});
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].role, "general");
+  assert.equal(list.tasks[0].updated_at, 1000);
+  assert.deepEqual(list.tasks[0].progress_ledger,
+    { completion: 0, stalled: false, next_action: "" });
+  const workers = await (await get(h, "/api/workers")).json();
+  assert.equal(workers.workers[0].max_concurrency, 1);
+  assert.deepEqual(workers.workers[0].tools, []);
+  assert.equal(workers.workers[0].active_count, 1);
+  assert.equal(workers.workers[0].completed_count, 3);
+});
+
+test("sk- credential pattern matches the Python guardrail", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  const leaked = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true,
+    result: "key sk-" + "A".repeat(20), idempotency_key: "sk-1" });
+  assert.equal(leaked.status, 422);
+  assert.match((await leaked.json()).error, /credential/);
+  // short sk- prose is not a credential; the rejected key was not consumed
+  const ok = await (await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "sk-short is fine",
+    idempotency_key: "sk-1" })).json();
+  assert.equal(ok.deduplicated, false); assert.equal(ok.status, "done");
+});
+
+test("max_concurrency rejects fractional and out-of-range values", async () => {
+  const h = hub();
+  const ids = [];
+  for (const title of ["A", "B", "C"])
+    ids.push((await (await post(h, "/api/tasks", { title, prompt: "p" })).json()).task.id);
+  for (const bad of [1.5, 0, 33, -1, "1.5", true]) {
+    const res = await post(h, "/api/workers",
+      { worker: "bad", max_concurrency: bad });
+    assert.equal(res.status, 400, `max_concurrency=${bad}`);
+    assert.match((await res.json()).error, /max_concurrency/);
+  }
+  // integer 2 still admits exactly two concurrent claims
+  assert.equal((await post(h, "/api/workers",
+    { worker: "duo", max_concurrency: 2 })).status, 201);
+  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
+  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
+  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 204);
+  // claim-time card updates and message-claims validate too, claiming nothing
+  assert.equal((await post(h, "/api/claim",
+    { worker: "frac", max_concurrency: 1.5 })).status, 400);
+  assert.equal((await post(h, "/api/message", { type: "claim",
+    task_id: ids[2], worker: "frac", max_concurrency: 1.5 })).status, 400);
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.running, 2);
+  assert.equal(list.tasks.find(t => t.id === ids[2]).status, "pending");
+  const workers = await (await get(h, "/api/workers")).json();
+  assert.equal(workers.workers.find(w => w.name === "duo").max_concurrency, 2);
+  assert.equal(workers.workers.some(w => w.name === "bad"), false);
+});
+
+test("stall maintenance runs before heartbeat reap", async () => {
+  const h = hub({ HEARTBEAT_TIMEOUT_SEC: "0", STALL_TIMEOUT_SEC: "0" });
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  await new Promise(r => setTimeout(r, 10));
+  // heartbeat is already expired, but maintenance still detects the stall
+  const first = await (await post(h, "/api/maintenance/stalls", {})).json();
+  assert.deepEqual(first, { ok: true, detected: [a.task.id] });
+  // other routes keep reaping: the task is requeued, stall_count kept
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].status, "pending");
+  assert.equal(list.tasks[0].stall_count, 1);
+});
+
+test("request body byte cap aborts oversized bodies with 413", async () => {
+  const h = hub();
+  const big = await post(h, "/api/tasks",
+    { title: "x".repeat(1024 * 1024), prompt: "p" });
+  assert.equal(big.status, 413);
+  // streamed body without a declared length is counted while reading
+  const chunk = new TextEncoder().encode("x".repeat(600 * 1024));
+  const stream = new ReadableStream({
+    start(c) { c.enqueue(chunk); c.enqueue(chunk); c.close(); } });
+  const streamed = await h.fetch(new Request("https://hub/api/tasks", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: stream, duplex: "half" }));
+  assert.equal(streamed.status, 413);
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks.length, 0);  // nothing was created
+  assert.equal((await post(h, "/api/tasks", { title: "ok", prompt: "p" })).status, 201);
+});
+
+test("late input_required and result cannot reopen a canceled task", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  const b = await (await post(h, "/api/tasks",
+    { title: "B", prompt: "p", depends_on: [a.task.id] })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  await post(h, `/api/tasks/${a.task.id}/cancel`, {});
+  const ask = await post(h, "/api/message", { type: "input_required",
+    task_id: a.task.id, worker: "w", input_request: { question: "?" } });
+  assert.equal(ask.status, 409);
+  const late = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "done",
+    idempotency_key: "late-1" });
+  assert.equal(late.status, 409);
+  let list = await (await get(h, "/api/tasks")).json();
+  const byId = Object.fromEntries(list.tasks.map(t => [t.id, t]));
+  assert.equal(byId[a.task.id].status, "canceled");
+  assert.equal(byId[b.task.id].status, "failed");  // cascade not undone
+  assert.equal((await post(h, `/api/tasks/${a.task.id}/approve`, {})).status, 409);
+
+  // wrong worker cannot finish or park someone else's running task
+  const c = await (await post(h, "/api/tasks", { title: "C", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  assert.equal((await post(h, "/api/message", { type: "result",
+    task_id: c.task.id, worker: "other", ok: true, result: "x" })).status, 409);
+  assert.equal((await post(h, "/api/message", { type: "input_required",
+    task_id: c.task.id, worker: "other",
+    input_request: { question: "?" } })).status, 409);
+  const done = { type: "result", task_id: c.task.id, worker: "w", ok: true,
+    result: "done", idempotency_key: "res-c" };
+  assert.equal((await (await post(h, "/api/message", done)).json()).status, "done");
+  // replaying the accepted result stays idempotent after completion
+  const replay = await (await post(h, "/api/message", done)).json();
+  assert.equal(replay.deduplicated, true); assert.equal(replay.status, "done");
+  list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.done, 1); assert.equal(list.counts.canceled, 1);
+});
+
+test("non-array artifacts are rejected without consuming the key", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  const bad = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "done",
+    artifacts: { name: "r", url: "https://example.com/r" },
+    idempotency_key: "art-1" });
+  assert.equal(bad.status, 422);
+  assert.match((await bad.json()).error, /artifacts must be an array/);
+  let list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.running, 1);
+  const fixed = await (await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "done",
+    artifacts: [{ name: "r", url: "https://example.com/r" }],
+    idempotency_key: "art-1" })).json();
+  assert.equal(fixed.deduplicated, false); assert.equal(fixed.status, "done");
+});
+
+test("result and idempotency key commit atomically or not at all", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  const msg = { type: "result", task_id: a.task.id, worker: "w", ok: true,
+    result: "done", idempotency_key: "atomic-1" };
+  h.store.failPutWhen = entries =>
+    Object.keys(entries).some(k => k.startsWith("processed:"));
+  await assert.rejects(post(h, "/api/message", msg));
+  h.store.failPutWhen = null;
+  let list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.running, 1);  // result was not half-applied
+  const retry = await (await post(h, "/api/message", msg)).json();
+  assert.equal(retry.deduplicated, false); assert.equal(retry.status, "done");
+  const replay = await (await post(h, "/api/message", msg)).json();
+  assert.equal(replay.deduplicated, true);
+  assert.equal(h.store.has("processed:atomic-1"), true);
+  assert.equal(h.store.has("processed_keys"), false);  // no growing array
+});
+
+test("events are per-record, detail-capped, and commit with the ledger", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  const big = "x".repeat(64 * 1024);
+  for (let i = 0; i < 5; i++)
+    await post(h, `/api/tasks/${a.task.id}/ledger`,
+      { task_ledger: { known_facts: [big] } });
+  assert.equal(h.store.has("events"), false);  // no single array value
+  const eventKeys = [...h.store.keys()].filter(k => k.startsWith("event:"));
+  assert.ok(eventKeys.length >= 6);
+  for (const k of eventKeys)
+    assert.ok(JSON.stringify(h.store.get(k)).length < 8192, k);
+  let evs = await (await get(h, "/api/events?type=ledger_updated")).json();
+  assert.equal(evs.events.length, 5);
+  assert.equal(evs.events[0].detail.truncated, true);
+  assert.ok(evs.events[0].detail.keys.includes("task_ledger"));
+
+  // a failed commit leaves both the ledger and its event unwritten
+  h.store.failPutWhen = entries => "tasks" in entries &&
+    Object.keys(entries).some(k => k.startsWith("event:"));
+  await assert.rejects(post(h, `/api/tasks/${a.task.id}/ledger`,
+    { task_ledger: { known_facts: ["new"] } }));
+  h.store.failPutWhen = null;
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].task_ledger.known_facts[0].length, 64 * 1024);
+  evs = await (await get(h, "/api/events?type=ledger_updated")).json();
+  assert.equal(evs.events.length, 5);
+  await post(h, `/api/tasks/${a.task.id}/ledger`,
+    { task_ledger: { known_facts: ["new"] } });
+  evs = await (await get(h, "/api/events?type=ledger_updated")).json();
+  assert.equal(evs.events.length, 6);
+});
+
+test("legacy events array migrates to records and retention prunes", async () => {
+  const store = new Map([
+    ["tasks", []],
+    ["events", [{ seq: 1, ts: 1, type: "legacy", task_id: "", worker: "",
+                  detail: { blob: "x".repeat(10000) } }]],
+  ]);
+  const h = new CoordinatorHub(makeState(store), {});
+  await post(h, "/api/tasks", { title: "A", prompt: "p" });
+  assert.equal(store.has("events"), false);
+  assert.equal(store.get("event:000000000001").detail.truncated, true);
+  const evs = await (await get(h, "/api/events")).json();
+  assert.deepEqual(evs.events.map(e => e.seq), [1, 2]);
+
+  const many = new Map([
+    ["tasks", []],
+    ["events", Array.from({ length: 10005 }, (_, i) => (
+      { seq: i + 1, ts: 1, type: "legacy", task_id: "", worker: "",
+        detail: {} }))],
+  ]);
+  const h2 = new CoordinatorHub(makeState(many), {});
+  await post(h2, "/api/tasks", { title: "A", prompt: "p" });
+  const keys = [...many.keys()].filter(k => k.startsWith("event:")).sort();
+  assert.equal(many.has("events"), false);
+  assert.equal(keys.length, 10000);  // EVENT_LIMIT, oldest pruned
+  assert.equal(keys[0], "event:000000000007");
+  assert.equal(keys.at(-1), "event:000000010006");
+});
+
+test("slow POST body cannot overwrite a concurrent cancel", async () => {
+  const h = hub();
+  const x = await (await post(h, "/api/tasks", { title: "X", prompt: "p" })).json();
+  const y = await (await post(h, "/api/tasks", { title: "Y", prompt: "p" })).json();
+  let controller;
+  const stream = new ReadableStream({ start(c) { controller = c; } });
+  const pending = h.fetch(new Request(
+    `https://hub/api/tasks/${x.task.id}/ledger`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: stream, duplex: "half" }));
+  await new Promise(r => setTimeout(r, 10));  // first request waits on body
+  const canceled = await (await post(h, `/api/tasks/${y.task.id}/cancel`, {})).json();
+  assert.equal(canceled.status, "canceled");
+  controller.enqueue(new TextEncoder().encode(
+    JSON.stringify({ task_ledger: { known_facts: ["late"] } })));
+  controller.close();
+  assert.equal((await pending).status, 200);
+  const list = await (await get(h, "/api/tasks")).json();
+  const byId = Object.fromEntries(list.tasks.map(t => [t.id, t]));
+  assert.equal(byId[y.task.id].status, "canceled");  // not rolled back
+  assert.deepEqual(byId[x.task.id].task_ledger.known_facts, ["late"]);
+});
+
+test("cascade recording over 128 events commits in one transaction", async () => {
+  const h = hub();
+  const parent = await (await post(h, "/api/tasks",
+    { title: "P", prompt: "p" })).json();
+  for (let i = 0; i < 130; i++)
+    await post(h, "/api/tasks",
+      { title: "D" + i, prompt: "p", depends_on: [parent.task.id] });
+  const canceled = await post(h, `/api/tasks/${parent.task.id}/cancel`, {});
+  assert.equal(canceled.status, 200);
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.canceled, 1); assert.equal(list.counts.failed, 130);
+  const eventKeys = [...h.store.keys()].filter(k => k.startsWith("event:"));
+  assert.equal(eventKeys.length, 131 + 1 + 130);
+});
+
+// ---- PR #1 second review regressions (head b689f2e) ----
+
+test("max_concurrency string is rejected like the Python hub", async () => {
+  const h = hub();
+  await post(h, "/api/tasks", { title: "A", prompt: "p" });
+  await post(h, "/api/tasks", { title: "B", prompt: "p" });
+  const bad = await post(h, "/api/workers",
+    { worker: "duo", max_concurrency: "2" });
+  assert.equal(bad.status, 400);
+  const workers = await (await get(h, "/api/workers")).json();
+  assert.equal(workers.workers.some(w => w.name === "duo"), false);
+  // JSON number 2 still admits exactly two concurrent claims
+  assert.equal((await post(h, "/api/workers",
+    { worker: "duo", max_concurrency: 2 })).status, 201);
+  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
+  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
+});
+
+test("event detail summary itself respects the byte cap", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks",
+    { title: "A", prompt: "p" })).json();
+  const longKey = "键".repeat(2048);
+  await post(h, `/api/tasks/${a.task.id}/ledger`,
+    { task_ledger: { plan: ["x"] }, [longKey]: 1 });
+  const enc = new TextEncoder();
+  for (const [k, v] of h.store)
+    if (k.startsWith("event:"))
+      assert.ok(enc.encode(JSON.stringify(v.detail)).length <= 4096, k);
+  const evs = await (await get(h, "/api/events?type=ledger_updated")).json();
+  assert.equal(evs.events[0].detail.truncated, true);
+  assert.equal(evs.events[0].detail.key_count, 2);
+});
+
+test("credential scan runs on raw strings, not JSON escapes", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  for (const sep of ["\n", "\t", " "]) {
+    const res = await post(h, "/api/message", { type: "result",
+      task_id: a.task.id, worker: "w", ok: true,
+      result: "Bearer" + sep + "A".repeat(20),
+      idempotency_key: "raw-1" });
+    assert.equal(res.status, 422, JSON.stringify(sep));
+  }
+  const nested = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "ok",
+    artifacts: [{ name: "Bearer\n" + "B".repeat(20), url: "x" }],
+    idempotency_key: "raw-1" });
+  assert.equal(nested.status, 422);
+  const ok = await (await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "ordinary result",
+    idempotency_key: "raw-1" })).json();
+  assert.equal(ok.status, "done");  // key was not consumed by rejections
+});
+
+test("depends_on validated before store; legacy bad rows do not block", async () => {
+  const h = hub();
+  for (const bad of [1, "some-id", [1], [null], [""], { a: 1 }]) {
+    const res = await post(h, "/api/tasks",
+      { title: "A", prompt: "p", depends_on: bad, idempotency_key: "k-dep" });
+    assert.equal(res.status, 400, JSON.stringify(bad));
+  }
+  const fixed = await post(h, "/api/tasks",
+    { title: "A", prompt: "p", depends_on: [], idempotency_key: "k-dep" });
+  assert.equal(fixed.status, 201);
+  assert.equal((await fixed.json()).deduplicated, false);
+  assert.equal((await post(h, "/api/tasks",
+    { title: "B", prompt: "p", budget: "nope" })).status, 400);
+
+  // legacy rows: non-list depends_on must not break claiming others, and
+  // a mixed list keeps its valid parent gate
+  const store = new Map([["tasks", [
+    { id: "bad1", title: "bad", prompt: "p", status: "pending", result: "",
+      error: "", retries: 0, created_at: 1, depends_on: 1, claimed_by: "",
+      heartbeat_at: 0, priority: 0 },
+    { id: "parent", title: "parent", prompt: "p", status: "pending",
+      result: "", error: "", retries: 0, created_at: 2, depends_on: [],
+      claimed_by: "", heartbeat_at: 0, priority: 0 },
+    { id: "child", title: "child", prompt: "p", status: "pending",
+      result: "", error: "", retries: 0, created_at: 3,
+      depends_on: ["parent", 1], claimed_by: "", heartbeat_at: 0,
+      priority: 0 },
+  ]]]);
+  const h2 = new CoordinatorHub(makeState(store), {});
+  h2.store = store;
+  const claim1 = await (await post(h2, "/api/claim", { worker: "w1" })).json();
+  assert.equal(claim1.task.id, "bad1");  // bad row claimable, no crash
+  const claim2 = await (await post(h2, "/api/claim", { worker: "w2" })).json();
+  assert.equal(claim2.task.id, "parent");  // child still gated by parent
+  assert.equal((await post(h2, "/api/claim", { worker: "w3" })).status, 204);
+});
+
+test("stale heartbeat cannot refresh another worker's lease", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  const before = h.store.get("tasks")[0];
+  await post(h, "/api/message", { type: "heartbeat", task_id: a.task.id,
+    worker: "other", progress: { completion: 99 } });
+  let stored = h.store.get("tasks")[0];
+  assert.equal(stored.heartbeat_at, before.heartbeat_at);
+  assert.equal(stored.progress_ledger.completion, 0);
+  await post(h, "/api/message", { type: "heartbeat", task_id: a.task.id,
+    worker: "w", progress: { completion: 40 } });
+  stored = h.store.get("tasks")[0];
+  assert.equal(stored.progress_ledger.completion, 40);
+});
+
+test("direct claim uses card caps, dependency gate, worker required", async () => {
+  const h = hub();
+  await post(h, "/api/workers", { worker: "coder", capabilities: ["coding"] });
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p",
+    required_capabilities: ["review"] })).json();
+  await post(h, "/api/message", { type: "claim", task_id: a.task.id,
+    worker: "coder" });  // no capabilities field -> card [coding]
+  let list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].status, "pending");
+  await post(h, "/api/workers", { worker: "rev", capabilities: ["review"] });
+  await post(h, "/api/message", { type: "claim", task_id: a.task.id,
+    worker: "rev", capabilities: [] });  // explicit [] overrides card
+  list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].status, "pending");
+  await post(h, "/api/message", { type: "claim", task_id: a.task.id,
+    worker: "rev" });
+  list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].status, "running");
+
+  const h2 = hub();
+  const p = await (await post(h2, "/api/tasks", { title: "P", prompt: "p" })).json();
+  const c = await (await post(h2, "/api/tasks", { title: "C", prompt: "p",
+    depends_on: [p.task.id] })).json();
+  await post(h2, "/api/message", { type: "claim", task_id: c.task.id,
+    worker: "w" });  // parent still pending
+  await post(h2, "/api/message", { type: "claim", task_id: p.task.id });
+  list = await (await get(h2, "/api/tasks")).json();
+  assert.equal(list.counts.pending, 2);  // neither claim took effect
+  const evs = await (await get(h2, "/api/events?type=task_claim_rejected")).json();
+  assert.deepEqual(evs.events.map(e => e.detail.reason),
+    ["dependencies_unmet", "worker_required"]);
+  await post(h2, "/api/claim", { worker: "w" });
+  await post(h2, "/api/message", { type: "result", task_id: p.task.id,
+    worker: "w", ok: true, result: "ok" });
+  await post(h2, "/api/message", { type: "claim", task_id: c.task.id,
+    worker: "w" });
+  list = await (await get(h2, "/api/tasks")).json();
+  assert.equal(list.tasks.find(t => t.id === c.task.id).status, "running");
+});
+
+test("cascade fails input_required dependents", async () => {
+  const store = new Map([["tasks", [
+    { id: "parent", title: "P", prompt: "p", status: "pending", result: "",
+      error: "", retries: 0, created_at: 1, depends_on: [], claimed_by: "",
+      heartbeat_at: 0, priority: 0 },
+    { id: "child", title: "C", prompt: "p", status: "input_required",
+      result: "", error: "", retries: 0, created_at: 2,
+      depends_on: ["parent"], claimed_by: "", heartbeat_at: 0, priority: 0,
+      input_request: { question: "?" } },
+  ]]]);
+  const h = new CoordinatorHub(makeState(store), {});
+  h.store = store;
+  await post(h, "/api/tasks/parent/cancel", {});
+  const list = await (await get(h, "/api/tasks")).json();
+  const child = list.tasks.find(t => t.id === "child");
+  assert.equal(child.status, "failed");
+  assert.equal(child.input_request, null);
+  assert.equal((await post(h, "/api/tasks/child/approve", {})).status, 409);
+});
+
+test("stale claim_id cannot move a re-claimed task", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  const claim1 = await (await post(h, "/api/claim", { worker: "w" })).json();
+  assert.ok(claim1.task.claim_id);
+  await post(h, "/api/message", { type: "result", task_id: a.task.id,
+    worker: "w", ok: false, error: "boom", claim_id: claim1.task.claim_id });
+  const claim2 = await (await post(h, "/api/claim", { worker: "w" })).json();
+  assert.notEqual(claim2.task.claim_id, claim1.task.claim_id);
+  const stale = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "stale",
+    claim_id: claim1.task.claim_id });
+  assert.equal(stale.status, 409);
+  const fresh = await (await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "fresh",
+    claim_id: claim2.task.claim_id })).json();
+  assert.equal(fresh.status, "done");
+});
+
+test("owner token guards approve/cancel/ledger", async () => {
+  const h = hub({ COORDINATOR_TOKEN: "shared",
+                  COORDINATOR_OWNER_TOKEN: "owner" });
+  const shared = { authorization: "Bearer shared" };
+  const owner = { authorization: "Bearer owner" };
+  const a = await (await post(h, "/api/tasks",
+    { title: "A", prompt: "p" }, shared)).json();
+  assert.equal((await post(h, "/api/claim", { worker: "w" }, shared)).status, 200);
+  assert.equal((await post(h, `/api/tasks/${a.task.id}/cancel`, {}, shared)).status, 403);
+  assert.equal((await post(h, `/api/tasks/${a.task.id}/ledger`,
+    { task_ledger: { plan: ["x"] } }, shared)).status, 403);
+  assert.equal((await post(h, `/api/tasks/${a.task.id}/ledger`,
+    { task_ledger: "nope" }, owner)).status, 400);
+  assert.equal((await post(h, `/api/tasks/${a.task.id}/cancel`, {}, owner)).status, 200);
+});
+
+test("terminal notification replay after crash, never twice", async () => {
+  const h = hub({ NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  let sent = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => { sent++; return new Response("ok"); };
+  try {
+    const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+    await post(h, "/api/claim", { worker: "w" });
+    const msg = { type: "result", task_id: a.task.id, worker: "w",
+      ok: true, result: "done", idempotency_key: "notify-1" };
+    await post(h, "/api/message", msg);
+    assert.equal(sent, 1);
+    await post(h, "/api/message", msg);  // replay: no second send
+    assert.equal(sent, 1);
+    // crash between commit and delivery leaves no notified record:
+    // the replay must deliver, then stop
+    h.store.delete("notified:" + a.task.id);
+    await post(h, "/api/message", msg);
+    assert.equal(sent, 2);
+    await post(h, "/api/message", msg);
+    assert.equal(sent, 2);
+    const list = await (await get(h, "/api/tasks")).json();
+    assert.equal(list.tasks[0].notified, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

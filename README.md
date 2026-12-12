@@ -1,17 +1,22 @@
 # Muse 任务协调器 Muse Task Coordinator
 
-当前版本 v0.4.0 · [完整方案](DESIGN.md) · [English](README.en.md)
+当前版本 v0.6.0 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [示例](docs/EXAMPLES.md)
 
 多 Muse 任务自动化分发与共同协作：任务队列 + 并行子代理 + 协作协议 + Web 看板。
 
 ## 功能
-- 任务队列：状态机 pending/running/done/failed，依赖门控，任务自带 context（协作者无共享记忆）
+- 任务队列：状态机 pending/running/done/failed/input_required/canceled，依赖门控，任务自带 context（协作者无共享记忆）
 - 并行分发：线程池限流，失败自动重试，依赖失败级联标记
 - 协作协议 `coordinator/protocol.py`：JSON 信封 task/claim/heartbeat/result，任意 Muse/子代理/脚本可接入
 - Worker 适配器 `coordinator/adapters.py`：Subagent（spawn+poll）/ Command（子进程）/ Http（远程协作者）/ Echo
 - SQLite 持久化 `coordinator/store.py`：断点续跑，崩溃后 running 自动回 pending
 - Web 看板 `coordinator/web.py`：队列看板 + 协作 API（claim/message），标准库零依赖
-- 结果汇总：Markdown 汇总报告
+- 结果汇总：Markdown 汇总报告，看板一键导出（`/api/export.md` 下载）
+- 事件 Trace：append-only 事件日志（建/领/重试/完成/重派/去重），`GET /api/events?task_id=&type=&since=`
+- 幂等去重：建任务与结果回传带 `idempotency_key`，重复提交只生效一次（建任务重复返回 200+deduplicated）
+- 产物引用：结果带 `artifacts:[{name,url}]`，大结果外置、只传引用，汇总与看板展示
+- 能力匹配领取：任务 `required_capabilities`，协作者 `--caps research,coding`，只领能力齐的任务；领取信封带 `upstream_results`
+- 状态接口：`GET /health`（免鉴权存活）、`/api/summary`（计数+任务+Markdown）、`/api/state`（看板一站式状态）
 - 协作中枢部署：Cloudflare Worker（Durable Object 单写队列）或 VPS（systemd+SQLite+nginx），同一 API、Bearer 令牌鉴权，`worker_client.py` 协作者客户端
 
 ## 共同协作
@@ -23,15 +28,27 @@ curl -X POST localhost:9529/api/message -d '{"type":"result","task_id":"<id>","w
 ```
 
 ## 部署中枢
-- Cloudflare Worker：`cloudflare-worker/`（wrangler deploy + secret 令牌，见其 README）
-- VPS：`sudo sh deploy/install.sh`（systemd 托管，见 deploy/README.md）
-- 协作者：`python3 worker_client.py --hub <中枢地址> --token <令牌> --worker muse-2 --command '<agent 命令>'`
+- Cloudflare Worker：`cloudflare-worker/`（wrangler deploy + secret 令牌，完整步骤见 [docs/WORKER.md](docs/WORKER.md)）
+- VPS：`sudo sh deploy/install.sh`（systemd 托管，完整步骤见 [docs/VPS.md](docs/VPS.md)）；或 Docker：`cd deploy && cp muse-coordinator.env.example .env && chmod 600 .env`（先收紧权限再改令牌，改完 `docker compose up -d --build`；标准库镜像，SQLite 命名卷）
+- 备份：`sh deploy/backup_sqlite.sh`（SQLite 在线备份，默认保留 14 天）；完整部署/备份/安全清单见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+- 协作者：`python3 worker_client.py --hub <中枢地址> --token <令牌> --worker muse-2 --caps research,coding --command '<agent 命令>'`
+- 编排演示：`MUSE_HUB_URL=<中枢地址> COORDINATOR_TOKEN=<令牌> python3 orchestrator_demo.py [--wait]`（DAG 下发，幂等可重跑）
 
 ## 快速开始
 ```bash
 python3 app.py
 python3 -m unittest discover -s tests
 ```
+
+## v0.6.0 FULL 包合并：审批/护栏/账本 + 文档部署
+- 合并 FULL 包优点（Python 与 Worker 同步）：`input_required`/`canceled` 状态与 approve/cancel/ledger/templates/stalls 接口、role/expected_output/acceptance/budget 任务契约、结果护栏（验收/50KB/凭据模式）、双账本、能力卡（tools/model_tier/cost_level/max_concurrency 并发领取）、停滞检测。Python 测试 39/39，Worker 测试 12/12。
+- 合并 FULL 包文档部署优点（按本项目 API 改写）：新增 `docs/API.md`（中英）、`docs/ARCHITECTURE.md`、`docs/DEPLOYMENT.md`（中英）、`docs/EXAMPLES.md`、`docs/SOP_TEMPLATES.json`（角色/SOP/双账本模板，role/expected_output/acceptance/budget/双账本为建任务顶层字段）
+- 新增 Docker 部署：`deploy/Dockerfile` + `deploy/docker-compose.yml`（python:3.12-slim，入口 `coordinator/server.py`，零第三方依赖，SQLite 命名卷，只绑本机 9529）与 `deploy/backup_sqlite.sh`（标准库在线备份）
+
+## v0.5.0 可观测与去重
+- 合并 Node 版优点：事件 Trace、idempotency_key 去重、artifacts 产物引用、`/health`、`/api/summary`、`/api/events`
+- 合并 multi-muse-coordinator 优点：看板导出 Markdown、`/api/state`、`orchestrator_demo.py`、caps 能力领取（任务 required_capabilities 过滤）
+- Python 与 Worker 中枢同步实现；测试 Python 26/26、Worker 5/5
 
 ## v0.4.0 共同创作
 - 优先级：建任务带 `priority`，大的先领
@@ -47,4 +64,7 @@ python3 -m unittest discover -s tests
 - [x] Cloudflare Worker / VPS 协作中枢部署
 - [x] Bark/Telegram/Webhook 完成通知
 - [x] 任务优先级、heartbeat 过期重派、协作者注册与在线状态
-- [ ] 能力匹配领取、结果附件、多中枢联邦
+- [x] 能力匹配领取、结果产物引用、事件 Trace、幂等去重
+- [x] 文档与部署：API/架构/部署/示例文档、SOP 模板、Docker Compose、SQLite 备份脚本
+- [x] 角色/验收/预算结构化字段、结果护栏校验、`input_required`/`canceled` 状态、双账本字段、能力卡、停滞检测
+- [ ] 多中枢联邦

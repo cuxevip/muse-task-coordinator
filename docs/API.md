@@ -1,0 +1,104 @@
+# API 参考 / API Reference
+
+当前版本 v0.6.0。Python 中枢（`coordinator/server.py`，标准库零依赖）与 Cloudflare Worker 中枢（`cloudflare-worker/`）暴露同一套 API。
+
+鉴权：设置 `COORDINATOR_TOKEN` 后，除 `GET /health` 外所有路由都要带 `Authorization: Bearer <令牌>`，否则返回 `401 {"error":"unauthorized"}`。未设置令牌时不鉴权，仅限本机/内网调试，生产必须设置。可选 `COORDINATOR_OWNER_TOKEN`：设置后 approve/cancel/ledger 必须带主人令牌（协作者令牌返回 403），不设置则共享令牌可调用全部路由（可信协作者模式）。请求正文超过 1 MiB 返回 413。
+
+## 路由总览
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/health` | 存活检查，免鉴权，不含任务数据：`{ok,status,version,ts}` |
+| GET | `/` | Web 看板（队列、协作者在线状态、事件 Trace、导出按钮） |
+| GET | `/api/tasks` | `{counts, tasks:[...]}` |
+| POST | `/api/tasks` | 建任务，201；同 `idempotency_key` 重复提交返回 200 + `deduplicated:true` |
+| GET | `/api/summary` | `{version,counts,total,workers:{total,online},tasks,markdown}` |
+| GET | `/api/state` | 看板一站式状态 `{version,counts,tasks:{id:..},workers:{name:..},events}`（最近 100 条事件） |
+| GET | `/api/events?task_id=&type=&since=&limit=` | 事件 Trace，`since` 为序号（不含），`limit` 默认 100 |
+| GET | `/api/export.md` | Markdown 汇总报告下载（`muse-summary-report.md`） |
+| GET | `/api/workers` | `{workers:[...]}`，含 `online`（120 秒内有活动）、完成/失败计数 |
+| POST | `/api/workers` | 注册/更新协作者，201 |
+| POST | `/api/claim` | 原子领取最高优先级就绪任务；无可领任务返回 204 |
+| POST | `/api/message` | 协议消息：`heartbeat` / `result`（见下） |
+
+## 建任务 `POST /api/tasks`
+
+```json
+{
+  "title": "审查补丁",
+  "prompt": "审查该补丁的正确性与安全性，只报可复现问题。",
+  "context": "仓库约束与相关背景；协作者无共享记忆，背景必须自带。",
+  "role": "review",
+  "expected_output": "Markdown 报告，结论与证据分开",
+  "acceptance": "附文件/行号与测试结果",
+  "budget": {"max_workers": 1, "max_rounds": 2},
+  "depends_on": [],
+  "priority": 10,
+  "required_capabilities": ["review"],
+  "artifacts": [{"name": "patch.diff", "url": "https://example.com/patch.diff"}],
+  "idempotency_key": "review-pr-123"
+}
+```
+
+- `title`/`prompt` 必填（缺省为 `"task"`/`""`，不建议省略）；`context` 只写背景与约束。`role`、`expected_output`、`acceptance`、`budget`、`task_ledger`、`progress_ledger` 是建任务的顶层结构化字段（模板见 [SOP_TEMPLATES.json](SOP_TEMPLATES.json) 与 [EXAMPLES.md](EXAMPLES.md)），验收标准必须写进顶层 `acceptance`——只写进 `context` 不会启用结果护栏，未声明 `acceptance_passed:true` 的成功结果也能完成任务。
+- `depends_on` 必须是已有任务 id 的字符串列表（非列表/非字符串项返回 400 且不占用幂等键）；依赖全部 `done` 后任务才可领取，按 id 直接领取（`{"type":"claim"}`）同样受依赖门控。依赖失败/取消会级联标记（含 `input_required` 的下游）。
+- `priority` 整数，大的先领；同级按创建时间 FIFO。
+- `required_capabilities`：领取者能力必须全部覆盖（别名 `caps` 亦可）；不满足的任务不会被领走。
+- `idempotency_key`：同键重复建任务只生效一次，返回原任务信封 + `deduplicated:true`（HTTP 200）。编排脚本重跑安全。
+- `artifacts`：`[{name,url}]` 产物引用（也接受字符串或 `ref`/`path` 别名），大结果外置、只传引用。
+- 返回任务信封：`{protocol:1, type:"task", task:{id,title,prompt,depends_on,created_at,context,priority,idempotency_key,required_capabilities,artifacts,status,role,expected_output,acceptance,budget,task_ledger,progress_ledger}, deduplicated}`。
+
+## 协作者 `POST /api/workers` / `GET /api/workers`
+
+```json
+{"worker": "muse-2", "capabilities": ["research", "coding"], "tools": ["web", "git"], "model_tier": "high", "cost_level": "standard", "max_concurrency": 1}
+```
+
+`capabilities` 是领取匹配依据；能力卡 `tools`、`model_tier`、`cost_level`、`max_concurrency` 必须放请求顶层（放进 `meta` 不会被读取，工具列表为空、层级为 `unknown`）；`meta` 仅作自由格式补充信息。首次 `claim` 也会自动注册；显式注册可先发布完整能力卡。能力声明只是声明，不是沙箱证明，协作者须自行约束工具权限。
+
+## 领取 `POST /api/claim`
+
+```json
+{"worker": "muse-2", "capabilities": ["research", "coding"]}
+```
+
+- 返回 200 + 任务信封，额外带 `upstream_results`：`{依赖id: {title,result,artifacts}}`，协作者无需共享记忆即可接续上游。
+- 无就绪且能力齐备的任务返回 204（空体），轮询即可。
+- 不传 `capabilities` 时沿用已注册能力。领取即置 `running` 并记录心跳时间。
+
+## 消息 `POST /api/message`
+
+心跳（长任务周期发送，`worker_client.py` 每 60 秒一次）：
+
+```json
+{"type": "heartbeat", "task_id": "<id>", "worker": "muse-2"}
+```
+
+结果：
+
+```json
+{"type": "result", "task_id": "<id>", "worker": "muse-2", "ok": true, "acceptance_passed": true,
+ "result": "结论与证据……", "artifacts": [{"name": "report.md", "url": "https://example.com/report.md"}],
+ "idempotency_key": "<每次回传一个新键>"}
+```
+
+失败：`{"type":"result","task_id":"<id>","worker":"muse-2","ok":false,"error":"失败原因"}`。
+
+- 返回 `{ok, deduplicated, status}`；任务不存在 404，未知 `type` 400。领取信封带 `claim_id`，heartbeat/result/input_required 回传同一 `claim_id` 可防旧尝试在同名协作者重领后误动任务（不带时按 worker 名+running 状态校验）。`worker_client.py` 自动回传。
+- 结果带 `idempotency_key` 时重复回传只生效一次（Trace 记 `message_deduplicated`），重试不会重复计数。
+- 失败自动重试：`MAX_RETRIES=2`，即首次失败后最多再试 2 次（共 3 次尝试），超限置 `failed`；依赖它的任务级联失败。
+- `result` 只放结论与证据摘要，大产物走 `artifacts` 引用，不要把凭据/私钥写进结果或产物。任务顶层 `acceptance` 非空时，成功结果须带 `acceptance_passed:true`（确已通过验收才声明），否则返回 422。
+
+## 状态与事件
+
+任务状态只有四种：`pending` → `running` → `done` / `failed`（失败未超重试上限回 `pending`；心跳超过 `HEARTBEAT_TIMEOUT_SEC` 默认 300 秒无更新，`running` 自动回 `pending` 重派）。
+
+事件 Trace 为 append-only 日志，类型：`task_created`、`task_deduplicated`、`task_claimed`、`task_claim_rejected`、`task_requeued`、`task_retry`、`task_done`、`task_failed`、`message_deduplicated`、`worker_registered`。用 `GET /api/events?task_id=<id>` 可回放单任务全过程。
+
+## v0.6 任务契约与审批（已实现）
+
+建任务可带 `role`、`expected_output`、`acceptance`、`budget`、`task_ledger`、`progress_ledger`（`budget`/账本须为对象，否则 400）；注册可带能力卡 `tools`、`model_tier`、`cost_level`、`max_concurrency`（须为 1–32 的 JSON 整数，字符串 `"2"` 返回 400；并发满时 claim 返回 204）。状态含 `input_required`/`canceled`：协作者发 `{"type":"input_required","task_id":..,"worker":..,"input_request":{..}}` 等主人确认，主人 `POST /api/tasks/{id}/approve` 恢复 pending；`POST /api/tasks/{id}/cancel` 取消并级联依赖；`POST /api/tasks/{id}/ledger` 合并双账本；`GET /api/templates` 角色/SOP 模板；`POST /api/maintenance/stalls` 停滞检测。结果护栏：`acceptance` 非空且 ok 时须 `acceptance_passed:true`（`worker_client.py` 退出码 0 不自动声明，须命令 JSON 声明或 `--attest-acceptance`），载荷 >50KB 或含疑似凭据模式返回 422 拒绝；本地 Dispatcher 同样过护栏。heartbeat 可带 `progress` 合并进度账本，仅当前领取者有效。
+
+## English summary
+
+Both hubs (Python stdlib `coordinator/server.py` and Cloudflare Worker) expose the same API. With `COORDINATOR_TOKEN` set, every route except `GET /health` requires `Authorization: Bearer <token>` (401 otherwise). Optional `COORDINATOR_OWNER_TOKEN`: approve/cancel/ledger then require the owner token (worker token gets 403); unset means trusted-collaborator mode. Bodies over 1 MiB get 413. `depends_on` must be a list of task-id strings (400 otherwise, idempotency key not consumed) and gates direct claim messages too; `max_concurrency` must be a JSON integer 1-32. Claim envelopes carry `claim_id`; echoing it in heartbeat/result/input_required rejects stale attempts after a same-name re-claim. Create tasks with `POST /api/tasks` (`title`, `prompt`, self-contained `context`, `depends_on`, `priority`, `required_capabilities`, `artifacts`, `idempotency_key`, plus top-level `role`/`expected_output`/`acceptance`/`budget`/ledgers — acceptance criteria belong in top-level `acceptance`, not only in `context`, or the result guardrail stays off; duplicates return 200 + `deduplicated:true`). Register workers via `POST /api/workers`, claim atomically via `POST /api/claim` (200 + envelope with `upstream_results`, or 204 when nothing eligible is ready), and post `heartbeat`/`result` messages to `POST /api/message`. Statuses: `pending`/`running`/`done`/`failed`/`input_required`/`canceled`; failures retry up to `MAX_RETRIES=2`, stale heartbeats (300s) requeue. Status: `/api/tasks`, `/api/summary`, `/api/state`, `/api/events`, `/api/export.md`, board at `/`. v0.6 adds role/expected_output/acceptance/budget, dual ledgers, capability cards with max_concurrency, approve/cancel/ledger/templates/stalls endpoints, and result guardrails (acceptance_passed, 50KB cap, credential-pattern rejection, HTTP 422).
