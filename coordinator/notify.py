@@ -24,7 +24,7 @@ on the delivered record (a deconfigured channel is no longer owed).
 """
 import inspect, json, urllib.request
 from .netguard import check_url, urlopen
-from .queue import normalize_lone_surrogates
+from .queue import channel_identity, normalize_lone_surrogates
 
 def _post(url, payload, headers=None):
     check_url(url)  # Bark key / result text must not go plaintext
@@ -67,7 +67,10 @@ class Notifier:
         body=normalize_lone_surrogates(str(body))
         event=normalize_lone_surrogates(str(event))
         task_id=normalize_lone_surrogates(str(task_id))
-        skip={normalize_lone_surrogates(c)
+        # skip_channels names are identities, matched by their
+        # original spelling (channel_identity), never merged
+        # into a distinct channel's U+FFFD name.
+        skip={channel_identity(c)
               for c in (skip_channels or ()) if isinstance(c, str)}
         attempts=[]
         if self.bark_key:
@@ -173,6 +176,9 @@ def _channel_list(value):
     (a 65-character name, a 17th channel) stays on the record --
     the store's save/restore contract is the same (store.py), so
     a restart cannot drop it and re-send an acked channel.
+    Names are identities: a lone-surrogate custom channel and
+    its U+FFFD spelling are distinct entries (channel_identity),
+    preserved exactly and JSON-escaped at encoding boundaries.
     """
     if isinstance(value, str):
         value = [value]
@@ -180,7 +186,7 @@ def _channel_list(value):
     if isinstance(value, (list, tuple, set)):
         for channel in value:
             if isinstance(channel, str) and channel:
-                channel=normalize_lone_surrogates(channel)
+                channel=channel_identity(channel)
                 if channel not in channels:
                     channels.append(channel)
     return channels
@@ -341,7 +347,9 @@ def deliver_task_finished_detailed(notifier, task):
                 "sent":[], "failed":[], "skipped":skipped,
                 "delivered_channels":list(already)}
     if isinstance(sent, (list, tuple, set)):
-        sent=list(sent)
+        sent=[channel_identity(channel)
+              if isinstance(channel, str) else channel
+              for channel in sent]
         delivered=list(already)
         for channel in sent:
             if isinstance(channel, str) and channel \

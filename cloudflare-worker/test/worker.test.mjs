@@ -4391,8 +4391,8 @@ test("claim upstream cap 4 MiB and depends_on cap 8192", async () => {
 
 test("rollback check observes original state before heartbeat reap", async () => {
   // running task, heartbeat long expired, split payload missing:
-  // the check must report the missing record, not reap first
-  // (which would clear the marker and hide the evidence)
+  // the check must report the missing record against the
+  // original state, not reap first and change what it observes
   const store = new Map([["tasks", [
     spilledDone("run", { status: "running", claimed_by: "w",
       claim_id: "c1", finished_at: 0, notified: false,
@@ -4420,11 +4420,16 @@ test("rollback check observes original state before heartbeat reap", async () =>
   stored = store.get("tasks")[0];
   assert.equal(stored.status, "running");
   assert.equal(stored._spilled_payload_v1, true);
-  // other routes still reap the expired lease
+  // other routes still reap the expired lease, but hydration
+  // failure retains the split marker: the missing record stays
+  // referenced and the rollback precheck still reports it
   const listed = await (await get(h, "/api/tasks")).json();
   assert.equal(listed.tasks[0].status, "pending");
   assert.equal(store.get("tasks")[0].status, "pending");
-  assert.equal("_spilled_payload_v1" in store.get("tasks")[0], false);
+  assert.equal(store.get("tasks")[0]._spilled_payload_v1, true);
+  report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.deepEqual(report.missing_payload_ids, ["run"]);
 });
 
 test("rollback conversion failure retries to safe_to_rollback", async () => {
@@ -4935,7 +4940,9 @@ test("rollback: corrupt payload records block conversion, preserved", async () =
                      // stored null was never written by the hub
                      { result: null, error: "", artifacts: [] },
                      { result: "", error: null, artifacts: [] },
-                     { result: 1, error: "", artifacts: [] },
+                     // non-string result/error are NOT corrupt:
+                     // submission accepts any JSON value (see the
+                     // arbitrary-JSON payload test below)
                      { result: "", error: "", artifacts: null },
                      { result: "", error: "", artifacts: "nope" },
                      "junk"]) {
@@ -5370,6 +5377,317 @@ test("claim metering is read-only: missing/corrupt parent payload",
   assert.deepEqual(body.upstream_results.parent.artifacts, []);
   assert.equal(store.get("tasks").find(t => t.id === "parent")
     ._spilled_payload_v1, true);
+});
+
+test("split payload result/error may be any JSON value", async () => {
+  // submission accepts any JSON result/error and stores it
+  // verbatim, so a split record holding one is legitimate:
+  // readable, exportable, claimable as upstream and
+  // convertible -- never reclassified corrupt by the read rule
+  for (const rec of [
+      { result: { answer: "ok" }, error: "",
+        artifacts: [{ name: "r", url: "https://example.com/r" }] },
+      { result: 0, error: false, artifacts: [] },
+      { result: ["a", 1], error: { code: "x" }, artifacts: [] },
+      { result: true, error: 42, artifacts: [] }]) {
+    const store = new Map([
+      ["tasks", [spilledDone("parent"),
+        baseTask({ id: "child", depends_on: ["parent"] })]],
+      ["task-payload:parent", rec],
+    ]);
+    const h = hubOfStore(store);
+    const exported = await (await get(h, "/api/export.md")).text();
+    assert.match(exported, /\(parent\)/, JSON.stringify(rec));
+    const claim = await post(h, "/api/claim", { worker: "w" });
+    assert.equal(claim.status, 200, JSON.stringify(rec));
+    const claimBody = await claim.json();
+    assert.equal(claimBody.task.id, "child");
+    assert.deepEqual(claimBody.upstream_results.parent.result,
+      rec.result);
+    assert.deepEqual(claimBody.upstream_results.parent.artifacts,
+      rec.artifacts);
+    const listed = await (await get(h, "/api/tasks")).json();
+    assert.deepEqual(
+      listed.tasks.find(t => t.id === "parent").result, rec.result);
+    assert.deepEqual(
+      listed.tasks.find(t => t.id === "parent").error, rec.error);
+    let report = await (await post(h,
+      "/api/maintenance/rollback-payloads", {})).json();
+    assert.equal(report.convertible, true, JSON.stringify(rec));
+    assert.deepEqual(report.corrupt_payload_ids, []);
+    assert.deepEqual(report.missing_payload_ids, []);
+    const converted = await post(h,
+      "/api/maintenance/rollback-payloads", { convert: true });
+    assert.equal(converted.status, 200, JSON.stringify(rec));
+    report = await converted.json();
+    assert.equal(report.safe_to_rollback, true);
+    const parent = store.get("tasks").find(t => t.id === "parent");
+    assert.deepEqual(parent.result, rec.result);
+    assert.deepEqual(parent.error, rec.error);
+    assert.equal("_spilled_payload_v1" in parent, false);
+    assert.equal(store.has("task-payload:parent"), false);
+  }
+  // new submissions are not tightened either: object result
+  // and object error are accepted and stored verbatim
+  const h = hub();
+  let task = await (await post(h, "/api/tasks",
+    { title: "A", prompt: "p" })).json();
+  let claim = await (await post(h, "/api/claim",
+    { worker: "w" })).json();
+  let res = await post(h, "/api/message", { type: "result",
+    task_id: task.task.id, worker: "w",
+    claim_id: claim.task.claim_id, ok: true,
+    result: { answer: "ok" } });
+  assert.equal(res.status, 200);
+  assert.deepEqual(h.store.get("tasks")[0].result,
+    { answer: "ok" });
+  task = await (await post(h, "/api/tasks",
+    { title: "B", prompt: "p" })).json();
+  claim = await (await post(h, "/api/claim",
+    { worker: "w" })).json();
+  res = await post(h, "/api/message", { type: "result",
+    task_id: task.task.id, worker: "w",
+    claim_id: claim.task.claim_id, ok: false,
+    error: { code: "boom" } });
+  assert.equal(res.status, 200);
+  assert.deepEqual(
+    h.store.get("tasks").find(t => t.id === task.task.id).error,
+    { code: "boom" });
+  // notification summary renders an object result as JSON,
+  // not as an empty body
+  const store = new Map([
+    ["tasks", [spilledDone("done1", { notified: false,
+      claimed_by: "w" })]],
+    ["task-payload:done1", { result: { answer: "ok" }, error: "",
+      artifacts: [] }],
+  ]);
+  const h2 = hubOfStore(store,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  const origFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response("ok");
+  };
+  try {
+    const retry = await (await post(h2,
+      "/api/maintenance/retry-notifications", {})).json();
+    assert.deepEqual(retry.delivered, ["done1"]);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].body, '{"answer":"ok"}');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("own corrupt split payload: claim skips/refuses, no lease",
+  async () => {
+  // the pending candidate's OWN record is missing/corrupt:
+  // ordinary claim skips it for an unrelated task, direct
+  // claim refuses it outright, and the marker + record survive
+  // for the rollback precheck either way
+  for (const rec of [undefined, {},
+      { result: null, error: "", artifacts: [] },
+      { result: "r", error: "", artifacts: "nope" }]) {
+    const store = new Map([["tasks", [
+      baseTask({ id: "bad", priority: 10,
+        _spilled_payload_v1: true }),
+      baseTask({ id: "solo", priority: 1 }),
+    ]]]);
+    if (rec !== undefined) store.set("task-payload:bad", rec);
+    const h = hubOfStore(store);
+    const claim = await post(h, "/api/claim", { worker: "w" });
+    assert.equal(claim.status, 200, JSON.stringify(rec));
+    assert.equal((await claim.json()).task.id, "solo");
+    let bad = store.get("tasks").find(t => t.id === "bad");
+    assert.equal(bad.status, "pending");
+    assert.equal(bad.claimed_by, "");
+    assert.equal(bad.claim_id, "");
+    assert.equal(bad._spilled_payload_v1, true);
+    if (rec !== undefined)
+      assert.deepEqual(store.get("task-payload:bad"), rec);
+    const direct = await post(h, "/api/message", { type: "claim",
+      task_id: "bad", worker: "w2" });
+    assert.equal(direct.status, 409, JSON.stringify(rec));
+    const directBody = await direct.json();
+    assert.equal(directBody.code, "payload_missing");
+    assert.equal(directBody.task_id, "bad");
+    assert.equal("claim_id" in directBody, false);
+    assert.equal("upstream_task_id" in directBody, false);
+    bad = store.get("tasks").find(t => t.id === "bad");
+    assert.equal(bad.status, "pending");
+    assert.equal(bad.claimed_by, "");
+    assert.equal(bad._spilled_payload_v1, true);
+    if (rec !== undefined)
+      assert.deepEqual(store.get("task-payload:bad"), rec);
+    const report = await (await post(h,
+      "/api/maintenance/rollback-payloads", {})).json();
+    assert.deepEqual(report.missing_payload_ids, ["bad"]);
+    assert.deepEqual(report.corrupt_payload_ids,
+      rec === undefined ? [] : ["bad"]);
+  }
+  // every candidate blocked by its own payload: explicit 409,
+  // not a silent 204, and no lease/card is stored
+  let store = new Map([
+    ["tasks", [baseTask({ id: "bad", _spilled_payload_v1: true })]],
+    ["task-payload:bad", {}],
+  ]);
+  let h = hubOfStore(store);
+  let res = await post(h, "/api/claim", { worker: "w" });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).code, "payload_missing");
+  assert.equal(store.get("tasks")[0].status, "pending");
+  assert.equal(store.get("tasks")[0].claimed_by, "");
+  assert.equal(store.get("tasks")[0]._spilled_payload_v1, true);
+  assert.deepEqual(store.get("task-payload:bad"), {});
+  // a complete EMPTY own payload claims normally, both ways
+  for (const direct of [false, true]) {
+    store = new Map([
+      ["tasks", [baseTask({ id: "empty",
+        _spilled_payload_v1: true })]],
+      ["task-payload:empty", { result: "", error: "",
+        artifacts: [{ name: "r", url: "https://example.com/r" }] }],
+    ]);
+    h = hubOfStore(store);
+    res = direct
+      ? await post(h, "/api/message", { type: "claim",
+          task_id: "empty", worker: "w" })
+      : await post(h, "/api/claim", { worker: "w" });
+    assert.equal(res.status, 200, `direct=${direct}`);
+    const body = await res.json();
+    if (direct) assert.ok(body.claim_id);
+    else {
+      assert.equal(body.task.id, "empty");
+      assert.deepEqual(body.task.artifacts,
+        [{ name: "r", url: "https://example.com/r" }]);
+    }
+    const stored = store.get("tasks")[0];
+    assert.equal(stored.status, "running");
+    assert.equal(stored._spilled_payload_v1, true);
+    assert.deepEqual(store.get("task-payload:empty").artifacts,
+      [{ name: "r", url: "https://example.com/r" }]);
+  }
+  // a fresh result on a running task whose own payload is
+  // corrupt is refused before it can be stripped away by the
+  // commit: lease kept, idempotency key not consumed
+  store = new Map([
+    ["tasks", [baseTask({ id: "run", status: "running",
+      claimed_by: "w", claim_id: "c1",
+      heartbeat_at: Date.now() / 1000,
+      _spilled_payload_v1: true })]],
+    ["task-payload:run", {}],
+  ]);
+  h = hubOfStore(store);
+  res = await post(h, "/api/message", { type: "result",
+    task_id: "run", worker: "w", claim_id: "c1", ok: true,
+    result: "done", idempotency_key: "own-corrupt-1" });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).code, "payload_missing");
+  assert.equal(store.get("tasks")[0].status, "running");
+  assert.equal(store.get("tasks")[0]._spilled_payload_v1, true);
+  assert.deepEqual(store.get("task-payload:run"), {});
+  assert.deepEqual([...store.keys()].filter(k =>
+    k.startsWith("processed")), []);
+});
+
+test("notification retry skips corrupt split payload, stays pending",
+  async () => {
+  // daily resend over a missing/corrupt split body: no empty
+  // summary is sent, nothing is recorded delivered, the task
+  // stays pending with marker + record preserved, and an
+  // unrelated pending notification still delivers
+  for (const rec of [undefined, {}]) {
+    const store = new Map([["tasks", [
+      spilledDone("bad", { notified: false, claimed_by: "w",
+        finished_at: 1000 }),
+      baseTask({ id: "ok", status: "done", result: "ok",
+        notified: false, claimed_by: "w", finished_at: 2000 }),
+    ]]]);
+    if (rec !== undefined) store.set("task-payload:bad", rec);
+    const h = hubOfStore(store,
+      { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    const origFetch = globalThis.fetch;
+    const sent = [];
+    globalThis.fetch = async (url, init) => {
+      sent.push(JSON.parse(init.body).task_id);
+      return new Response("ok");
+    };
+    try {
+      let retry = await (await post(h,
+        "/api/maintenance/retry-notifications", {})).json();
+      assert.deepEqual(retry.delivered, ["ok"]);
+      assert.deepEqual(retry.retried, ["ok"]);
+      assert.deepEqual(retry.failed, []);
+      assert.deepEqual(retry.skipped, { bad: "payload_missing" });
+      assert.equal(retry.pending_count, 1);
+      assert.deepEqual(sent, ["ok"]);
+      assert.equal(store.has("notified:bad"), false);
+      const bad = store.get("tasks").find(t => t.id === "bad");
+      assert.equal(bad.notified, false);
+      assert.equal(bad._spilled_payload_v1, true);
+      if (rec !== undefined)
+        assert.deepEqual(store.get("task-payload:bad"), rec);
+      // explicit retry reports the same skip, still no send
+      retry = await (await post(h,
+        "/api/maintenance/retry-notifications",
+        { task_ids: ["bad"] })).json();
+      assert.deepEqual(retry.delivered, []);
+      assert.deepEqual(retry.skipped, { bad: "payload_missing" });
+      assert.equal(retry.pending_count, 1);
+      assert.deepEqual(sent, ["ok"]);
+      const report = await (await post(h,
+        "/api/maintenance/rollback-payloads", {})).json();
+      assert.deepEqual(report.missing_payload_ids, ["bad"]);
+      assert.deepEqual(report.corrupt_payload_ids,
+        rec === undefined ? [] : ["bad"]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+  // a complete EMPTY payload is a legitimately empty summary:
+  // it sends and settles delivered
+  let store = new Map([
+    ["tasks", [spilledDone("empty", { notified: false,
+      claimed_by: "w" })]],
+    ["task-payload:empty", { result: "", error: "",
+      artifacts: [] }],
+  ]);
+  let h = hubOfStore(store,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  const origFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response("ok");
+  };
+  try {
+    const retry = await (await post(h,
+      "/api/maintenance/retry-notifications", {})).json();
+    assert.deepEqual(retry.delivered, ["empty"]);
+    assert.equal(retry.pending_count, 0);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].body, "");
+    assert.equal(store.has("notified:empty"), true);
+    // executor replay resend is guarded the same way: corrupt
+    // split body, no empty summary, no delivered record
+    store = new Map([
+      ["tasks", [spilledDone("term", { notified: false,
+        claimed_by: "w", notification_recovery_pending: true })]],
+      ["task-payload:term", {}],
+    ]);
+    h = hubOfStore(store,
+      { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    const replay = await post(h, "/api/message", { type: "result",
+      task_id: "term", worker: "w", ok: true, result: "x" });
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).deduplicated, true);
+    assert.equal(sent.length, 1);  // nothing more was sent
+    assert.equal(store.has("notified:term"), false);
+    assert.equal(store.get("tasks")[0]._spilled_payload_v1, true);
+    assert.deepEqual(store.get("task-payload:term"), {});
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
 test("capability labels normalize before the identity ceiling",

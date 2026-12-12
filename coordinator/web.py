@@ -79,7 +79,8 @@ from .notify import (deliver_task_finished_detailed,
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
 from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
                     MAX_UPSTREAM_ENVELOPE_BYTES, sanitize_text_value,
-                    has_lone_surrogate, normalize_lone_surrogates)
+                    channel_identity, has_lone_surrogate,
+                    normalize_lone_surrogates)
 from .summary import summarize, summary_dict
 
 TEMPLATES = {
@@ -104,7 +105,12 @@ TEMPLATES = {
 def _task_dict(t):
     # Sanitized output: read routes ship the same U+FFFD-normalized
     # text the envelope does, never an unencodable lone surrogate.
-    return sanitize_text_value(
+    # The delivered-channel record is the exception: channel
+    # names are identities, so a lone-surrogate custom channel
+    # keeps its exact spelling here (distinct from its U+FFFD
+    # namesake) and the JSON encoding escapes it -- callers of
+    # this dict must dump with ensure_ascii, not raw UTF-8.
+    out = sanitize_text_value(
         {"id": t.id, "title": t.title, "status": t.status.value,
             "claimed_by": t.claimed_by,
             # Legacy-marker tasks output "" until migrated (Worker parity)
@@ -129,6 +135,19 @@ def _task_dict(t):
             "notification_delivered_channels": list(getattr(
                 t, "notification_delivered_channels", []) or []),
             "updated_at": getattr(t, "updated_at", t.created_at)})
+    raw_channels = getattr(
+        t, "notification_delivered_channels", []) or []
+    if isinstance(raw_channels, str):
+        raw_channels = [raw_channels]
+    channels = []
+    if isinstance(raw_channels, (list, tuple)):
+        for c in raw_channels:
+            if isinstance(c, str) and c:
+                c = channel_identity(c)
+                if c not in channels:
+                    channels.append(c)
+    out["notification_delivered_channels"] = channels
+    return out
 
 RATE_LIMIT_PER_MIN = 1200       # per principal+IP; worker poll is ~12/min
 RATE_LIMIT_CREATE_PER_MIN = 600  # task creation, per principal+IP
@@ -355,7 +374,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 self._send(200, json.dumps({"workers": queue.workers()}, ensure_ascii=False))
             elif path == "/api/tasks":
                 self._send(200, json.dumps({"counts": queue.counts(),
-                    "tasks": [_task_dict(t) for t in queue.all()]}, ensure_ascii=False))
+                    "tasks": [_task_dict(t) for t in queue.all()]}))
             elif path == "/api/templates":
                 self._send(200, json.dumps(TEMPLATES, ensure_ascii=False))
             elif path == "/api/summary":
@@ -365,7 +384,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     "version": __version__, "counts": queue.counts(),
                     "tasks": {t.id: _task_dict(t) for t in queue.all()},
                     "workers": {w["name"]: w for w in queue.workers()},
-                    "events": queue.events(limit=100)}, ensure_ascii=False))
+                    "events": queue.events(limit=100)}))
             elif path == "/api/export.md":
                 self._send(200, summarize(queue), "text/markdown; charset=utf-8",
                     headers={"Content-Disposition":
@@ -1142,7 +1161,7 @@ async function exportMarkdown() {{
                 if action == "ledger":
                     out["task_ledger"] = t.task_ledger
                     out["progress_ledger"] = t.progress_ledger
-                self._send(200, json.dumps(out, ensure_ascii=False))
+                self._send(200, json.dumps(out))
             else: self._send(404, "{}")
     return H
 

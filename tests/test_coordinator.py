@@ -2195,10 +2195,15 @@ class TestCodeRabbitPR4(unittest.TestCase):
             store.save(q)
             self.assertTrue(q.mark_processed("k4"))  # evicts k1
             store.save(q)  # same transaction deletes k1 from the DB
+            # Order lives in the side table; processed_keys
+            # itself stays one-column (old-hub INSERT compat).
             rows = store._db.execute(
-                "SELECT key, seq FROM processed_keys ORDER BY seq"
+                "SELECT key, seq FROM processed_key_meta ORDER BY seq"
             ).fetchall()
             self.assertEqual(rows, [("k2", 0), ("k3", 1), ("k4", 2)])
+            self.assertEqual(
+                [r[1] for r in store._db.execute(
+                    "PRAGMA table_info(processed_keys)")], ["key"])
             store.close()
             q2 = SQLiteStore(path).load()
             self.assertEqual(list(q2._processed), ["k2", "k3", "k4"])
@@ -2409,16 +2414,21 @@ class TestCodeRabbitPR4(unittest.TestCase):
         from coordinator import SQLiteStore
         path = self._legacy_db(idem="legacy-k")  # no created_by column
         try:
-            # fail a late migration step (the processed_keys seq
-            # backfill UPDATE): every ALTER must roll back with it,
-            # leaving the pre-migration shape for the next open
+            # fail a late migration step (the processed_key_meta
+            # backfill INSERT): every ALTER must roll back with
+            # it, leaving the pre-migration shape for the next
+            # open
             db = sqlite3.connect(path)
             db.execute("CREATE TABLE processed_keys"
                        "(key TEXT PRIMARY KEY)")
             db.execute("INSERT INTO processed_keys VALUES ('k1')")
-            db.execute("CREATE TRIGGER fail_backfill BEFORE UPDATE "
-                       "ON processed_keys BEGIN SELECT RAISE(ABORT, "
-                       "'backfill boom'); END")
+            db.execute("CREATE TABLE processed_key_meta"
+                       "(key TEXT PRIMARY KEY, seq INTEGER, "
+                       "task_id TEXT DEFAULT '', "
+                       "worker TEXT DEFAULT '')")
+            db.execute("CREATE TRIGGER fail_backfill BEFORE INSERT "
+                       "ON processed_key_meta BEGIN SELECT "
+                       "RAISE(ABORT, 'backfill boom'); END")
             db.commit(); db.close()
             with self.assertRaises(sqlite3.Error):
                 SQLiteStore(path)
@@ -2429,7 +2439,7 @@ class TestCodeRabbitPR4(unittest.TestCase):
             self.assertNotIn("role", cols)  # whole migration rolled back
             pcols = [r[1] for r in db.execute(
                 "PRAGMA table_info(processed_keys)")]
-            self.assertNotIn("task_id", pcols)
+            self.assertEqual(pcols, ["key"])
             self.assertEqual(db.execute(
                 "SELECT COUNT(*) FROM tasks").fetchone()[0], 1)
             db.execute("DROP TRIGGER fail_backfill")
@@ -5755,7 +5765,7 @@ class TestCodeRabbitPR4(unittest.TestCase):
                 [s for s in writes if "archived_tasks" in s], [])
             self.assertEqual(
                 [s for s in writes if "workers" in s
-                 or "events" in s or "processed_keys" in s], [])
+                 or "events" in s or "processed_key" in s], [])
             self.assertEqual(
                 len([s for s in writes if "INTO tasks" in s]), 1)
             # Archived body update: exactly that row is processed
@@ -5851,7 +5861,7 @@ class TestCodeRabbitPR4(unittest.TestCase):
             self.assertEqual(
                 [s for s in writes if "archived_tasks" in s
                  or "INTO tasks" in s or "INTO events" in s
-                 or "processed_keys" in s], [])
+                 or "processed_key" in s], [])
             store.close()
 
     def test_object_key_normalization_collision_refused(self):
@@ -6613,6 +6623,417 @@ class TestCodeRabbitPR4(unittest.TestCase):
             self.assertTrue(task.notified)
         finally:
             srv.shutdown(); srv.server_close()
+
+    def test_custom_channel_lone_surrogate_identity_preserved(self):
+        # Round 16 #3: "custom\ud800" delivered and
+        # "custom\ufffd" failed used to merge into one record
+        # under the failed channel's name, so the retry skipped
+        # the channel still owed, re-sent the delivered one,
+        # and settled wrongly. Channel names are identities:
+        # preserved exactly through notify/queue/store (JSON
+        # escaped in the row), skip_channels matched by the
+        # original spelling.
+        import json, os, tempfile
+        from coordinator import SQLiteStore
+        from coordinator.notify import deliver_task_finished_detailed
+        from coordinator.web import _task_dict
+        lone = "custom\ud800"; fffd = "custom\ufffd"
+        class Custom:
+            configured_channels = []
+            def __init__(self):
+                self.skips = []
+            def notify_detailed(self, title, body, event="",
+                                task_id="", skip_channels=()):
+                self.skips.append(list(skip_channels))
+                if not skip_channels:
+                    return {"configured": [lone, fffd],
+                            "sent": [lone], "failed": [fffd],
+                            "skipped": []}
+                return {"configured": [lone, fffd],
+                        "sent": [fffd], "failed": [],
+                        "skipped": list(skip_channels)}
+        q = TaskQueue()
+        task = q.add("T", "p")
+        task.status = TaskStatus.DONE; task.result = "ok"
+        notifier = Custom()
+        outcome = deliver_task_finished_detailed(notifier, task)
+        self.assertFalse(outcome["settled"])
+        self.assertEqual(outcome["delivered_channels"], [lone])
+        self.assertEqual(outcome["failed"], [fffd])
+        q.fail_notification(task.id, outcome["delivered_channels"])
+        self.assertEqual(task.notification_delivered_channels,
+                         [lone])
+        # Web output keeps the identity, JSON-escaped.
+        shown = _task_dict(task)["notification_delivered_channels"]
+        self.assertEqual(shown, [lone])
+        self.assertEqual(
+            json.loads(json.dumps(shown)), [lone])
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path)
+        try:
+            store.save(q)
+            raw = store._db.execute(
+                "SELECT notification_delivered_channels FROM tasks "
+                "WHERE id=?", (task.id,)).fetchone()[0]
+            self.assertIn(r'"custom\ud800"', raw)
+            self.assertNotIn("custom\ufffd", raw)
+            store.close()
+            store = SQLiteStore(path)
+            q2 = store.load()
+            task2 = q2.get(task.id)
+            self.assertEqual(
+                task2.notification_delivered_channels, [lone])
+            outcome = deliver_task_finished_detailed(
+                notifier, task2)
+            # The retry skipped exactly the delivered lone-
+            # surrogate channel by its original name and sent
+            # only the failed U+FFFD channel.
+            self.assertEqual(notifier.skips[-1], [lone])
+            self.assertTrue(outcome["settled"])
+            self.assertEqual(outcome["sent"], [fffd])
+            self.assertEqual(outcome["delivered_channels"],
+                             [lone, fffd])
+            q2.complete_notification(
+                task.id, outcome["delivered_channels"])
+            store.save(q2); store.close()
+            store = SQLiteStore(path)
+            q3 = store.load()
+            self.assertEqual(
+                q3.get(task.id).notification_delivered_channels,
+                [lone, fffd])
+            self.assertTrue(q3.get(task.id).notified)
+        finally:
+            store.close()
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_result_payload_compact_metering_exact_boundary(self):
+        # Round 16 #4: Python metered with default JSON
+        # separators, 5 bytes over the Worker's compact
+        # JSON.stringify count, refusing payloads the Worker
+        # accepted. Exactly 50,000 compact bytes accept,
+        # 50,001 refuse -- string and object results alike
+        # (result stays an arbitrary JSON value).
+        import json
+        from coordinator import claim_msg, result_msg, apply_message
+        from coordinator.protocol import (validate_result,
+                                          ResultRejected)
+        from coordinator.queue import Task
+        def compact_len(payload):
+            return len(json.dumps(
+                payload, ensure_ascii=False,
+                separators=(",", ":")).encode("utf-8"))
+        # The review's example: 49,957 ASCII chars, no error,
+        # empty artifacts = 49,998 compact bytes.
+        msg = {"result": "x" * 49957, "error": None,
+               "artifacts": []}
+        self.assertEqual(compact_len(msg), 49998)
+        self.assertIsNone(validate_result(
+            Task(title="t", prompt="p"), dict(msg)))
+        for size, accepted in ((50000, True), (50001, False)):
+            overhead = compact_len(
+                {"result": "", "error": None, "artifacts": []})
+            msg = {"result": "x" * (size - overhead),
+                   "error": None, "artifacts": []}
+            self.assertEqual(compact_len(msg), size)
+            reason = validate_result(
+                Task(title="t", prompt="p"), dict(msg))
+            self.assertEqual(reason is None, accepted,
+                             (size, reason))
+            # Object result at the same exact boundary.
+            overhead = compact_len(
+                {"result": {"answer": ""}, "error": None,
+                 "artifacts": []})
+            msg = {"result": {"answer": "y" * (size - overhead)},
+                   "error": None, "artifacts": []}
+            self.assertEqual(compact_len(msg), size)
+            reason = validate_result(
+                Task(title="t", prompt="p"), dict(msg))
+            self.assertEqual(reason is None, accepted,
+                             (size, reason))
+        # End to end: an exactly-at-cap object result applies
+        # and stores as the object; one byte over is refused,
+        # leaves the task running, and does not consume the key.
+        q = TaskQueue(); q.register_worker("w", max_concurrency=4)
+        task = q.add("T", "p")
+        apply_message(q, claim_msg(task.id, "w"))
+        overhead = compact_len(
+            {"result": {"answer": ""}, "error": "",
+             "artifacts": []})
+        apply_message(q, result_msg(
+            task.id, "w", True,
+            result={"answer": "y" * (50000 - overhead)},
+            idempotency_key="exact-cap",
+            claim_id=task.claim_id))
+        self.assertEqual(task.status, TaskStatus.DONE)
+        self.assertEqual(len(task.result["answer"]),
+                         50000 - overhead)
+        task2 = q.add("T2", "p")
+        apply_message(q, claim_msg(task2.id, "w"))
+        with self.assertRaises(ResultRejected):
+            apply_message(q, result_msg(
+                task2.id, "w", True,
+                result={"answer": "y" * (50001 - overhead)},
+                idempotency_key="over-cap",
+                claim_id=task2.claim_id))
+        self.assertEqual(task2.status, TaskStatus.RUNNING)
+        apply_message(q, result_msg(
+            task2.id, "w", True, result="small",
+            idempotency_key="over-cap",
+            claim_id=task2.claim_id))
+        self.assertEqual(task2.status, TaskStatus.DONE)
+
+    def test_encode_result_lone_surrogate_key_refused(self):
+        # Round 16 #5: encode() sanitized the whole message,
+        # rewriting a lone-surrogate result key to U+FFFD, so
+        # the decoded success matched an earlier failure's
+        # U+FFFD key and was swallowed as a replay. Encoding
+        # validates the key first and refuses it unrewritten;
+        # a correct key round-trips and still replays.
+        from coordinator import claim_msg, result_msg, apply_message
+        from coordinator.protocol import (encode, decode,
+                                          apply_message_detailed)
+        q = TaskQueue(); q.register_worker("w", max_concurrency=4)
+        task = q.add("T", "p")
+        apply_message(q, claim_msg(task.id, "w"))
+        apply_message(q, result_msg(
+            task.id, "w", False, error="boom",
+            idempotency_key="res\ufffd", claim_id=task.claim_id))
+        self.assertEqual(task.status, TaskStatus.PENDING)
+        apply_message(q, claim_msg(task.id, "w"))
+        bad = result_msg(task.id, "w", True, result="ok",
+                         idempotency_key="res\ud800",
+                         claim_id=task.claim_id)
+        with self.assertRaises(ValueError):
+            encode(bad)
+        self.assertEqual(bad["idempotency_key"], "res\ud800")
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        with self.assertRaises(ValueError):
+            encode(result_msg(task.id, "w", True, result="ok",
+                              idempotency_key=["res\ud800"],
+                              claim_id=task.claim_id))
+        # A corrected key applies; its exact replay dedups.
+        good = result_msg(task.id, "w", True, result="ok",
+                          idempotency_key="res-2\ufffd",
+                          claim_id=task.claim_id)
+        decoded = decode(encode(good))
+        self.assertEqual(decoded["idempotency_key"], "res-2\ufffd")
+        _t, dedup = apply_message_detailed(q, decoded)
+        self.assertFalse(dedup)
+        self.assertEqual(task.status, TaskStatus.DONE)
+        _t, dedup = apply_message_detailed(
+            q, decode(encode(good)))
+        self.assertTrue(dedup)
+
+    def test_worker_card_nested_meta_inplace_edit_persists(self):
+        # Round 16 #6: the worker-card fingerprint shallow-
+        # copied meta, sharing the nested dict with the live
+        # card, so an in-place meta edit through get_worker()
+        # updated the fingerprint too and the next save wrote
+        # nothing (restart reverted it). The committed
+        # fingerprint now holds an independent nested snapshot.
+        import os, tempfile
+        from coordinator import SQLiteStore
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path)
+        try:
+            q = TaskQueue()
+            q.register_worker("w", meta={"limits": {"daily": 1}})
+            store.save(q)
+            # Unchanged save writes no worker row.
+            statements = []
+            store._db.set_trace_callback(statements.append)
+            store.save(q)
+            store._db.set_trace_callback(None)
+            self.assertEqual(
+                [s for s in statements
+                 if s.lstrip().upper().startswith(
+                     ("INSERT", "DELETE", "UPDATE"))], [])
+            q.get_worker("w")["meta"]["limits"]["daily"] = 2
+            store.save(q); store.close()
+            store = SQLiteStore(path)
+            q2 = store.load()
+            self.assertEqual(
+                q2.get_worker("w")["meta"]["limits"]["daily"], 2)
+            # Again after a load (primed fingerprint), and a
+            # nested list edit beside it.
+            store.save(q2)
+            card = q2.get_worker("w")
+            card["meta"]["limits"]["daily"] = 3
+            card["capabilities"].append("normal")
+            store.save(q2); store.close()
+            store = SQLiteStore(path)
+            q3 = store.load()
+            self.assertEqual(
+                q3.get_worker("w")["meta"]["limits"]["daily"], 3)
+            self.assertIn("normal",
+                          q3.get_worker("w")["capabilities"])
+        finally:
+            store.close()
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_archived_plan_edit_beyond_fingerprint_cap_persists(self):
+        # Round 16 #7: with 256 plan items the container
+        # fingerprint truncated before the last item, so
+        # replacing it in place (same length, no revision
+        # bump) saved as "unchanged" and a restart reverted
+        # it. Past the cap the whole container now compares
+        # against an independent snapshot; an unchanged
+        # archived body is still skipped entirely.
+        import os, tempfile
+        from coordinator import SQLiteStore
+        from coordinator.queue import Task
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path)
+        try:
+            q = TaskQueue()
+            archived = Task(title="A", prompt="p",
+                            status=TaskStatus.DONE, notified=True,
+                            result="x" * 40960)
+            archived.task_ledger = {
+                "known_facts": [], "unknowns": [],
+                "assumptions": [],
+                "plan": [f"step-{i}" for i in range(256)]}
+            q._archived[archived.id] = archived
+            store.save(q)
+            # Unchanged: no archived row is rewritten.
+            statements = []
+            store._db.set_trace_callback(statements.append)
+            store.save(q)
+            store._db.set_trace_callback(None)
+            self.assertEqual(
+                [s for s in statements
+                 if "archived_tasks" in s
+                 and s.lstrip().upper().startswith(
+                     ("INSERT", "DELETE", "UPDATE"))], [])
+            q.get_archived(archived.id).task_ledger["plan"][-1] = \
+                {"step": "edited"}
+            store.save(q); store.close()
+            store = SQLiteStore(path)
+            q2 = store.load()
+            self.assertEqual(
+                q2.get_archived(archived.id)
+                .task_ledger["plan"][-1], {"step": "edited"})
+            self.assertEqual(
+                len(q2.get_archived(archived.id).result), 40960)
+            # Nested in-place edit past the cap, after a load.
+            store.save(q2)
+            q2.get_archived(archived.id) \
+                .task_ledger["plan"][-1]["step"] = "edited-again"
+            store.save(q2); store.close()
+            store = SQLiteStore(path)
+            q3 = store.load()
+            self.assertEqual(
+                q3.get_archived(archived.id)
+                .task_ledger["plan"][-1],
+                {"step": "edited-again"})
+        finally:
+            store.close()
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_processed_keys_downgrade_old_hub_insert_compatible(self):
+        # Architecture (round 16): seq/task_id/worker used to
+        # be added as columns ON processed_keys, so rolling
+        # back to the pre-v0.7 hub -- whose save is a column-
+        # list-free single-value INSERT INTO processed_keys
+        # VALUES (?) -- failed every save transaction with a
+        # column-count error. processed_keys keeps its
+        # one-column shape; order/attribution live in the
+        # processed_key_meta side table the old hub ignores,
+        # and a database already migrated to the 4-column
+        # shape is converted back on open.
+        import os, sqlite3, tempfile
+        from coordinator import SQLiteStore
+        def old_hub_save(path, keys):
+            # The old hub's processed-keys save statement,
+            # verbatim shape, in its own transaction.
+            db = sqlite3.connect(path)
+            try:
+                db.execute("BEGIN")
+                for k in keys:
+                    db.execute(
+                        "INSERT OR IGNORE INTO processed_keys "
+                        "VALUES (?)", (k,))
+                db.commit()
+            finally:
+                db.close()
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path)
+        try:
+            q = TaskQueue()
+            task = q.add("T", "p")
+            q.mark_processed("k1", task.id, "w")
+            q.mark_processed("k2")
+            store.save(q)
+            self.assertEqual(
+                [r[1] for r in store._db.execute(
+                    "PRAGMA table_info(processed_keys)")], ["key"])
+            store.close()
+            # Rollback: the old hub saves against this database.
+            old_hub_save(path, ["k1", "k2", "old-new"])
+            store = SQLiteStore(path)
+            q2 = store.load()
+            self.assertEqual(list(q2._processed),
+                             ["k1", "k2", "old-new"])
+            self.assertEqual(q2.processed_attribution("k1"),
+                             (task.id, "w"))
+            self.assertIsNone(q2.processed_attribution("old-new"))
+            store.close()
+            # Interim 4-column database converts back on open,
+            # order and attribution preserved, then the old
+            # hub's insert works against it too.
+            os.unlink(path)
+            db = sqlite3.connect(path)
+            db.execute("CREATE TABLE processed_keys(key TEXT "
+                       "PRIMARY KEY, seq INTEGER, "
+                       "task_id TEXT DEFAULT '', "
+                       "worker TEXT DEFAULT '')")
+            # seq carries an offset the rebuilt rowids will
+            # not: a later old-hub insert must still sort
+            # newest, after both preserved seq values.
+            db.execute("INSERT INTO processed_keys VALUES "
+                       "('b-key', 101, 'task-b', 'w-b')")
+            db.execute("INSERT INTO processed_keys VALUES "
+                       "('a-key', 100, '', '')")
+            db.commit(); db.close()
+            store = SQLiteStore(path)
+            self.assertEqual(
+                [r[1] for r in store._db.execute(
+                    "PRAGMA table_info(processed_keys)")], ["key"])
+            q3 = store.load()
+            self.assertEqual(list(q3._processed),
+                             ["a-key", "b-key"])
+            self.assertEqual(q3.processed_attribution("b-key"),
+                             ("task-b", "w-b"))
+            store.close()
+            old_hub_save(path, ["a-key", "b-key", "old-again"])
+            store = SQLiteStore(path)
+            q4 = store.load()
+            self.assertEqual(list(q4._processed),
+                             ["a-key", "b-key", "old-again"])
+            self.assertEqual(q4.processed_attribution("b-key"),
+                             ("task-b", "w-b"))
+            self.assertIsNone(
+                q4.processed_attribution("old-again"))
+            store.close()
+            # Orphan meta never resurrects a stale attribution
+            # for a bare key inserted later.
+            db = sqlite3.connect(path)
+            db.execute("INSERT INTO processed_key_meta VALUES "
+                       "('ghost', 99, 'task-g', 'w-g')")
+            db.commit(); db.close()
+            store = SQLiteStore(path); store.close()
+            old_hub_save(path, ["ghost"])
+            store = SQLiteStore(path)
+            q5 = store.load()
+            self.assertTrue(q5.was_processed("ghost"))
+            self.assertIsNone(q5.processed_attribution("ghost"))
+        finally:
+            store.close()
+            if os.path.exists(path):
+                os.unlink(path)
 
 
 class TestUpstreamEnvelopeCap(unittest.TestCase):

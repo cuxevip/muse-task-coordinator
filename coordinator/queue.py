@@ -80,6 +80,118 @@ def has_lone_surrogate(text):
             i += 1
     return False
 
+def channel_identity(channel):
+    """A notification channel name as an identity, never merged.
+
+    A custom channel carrying a lone surrogate ("custom\\ud800")
+    is a DIFFERENT channel from its U+FFFD spelling
+    ("custom\\ufffd"): normalizing the former into the latter
+    recorded a delivered channel under the failed channel's
+    name, so the retry skipped the channel still owed, re-sent
+    the delivered one, and settled the task wrongly. The exact
+    spelling is preserved here and JSON-escaped at every
+    encoding boundary (store row, web output), where
+    ensure_ascii turns the lone surrogate into a \\ud800 escape
+    that loads back as the same identity. A valid surrogate
+    pair is one astral character and normalizes to it, as
+    everywhere else.
+    """
+    return channel if has_lone_surrogate(channel) \
+        else normalize_lone_surrogates(channel)
+
+class _DeepContainerSnapshot:
+    """Independent snapshot of one container, for change detection.
+
+    The live container rides along un-copied; materialize()
+    deep-copies it once, when the fingerprint becomes the
+    committed/persisted one. A later fingerprint (live only)
+    compares its live container against that independent copy
+    with ordinary container equality -- C-level, identity
+    shortcut per unchanged element, so unchanged string bodies
+    are never scanned. Invariant: a fingerprint kept as
+    committed state is always materialized (snapshot()
+    materializes on change and reuses the committed object
+    when unchanged; store.load primes materialized), so an
+    in-place edit can never compare a container against
+    itself and read as unchanged.
+    """
+    __slots__ = ("live", "snapshot")
+    def __init__(self, live):
+        self.live = live; self.snapshot = None
+    def materialize(self):
+        if self.snapshot is None:
+            self.snapshot = copy.deepcopy(self.live)
+        return self
+    def __eq__(self, other):
+        if not isinstance(other, _DeepContainerSnapshot):
+            return NotImplemented
+        left = self.snapshot if self.snapshot is not None \
+            else self.live
+        right = other.snapshot if other.snapshot is not None \
+            else other.live
+        if type(left) is not type(right):
+            return False
+        try:
+            return left == right
+        except RecursionError:
+            # A cyclic container cannot be persisted as JSON
+            # anyway; report changed so the save path surfaces
+            # that error instead of crashing the comparison.
+            return False
+    def __hash__(self):
+        # Constant: equal snapshots must hash equal wherever a
+        # fingerprint embeds one in a frozenset (a set field
+        # whose tuple item ran past the node cap), or the
+        # frozenset comparison would never reach __eq__.
+        return hash("deep-container-snapshot")
+    def __repr__(self):
+        try:
+            size = len(self.live)
+        except Exception:
+            size = "?"
+        return (f"<deep-container {type(self.live).__name__} "
+                f"len={size} "
+                f"{'materialized' if self.snapshot is not None else 'live'}>")
+
+def materialize_deep_snapshots(value):
+    """Materialize every _DeepContainerSnapshot in a fingerprint.
+
+    Fingerprint structure is tuples/frozensets of leaves and
+    snapshots; leaves are never descended into. Iterative: a
+    ledger nested a few hundred dicts deep fingerprints as a
+    tuple nested twice that deep, and a recursive walk here
+    blew the recursion limit on a save that used to work.
+    """
+    stack = [value]; seen = set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, _DeepContainerSnapshot):
+            item.materialize()
+        elif isinstance(item, (tuple, frozenset)) \
+                and id(item) not in seen:
+            seen.add(id(item))
+            stack.extend(item)
+
+def has_unmaterialized_deep_snapshot(value):
+    """True if a fingerprint still holds a live-only snapshot.
+
+    Such a fingerprint must never be reused as committed
+    state: its live container may already carry the very
+    in-place edit it would be compared against. Iterative,
+    like materialize_deep_snapshots.
+    """
+    stack = [value]; seen = set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, _DeepContainerSnapshot):
+            if item.snapshot is None:
+                return True
+        elif isinstance(item, (tuple, frozenset)) \
+                and id(item) not in seen:
+            seen.add(id(item))
+            stack.extend(item)
+    return False
+
 def validate_idempotency_key(key):
     """Reject a non-string idempotency key, or one carrying a lone
     surrogate.
@@ -1505,10 +1617,20 @@ class TaskQueue:
         reference -- lets persistence detect those edits by
         identity-shortcut equality, without scanning any body
         text. Node-capped per task so a pathological ledger
-        cannot make every heartbeat walk it whole; past the cap
-        the container's identity+length stand in. Captured under
-        the queue lock with the snapshot, so a mutation landing
-        during the save still differs from it on the next save.
+        cannot make every heartbeat walk it whole in Python;
+        past the cap the WHOLE container rides as a
+        _DeepContainerSnapshot instead of a truncated prefix:
+        the committed fingerprint holds an independent deep
+        copy of it, and the next save compares the live
+        container against that copy, so an in-place edit past
+        the cap (replacing the last of 256 plan items, same
+        length, no revision bump) is still detected and
+        written, while an unchanged container compares by
+        element identity without scanning its text and the
+        unchanged task body is still skipped entirely.
+        Captured under the queue lock with the snapshot, so a
+        mutation landing during the save still differs from
+        it on the next save.
         """
         budget=[256]
         def walk(value, seen):
@@ -1517,31 +1639,31 @@ class TaskQueue:
                 if id(value) in seen:
                     return ("cycle", id(value))
                 if budget[0]<=0:
-                    return ("dict", id(value), len(value))
+                    return ("deep", _DeepContainerSnapshot(value))
                 seen=seen | {id(value)}
                 items=[]
                 for key, item in value.items():
                     if budget[0]<=0:
-                        return ("dict-truncated", tuple(items),
-                                len(value), id(value))
+                        return ("deep",
+                                _DeepContainerSnapshot(value))
                     items.append((key, walk(item, seen)))
                 return ("dict", tuple(items))
             if isinstance(value, (list, tuple)):
                 if id(value) in seen:
                     return ("cycle", id(value))
                 if budget[0]<=0:
-                    return ("list", id(value), len(value))
+                    return ("deep", _DeepContainerSnapshot(value))
                 seen=seen | {id(value)}
                 items=[]
                 for item in value:
                     if budget[0]<=0:
-                        return ("list-truncated", tuple(items),
-                                len(value), id(value))
+                        return ("deep",
+                                _DeepContainerSnapshot(value))
                     items.append(walk(item, seen))
                 return ("list", tuple(items))
             if isinstance(value, (set, frozenset)):
                 if budget[0]<=0:
-                    return ("set", id(value), len(value))
+                    return ("deep", _DeepContainerSnapshot(value))
                 return ("set", frozenset(
                     walk(item, seen) for item in value))
             return value
@@ -1583,26 +1705,49 @@ class TaskQueue:
                 for task in source.values():
                     revision=getattr(task, "_revision", 0)
                     fingerprint=self._container_fingerprint(task)
-                    revisions[task.id]=(task, revision, fingerprint)
                     entry=cached.get(task.id)
+                    # A committed fingerprint is reused as-is
+                    # when it still matches: its deep snapshots
+                    # are the independent copies the next save
+                    # must compare against, and re-materializing
+                    # them from the live containers would make
+                    # every later in-place edit compare a
+                    # container against itself. A fingerprint
+                    # that changed (or was never materialized)
+                    # materializes now, before it can become
+                    # the committed state.
+                    fingerprint_matches=entry is not None \
+                        and entry[2]==fingerprint \
+                        and not has_unmaterialized_deep_snapshot(
+                            entry[2])
+                    if fingerprint_matches:
+                        fingerprint=entry[2]
+                    else:
+                        materialize_deep_snapshots(fingerprint)
+                    revisions[task.id]=(task, revision, fingerprint)
                     if entry is None or entry[0] is not task \
                             or entry[1]!=revision \
-                            or entry[2]!=fingerprint:
+                            or not fingerprint_matches:
                         changed.append(copy.deepcopy(task))
                 return changed, revisions
             tasks, task_revisions=select(self._tasks, "tasks")
             archived, archived_revisions=select(
                 self._archived, "archived_tasks")
             def card_fingerprint(card):
-                # Shallow copies: a direct in-place card edit
-                # (capabilities list replaced/appended, a field
-                # assigned) differs from the committed fingerprint
-                # even where no revision bump happened.
+                # Independent nested snapshots: a direct
+                # in-place card edit (capabilities appended, a
+                # nested meta value changed through the card
+                # get_worker() handed out, which shares the
+                # live nested dicts) differs from the committed
+                # fingerprint even where no revision bump
+                # happened. A shallow dict()/tuple() copy
+                # shared the nested containers, so the edit
+                # updated the fingerprint along with the card
+                # and the next save wrote nothing.
                 return tuple(
-                    (key, tuple(value) if isinstance(value, list)
-                     else dict(value) if isinstance(value, dict)
-                     else frozenset(value)
-                     if isinstance(value, (set, frozenset))
+                    (key, _DeepContainerSnapshot(value)
+                     if isinstance(value, (dict, list, tuple,
+                                           set, frozenset))
                      else value)
                     for key, value in sorted(
                         card.items(), key=lambda kv: repr(kv[0])))
@@ -1612,10 +1757,20 @@ class TaskQueue:
                       for name, card in sorted(
                           self._workers.items(),
                           key=lambda kv: repr(kv[0]))))
-            if persisted is not None and persisted.get(
-                    "workers_fingerprint")==workers_fingerprint:
+            committed_workers_fingerprint=(persisted or {}).get(
+                "workers_fingerprint")
+            if committed_workers_fingerprint is not None \
+                    and committed_workers_fingerprint \
+                        ==workers_fingerprint \
+                    and not has_unmaterialized_deep_snapshot(
+                        committed_workers_fingerprint):
                 workers=None
+                # Reuse the committed fingerprint object: its
+                # snapshots are the independent copies the
+                # next save compares against.
+                workers_fingerprint=committed_workers_fingerprint
             else:
+                materialize_deep_snapshots(workers_fingerprint)
                 counts=self._active_counts_locked()
                 workers=[copy.deepcopy(self._worker_dict_locked(
                     w, now, counts)) for w in self._workers.values()]
@@ -1696,12 +1851,19 @@ class TaskQueue:
             self._notification_claims.add(tid)
             return copy.deepcopy(t)
     def _record_delivered_channels_locked(self, t, channels):
-        merged=[normalize_lone_surrogates(c) for c in
-                (getattr(t, "notification_delivered_channels", [])
-                 or []) if isinstance(c, str) and c]
+        # Channel names are identities (see channel_identity):
+        # a lone-surrogate custom channel and its U+FFFD
+        # spelling stay distinct records, never merged.
+        merged=[]
+        for c in (getattr(t, "notification_delivered_channels", [])
+                  or []):
+            if isinstance(c, str) and c:
+                c=channel_identity(c)
+                if c not in merged:
+                    merged.append(c)
         for channel in channels or []:
             if isinstance(channel, str) and channel:
-                channel=normalize_lone_surrogates(channel)
+                channel=channel_identity(channel)
                 if channel not in merged:
                     merged.append(channel)
         t.notification_delivered_channels=merged

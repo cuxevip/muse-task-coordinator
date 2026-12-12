@@ -10,6 +10,7 @@ from .queue import (Task, TaskQueue, TaskStatus, recover_artifacts,
                     recover_capabilities, recover_capability_labels,
                     repair_depends_on, MAX_PROCESSED_KEYS,
                     QUOTA_RESETS_AT_MAX, has_lone_surrogate,
+                    channel_identity, materialize_deep_snapshots,
                     default_task_ledger, default_progress_ledger,
                     normalize_lone_surrogates, sanitize_text_value)
 
@@ -35,7 +36,22 @@ ARCHIVED_SCHEMA = SCHEMA.replace("tasks(", "archived_tasks(", 1)
 WORKERS_SCHEMA = """CREATE TABLE IF NOT EXISTS workers(name TEXT PRIMARY KEY, data TEXT)"""
 EVENTS_SCHEMA = """CREATE TABLE IF NOT EXISTS events(
  seq INTEGER PRIMARY KEY, ts REAL, type TEXT, task_id TEXT, worker TEXT, detail TEXT)"""
+# processed_keys keeps its ORIGINAL one-column shape forever:
+# the pre-v0.7 hub saves with a column-list-free single-value
+# INSERT INTO processed_keys VALUES (?), which SQLite refuses
+# outright ("table processed_keys has 4 columns but 1 values
+# were supplied") once seq/task_id/worker live on the same
+# table -- a rollback to the old hub then rolled back EVERY
+# save transaction, tasks and all. Order/attribution therefore
+# live in the side table processed_key_meta, which the old hub
+# simply ignores; its inserts land in processed_keys exactly
+# as before, and this hub backfills meta for them on open
+# (unattributed, newest in eviction order). Databases an
+# interim build already migrated to the 4-column shape are
+# converted back on open (see __init__).
 PROCESSED_SCHEMA = """CREATE TABLE IF NOT EXISTS processed_keys(
+ key TEXT PRIMARY KEY)"""
+PROCESSED_META_SCHEMA = """CREATE TABLE IF NOT EXISTS processed_key_meta(
  key TEXT PRIMARY KEY, seq INTEGER,
  task_id TEXT DEFAULT '', worker TEXT DEFAULT '')"""
 COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
@@ -96,13 +112,17 @@ def _delivered_channels(value):
     limit, it belongs in pre-send validation, never in silently
     discarding an already-acked record on restore. A corrupt
     non-list value reads as nothing delivered (the retry then
-    re-sends, at-least-once, never loses delivery).
+    re-sends, at-least-once, never loses delivery). Names are
+    identities: a lone-surrogate custom channel and its U+FFFD
+    spelling round-trip as distinct entries -- save() writes
+    them JSON-escaped (ensure_ascii), load() reads the exact
+    spelling back, never merged by the text sanitizer.
     """
     channels=[]
     if isinstance(value, (list, tuple)):
         for channel in value:
             if isinstance(channel, str) and channel:
-                channel=normalize_lone_surrogates(channel)
+                channel=channel_identity(channel)
                 if channel not in channels:
                     channels.append(channel)
     return channels
@@ -199,6 +219,7 @@ class SQLiteStore:
             self._db.execute(WORKERS_SCHEMA)
             self._db.execute(EVENTS_SCHEMA)
             self._db.execute(PROCESSED_SCHEMA)
+            self._db.execute(PROCESSED_META_SCHEMA)
             # Pre-identity rows keep the legacy marker: created_by
             # is added WITHOUT a default, so existing rows read back
             # NULL -- distinct from an explicitly empty creator (""),
@@ -231,21 +252,103 @@ class SQLiteStore:
                     "WHERE created_by IS NULL "
                     "AND status IN ('done','failed') "
                     "AND COALESCE(notified,0)=0")
-            # Processed-key order is the eviction order; legacy tables
-            # have no seq column, so backfill it from insertion rowid.
+            # Processed-key order is the eviction order, and
             # task_id/worker are the attribution bound in the same
-            # record as the key; legacy rows get '' (unattributed:
-            # the bare key binds neither task nor executor and must
-            # never migrate on separate evidence).
-            pcols=[r[1] for r in self._db.execute(
-                "PRAGMA table_info(processed_keys)")]
+            # record as the key; both live in processed_key_meta
+            # so processed_keys itself keeps the one-column shape
+            # the pre-v0.7 hub's column-list-free single-value
+            # INSERT requires (see PROCESSED_SCHEMA). A database
+            # an interim build migrated to seq/task_id/worker
+            # columns ON processed_keys is converted back here,
+            # in this same transaction: order/attribution copy
+            # to the side table, then the table is rebuilt
+            # one-column, keys and insertion order preserved --
+            # after this open, the old hub can save against the
+            # database again instead of rolling back every save.
+            mcols=[r[1] for r in self._db.execute(
+                "PRAGMA table_info(processed_key_meta)")]
             for col in ("seq INTEGER", "task_id TEXT DEFAULT ''",
                         "worker TEXT DEFAULT ''"):
-                if col.split()[0] not in pcols:
+                if col.split()[0] not in mcols:
                     self._db.execute(
-                        f"ALTER TABLE processed_keys ADD COLUMN {col}")
+                        "ALTER TABLE processed_key_meta "
+                        f"ADD COLUMN {col}")
+            pcols=[r[1] for r in self._db.execute(
+                "PRAGMA table_info(processed_keys)")]
+            if any(col in pcols
+                   for col in ("seq", "task_id", "worker")):
+                seq_expr="COALESCE(seq, rowid)" \
+                    if "seq" in pcols else "rowid"
+                task_expr="COALESCE(task_id, '')" \
+                    if "task_id" in pcols else "''"
+                worker_expr="COALESCE(worker, '')" \
+                    if "worker" in pcols else "''"
+                # Upsert, preserving a non-empty side-table
+                # attribution when the 4-column row carries
+                # none (an interim build that merely opened
+                # the database added the columns and stamped
+                # seq=rowid without ever saving attribution).
+                self._db.execute(
+                    "INSERT INTO processed_key_meta"
+                    "(key, seq, task_id, worker) "
+                    f"SELECT key, {seq_expr}, {task_expr}, "
+                    f"{worker_expr} FROM processed_keys WHERE 1 "
+                    "ON CONFLICT(key) DO UPDATE SET "
+                    "seq=excluded.seq, "
+                    "task_id=CASE WHEN excluded.task_id='' "
+                    "THEN processed_key_meta.task_id "
+                    "ELSE excluded.task_id END, "
+                    "worker=CASE WHEN excluded.worker='' "
+                    "THEN processed_key_meta.worker "
+                    "ELSE excluded.worker END")
+                self._db.execute(
+                    "DROP TABLE IF EXISTS "
+                    "processed_keys_one_column_rebuild")
+                self._db.execute(
+                    "CREATE TABLE processed_keys_one_column_rebuild"
+                    "(key TEXT PRIMARY KEY)")
+                self._db.execute(
+                    "INSERT INTO processed_keys_one_column_rebuild"
+                    "(key) SELECT key FROM processed_keys "
+                    "ORDER BY rowid")
+                self._db.execute("DROP TABLE processed_keys")
+                self._db.execute(
+                    "ALTER TABLE processed_keys_one_column_rebuild "
+                    "RENAME TO processed_keys")
+            # Orphan meta (its key evicted/deleted without the
+            # side row) must not resurrect a stale attribution
+            # if the bare key is ever inserted again.
             self._db.execute(
-                "UPDATE processed_keys SET seq=rowid WHERE seq IS NULL")
+                "DELETE FROM processed_key_meta WHERE NOT EXISTS "
+                "(SELECT 1 FROM processed_keys "
+                "WHERE processed_keys.key="
+                "processed_key_meta.key)")
+            # Keys with no meta row are legacy rows, or rows the
+            # old hub inserted while rolled back: unattributed
+            # (the bare key binds neither task nor executor and
+            # must never migrate on separate evidence), ordered
+            # by insertion rowid after every seq the retained
+            # window already carries -- newest, matching the
+            # order the old hub appended them in. (seq=rowid
+            # would misorder them when existing seq values
+            # carry an offset, e.g. preserved from a converted
+            # 4-column table whose rowids were rebuilt small.)
+            base=self._db.execute(
+                "SELECT COALESCE(MAX(seq), -1) "
+                "FROM processed_key_meta "
+                "WHERE typeof(seq) IN ('integer', 'real')"
+            ).fetchone()[0]
+            missing=[r[0] for r in self._db.execute(
+                "SELECT p.key FROM processed_keys p "
+                "LEFT JOIN processed_key_meta m ON m.key=p.key "
+                "WHERE m.key IS NULL AND p.key IS NOT NULL "
+                "ORDER BY p.rowid")]
+            if missing:
+                self._db.executemany(
+                    "INSERT INTO processed_key_meta"
+                    "(key, seq, task_id, worker) VALUES (?,?,?,?)",
+                    [(key, base + 1 + i, "", "")
+                     for i, key in enumerate(missing)])
             self._db.commit()
         except Exception:
             self._db.rollback()
@@ -326,9 +429,13 @@ class SQLiteStore:
                          else _text(getattr(t, "created_by", "") or ""),
                          1 if getattr(t, "notification_recovery_pending",
                                       False) else 0,
+                         # ensure_ascii: a lone-surrogate channel
+                         # identity binds as a \ud800 JSON escape
+                         # and loads back exact, never merged
+                         # into its U+FFFD spelling.
                          json.dumps(_delivered_channels(getattr(
                              t, "notification_delivered_channels",
-                             []) or [])))
+                             []) or []), ensure_ascii=True))
                 # Active and archived sets sync EXACTLY, deletions
                 # included, in this transaction: an insert-only sync
                 # would resurrect an archived task as active on
@@ -437,9 +544,18 @@ class SQLiteStore:
                     retained=retained[-MAX_PROCESSED_KEYS:] \
                         if MAX_PROCESSED_KEYS > 0 else []
                     attribution=snap.get("processed_attribution") or {}
+                    # Keys in the one-column table the old hub
+                    # writes, order/attribution in the side
+                    # table it ignores -- same transaction, so
+                    # a rollback leaves both as they were.
                     self._db.execute("DELETE FROM processed_keys")
+                    self._db.execute(
+                        "DELETE FROM processed_key_meta")
                     self._db.executemany(
-                        "INSERT INTO processed_keys"
+                        "INSERT INTO processed_keys VALUES (?)",
+                        [(_text(k),) for k in retained])
+                    self._db.executemany(
+                        "INSERT INTO processed_key_meta"
                         "(key, seq, task_id, worker) VALUES (?,?,?,?)",
                         [(_text(k), i,
                           _text(attribution.get(k, ("", ""))[0]),
@@ -482,9 +598,15 @@ class SQLiteStore:
                 f"SELECT {COLS} FROM archived_tasks ORDER BY created_at").fetchall()
             ev_rows = self._db.execute(
                 "SELECT seq,ts,type,task_id,worker,detail FROM events ORDER BY seq").fetchall()
+            # Order/attribution from the side table; a key with
+            # no meta row (inserted by the old hub after this
+            # store opened, or a legacy row) is unattributed
+            # and sorts newest, by insertion rowid.
             key_rows = self._db.execute(
-                "SELECT key, task_id, worker FROM processed_keys "
-                "ORDER BY seq, rowid").fetchall()
+                "SELECT p.key, m.task_id, m.worker "
+                "FROM processed_keys p "
+                "LEFT JOIN processed_key_meta m ON m.key=p.key "
+                "ORDER BY (m.seq IS NULL), m.seq, p.rowid").fetchall()
             worker_rows = self._db.execute("SELECT name,data FROM workers").fetchall()
         repairs = []
         truncations = []  # (task_id, worker, detail) legacy-limit repairs
@@ -708,16 +830,25 @@ class SQLiteStore:
         # processed fingerprints start unset for the same one-time
         # repair sync; the events fingerprint is the DB's own, so
         # repair events recorded above append on that first save.
+        def prime_fingerprint(t):
+            # Materialized: the primed fingerprint is committed
+            # state, so its deep snapshots must be independent
+            # copies -- an in-place edit past the fingerprint
+            # cap before the first save must compare against
+            # what was loaded, not against itself.
+            fingerprint=q._container_fingerprint(t)
+            materialize_deep_snapshots(fingerprint)
+            return fingerprint
         with self._lock:
             self._persisted={
                 "queue": q,
                 "tasks": {
-                    t.id: (t, -1, q._container_fingerprint(t),
+                    t.id: (t, -1, prime_fingerprint(t),
                            _row_hash(tuple(r)))
                     for t, r in ((q._tasks[r[0]], r) for r in rows
                                  if r[0] in q._tasks)},
                 "archived_tasks": {
-                    t.id: (t, -1, q._container_fingerprint(t),
+                    t.id: (t, -1, prime_fingerprint(t),
                            _row_hash(tuple(r)))
                     for t, r in ((q._archived[r[0]], r)
                                  for r in archived_rows

@@ -79,18 +79,27 @@ const TASK_TRANSITION_RESERVE_BYTES = 1024;
 const SPILLED_PAYLOAD_FIELD = "_spilled_payload_v1";
 const taskPayloadKey = (id) => "task-payload:" + id;
 // The one payload-integrity rule shared by the strict export,
-// claim upstream metering, the rollback precheck and the
-// rollback conversion itself: a split record is complete only
-// when result and error are strings (a legal empty body is
-// "", never null -- result submission rewrites null to "")
-// and artifacts is an array. A complete record with an empty
+// claim metering (upstream and the candidate's own payload),
+// notification retry, the rollback precheck and the rollback
+// conversion itself. Result submission accepts result/error as
+// ANY JSON value (object, array, number, boolean, string) and
+// stores it verbatim, so a split record holding such a value
+// is legitimate stored data and must stay readable, exportable,
+// claimable and convertible -- never reclassified as corrupt
+// by a later, stricter read rule. A record is corrupt only
+// when a field is missing, artifacts is not an array, or
+// result/error is null: null is the one value the write path
+// cannot produce (submission rewrites a null result to "" and
+// a null error to "" / "worker failed"), so a stored null was
+// never written by the hub. A complete record with an empty
 // result/error and no artifacts is valid; a {}, field-missing
 // or null-typed record is corrupt, never an empty body to
 // backfill -- conversion must refuse it and leave the original
 // record untouched for investigation.
 const isCompletePayloadRecord = (rec) => isObj(rec) &&
-  typeof rec.result === "string" &&
-  typeof rec.error === "string" && Array.isArray(rec.artifacts);
+  "result" in rec && rec.result != null &&
+  "error" in rec && rec.error != null &&
+  Array.isArray(rec.artifacts);
 // SQLite Durable Object storage caps one get()/put()/delete()
 // call at 128 keys/pairs: every multi-key read below batches
 // at or under this (writes chunk at 100 in persist()).
@@ -1198,11 +1207,20 @@ export class CoordinatorHub {
   // most STORAGE_GET_MAX_KEYS keys per get() (the SQLite DO
   // cap). The marker stays set in memory, so the next persist
   // strips the task back to storage form and rewrites the
-  // record in the same commit. A missing/corrupt record clears
-  // the marker: the inline empties are all that remains either
-  // way, and keeping the marker would rewrite an empty record
-  // forever. Callers hydrate only what they are about to read
-  // or mutate -- never the whole active set by default.
+  // record in the same commit. A missing/corrupt record keeps
+  // the marker too: the marker is the only reference tying the
+  // task to that record, and clearing it would orphan the
+  // record and hide the damage from the rollback precheck
+  // (which would then report at most an unexplained orphan).
+  // Persist never rewrites a payload that is not hydrated, so
+  // retaining the marker cannot blank the corrupt record with
+  // the inline empties either. Callers that would act on the
+  // body -- claiming the task, submitting its result, sending
+  // its terminal notification -- must check hydration actually
+  // succeeded (ownPayloadOk / the hydrated set) and refuse or
+  // skip instead of proceeding on an empty body. Callers
+  // hydrate only what they are about to read or mutate --
+  // never the whole active set by default.
   applyPayloadRecord(t, rec) {
     if (isCompletePayloadRecord(rec)) {
       t.result = rec.result;
@@ -1211,14 +1229,26 @@ export class CoordinatorHub {
       this._hydratedPayloads.add(t);
     } else {
       // Missing OR corrupt (incl. null-typed fields): never
-      // hydrate a backfilled empty body over the record -- the
-      // lenient path only drops the in-memory marker, so a
-      // later persist cannot rewrite the corrupt record with
-      // empties and destroy the evidence.
-      delete t[SPILLED_PAYLOAD_FIELD];
+      // hydrate a backfilled empty body over the record, and
+      // keep the split marker so the task still references the
+      // record for investigation / the rollback precheck. The
+      // task is simply not hydrated; a later persist leaves
+      // both the marker and the record exactly as stored.
       this._hydratedPayloads.delete(t);
     }
     return t;
+  }
+  // True when t's own spilled payload (if any) is complete
+  // under the shared integrity rule, read READ-ONLY: a
+  // missing/corrupt record neither hydrates nor clears the
+  // marker. A complete empty payload ({result:"",error:"",
+  // artifacts:[]}) is ok; an inline task is always ok.
+  async ownPayloadOk(t) {
+    if (!t[SPILLED_PAYLOAD_FIELD] ||
+        this._hydratedPayloads.has(t))
+      return true;
+    const rec = await this.state.storage.get(taskPayloadKey(t.id));
+    return isCompletePayloadRecord(rec);
   }
   async hydratePayload(t) {
     if (!t || !t[SPILLED_PAYLOAD_FIELD] ||
@@ -1234,7 +1264,8 @@ export class CoordinatorHub {
   // payload record the stream has not read yet. The caller
   // aborts (stream error) and the operator retries the export
   // against the converted data. Other callers keep the lenient
-  // behaviour above (marker cleared, inline empties stand).
+  // behaviour above (marker retained, task left unhydrated,
+  // inline empties stand for display only).
   async hydratePayloads(tasks, requirePayloads = false) {
     const marked = (tasks || []).filter(t =>
       t && t[SPILLED_PAYLOAD_FIELD] &&
@@ -1447,6 +1478,19 @@ export class CoordinatorHub {
         "investigation (rollback precheck reports it)",
       code: "payload_missing", task_id: taskId,
       upstream_task_id: parentId }, 409);
+  }
+  // The candidate's OWN spilled payload is missing/corrupt:
+  // same refusal shape, but the damaged record belongs to the
+  // task itself, so there is no upstream_task_id -- task_id
+  // names both the refused task and the record to investigate.
+  ownPayloadMissing(taskId) {
+    return json({ error: "payload_missing: spilled payload " +
+        `record for task ${taskId} itself is missing or ` +
+        "corrupt; the request was refused without saving a " +
+        "lease or applying an update, and the split marker " +
+        "is preserved for investigation (rollback precheck " +
+        "reports it)",
+      code: "payload_missing", task_id: taskId }, 409);
   }
   upstreamTooLarge(bytes) {
     return json({ error: "upstream_too_large: upstream results " +
@@ -2765,6 +2809,28 @@ export class CoordinatorHub {
       return "settled";
     }
     if (this._notifyClaims.has(task.id)) return "in_flight";
+    // The webhook body reads result/error: a spilled payload
+    // that is missing/corrupt under the shared integrity rule
+    // must never go out as an empty summary and be recorded
+    // delivered. Hydrate here (callers may already have) and,
+    // on failure, keep the notification pending exactly like a
+    // failed send -- recovery record left, notified flag clear,
+    // split marker and corrupt record preserved. A complete
+    // empty payload hydrates fine and sends its legitimately
+    // empty body. (Owner retry checks this first and reports
+    // the task skipped payload_missing instead of attempting.)
+    if (task[SPILLED_PAYLOAD_FIELD] &&
+        !this._hydratedPayloads.has(task)) {
+      await this.hydratePayload(task);
+      if (!this._hydratedPayloads.has(task)) {
+        task.notified = false;
+        task.notification_recovery_pending = true;
+        await this.state.storage.put(
+          "notification-recovery:" + task.id,
+          { task_id: task.id, ts: now() });
+        return "failed";
+      }
+    }
     this._notifyClaims.add(task.id);
     try {
       if (!await this.notify(task)) {
@@ -2883,8 +2949,21 @@ export class CoordinatorHub {
       // The webhook body reads result/error: hydrate this one
       // spilled payload, then release it, so a bulk retry over
       // many spilled results never holds them all at once. No
-      // channel configured needs no payload at all.
-      if (this.env.NOTIFY_WEBHOOK_URL) await this.hydratePayload(t);
+      // channel configured needs no payload at all. A payload
+      // missing/corrupt under the shared integrity rule is
+      // skipped payload_missing -- never sent as an empty
+      // summary, never recorded delivered, not counted as an
+      // attempt against the limit -- and stays pending (split
+      // marker and record preserved) for investigation; a
+      // complete empty payload hydrates and sends normally.
+      if (this.env.NOTIFY_WEBHOOK_URL) {
+        await this.hydratePayload(t);
+        if (t[SPILLED_PAYLOAD_FIELD] &&
+            !this._hydratedPayloads.has(t)) {
+          skipped[tid] = "payload_missing";
+          continue;
+        }
+      }
       let outcome;
       try { outcome = await this.notifyOnce(t); }
       finally { this.dehydratePayload(t); }
@@ -3624,19 +3703,21 @@ export class CoordinatorHub {
         return new Response(null, { status: 204 });
       }
       // Upstream envelope cap, measured in batches BEFORE the
-      // lease mutates or saves. An over-cap candidate -- and a
+      // lease mutates or saves. An over-cap candidate -- a
       // candidate whose parent's spilled payload is missing or
-      // corrupt -- is SKIPPED (it stays pending, in place; the
-      // parent's split marker is preserved read-only) and the
-      // scan continues in the original priority order to the
-      // first claimable candidate, so one undeliverable task
-      // cannot starve every later ready task for this worker.
-      // Only when no candidate is claimable does the claim
-      // return the explicit refusal for the first, highest-
-      // priority candidate (413 over cap / 409 payload_missing),
-      // with no lease/card/event from this request stored. A
-      // direct claim by id still refuses its named task
-      // outright (below).
+      // corrupt, and a candidate whose OWN spilled payload
+      // (left by an earlier attempt) is missing or corrupt --
+      // is SKIPPED (it stays pending, in place; every split
+      // marker is preserved read-only) and the scan continues
+      // in the original priority order to the first claimable
+      // candidate, so one undeliverable task cannot starve
+      // every later ready task for this worker. Only when no
+      // candidate is claimable does the claim return the
+      // explicit refusal for the first, highest-priority
+      // candidate (413 over cap / 409 payload_missing), with
+      // no lease/card/event from this request stored. A direct
+      // claim by id still refuses its named task outright
+      // (below). A complete empty own payload claims normally.
       // One task index + per-parent byte cache for the whole
       // scan (see measureUpstream): shared parents are
       // read/serialized once however many candidates depend on
@@ -3648,6 +3729,15 @@ export class CoordinatorHub {
         retainedBytes: 0, blockedParents: new Set() };
       let next = null, firstBlocker = null;
       for (const candidate of candidates) {
+        // Own payload first, read-only: a candidate whose own
+        // split record is missing/corrupt is skipped before
+        // any upstream metering or lease mutation, its marker
+        // and record left exactly as stored.
+        if (!await this.ownPayloadOk(candidate)) {
+          firstBlocker ??= { taskId: candidate.id,
+            ownPayload: true };
+          continue;
+        }
         const measured = await this.measureUpstream(candidate,
                                                     upstreamShared);
         if (measured.blockedParentId) {
@@ -3661,7 +3751,9 @@ export class CoordinatorHub {
         firstBlocker ??= { bytes: measured.bytes };
       }
       if (!next)
-        return firstBlocker.parentId
+        return firstBlocker.ownPayload
+          ? this.ownPayloadMissing(firstBlocker.taskId)
+          : firstBlocker.parentId
           ? this.payloadMissing(firstBlocker.taskId,
                                 firstBlocker.parentId)
           : this.upstreamTooLarge(firstBlocker.bytes);
@@ -3685,8 +3777,15 @@ export class CoordinatorHub {
       // selected task only; hydrate only the claimed task
       // itself, capture the envelope, then release its payload
       // so the commit below neither reads nor rewrites any
-      // spilled payload.
+      // spilled payload. If its own record turned missing/
+      // corrupt since the scan check (a concurrent rollback
+      // conversion), hydration fails with the marker retained:
+      // refuse before the lease commit below -- the in-memory
+      // lease mutation and card are discarded with the request.
       await this.hydratePayload(next);
+      if (next[SPILLED_PAYLOAD_FIELD] &&
+          !this._hydratedPayloads.has(next))
+        return this.ownPayloadMissing(next.id);
       const claimEnvelope =
         envelopeWithUpstream(next, tasks, upstreamEntries);
       this.dehydratePayload(next);
@@ -4047,12 +4146,21 @@ export class CoordinatorHub {
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: yieldReason });
           } else {
+            // Own spilled payload first, read-only: a pending
+            // task whose own split record is missing/corrupt
+            // is refused outright (409 payload_missing, no
+            // lease, no claim_id, marker and record preserved)
+            // before the lease mutates or the generic commit
+            // below saves it. A complete empty payload claims
+            // normally. (Re-claiming one's own running task
+            // above takes no new lease and is not re-checked.)
+            if (!await this.ownPayloadOk(t))
+              return this.ownPayloadMissing(t.id);
             // Same upstream cap as /api/claim (Python parity),
             // before the lease mutates or the generic commit
             // below saves it: over-cap is an explicit 413, the
             // task stays pending, nothing from this request is
-            // stored. (Re-claiming one's own running task above
-            // takes no new lease and is not re-checked.)
+            // stored.
             const upstreamShared = {
               byId: new Map(tasks.map(x => [x.id, x])),
               entryBytes: new Map(), entries: new Map(),
@@ -4156,6 +4264,21 @@ export class CoordinatorHub {
           await this.saveEvents(events);
           return json({ error: "task is not running under this worker",
                         status: t.status }, 409);
+        } else if (t[SPILLED_PAYLOAD_FIELD] &&
+            !this._hydratedPayloads.has(t)) {
+          // The task's own split record is missing/corrupt
+          // (hydration at the top of this branch failed, marker
+          // retained): applying the result would strip it back
+          // to the inline empties on commit while the corrupt
+          // record stays untouched -- the submitted result
+          // would silently vanish. Refuse 409 payload_missing
+          // instead, consuming no idempotency key and leaving
+          // the lease, marker and record for investigation.
+          this.record(events, "result_rejected", t.id,
+            body.worker || "", { reason: "payload_missing",
+              status: t.status });
+          await this.saveEvents(events);
+          return this.ownPayloadMissing(t.id);
         } else {
           const guardError = validateResult(t, body);
           if (guardError) {  // rejected: task untouched, key not consumed

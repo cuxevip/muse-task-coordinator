@@ -235,7 +235,12 @@ def validate_result(task, msg):
     # Bounded by the size walk above (~50 KB), so sanitizing the
     # whole payload here cannot be turned into unbounded work.
     payload = sanitize_text_value(payload)
-    serialized = json.dumps(payload, ensure_ascii=False, default=str)
+    # Compact separators, exactly the Worker's JSON.stringify
+    # byte count: default separators added a space after every
+    # ':' and ',', so a payload the Worker metered at 49,998
+    # bytes (accepted) metered 50,003 here and was refused.
+    serialized = json.dumps(payload, ensure_ascii=False, default=str,
+                            separators=(",", ":"))
     if len(serialized.encode("utf-8")) > MAX_RESULT_BYTES:
         return ("result payload exceeds 50 KB; upload large output as an "
                 "artifact and send its URI")
@@ -312,6 +317,17 @@ def task_envelope(task, queue=None):
     return env
 
 def encode(msg):
+    # A result's idempotency key is an identity, validated
+    # BEFORE the sanitizer runs over the message: sanitizing
+    # first rewrote a lone-surrogate key to its U+FFFD spelling,
+    # so encode->decode handed apply_message a legal-looking
+    # key that could already be processed -- the success was
+    # swallowed as a replay and the task stayed running. A
+    # lone-surrogate (or non-string) result key is refused
+    # here, never rewritten; a correct key encodes unchanged
+    # and keeps its replay behaviour.
+    if isinstance(msg, dict) and msg.get("type") == "result":
+        validate_idempotency_key(msg.get("idempotency_key"))
     return json.dumps(sanitize_text_value(msg), ensure_ascii=False)
 def decode(raw):
     msg = json.loads(raw)
