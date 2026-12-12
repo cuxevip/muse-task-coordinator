@@ -78,6 +78,25 @@ const serializedBytes = (v) =>
 const TASK_TRANSITION_RESERVE_BYTES = 1024;
 const SPILLED_PAYLOAD_FIELD = "_spilled_payload_v1";
 const taskPayloadKey = (id) => "task-payload:" + id;
+// A state transition that rewrites `error` (heartbeat reap,
+// cascade failure) while the task's spilled payload record is
+// missing/corrupt cannot put the new error in that record:
+// persist() strips a spilled task back to inline empties and
+// never rewrites an unhydrated record, so the new error would
+// vanish on the next read while the split marker (correctly)
+// stays. The transition error therefore lives in task metadata
+// beside the marker -- never in, and never overwriting, the
+// damaged record -- and reads display it as the task's error
+// until a later result supersedes it or a rollback conversion
+// inlines the payload and materialises it into `error`.
+const TRANSITION_ERROR_FIELD = "_transition_error_v1";
+const transitionErrorOf = (t) =>
+  typeof t?.[TRANSITION_ERROR_FIELD] === "string" &&
+  t[TRANSITION_ERROR_FIELD] ? t[TRANSITION_ERROR_FIELD] : "";
+// `error` itself may be any JSON value (false, 0, an object):
+// only the transition metadata overrides it, never truthiness.
+const effectiveError = (t) => transitionErrorOf(t) ||
+  (t && "error" in t ? t.error : "");
 // The one payload-integrity rule shared by the strict export,
 // claim metering (upstream and the candidate's own payload),
 // notification retry, the rollback precheck and the rollback
@@ -114,6 +133,20 @@ const storageTask = (t) => t[SPILLED_PAYLOAD_FIELD]
   ? { ...t, result: "", error: "", artifacts: [] } : t;
 const storageTasksBytes = (tasks) =>
   serializedBytes(tasks.map(storageTask));
+// The inline form a rollback conversion produces: payload
+// fields back on the task, split marker gone, and a transition
+// error kept in metadata materialised into `error` (it is newer
+// than the payload's stored error) with the metadata removed,
+// so pre-spill code displays the same error. The rollback
+// check meters exactly this form.
+const inlinedPayloadTask = (t, payload) => {
+  const inlined = { ...t, ...payload };
+  const transition = transitionErrorOf(t);
+  if (transition) inlined.error = transition;
+  delete inlined[SPILLED_PAYLOAD_FIELD];
+  delete inlined[TRANSITION_ERROR_FIELD];
+  return inlined;
+};
 // Truncate a string so its JSON serialization fits `max` bytes
 // (heartbeat next_action: the reserve bound above charges the
 // stored JSON size, and control characters escape to 6 bytes).
@@ -529,11 +562,15 @@ function repairDependsOn(v) {
 function legacyCascadeFailed(t) {
   if (t.status !== "failed" || t.claimed_by || t.claim_id) return false;
   const deps = repairDependsOn(t.depends_on);
-  if (!deps.length || typeof t.error !== "string") return false;
-  if (t.error === "dependency failed" || t.error === "dependency cycle")
+  // A cascade failure recorded in transition metadata (the
+  // spilled payload was missing/corrupt) is the same evidence
+  // as the inline error it stands in for.
+  const error = effectiveError(t);
+  if (!deps.length || typeof error !== "string") return false;
+  if (error === "dependency failed" || error === "dependency cycle")
     return true;
-  return deps.some(d => t.error === `dependency ${d} failed` ||
-                        t.error === `dependency ${d} canceled`);
+  return deps.some(d => error === `dependency ${d} failed` ||
+                        error === `dependency ${d} canceled`);
 }
 const defaultTaskLedger = () => ({ known_facts: [], unknowns: [], assumptions: [], plan: [] });
 const defaultProgressLedger = () => ({ completion: 0, stalled: false, next_action: "" });
@@ -578,6 +615,14 @@ function normalizeTask(t) {
     : typeof t.created_by === "string" ? t.created_by : "";
   t.notified = !!t.notified;
   t.notification_recovery_pending = !!t.notification_recovery_pending;
+  // Transition-error metadata is hub-written text: anything
+  // else stored under the field is junk and never displays.
+  if (TRANSITION_ERROR_FIELD in t) {
+    if (transitionErrorOf(t))
+      t[TRANSITION_ERROR_FIELD] =
+        sanitizeText(t[TRANSITION_ERROR_FIELD]);
+    else delete t[TRANSITION_ERROR_FIELD];
+  }
   // Cascade-failed dependents never ran and are owed no terminal
   // notification; cascade() settles them as notified. Legacy rows
   // predating the marker recover it from verifiable stored fields
@@ -1036,7 +1081,8 @@ function taskDict(t) {
   normalizeTask(t);
   return { id: t.id, title: t.title, status: t.status, claimed_by: t.claimed_by || "",
     created_by: t.created_by || "",
-    priority: t.priority || 0, retries: t.retries || 0, result: t.result, error: t.error,
+    priority: t.priority || 0, retries: t.retries || 0, result: t.result,
+    error: effectiveError(t),
     role: t.role, expected_output: t.expected_output, acceptance: t.acceptance,
     budget: t.budget, task_ledger: t.task_ledger, progress_ledger: t.progress_ledger,
     stall_count: t.stall_count, input_request: t.input_request,
@@ -1079,7 +1125,7 @@ function markdownTaskLines(t) {
   const lines = [`## ${mark} ${mdEscape(t.title)} (${t.id})`,
     mdEscape(t.status === "done" ? displayText(t.result)
       : t.status === "input_required" ? `等待输入: ${displayText(t.input_request)}`
-      : displayText(t.error || t.status))];
+      : displayText(effectiveError(t) || t.status))];
   for (const a of t.artifacts || []) {
     const url = String(a.url || "");
     if (/^https?:\/\//.test(url))
@@ -1308,6 +1354,23 @@ export class CoordinatorHub {
       this._hydratedPayloads.delete(t);
     }
     return t;
+  }
+  // Record a transition's new error (reap / cascade) without
+  // losing it or touching a damaged payload record. Callers
+  // hydrate first: a complete payload (or an inline task) takes
+  // the error in `error` itself -- persist() rewrites the
+  // hydrated record with it in the same commit -- and any older
+  // transition metadata is superseded. A spilled task whose
+  // record is missing/corrupt stays unhydrated, so the error
+  // goes to task metadata instead: the split marker and the
+  // original record survive exactly as stored, and reads
+  // display the metadata as the error (effectiveError).
+  setTransitionError(t, message) {
+    t.error = message;
+    if (t[SPILLED_PAYLOAD_FIELD] &&
+        !this._hydratedPayloads.has(t))
+      t[TRANSITION_ERROR_FIELD] = message;
+    else delete t[TRANSITION_ERROR_FIELD];
   }
   // Cut one bounded-read page under BOTH budgets (task count and
   // cumulative serialized body bytes, READ_PAGE_MAX_BYTES) and
@@ -2458,7 +2521,16 @@ export class CoordinatorHub {
   // version's own writes) and each archived body within the
   // 8 MiB key+value cap. `safe_to_rollback` is true only when
   // no split record remains at all; `convertible` says the
-  // conversion below can safely make it so.
+  // conversion below can safely make it so. Both speak only to
+  // split payloads: the report separately inventories archived
+  // tasks still carrying a creation idempotency key that no
+  // active task carries (archived_create_key_*), because code
+  // predating archive/tombstones deduplicates creation against
+  // the active set alone and would create a duplicate on replay
+  // of such a key. That is a rollback precondition (restore the
+  // listed tasks, or pause creation-key replays until they are
+  // restored or the keys are retired), surfaced as a warning --
+  // conversion inlines payloads and never clears it.
   async rollbackPayloadCheck(tasks) {
     const referenced = new Map();  // id -> {active: [t], archived}
     const refOf = (id) => {
@@ -2473,13 +2545,27 @@ export class CoordinatorHub {
         spilledActive++;
       }
     let spilledArchived = 0;
+    // Archived creation keys with no active carrier: replaying
+    // one after a rollback to pre-archive code (active-set-only
+    // creation dedup) would duplicate the task. Only the task
+    // ids are retained -- the operator's restore checklist --
+    // never the raw keys.
+    const activeCreateKeys = new Set(tasks
+      .map(t => t?.idempotency_key)
+      .filter(k => typeof k === "string" && k));
+    const archivedCreateKeyTaskIds = [];
     const archivedListOk = await this.scanStoragePrefix(
       "archived:", 1, async (key, body) => {
-        if (body && body.id === key.slice("archived:".length) &&
-            body[SPILLED_PAYLOAD_FIELD]) {
+        if (!body || body.id !== key.slice("archived:".length))
+          return;
+        if (body[SPILLED_PAYLOAD_FIELD]) {
           refOf(body.id).archived = true;
           spilledArchived++;
         }
+        if (typeof body.idempotency_key === "string" &&
+            body.idempotency_key &&
+            !activeCreateKeys.has(body.idempotency_key))
+          archivedCreateKeyTaskIds.push(body.id);
       });
     const payloadIds = new Set();
     const payloadListOk = await this.scanStoragePrefix(
@@ -2504,16 +2590,15 @@ export class CoordinatorHub {
       const payload = { result: rec.result ?? "",
         error: rec.error ?? "", artifacts: rec.artifacts ?? [] };
       for (const t of ref.active) {
-        const inlined = { ...t, ...payload };
-        delete inlined[SPILLED_PAYLOAD_FIELD];
+        const inlined = inlinedPayloadTask(t, payload);
         inlinedActiveBytes += serializedBytes(inlined) -
           serializedBytes(storageTask(t));
       }
       if (ref.archived) {
         let body = await this.state.storage.get(archivedTaskKey(id));
         if (!body || body.id !== id) { missing.push(id); continue; }
-        const inlined = { ...normalizeTask(body), ...payload };
-        delete inlined[SPILLED_PAYLOAD_FIELD];
+        const inlined = inlinedPayloadTask(normalizeTask(body),
+                                           payload);
         if (archivedTaskKey(id).length + serializedBytes(inlined) >
             DO_KEY_VALUE_MAX_BYTES)
           archivedOverLimit.push(id);
@@ -2549,6 +2634,13 @@ export class CoordinatorHub {
       archived_over_limit_ids: archivedOverLimit,
       inlined_active_bytes: inlinedActiveBytes,
       active_budget_bytes: ACTIVE_TASKS_MAX_BYTES,
+      archived_create_key_count: archivedListOk
+        ? archivedCreateKeyTaskIds.length : null,
+      archived_create_key_task_ids: archivedListOk
+        ? archivedCreateKeyTaskIds : null,
+      rollback_warnings: archivedListOk &&
+          archivedCreateKeyTaskIds.length
+        ? ["archived_create_keys_present"] : [],
     };
     return { report, referenced };
   }
@@ -2610,9 +2702,12 @@ export class CoordinatorHub {
       }
       normalizeTask(body);
       body.result = rec.result ?? "";
-      body.error = rec.error ?? "";
+      // A transition error in metadata is newer than the
+      // payload's error: materialise it on inlining.
+      body.error = transitionErrorOf(body) || (rec.error ?? "");
       body.artifacts = rec.artifacts ?? [];
       delete body[SPILLED_PAYLOAD_FIELD];
+      delete body[TRANSITION_ERROR_FIELD];
       // Same transaction: inlined body + metadata + payload-key
       // deletion (the key is deleted here only when no active
       // task still references it; a shared record is deleted by
@@ -2631,7 +2726,10 @@ export class CoordinatorHub {
     // the commit below.
     await this.hydratePayloads(activeSpilled, true);
     for (const t of activeSpilled) {
+      const transition = transitionErrorOf(t);
+      if (transition) t.error = transition;
       delete t[SPILLED_PAYLOAD_FIELD];
+      delete t[TRANSITION_ERROR_FIELD];
       this._hydratedPayloads.delete(t);
     }
     this.record(events, "rollback_payloads_converted", "", "", {
@@ -2658,9 +2756,14 @@ export class CoordinatorHub {
     for (const t of tasks) if (t.status === "running" && t.heartbeat_at && now() - t.heartbeat_at > timeout) {
       // Rewriting error on a spilled task must preserve its
       // stored result/artifacts: hydrate this one payload first.
+      // A missing/corrupt record keeps the split marker and is
+      // never overwritten; the requeue error then lives in task
+      // metadata so later reads still show it.
       await this.hydratePayload(t);
       this.record(events, "task_requeued", t.id, t.claimed_by, { reason: "heartbeat_expired" });
-      t.status = "pending"; t.error = "heartbeat expired, requeued"; t.claimed_by = "";
+      t.status = "pending";
+      this.setTransitionError(t, "heartbeat expired, requeued");
+      t.claimed_by = "";
       t.heartbeat_at = 0; t.claim_id = ""; t.updated_at = now(); changed = true;
     }
     return changed;
@@ -2674,9 +2777,12 @@ export class CoordinatorHub {
       if ((t.status === "pending" || t.status === "input_required") &&
           repairDependsOn(t.depends_on).includes(parentId)) {
         // Same payload-preservation rule as reap: hydrate this
-        // dependent's spilled payload before rewriting its error.
+        // dependent's spilled payload before rewriting its error;
+        // a missing/corrupt record is preserved and the cascade
+        // error is kept in task metadata for later reads.
         await this.hydratePayload(t);
-        t.status = "failed"; t.error = `dependency ${parentId} failed`;
+        t.status = "failed";
+        this.setTransitionError(t, `dependency ${parentId} failed`);
         t.cascade_failed = true;
         // No executor, no notification owed: settled as notified
         // (the same state as a hub with no channel configured),
@@ -2772,7 +2878,7 @@ export class CoordinatorHub {
           // a pair into a fresh lone surrogate.
           title: sanitizeText(displayText(task.title)),
           body: [...sanitizeText(
-            displayText(task.result || task.error || ""))]
+            displayText(task.result || effectiveError(task) || ""))]
             .slice(0, 500).join("") }) });
       return !!res && res.status >= 200 && res.status < 300;
     } catch { return false; }
@@ -3413,7 +3519,7 @@ export class CoordinatorHub {
       // released batch by batch.
       const page = await this.renderBudgetedPage(tasks, readPage,
         t => ({ row: `<tr><td>${esc(t.title)}</td><td>${esc(t.status)}</td>` +
-                `<td>${esc(t.claimed_by)}</td><td>${esc(displayText(t.result || t.error || "").slice(0, 120))} ${art(t)}</td></tr>`,
+                `<td>${esc(t.claimed_by)}</td><td>${esc(displayText(t.result || effectiveError(t) || "").slice(0, 120))} ${art(t)}</td></tr>`,
                 md: markdownTaskLines(t).join("\n") }));
       const rows = page.rendered.map(r => r.row).join("");
       const evs = events.slice(-30)
@@ -4198,7 +4304,28 @@ export class CoordinatorHub {
         const entryKey = key ? processedEntryKey(key) : "";
         const processedEntry = key
           ? await this.state.storage.get(entryKey) : null;
-        const legacyRecovery = key && processedEntry?.key !== key
+        // A record at the scoped slot is a new scoped record
+        // only when its own attribution binds this task and
+        // worker -- the format every scoped write stores. An
+        // old bare-key record whose raw key happens to spell
+        // this scoped internal key ("<task>\0<worker>\0<raw>")
+        // lands in the same slot, but its record is unattributed
+        // ({key, task_id, ts}, no executor) or attributed to
+        // another task/worker: key equality alone must not
+        // deduplicate before the lease/attribution checks below,
+        // or it swallows the current lease holder's valid result
+        // as a replay. Such a record falls through to normal
+        // validation -- the true holder applies (writing its own
+        // scoped record), anyone else gets the usual 409, and a
+        // rejected submission leaves the old record untouched.
+        // A record whose attribution does match is
+        // indistinguishable from a genuine scoped record, so
+        // attribution decides and the replay deduplicates.
+        const scopedReplay = !!(key &&
+          processedEntry?.key === key &&
+          processedEntry.task_id === t.id &&
+          processedEntry.worker === (body.worker || ""));
+        const legacyRecovery = key && !scopedReplay
           ? await this.legacyResultRecovery(t, body, rawKey)
           : null;
         // Undelivered terminal notification recovery, independent
@@ -4223,13 +4350,13 @@ export class CoordinatorHub {
            await this.state.storage.get(
              "notification-recovery:" + t.id));
         if (notificationRecovery &&
-            !(key && (processedEntry?.key === key || legacyRecovery))) {
+            !(key && (scopedReplay || legacyRecovery))) {
           deduplicated = true;
           notificationResend = true;  // authorized above
           this.record(events, "message_deduplicated", t.id,
             body.worker || "",
             { deduplicated: true, notification_recovery: true });
-        } else if (key && (processedEntry?.key === key || legacyRecovery)) {
+        } else if (key && (scopedReplay || legacyRecovery)) {
           // Already-accepted result: idempotent replay stays a no-op even
           // though the task is no longer running under this worker.
           // A verified legacy replay also migrates its key to the
@@ -4292,6 +4419,9 @@ export class CoordinatorHub {
           // put as the task/event/worker writes. If that put fails, nothing
           // is stored and the caller may retry with the same key.
           if (body.artifacts) t.artifacts = mergeArtifacts(t.artifacts, body.artifacts);
+          // The fresh result supersedes any transition error kept
+          // in metadata while the payload record was damaged.
+          delete t[TRANSITION_ERROR_FIELD];
           let ev;
           if (body.ok) { t.status = "done"; t.result = body.result ?? ""; t.error = ""; ev = "task_done"; }
           else {

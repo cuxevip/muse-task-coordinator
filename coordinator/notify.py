@@ -67,9 +67,10 @@ class Notifier:
         body=normalize_lone_surrogates(str(body))
         event=normalize_lone_surrogates(str(event))
         task_id=normalize_lone_surrogates(str(task_id))
-        # skip_channels names are identities, matched by their
-        # original spelling (channel_identity), never merged
-        # into a distinct channel's U+FFFD name.
+        # skip_channels names are identities, matched by
+        # channel_identity (valid surrogate pairs merged before
+        # the first comparison, lone surrogates kept exact),
+        # never merged into a distinct channel's U+FFFD name.
         skip={channel_identity(c)
               for c in (skip_channels or ()) if isinstance(c, str)}
         attempts=[]
@@ -177,8 +178,11 @@ def _channel_list(value):
     the store's save/restore contract is the same (store.py), so
     a restart cannot drop it and re-send an acked channel.
     Names are identities: a lone-surrogate custom channel and
-    its U+FFFD spelling are distinct entries (channel_identity),
-    preserved exactly and JSON-escaped at encoding boundaries.
+    its U+FFFD spelling are distinct entries (channel_identity
+    merges a valid surrogate pair to its astral character
+    before this first comparison -- JSON storage would merge
+    it on load anyway -- and keeps only unpaired surrogates
+    exact), JSON-escaped at encoding boundaries.
     """
     if isinstance(value, str):
         value = [value]

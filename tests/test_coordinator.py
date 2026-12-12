@@ -4470,15 +4470,19 @@ class TestCodeRabbitPR4(unittest.TestCase):
         self.assertFalse(contains_secret(evil))
         self.assertLess(_time.monotonic() - start, 2.0)
         # size before scan: an oversize payload is refused by the
-        # size bound even when it also carries a credential, and a
-        # huge int is measured by digits, never stringified
+        # size bound even when it also carries a credential. A
+        # huge int is never stringified to measure it: under the
+        # shared JS metering rule (round 17 #2) it is past the
+        # double range and meters as "null", exactly as the
+        # Worker's JSON.parse + JSON.stringify sees it, so it
+        # is not an oversize payload on either hub.
         q = TaskQueue(); t = q.add("T", "p")
         reason = validate_result(t, {"ok": True,
                                      "result": jwt + "x" * 60000})
         self.assertIn("50 KB", reason)
         reason = validate_result(t, {"ok": True,
                                      "result": 10 ** 60000})
-        self.assertIn("50 KB", reason)
+        self.assertIsNone(reason)
         # in-cap credential still gets the credential reason
         reason = validate_result(t, {"ok": True, "result": jwt})
         self.assertIn("credential", reason)
@@ -7030,6 +7034,433 @@ class TestCodeRabbitPR4(unittest.TestCase):
             q5 = store.load()
             self.assertTrue(q5.was_processed("ghost"))
             self.assertIsNone(q5.processed_attribution("ghost"))
+        finally:
+            store.close()
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_result_number_metering_js_format_exact_boundary(self):
+        # Round 17 #2: compact separators alone did not unify
+        # metering -- Python json.dumps writes 1.0 where the
+        # Worker's JSON.stringify writes 1, so an object result
+        # metered 50,002 here and exactly 50,000 (accepted) on
+        # the Worker. Shared rule: numbers meter as the JS
+        # double JSON.parse yields, ECMAScript formatting,
+        # non-finite as null. Exactly 50,000 accepts and
+        # 50,001 refuses for every numeric shape.
+        from coordinator import claim_msg, result_msg, apply_message
+        from coordinator.protocol import validate_result
+        from coordinator.queue import (
+            Task, _js_json_number_string,
+            check_upstream_envelope_size)
+        cases = [
+            (1.0, "1"), (-0.0, "0"), (0.1, "0.1"),
+            (1e16, "10000000000000000"),
+            (1e20, "100000000000000000000"), (1e21, "1e+21"),
+            (1e-6, "0.000001"), (1e-7, "1e-7"),
+            (2.5e-5, "0.000025"), (1.23456e-8, "1.23456e-8"),
+            (12345678901234567890, "12345678901234567000"),
+            (9007199254740993, "9007199254740992"),
+            (5e-324, "5e-324"),
+            (1.7976931348623157e308, "1.7976931348623157e+308"),
+            (float("inf"), "null"), (float("-inf"), "null"),
+            (float("nan"), "null"), (10 ** 400, "null"),
+        ]
+        for value, js in cases:
+            self.assertEqual(_js_json_number_string(value), js,
+                             repr(value))
+        task = Task(title="t", prompt="p")
+        # The review's example, error/artifacts omitted.
+        self.assertIsNone(validate_result(task, {
+            "ok": True,
+            "result": {"x": "a" * 49947, "n": 1.0}}))
+        reason = validate_result(task, {
+            "ok": True,
+            "result": {"x": "a" * 49948, "n": 1.0}})
+        self.assertIn("50 KB", reason)
+        # Object result with a numeric field at the exact cap,
+        # per numeric shape (template is the metered payload:
+        # result + error null + artifacts []).
+        template = ('{"result":{"x":"%s","n":%s},'
+                    '"error":null,"artifacts":[]}')
+        for value, js in cases:
+            pad = 50000 - len(template % ("", js))
+            self.assertGreater(pad, 0, js)
+            self.assertIsNone(validate_result(task, {
+                "ok": True, "result": {"x": "a" * pad,
+                                       "n": value}}),
+                (value, js))
+            reason = validate_result(task, {
+                "ok": True, "result": {"x": "a" * (pad + 1),
+                                       "n": value}})
+            self.assertIn("50 KB", reason, (value, js))
+        # End to end: the at-cap numeric object result applies.
+        q = TaskQueue(); q.register_worker("w", max_concurrency=4)
+        t = q.add("T", "p")
+        apply_message(q, claim_msg(t.id, "w"))
+        pad = 50000 - len(template % ("", "1"))
+        # result_msg carries error "" instead of null: +2 bytes
+        # of quotes, so two fewer pad characters.
+        apply_message(q, result_msg(
+            t.id, "w", True,
+            result={"x": "a" * (pad - 2), "n": 1.0},
+            idempotency_key="numeric-cap", claim_id=t.claim_id))
+        self.assertEqual(t.status, TaskStatus.DONE)
+        self.assertEqual(t.result["n"], 1.0)
+        # The same shared rule meters the upstream envelope
+        # and the event-detail cap (both Worker-parity guards):
+        # 1.0 counts as "1" there too, never 2 bytes wider.
+        entry = {"title": "t", "result": {"n": 1.0},
+                 "artifacts": []}
+        self.assertEqual(
+            check_upstream_envelope_size({"d": entry}),
+            len('{"d":{"title":"t","result":{"n":1},'
+                '"artifacts":[]}}'))
+        q2 = TaskQueue()
+        detail_template = '{"x":"%s","n":1}'
+        pad = 4096 - len(detail_template % "")
+        ev = q2.record_event("probe", detail={
+            "x": "a" * pad, "n": 1.0})
+        self.assertNotIn("truncated", ev["detail"])
+        ev = q2.record_event("probe", detail={
+            "x": "a" * (pad + 1), "n": 1.0})
+        self.assertTrue(ev["detail"]["truncated"])
+        self.assertEqual(ev["detail"]["bytes"], 4097)
+
+    def test_channel_mixed_surrogate_pair_lone_identity_restart(self):
+        # Round 17 #3: "custom\ud83d\ude00\ud800" (valid pair +
+        # lone surrogate) kept its pair spelling in memory but
+        # JSON storage merged the pair on load, so the retry's
+        # skip_channels named a different string than the
+        # delivered channel and re-sent it. The pair merges at
+        # first comparison/persistence; only the unpaired
+        # surrogate stays exact, distinct from U+FFFD.
+        import os, tempfile
+        from coordinator import SQLiteStore
+        from coordinator.notify import deliver_task_finished_detailed
+        from coordinator.queue import channel_identity
+        raw = "custom\ud83d\ude00\ud800"
+        canonical = "custom\U0001f600\ud800"
+        fffd = "custom\ufffd"
+        self.assertEqual(channel_identity(raw), canonical)
+        self.assertEqual(channel_identity("custom\ud83d\ude00"),
+                         "custom\U0001f600")
+        self.assertNotEqual(channel_identity("custom\ud800"),
+                            channel_identity(fffd))
+        class Custom:
+            configured_channels = [raw, fffd]
+            def __init__(self):
+                self.skips = []
+            def notify_detailed(self, title, body, event="",
+                                task_id="", skip_channels=()):
+                self.skips.append(list(skip_channels))
+                if not skip_channels:
+                    return {"configured": [raw, fffd],
+                            "sent": [raw], "failed": [fffd],
+                            "skipped": []}
+                return {"configured": [raw, fffd],
+                        "sent": [fffd], "failed": [],
+                        "skipped": [raw]}
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path)
+        try:
+            q = TaskQueue()
+            task = q.add("T", "p")
+            task.status = TaskStatus.DONE; task.result = "ok"
+            notifier = Custom()
+            outcome = deliver_task_finished_detailed(notifier, task)
+            self.assertFalse(outcome["settled"])
+            # Merged before persistence, not only after reload.
+            self.assertEqual(outcome["delivered_channels"],
+                             [canonical])
+            q.fail_notification(task.id,
+                                outcome["delivered_channels"])
+            store.save(q); store.close()
+            store = SQLiteStore(path)
+            q2 = store.load()
+            task2 = q2.get(task.id)
+            # Same name before and after the restart.
+            self.assertEqual(
+                task2.notification_delivered_channels, [canonical])
+            outcome = deliver_task_finished_detailed(notifier, task2)
+            self.assertEqual(notifier.skips[-1], [canonical])
+            self.assertTrue(outcome["settled"])
+            # The lone-surrogate channel and its U+FFFD namesake
+            # stay two distinct records.
+            self.assertEqual(outcome["delivered_channels"],
+                             [canonical, fffd])
+            q2.complete_notification(
+                task.id, outcome["delivered_channels"])
+            store.save(q2); store.close()
+            store = SQLiteStore(path)
+            q3 = store.load()
+            self.assertEqual(
+                q3.get(task.id).notification_delivered_channels,
+                [canonical, fffd])
+            self.assertTrue(q3.get(task.id).notified)
+        finally:
+            store.close()
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_fingerprint_persisted_type_inplace_edits_persist(self):
+        # Round 17 #4: the deep fingerprint compared with
+        # ordinary equality, so meta.limits.daily 1 -> True
+        # (get_worker shares the nested dict) read as unchanged,
+        # the save wrote nothing, and a restart reverted to 1.
+        # Fingerprints now compare by persisted type (1 vs True
+        # vs 1.0, -0.0 vs 0.0, int vs bool dict keys), shallow
+        # and past the node cap alike; an unchanged save still
+        # writes nothing.
+        import math, os, tempfile
+        from coordinator import SQLiteStore
+        from coordinator.queue import Task
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path)
+        def writes_during(q):
+            statements = []
+            store._db.set_trace_callback(statements.append)
+            try:
+                store.save(q)
+            finally:
+                store._db.set_trace_callback(None)
+            return [s for s in statements
+                    if s.lstrip().upper().startswith(
+                        ("INSERT", "DELETE", "UPDATE"))]
+        try:
+            q = TaskQueue()
+            q.register_worker("w", meta={"limits": {"daily": 1}})
+            task = q.add("T", "p", budget={"limit": 1, 1: "x",
+                                           "zero": 0.0})
+            archived = Task(title="A", prompt="p",
+                            status=TaskStatus.DONE, notified=True,
+                            result="ok")
+            archived.task_ledger = {
+                "known_facts": [], "unknowns": [],
+                "assumptions": [],
+                "plan": [f"step-{i}" for i in range(255)]
+                        + [{"daily": 1}]}
+            q._archived[archived.id] = archived
+            store.save(q)
+            self.assertEqual(writes_during(q), [])  # unchanged
+            # In-place type-only edits, no revision bump.
+            q.get_worker("w")["meta"]["limits"]["daily"] = True
+            task.budget["limit"] = 1.0
+            q.get_archived(archived.id) \
+                .task_ledger["plan"][-1]["daily"] = True
+            store.save(q); store.close()
+            store = SQLiteStore(path)
+            q2 = store.load()
+            self.assertIs(
+                q2.get_worker("w")["meta"]["limits"]["daily"], True)
+            self.assertIs(type(q2.get(task.id).budget["limit"]),
+                          float)
+            self.assertIs(q2.get_archived(archived.id)
+                          .task_ledger["plan"][-1]["daily"], True)
+            store.save(q2)  # one-time repair sync after load
+            self.assertEqual(writes_during(q2), [])  # unchanged
+            # Reverse edits plus dict-key type and -0.0.
+            q2.get_worker("w")["meta"]["limits"]["daily"] = 1
+            budget = q2.get(task.id).budget
+            del budget["1"]; budget[True] = "x"
+            budget["zero"] = -0.0
+            store.save(q2); store.close()
+            store = SQLiteStore(path)
+            q3 = store.load()
+            daily = q3.get_worker("w")["meta"]["limits"]["daily"]
+            self.assertIs(type(daily), int); self.assertEqual(daily, 1)
+            budget = q3.get(task.id).budget
+            self.assertEqual(budget.get("true"), "x")
+            self.assertNotIn("1", budget)
+            self.assertLess(math.copysign(1.0, budget["zero"]), 0)
+            store.save(q3)
+            self.assertEqual(writes_during(q3), [])  # unchanged
+        finally:
+            store.close()
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_scoped_shaped_baseline_bare_key_not_deduped(self):
+        # Architecture (round 17): the result-replay fast path
+        # deduped on the scoped-shaped string alone. A baseline
+        # bare key can have exactly that shape while binding
+        # neither task nor worker; it must not dedup before the
+        # lease/attribution check, and the genuine holder's
+        # valid result applies and upgrades the record.
+        from coordinator import claim_msg, result_msg, apply_message
+        from coordinator.protocol import (
+            apply_message_detailed, InvalidTransition,
+            is_scoped_result_replay)
+        q = TaskQueue(); q.register_worker("w", max_concurrency=4)
+        task = q.add("T", "p")
+        apply_message(q, claim_msg(task.id, "w"))
+        q._processed[f"{task.id}\0w\0res-1"] = None  # baseline bare
+        self.assertFalse(
+            is_scoped_result_replay(q, task.id, "w", "res-1"))
+        with self.assertRaises(InvalidTransition):
+            apply_message(q, result_msg(
+                task.id, "w", True, result="ok",
+                idempotency_key="res-1"))  # no claim_id: no dedup
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        self.assertIsNone(q.processed_attribution(
+            f"{task.id}\0w\0res-1"))
+        _t, dedup = apply_message_detailed(q, result_msg(
+            task.id, "w", True, result="ok",
+            idempotency_key="res-1", claim_id=task.claim_id))
+        self.assertFalse(dedup)  # genuine holder applies
+        self.assertEqual(task.status, TaskStatus.DONE)
+        self.assertEqual(q.processed_attribution(
+            f"{task.id}\0w\0res-1"), (task.id, "w"))
+        self.assertTrue(
+            is_scoped_result_replay(q, task.id, "w", "res-1"))
+        _t, dedup = apply_message_detailed(q, result_msg(
+            task.id, "w", True, result="ok",
+            idempotency_key="res-1"))  # verified replay dedups
+        self.assertTrue(dedup)
+        # A same-shape record attributed to someone else is
+        # likewise unverified for this task+worker.
+        task2 = q.add("T2", "p")
+        apply_message(q, claim_msg(task2.id, "w"))
+        q._processed[f"{task2.id}\0w\0res-2"] = ("other-task",
+                                                "other-worker")
+        with self.assertRaises(InvalidTransition):
+            apply_message(q, result_msg(
+                task2.id, "w", True, result="ok",
+                idempotency_key="res-2"))
+        _t, dedup = apply_message_detailed(q, result_msg(
+            task2.id, "w", True, result="ok",
+            idempotency_key="res-2", claim_id=task2.claim_id))
+        self.assertFalse(dedup)
+        self.assertEqual(task2.status, TaskStatus.DONE)
+        self.assertEqual(q.processed_attribution(
+            f"{task2.id}\0w\0res-2"), (task2.id, "w"))
+        # Web gate: claim_id-less against the baseline record is
+        # 409 (not a deduplicated 200); the holder with claim_id
+        # applies; only then does the claim_id-less replay dedup.
+        task3 = q.add("T3", "p")
+        apply_message(q, claim_msg(task3.id, "w"))
+        q._processed[f"{task3.id}\0w\0res-3"] = None
+        srv, base = self._srv(q, token=self.SHARED,
+                              owner_token=self.OWNER)
+        try:
+            body = {"type": "result", "task_id": task3.id,
+                    "worker": "w", "ok": True, "result": "ok",
+                    "idempotency_key": "res-3"}
+            code, _out = self._req(base, "/api/message", body,
+                                   self.SHARED)
+            self.assertEqual(code, 409)
+            self.assertEqual(task3.status, TaskStatus.RUNNING)
+            code, out = self._req(
+                base, "/api/message",
+                {**body, "claim_id": task3.claim_id}, self.SHARED)
+            self.assertEqual((code, out["deduplicated"],
+                              out["status"]), (200, False, "done"))
+            code, out = self._req(base, "/api/message", body,
+                                   self.SHARED)
+            self.assertEqual((code, out["deduplicated"]),
+                             (200, True))
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_delivered_channels_survive_old_hub_downgrade_save(self):
+        # Architecture (round 17): notification_delivered_
+        # channels is a column the old hub does not know; its
+        # INSERT OR REPLACE with its own column list reset the
+        # column to '[]', clearing every partial-delivery
+        # acknowledgement. The record also lives in the
+        # notification_delivered_channel_meta side table the
+        # old hub ignores; load() merges it back on re-upgrade,
+        # and a legitimately cleared record deletes its side
+        # row so nothing resurrects.
+        import json, os, sqlite3, tempfile
+        from coordinator import SQLiteStore
+        from coordinator.store import COLS
+        lone = "custom\ud800"
+        channels = ["bark", lone]
+        def old_hub_save(path, task_id):
+            # The old hub's task save: replace with its own
+            # column list, which predates the channels column.
+            old_cols = [c for c in COLS.split(",")
+                        if c != "notification_delivered_channels"]
+            db = sqlite3.connect(path)
+            try:
+                row = db.execute(
+                    f"SELECT {','.join(old_cols)} FROM tasks "
+                    "WHERE id=?", (task_id,)).fetchone()
+                db.execute(
+                    f"INSERT OR REPLACE INTO tasks"
+                    f"({','.join(old_cols)}) VALUES "
+                    f"({','.join('?' * len(old_cols))})", row)
+                db.commit()
+            finally:
+                db.close()
+        def side_row(path, task_id):
+            db = sqlite3.connect(path)
+            try:
+                return db.execute(
+                    "SELECT channels FROM "
+                    "notification_delivered_channel_meta "
+                    "WHERE task_id=?", (task_id,)).fetchone()
+            finally:
+                db.close()
+        def column_value(path, task_id):
+            db = sqlite3.connect(path)
+            try:
+                return db.execute(
+                    "SELECT notification_delivered_channels "
+                    "FROM tasks WHERE id=?",
+                    (task_id,)).fetchone()[0]
+            finally:
+                db.close()
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path)
+        try:
+            q = TaskQueue()
+            task = q.add("T", "p")
+            task.status = TaskStatus.DONE; task.result = "ok"
+            task.claimed_by = "w"; task.notified = False
+            task.notification_recovery_pending = True
+            task.notification_delivered_channels = list(channels)
+            store.save(q); store.close()
+            self.assertEqual(json.loads(side_row(path, task.id)[0]),
+                             channels)
+            # A database written before the side table existed
+            # backfills it from the column on open.
+            db = sqlite3.connect(path)
+            db.execute("DROP TABLE "
+                       "notification_delivered_channel_meta")
+            db.commit(); db.close()
+            store = SQLiteStore(path); store.close()
+            self.assertEqual(json.loads(side_row(path, task.id)[0]),
+                             channels)
+            # Downgrade: the old hub saves, clearing the column;
+            # the side record it ignores keeps the confirmation.
+            old_hub_save(path, task.id)
+            self.assertEqual(column_value(path, task.id), "[]")
+            self.assertEqual(json.loads(side_row(path, task.id)[0]),
+                             channels)
+            # Re-upgrade: load merges the side record back, the
+            # first save rewrites the column.
+            store = SQLiteStore(path)
+            q2 = store.load()
+            task2 = q2.get(task.id)
+            self.assertEqual(
+                task2.notification_delivered_channels, channels)
+            self.assertFalse(task2.notified)
+            store.save(q2)
+            self.assertEqual(
+                json.loads(column_value(path, task.id)), channels)
+            # A legitimately cleared record (fresh-claim reset)
+            # deletes its side row: a later downgrade/upgrade
+            # cycle must not resurrect it.
+            task2.notification_delivered_channels = []
+            store.save(q2); store.close()
+            self.assertIsNone(side_row(path, task.id))
+            old_hub_save(path, task.id)
+            store = SQLiteStore(path)
+            q3 = store.load()
+            self.assertEqual(
+                q3.get(task.id).notification_delivered_channels, [])
         finally:
             store.close()
             if os.path.exists(path):

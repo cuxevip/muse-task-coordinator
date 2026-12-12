@@ -71,6 +71,7 @@ from . import __version__
 from .protocol import (task_envelope, apply_message_outcome,
                        ResultRejected, InvalidTransition, contains_secret,
                        normalize_input_request, is_legacy_result_replay,
+                       is_scoped_result_replay,
                        is_terminal_notification_recovery)
 from .identity import parse_worker_tokens, check_token_strength, valid_worker_name
 from .notify import (deliver_task_finished_detailed,
@@ -734,9 +735,10 @@ async function exportMarkdown() {{
                         and not body.get("claim_id") and not (
                             body.get("type") == "result"
                             and ((body.get("idempotency_key")
-                                  and (queue.was_processed(
-                                      f"{body.get('task_id','')}\0{body.get('worker','')}"
-                                      f"\0{body['idempotency_key']}")
+                                  and (is_scoped_result_replay(
+                                      queue, body.get("task_id"),
+                                      body.get("worker"),
+                                      str(body["idempotency_key"]))
                                       or is_legacy_result_replay(
                                           queue, body.get("task_id"),
                                           body.get("worker"),
@@ -751,7 +753,13 @@ async function exportMarkdown() {{
                     # without the per-claim nonce anyone could forge a
                     # result for another worker's running task. The
                     # only claim_id-less replays allowed are dedups
-                    # and notification recovery: the scoped record, a
+                    # and notification recovery: a scoped record
+                    # whose own attribution binds this task and
+                    # executor (a baseline bare key that merely has
+                    # the scoped shape binds neither and never
+                    # qualifies -- shape alone must not dedup
+                    # before the lease check, or it swallows the
+                    # genuine holder's first result), a
                     # pre-upgrade bare record whose own attribution
                     # binds this task and executor (protocol migrates
                     # it to scoped form under the lock; a bare global

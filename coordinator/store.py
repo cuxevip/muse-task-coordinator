@@ -54,6 +54,24 @@ PROCESSED_SCHEMA = """CREATE TABLE IF NOT EXISTS processed_keys(
 PROCESSED_META_SCHEMA = """CREATE TABLE IF NOT EXISTS processed_key_meta(
  key TEXT PRIMARY KEY, seq INTEGER,
  task_id TEXT DEFAULT '', worker TEXT DEFAULT '')"""
+# The per-channel delivery record also lives in a side table
+# the old hub ignores. notification_delivered_channels is a
+# column the pre-v0.7 hub does not know: rolling back to it,
+# its save (INSERT OR REPLACE with its own column list)
+# rewrites each task row without that column, resetting it to
+# the '[]' default -- every partial-delivery acknowledgement
+# (bark delivered, webhook owed) was silently cleared, so the
+# next retry after re-upgrading re-sent the delivered channel.
+# save() therefore writes the record to BOTH the column and
+# this side table in the same transaction; the old hub's
+# replace clears only the column, and load() merges the side
+# record back (the first save then rewrites the column). A
+# record legitimately cleared by this hub (fresh claim, cascade
+# settle) deletes its side row in that same save, so nothing
+# resurrects; departed tasks' side rows delete with them.
+DELIVERED_CHANNELS_META_SCHEMA = """CREATE TABLE IF NOT EXISTS
+ notification_delivered_channel_meta(
+ task_id TEXT PRIMARY KEY, channels TEXT DEFAULT '[]')"""
 COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
         "depends_on,context,claimed_by,heartbeat_at,priority,idempotency_key,artifacts,"
         "required_capabilities,role,expected_output,acceptance,budget,task_ledger,"
@@ -220,6 +238,7 @@ class SQLiteStore:
             self._db.execute(EVENTS_SCHEMA)
             self._db.execute(PROCESSED_SCHEMA)
             self._db.execute(PROCESSED_META_SCHEMA)
+            self._db.execute(DELIVERED_CHANNELS_META_SCHEMA)
             # Pre-identity rows keep the legacy marker: created_by
             # is added WITHOUT a default, so existing rows read back
             # NULL -- distinct from an explicitly empty creator (""),
@@ -252,6 +271,26 @@ class SQLiteStore:
                     "WHERE created_by IS NULL "
                     "AND status IN ('done','failed') "
                     "AND COALESCE(notified,0)=0")
+            # Backfill the delivered-channels side table from
+            # the column (a database written before the side
+            # table existed): INSERT OR IGNORE, so a side record
+            # that survived an old-hub rollback -- column reset
+            # to '[]' by its replace -- is never overwritten by
+            # the cleared column, and a legitimately cleared
+            # record (column '[]', side row deleted by save)
+            # stays cleared. Active rows win a corrupt duplicate
+            # id over archived ones, as in load().
+            for table in ("tasks", "archived_tasks"):
+                self._db.execute(
+                    "INSERT OR IGNORE INTO "
+                    "notification_delivered_channel_meta"
+                    "(task_id, channels) "
+                    "SELECT id, notification_delivered_channels "
+                    f"FROM {table} "
+                    "WHERE notification_delivered_channels "
+                    "IS NOT NULL "
+                    "AND notification_delivered_channels "
+                    "NOT IN ('', '[]')")
             # Processed-key order is the eviction order, and
             # task_id/worker are the attribution bound in the same
             # record as the key; both live in processed_key_meta
@@ -511,6 +550,51 @@ class SQLiteStore:
                                        committed.get(_text(tid))))
                         for tid, (ref, revision, fingerprint)
                         in revisions.items()}
+                # Delivered-channels side table, same transaction
+                # as the task rows above: changed tasks sync their
+                # record (a cleared record deletes its side row,
+                # so a fresh claim's reset never resurrects), and
+                # side rows for tasks no longer in either table
+                # delete with them. Unchanged tasks keep the side
+                # row their last save (or the open-time backfill)
+                # wrote -- an old-hub rollback in between cleared
+                # only the column, and load() merged the side
+                # record back before this save could run.
+                existing_side={r[0]: r[1] for r in self._db.execute(
+                    "SELECT task_id, channels FROM "
+                    "notification_delivered_channel_meta")}
+                live_ids={_text(tid) for tid in
+                          snap["task_ids"] + snap["archived_ids"]}
+                for t in snap["tasks"] + (snap.get("archived")
+                                          or []):
+                    tid=_text(t.id)
+                    channels=_delivered_channels(getattr(
+                        t, "notification_delivered_channels",
+                        []) or [])
+                    desired=json.dumps(channels,
+                                       ensure_ascii=True) \
+                        if channels else None
+                    if existing_side.get(tid) == desired:
+                        continue
+                    if desired is None:
+                        self._db.execute(
+                            "DELETE FROM "
+                            "notification_delivered_channel_meta "
+                            "WHERE task_id=?", (tid,))
+                    else:
+                        self._db.execute(
+                            "INSERT OR REPLACE INTO "
+                            "notification_delivered_channel_meta"
+                            "(task_id, channels) VALUES (?,?)",
+                            (tid, desired))
+                departed_side=sorted(
+                    set(existing_side) - live_ids)
+                if departed_side:
+                    self._db.executemany(
+                        "DELETE FROM "
+                        "notification_delivered_channel_meta "
+                        "WHERE task_id=?",
+                        [(tid,) for tid in departed_side])
                 # Workers/events/processed keys write only when
                 # their fingerprint moved (None = unchanged): a
                 # heartbeat rewrites none of them.
@@ -608,8 +692,23 @@ class SQLiteStore:
                 "LEFT JOIN processed_key_meta m ON m.key=p.key "
                 "ORDER BY (m.seq IS NULL), m.seq, p.rowid").fetchall()
             worker_rows = self._db.execute("SELECT name,data FROM workers").fetchall()
+            # Delivered-channels side record (see
+            # DELIVERED_CHANNELS_META_SCHEMA): merged over the
+            # task row's column in build(), so a partial-delivery
+            # acknowledgement an old-hub rollback cleared from
+            # the column is restored on re-upgrade.
+            side_channel_rows = self._db.execute(
+                "SELECT task_id, channels FROM "
+                "notification_delivered_channel_meta").fetchall()
         repairs = []
         truncations = []  # (task_id, worker, detail) legacy-limit repairs
+        side_channels = {}
+        for task_id, raw in side_channel_rows:
+            try:
+                side_channels[task_id] = _delivered_channels(
+                    json.loads(raw or "[]"))
+            except Exception:
+                side_channels[task_id] = []
         def build(r, archived=False):
             status = TaskStatus(r[3])
             resumed = bool(resume and not archived
@@ -677,13 +776,21 @@ class SQLiteStore:
             # deduped non-empty channel name survives, however
             # long or however many, so an acked channel is never
             # re-sent after a restart. A corrupt value reads as
-            # nothing delivered (at-least-once re-send).
+            # nothing delivered (at-least-once re-send). The
+            # side-table record merges over the column: an
+            # old-hub rollback's replace reset the column to
+            # '[]' but ignored the side table, so the partial
+            # acknowledgement survives there and restores here
+            # (the primed row hash still describes the cleared
+            # column, so the first save rewrites it).
             try:
                 raw_channels = json.loads(r[30] or "[]") \
                     if len(r) > 30 else []
             except Exception:
                 raw_channels = []
-            delivered_channels = _delivered_channels(raw_channels)
+            delivered_channels = _delivered_channels(
+                _delivered_channels(raw_channels)
+                + side_channels.get(r[0], []))
             # Legacy repair, same FFFD rule as ingress: a JSON
             # column can carry a "\\ud800" escape that loads as a
             # lone surrogate (plain TEXT columns cannot), which

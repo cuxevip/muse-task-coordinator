@@ -22,7 +22,7 @@ from .queue import (Task, TaskStatus, MAX_RETRIES, MAX_WORKERS,
                     merge_artifacts, default_progress_ledger,
                     UpstreamTooLarge, upstream_result_entry,
                     check_upstream_envelope_size, has_lone_surrogate,
-                    validate_idempotency_key,
+                    validate_idempotency_key, _metered_json_bytes,
                     normalize_lone_surrogates, sanitize_text_value)
 
 PROTOCOL_VERSION = 1
@@ -181,10 +181,17 @@ def _payload_size_and_texts(value, limit):
                 stack.append((item, depth + 1))
         elif isinstance(v, bool) or v is None:
             total += 4
-        elif isinstance(v, int):
-            # Decimal digit count lower bound without str(v):
-            # a huge int's repr is itself the oversize payload.
-            total += (abs(v).bit_length() * 30103) // 100000 + 1
+        elif isinstance(v, (int, float)):
+            # One byte is the only safe lower bound under the
+            # shared JS metering rule: 1.0 meters as "1", a big
+            # integer rounds to its double's short form, and an
+            # integer past the double range meters as "null" --
+            # counting decimal digits here refused payloads the
+            # Worker accepts, and stringifying a huge int to
+            # measure it is itself the oversize work (past
+            # Python's int-to-string digit cap it also raises).
+            # The exact meter runs after the scan.
+            total += 1
         else:
             total += 1
     return total, texts
@@ -235,13 +242,15 @@ def validate_result(task, msg):
     # Bounded by the size walk above (~50 KB), so sanitizing the
     # whole payload here cannot be turned into unbounded work.
     payload = sanitize_text_value(payload)
-    # Compact separators, exactly the Worker's JSON.stringify
-    # byte count: default separators added a space after every
-    # ':' and ',', so a payload the Worker metered at 49,998
-    # bytes (accepted) metered 50,003 here and was refused.
-    serialized = json.dumps(payload, ensure_ascii=False, default=str,
-                            separators=(",", ":"))
-    if len(serialized.encode("utf-8")) > MAX_RESULT_BYTES:
+    # Exactly the Worker's JSON.stringify byte count, under the
+    # shared metering rule (_metered_json_bytes): compact
+    # separators (default separators added a space after every
+    # ':' and ',', metering 50,003 where the Worker metered
+    # 49,998) and JS number formatting (json.dumps writes 1.0
+    # where JSON.stringify writes 1, metering 50,002 where the
+    # Worker metered exactly 50,000 and accepted).
+    if _metered_json_bytes(payload, MAX_RESULT_BYTES) \
+            > MAX_RESULT_BYTES:
         return ("result payload exceeds 50 KB; upload large output as an "
                 "artifact and send its URI")
     if "result" in msg: msg["result"] = payload["result"]
@@ -461,6 +470,52 @@ def _claim_id_matches(t, msg):
 
 def _scoped_result_key(task_id, worker, raw_key):
     return f"{task_id}\0{worker}\0{raw_key}" if raw_key else ""
+
+def _scoped_result_verified(queue, t, worker, raw_key):
+    """True only when the scoped-shaped record binds task+executor.
+
+    A record merely EXISTING under the scoped-shaped string
+    "task\\0worker\\0key" proves nothing: before scoped keys, a
+    bare idempotency key was stored exactly as presented, so a
+    baseline bare key can have precisely that shape while
+    binding neither this task nor this worker (unattributed,
+    or attributed to someone else). Deduping on shape alone --
+    before any lease/attribution check -- swallowed the genuine
+    lease holder's first valid result as a replay and left the
+    task running. Only the record's own (task_id, worker)
+    attribution matching this task and presenter exactly makes
+    it a new-version scoped record eligible for the claim_id-
+    less replay fast path; anything else falls through to the
+    legacy/recovery checks and then the lease check, where a
+    genuine holder's result applies and upgrades the record
+    (mark_processed replace_unverified).
+    """
+    return bool(raw_key) and isinstance(raw_key, str) \
+        and not has_lone_surrogate(raw_key) \
+        and isinstance(worker, str) and bool(worker) \
+        and not has_lone_surrogate(worker) \
+        and t is not None \
+        and queue.processed_attribution(
+            _scoped_result_key(
+                t.id, worker,
+                normalize_lone_surrogates(raw_key))) == (
+                    normalize_lone_surrogates(t.id)
+                    if isinstance(t.id, str) else t.id,
+                    normalize_lone_surrogates(worker))
+
+def is_scoped_result_replay(queue, task_id, worker, raw_key):
+    """Web pre-check twin of _scoped_result_verified: may a
+    claim_id-less result replay proceed to apply_message as a
+    verified scoped dedup? A same-shape baseline bare record
+    (unattributed or another task/worker's) may not -- it stays
+    subject to the claim_id requirement, so naming the task,
+    worker and key alone never dedups (or triggers the
+    notification resend a dedup replay can carry).
+    """
+    if not isinstance(task_id, str) or not task_id:
+        return False
+    return _scoped_result_verified(queue, queue.get(task_id),
+                                   worker, raw_key)
 
 def _legacy_result_verified(queue, t, worker, raw_key):
     """True only when ONE persistent record binds task+executor+key.
@@ -749,9 +804,15 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             raise ValueError("idempotency_key too long")
         # Scoped to (task, worker): reusing a key on another task or as
         # another worker can neither swallow a legitimate result nor
-        # replay someone else's.
+        # replay someone else's. The fast path requires the
+        # record's own attribution to bind this task+worker: a
+        # baseline bare key with the scoped shape (unattributed
+        # or someone else's) must not dedup before the lease /
+        # attribution checks below -- the genuine holder's valid
+        # result falls through, applies, and upgrades it.
         key = _scoped_result_key(t.id, worker, raw_key)
-        if key and queue.was_processed(key):
+        if key and _scoped_result_verified(queue, t, worker,
+                                           raw_key):
             queue.record_event("message_deduplicated", t.id, worker=worker,
                                detail={"deduplicated": True})
             return t, True, False
@@ -798,9 +859,14 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             queue.record_event("result_rejected", t.id, worker=worker,
                                detail={"reason": str(e)})
             raise ResultRejected(str(e))
-        if key and not queue.mark_processed(key, t.id, worker):
-            # Unreachable under the queue lock; kept as a hard guard so a
-            # duplicate can never be applied twice.
+        if key and not queue.mark_processed(
+                key, t.id, worker, replace_unverified=True):
+            # Unreachable under the queue lock (the verified
+            # fast path above already returned); kept as a hard
+            # guard so a duplicate can never be applied twice.
+            # replace_unverified: lease + guards verified above,
+            # so a same-shape baseline bare record upgrades to
+            # this scoped record instead of blocking the apply.
             queue.record_event("message_deduplicated", t.id, worker=worker,
                                detail={"deduplicated": True})
             return t, True, False

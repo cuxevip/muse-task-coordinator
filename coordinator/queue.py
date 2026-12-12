@@ -88,16 +88,192 @@ def channel_identity(channel):
     ("custom\\ufffd"): normalizing the former into the latter
     recorded a delivered channel under the failed channel's
     name, so the retry skipped the channel still owed, re-sent
-    the delivered one, and settled the task wrongly. The exact
-    spelling is preserved here and JSON-escaped at every
+    the delivered one, and settled the task wrongly. The lone
+    surrogate is preserved here and JSON-escaped at every
     encoding boundary (store row, web output), where
-    ensure_ascii turns the lone surrogate into a \\ud800 escape
-    that loads back as the same identity. A valid surrogate
-    pair is one astral character and normalizes to it, as
-    everywhere else.
+    ensure_ascii turns it into a \\ud800 escape that loads back
+    as the same identity.
+
+    A valid surrogate pair is one astral character and merges
+    to it BEFORE the first comparison or persistence, even when
+    the same name also carries a lone surrogate
+    ("custom\\ud83d\\ude00\\ud800" -> "custom\\U0001f600\\ud800"):
+    JSON storage already merged the pair on load, so keeping
+    the pair spelling in memory made the pre-restart record a
+    different string from the post-restart one, and the retry's
+    skip_channels no longer matched the delivered channel.
+    Only unpaired surrogates keep their exact spelling.
     """
-    return channel if has_lone_surrogate(channel) \
-        else normalize_lone_surrogates(channel)
+    if not isinstance(channel, str) \
+            or not _SURROGATE_RE.search(channel):
+        return channel
+    out = []; i = 0; n = len(channel)
+    while i < n:
+        code = ord(channel[i])
+        if 0xD800 <= code <= 0xDBFF and i + 1 < n \
+                and 0xDC00 <= ord(channel[i + 1]) <= 0xDFFF:
+            out.append(chr(0x10000 + ((code - 0xD800) << 10)
+                           + ord(channel[i + 1]) - 0xDC00))
+            i += 2
+        else:
+            # Ordinary characters and unpaired surrogates alike
+            # keep their exact spelling (never U+FFFD).
+            out.append(channel[i]); i += 1
+    return "".join(out)
+
+def _typed_leaf_token(value):
+    """One scalar leaf tagged with its persisted (JSON) type.
+
+    Ordinary equality merges values JSON keeps apart -- 1 ==
+    True == 1.0, and -0.0 == 0.0 -- so a fingerprint holding
+    the bare leaf read an in-place 1 -> True edit as unchanged
+    and the save wrote nothing. The tag separates bool / int /
+    float / str / None; a float rides as its repr, which also
+    separates -0.0 from 0.0 and gives NaN a stable token (NaN
+    != NaN would rewrite the row on every save). Other scalar
+    types tag with their type, so e.g. b"1" never matches "1".
+    """
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, int):
+        return ("int", value)
+    if isinstance(value, float):
+        return ("float", repr(float(value)))
+    if isinstance(value, str):
+        return ("str", value)
+    if value is None:
+        return ("none", None)
+    return (f"other:{type(value).__module__}."
+            f"{type(value).__qualname__}", value)
+
+def _typed_key_token(key):
+    """Hashable typed token for a dict key / set element.
+
+    Keys compare by persisted type too: {1: ..} stores as
+    {"1": ..} while {True: ..} stores as {"true": ..} and
+    {1.0: ..} as {"1.0": ..}, yet all three keys are equal and
+    hash-equal in Python. Tuple/frozenset keys recurse so a
+    (1,) -> (True,) key swap is likewise visible.
+    """
+    if isinstance(key, tuple):
+        return ("tuple", tuple(_typed_key_token(k) for k in key))
+    if isinstance(key, frozenset):
+        return ("frozenset",
+                frozenset(_typed_key_token(k) for k in key))
+    return _typed_leaf_token(key)
+
+def _persisted_equal(left, right):
+    """Deep equality by persisted (JSON) type, iterative.
+
+    The deep-snapshot twin of _typed_leaf_token: nested values
+    that JSON representation keeps apart (1 vs True vs 1.0,
+    -0.0 vs 0.0, int vs bool dict keys) compare unequal, so an
+    in-place type-only edit past the fingerprint node cap --
+    or inside a worker card's nested meta -- is detected and
+    written instead of reading as unchanged. List/tuple both
+    persist as a JSON array and set/frozenset alike, so those
+    pairs compare by content. Identity shortcuts per element
+    (a deepcopy shares atomic leaves), so unchanged string
+    bodies are never scanned. A cyclic container cannot be
+    persisted as JSON anyway; the seen-pair set keeps the walk
+    finite and reports it by its reachable content.
+    """
+    stack = [(left, right)]; seen = set()
+    while stack:
+        a, b = stack.pop()
+        if a is b:
+            continue
+        if isinstance(a, bool) or isinstance(b, bool):
+            if not (isinstance(a, bool) and isinstance(b, bool)
+                    and a == b):
+                return False
+        elif isinstance(a, int) or isinstance(b, int):
+            if not (isinstance(a, int) and isinstance(b, int)
+                    and a == b):
+                return False
+        elif isinstance(a, float) or isinstance(b, float):
+            if not (isinstance(a, float) and isinstance(b, float)
+                    and repr(float(a)) == repr(float(b))):
+                return False
+        elif isinstance(a, str) or isinstance(b, str):
+            if not (isinstance(a, str) and isinstance(b, str)
+                    and a == b):
+                return False
+        elif a is None or b is None:
+            return False  # a is b (both None) handled above
+        elif isinstance(a, dict) or isinstance(b, dict):
+            if not (isinstance(a, dict) and isinstance(b, dict)) \
+                    or len(a) != len(b):
+                return False
+            pair = (id(a), id(b))
+            if pair in seen:
+                continue
+            seen.add(pair)
+            try:
+                a_items = [(_typed_key_token(k), v)
+                           for k, v in a.items()]
+                b_items = [(_typed_key_token(k), v)
+                           for k, v in b.items()]
+                if len({token for token, _v in a_items}) < len(a) \
+                        or len({token for token, _v in b_items}) \
+                        < len(b):
+                    # Duplicate typed keys (distinct NaN keys
+                    # share one token): a token map would drop
+                    # an entry, so compare in stored order --
+                    # the JSON form keeps both, in order.
+                    if [token for token, _v in a_items] \
+                            != [token for token, _v in b_items]:
+                        return False
+                    stack.extend(
+                        (av, bv) for (_t, av), (_u, bv)
+                        in zip(a_items, b_items))
+                else:
+                    b_by_key = dict(b_items)
+                    for token, v in a_items:
+                        if token not in b_by_key:
+                            return False
+                        stack.append((v, b_by_key[token]))
+            except RecursionError:
+                return False
+        elif isinstance(a, (list, tuple)) \
+                or isinstance(b, (list, tuple)):
+            if not (isinstance(a, (list, tuple))
+                    and isinstance(b, (list, tuple))) \
+                    or len(a) != len(b):
+                return False
+            pair = (id(a), id(b))
+            if pair in seen:
+                continue
+            seen.add(pair)
+            stack.extend(zip(a, b))
+        elif isinstance(a, (set, frozenset)) \
+                or isinstance(b, (set, frozenset)):
+            if not (isinstance(a, (set, frozenset))
+                    and isinstance(b, (set, frozenset))) \
+                    or len(a) != len(b):
+                return False
+            try:
+                # Token multiset, not set: distinct NaN elements
+                # share one token and must still count twice.
+                def token_counts(values):
+                    counts = {}
+                    for v in values:
+                        token = _typed_key_token(v)
+                        counts[token] = counts.get(token, 0) + 1
+                    return counts
+                if token_counts(a) != token_counts(b):
+                    return False
+            except RecursionError:
+                return False
+        else:
+            if type(a) is not type(b):
+                return False
+            try:
+                if not a == b:
+                    return False
+            except Exception:
+                return False
+    return True
 
 class _DeepContainerSnapshot:
     """Independent snapshot of one container, for change detection.
@@ -106,10 +282,12 @@ class _DeepContainerSnapshot:
     deep-copies it once, when the fingerprint becomes the
     committed/persisted one. A later fingerprint (live only)
     compares its live container against that independent copy
-    with ordinary container equality -- C-level, identity
-    shortcut per unchanged element, so unchanged string bodies
-    are never scanned. Invariant: a fingerprint kept as
-    committed state is always materialized (snapshot()
+    by persisted type (_persisted_equal: 1 vs True vs 1.0 are
+    different stored values, ordinary equality merges them),
+    with an identity shortcut per unchanged element, so
+    unchanged string bodies are never scanned. Invariant: a
+    fingerprint kept as committed state is always
+    materialized (snapshot()
     materializes on change and reuses the committed object
     when unchanged; store.load primes materialized), so an
     in-place edit can never compare a container against
@@ -129,15 +307,10 @@ class _DeepContainerSnapshot:
             else self.live
         right = other.snapshot if other.snapshot is not None \
             else other.live
-        if type(left) is not type(right):
-            return False
-        try:
-            return left == right
-        except RecursionError:
-            # A cyclic container cannot be persisted as JSON
-            # anyway; report changed so the save path surfaces
-            # that error instead of crashing the comparison.
-            return False
+        # By persisted type, not ordinary equality: the outer
+        # container type alone (the old check) let a nested
+        # 1 -> True edit compare equal and skip the write.
+        return _persisted_equal(left, right)
     def __hash__(self):
         # Constant: equal snapshots must hash equal wherever a
         # fingerprint embeds one in a frozenset (a set field
@@ -295,6 +468,136 @@ def sanitize_text_value(value):
         else:
             result = built
     return result
+
+def _js_json_number_string(value):
+    """One number as JSON.stringify writes it (shared metering rule).
+
+    The shared rule both hubs meter by: a JSON number is the
+    IEEE-754 double JSON.parse yields, written with ECMAScript
+    Number::toString -- 1.0 -> "1", -0.0 -> "0", 1e16 ->
+    "10000000000000000", 1e21 -> "1e+21", 1e-6 -> "0.000001",
+    1e-7 -> "1e-7", a big integer rounds to its double
+    (12345678901234567890 -> "12345678901234567000"), and a
+    non-finite value (NaN, +/-Infinity, an integer past the
+    double range) -> "null", exactly JSON.stringify. Python's
+    json.dumps writes 1.0 / 1e+16 / 1e-05 / Infinity instead,
+    so metering with it refused payloads the Worker accepted
+    at exactly the cap (and accepted some it refused).
+    """
+    try:
+        number = float(value)
+    except OverflowError:
+        return "null"  # past the double range: Infinity -> null
+    if not math.isfinite(number):
+        return "null"
+    if number == 0:
+        return "0"  # -0 stringifies as "0"
+    sign = "-" if number < 0 else ""
+    # Shortest round-trip digits: Python repr and ECMAScript
+    # both produce the shortest digit string that rounds to
+    # this double; only the placement rules differ. Reduce
+    # repr to (digits, point position n) with
+    # value = digits * 10**(n - len(digits)).
+    mantissa, _, exponent = repr(abs(number)).partition("e")
+    exponent = int(exponent) if exponent else 0
+    if "." in mantissa:
+        whole, fraction = mantissa.split(".")
+        digits = whole + fraction
+        exponent -= len(fraction)
+    else:
+        digits = mantissa
+    digits = digits.lstrip("0")
+    trimmed = digits.rstrip("0")
+    exponent += len(digits) - len(trimmed)
+    digits = trimmed
+    n = len(digits) + exponent
+    k = len(digits)
+    if k <= n <= 21:
+        return sign + digits + "0" * (n - k)
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + "0" * (-n) + digits
+    head = digits if k == 1 else digits[0] + "." + digits[1:]
+    return (sign + head + "e" + ("+" if n - 1 >= 0 else "-")
+            + str(abs(n - 1)))
+
+def _metered_json_bytes(value, limit):
+    """Exact compact-JSON byte count under the shared rule.
+
+    JSON.stringify's byte count: compact separators, strings
+    escaped only where JSON requires (ensure_ascii=False),
+    numbers by _js_json_number_string (object keys included:
+    a numeric key meters as its quoted JS number string, a
+    bool/None key as "true"/"false"/"null"). Counting stops
+    past `limit` and returns a value over it, so an oversize
+    payload is never fully serialized just to refuse it;
+    limit=float("inf") meters exactly (upstream envelope and
+    event-detail totals are reported, never early-stopped).
+    The walk is iterative; nesting depth is the caller's bound
+    (validate_result's size walk caps it before metering).
+    Non-JSON scalars/containers a direct Python caller may
+    pass (a set, an arbitrary object) meter as the quoted
+    str() the old json.dumps(default=str) metering wrote.
+    Every byte-capped guard meters by this one rule: result
+    payload, upstream envelope, event detail.
+    """
+    total = 0
+    stack = [value]
+    while stack:
+        if total > limit:
+            return total
+        v = stack.pop()
+        if isinstance(v, str):
+            total += len(json.dumps(
+                v, ensure_ascii=False).encode("utf-8"))
+        elif isinstance(v, dict):
+            total += 2 + max(0, len(v) - 1)  # braces + commas
+            for key, item in v.items():
+                if isinstance(key, str):
+                    total += len(json.dumps(
+                        key, ensure_ascii=False).encode("utf-8"))
+                elif isinstance(key, bool):
+                    total += 6 if key else 7  # "true" / "false"
+                elif key is None:
+                    total += 6  # "null"
+                elif isinstance(key, (int, float)):
+                    total += len(_js_json_number_string(key)) + 2
+                else:
+                    # A tuple/other key is not a JSON object key
+                    # (json.dumps refused it outright); meter it
+                    # over any finite limit so the payload is
+                    # refused as oversize instead of crashing
+                    # the guard. An exact (inf-limit) meter has
+                    # no oversize verdict to give: raise, as
+                    # json.dumps did.
+                    if math.isinf(limit):
+                        raise TypeError(
+                            "keys must be str, int, float, bool "
+                            "or None")
+                    return limit + 1
+                total += 1  # colon
+                stack.append(item)
+                if total > limit:
+                    return total
+        elif isinstance(v, (list, tuple)):
+            total += 2 + max(0, len(v) - 1)  # brackets + commas
+            stack.extend(v)
+        elif isinstance(v, bool):
+            total += 4 if v else 5
+        elif v is None:
+            total += 4
+        elif isinstance(v, (int, float)):
+            total += len(_js_json_number_string(v))
+        else:
+            try:
+                total += len(json.dumps(
+                    str(v), ensure_ascii=False).encode("utf-8"))
+            except Exception:
+                if math.isinf(limit):
+                    raise
+                return limit + 1
+    return total
 
 def normalize_ledger(ledger, default):
     """Ledger dict merged over defaults; non-dict is a caller error.
@@ -630,13 +933,14 @@ def upstream_result_entry(task):
 def _upstream_contribution_bytes(dep, entry):
     """Exact bytes one `"dep":entry` pair adds to upstream_results,
     including its comma slot: for n>=1 entries the object total is
-    1 + sum(contributions) (the {} plus n-1 commas, folded in)."""
+    1 + sum(contributions) (the {} plus n-1 commas, folded in).
+    Metered by the shared JS rule (_metered_json_bytes): an
+    upstream result carrying 1.0 meters as the Worker meters it,
+    not 2 bytes wider per float."""
     return 1 \
-        + len(json.dumps(dep, ensure_ascii=False,
-                         separators=(",", ":")).encode("utf-8")) \
+        + _metered_json_bytes(dep, float("inf")) \
         + 1 \
-        + len(json.dumps(entry, ensure_ascii=False,
-                         separators=(",", ":")).encode("utf-8"))
+        + _metered_json_bytes(entry, float("inf"))
 
 def _upstream_dep_bytes(dep, task):
     """Contribution bytes for one upstream task id -- the unit
@@ -649,11 +953,13 @@ def _upstream_dep_bytes(dep, task):
 def _upstream_envelope_bytes(upstream_results, stop_over_cap=False):
     """Compact-JSON byte size of the upstream_results object.
 
-    The measure is ensure_ascii=False with compact separators --
-    the JSON.stringify byte count the Worker hub uses for the same
-    cap. Entries are serialized one at a time, so metering never
-    materializes the whole upstream serialization at once (each
-    result is itself capped at 50 KB on submission).
+    The measure is the shared JS metering rule
+    (_metered_json_bytes: compact separators, JS number
+    formatting) -- the JSON.stringify byte count the Worker hub
+    uses for the same cap. Entries meter one at a time, so
+    metering never materializes the whole upstream
+    serialization at once (each result is itself capped at
+    50 KB on submission).
 
     stop_over_cap=True is an internal probe for claim_next's skip
     scan: it returns as soon as the running total passes the cap,
@@ -886,13 +1192,16 @@ class TaskQueue:
             worker=normalize_lone_surrogates(worker) \
                 if isinstance(worker, str) else worker
             try:
-                size=len(json.dumps(detail, ensure_ascii=False, default=str).encode())
+                # Shared JS metering rule, exact (the truncated
+                # form reports this byte count): a detail
+                # carrying 1.0 meters as the Worker meters it.
+                size=_metered_json_bytes(detail, float("inf"))
             except Exception:
                 detail={"truncated":True,"reason":"unserializable detail"}; size=0
             if size>EVENT_DETAIL_MAX_BYTES:
                 keys=list(detail)[:20]
                 detail={"truncated":True,"bytes":size,"keys":keys}
-                if len(json.dumps(detail, ensure_ascii=False).encode())>EVENT_DETAIL_MAX_BYTES:
+                if _metered_json_bytes(detail, float("inf"))>EVENT_DETAIL_MAX_BYTES:
                     detail={"truncated":True,"bytes":size,"key_count":len(keys)}
             ev={"seq":self._event_seq,"ts":time.time(),"type":type,
                 "task_id":task_id or "","worker":worker or "","detail":detail}
@@ -909,7 +1218,8 @@ class TaskQueue:
         return evs[-limit:]
 
     # ---- idempotent messages ----
-    def mark_processed(self, key, task_id="", worker=""):
+    def mark_processed(self, key, task_id="", worker="",
+                       replace_unverified=False):
         """True if key is new (caller should apply), False if duplicate.
 
         Keys are scoped by the caller (task+worker+key) and the
@@ -917,6 +1227,16 @@ class TaskQueue:
         past the quota the oldest keys evict -- a replay that old is
         stopped by the terminal/claim check instead of the dedup
         record.
+
+        replace_unverified is the scoped-result path after the
+        lease and guards have verified: a pre-existing record
+        under the scoped-shaped key whose attribution does NOT
+        bind this task+worker is a baseline bare key that merely
+        has the scoped shape (or binds someone else), never proof
+        this result already applied -- the caller applies it and
+        this call upgrades that record in place (same eviction
+        slot) to the verified scoped record. A record already
+        bound to this task+worker stays a duplicate (False).
         """
         # A key is an identity, never normalized or coerced into
         # another key: a non-string key, or a lone surrogate
@@ -932,7 +1252,16 @@ class TaskQueue:
         worker=normalize_lone_surrogates(worker) \
             if isinstance(worker, str) else worker
         with self._lock:
-            if key in self._processed: return False
+            if key in self._processed:
+                if not (replace_unverified and task_id and worker
+                        and self._processed.get(key)
+                        != (task_id, worker)):
+                    return False
+                # Upgrade the unverified same-shape record;
+                # assigning an existing key keeps its slot.
+                self._processed[key]=(task_id, worker)
+                self._processed_revision+=1
+                return True
             self._processed[key]=(task_id, worker) \
                 if task_id and worker else None
             while len(self._processed)>MAX_PROCESSED_KEYS:
@@ -1614,9 +1943,13 @@ class TaskQueue:
         container edit (artifacts.append, ledger plan append, a
         nested key assignment) does not. The fingerprint -- the
         container structure with scalar/string leaves held by
-        reference -- lets persistence detect those edits by
-        identity-shortcut equality, without scanning any body
-        text. Node-capped per task so a pathological ledger
+        reference, each tagged with its persisted type
+        (_typed_leaf_token: a nested 1 -> True or 1 -> 1.0 edit
+        changes the stored JSON, so it must change the
+        fingerprint, where ordinary equality merged them) --
+        lets persistence detect those edits by identity-shortcut
+        equality, without scanning any body text. Node-capped
+        per task so a pathological ledger
         cannot make every heartbeat walk it whole in Python;
         past the cap the WHOLE container rides as a
         _DeepContainerSnapshot instead of a truncated prefix:
@@ -1646,7 +1979,14 @@ class TaskQueue:
                     if budget[0]<=0:
                         return ("deep",
                                 _DeepContainerSnapshot(value))
-                    items.append((key, walk(item, seen)))
+                    # Keys by persisted type too: {1: ..} and
+                    # {True: ..} store under different JSON
+                    # keys ("1" vs "true") though the Python
+                    # keys compare and hash equal.
+                    key_token=walk(key, seen) \
+                        if isinstance(key, (tuple, frozenset)) \
+                        else _typed_leaf_token(key)
+                    items.append((key_token, walk(item, seen)))
                 return ("dict", tuple(items))
             if isinstance(value, (list, tuple)):
                 if id(value) in seen:
@@ -1666,7 +2006,7 @@ class TaskQueue:
                     return ("deep", _DeepContainerSnapshot(value))
                 return ("set", frozenset(
                     walk(item, seen) for item in value))
-            return value
+            return _typed_leaf_token(value)
         return tuple(walk(getattr(task, name, None), frozenset())
                      for name in ("depends_on", "artifacts",
                                   "required_capabilities", "budget",
@@ -1743,12 +2083,17 @@ class TaskQueue:
                 # happened. A shallow dict()/tuple() copy
                 # shared the nested containers, so the edit
                 # updated the fingerprint along with the card
-                # and the next save wrote nothing.
+                # and the next save wrote nothing. Scalars and
+                # keys ride typed (_typed_leaf_token) and the
+                # nested snapshots compare by persisted type,
+                # so meta.limits.daily 1 -> True (or 1 -> 1.0)
+                # is a change, not ordinary-equality noise.
                 return tuple(
-                    (key, _DeepContainerSnapshot(value)
+                    (_typed_leaf_token(key),
+                     _DeepContainerSnapshot(value)
                      if isinstance(value, (dict, list, tuple,
                                            set, frozenset))
-                     else value)
+                     else _typed_leaf_token(value))
                     for key, value in sorted(
                         card.items(), key=lambda kv: repr(kv[0])))
             workers_fingerprint=(
@@ -1943,7 +2288,13 @@ class TaskQueue:
                 tracked=self._notification_channel_unpersisted.get(tid)
                 if not tracked:
                     continue
-                remaining=[c for c in tracked if c not in channels]
+                # Compare by channel identity: a snapshot row
+                # carrying the pair spelling of a name and the
+                # tracked canonical spelling are one channel.
+                acked_set={channel_identity(c) for c in channels
+                           if isinstance(c, str)}
+                remaining=[c for c in tracked
+                           if channel_identity(c) not in acked_set]
                 if remaining:
                     self._notification_channel_unpersisted[tid]=remaining
                 else:
@@ -1978,8 +2329,9 @@ class TaskQueue:
             if t is not None and t.status in (TaskStatus.DONE,
                                               TaskStatus.FAILED) \
                     and not getattr(t, "notified", False):
-                before=list(getattr(
-                    t, "notification_delivered_channels", []) or [])
+                before={channel_identity(c) for c in (getattr(
+                    t, "notification_delivered_channels", [])
+                    or []) if isinstance(c, str)}
                 merged=self._record_delivered_channels_locked(
                     t, delivered_channels)
                 new=[c for c in merged if c not in before]

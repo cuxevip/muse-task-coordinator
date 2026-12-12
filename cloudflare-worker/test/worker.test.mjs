@@ -5974,3 +5974,324 @@ test("quota yield ignores a legacy lone-surrogate card label",
   assert.deepEqual(store.get("workers").high.capabilities,
     ["cap\uD800"]);
 });
+
+test("transition error kept in metadata when split payload is damaged",
+  async () => {
+  // Lease expiry (reap) and cancel cascade both rewrite `error`.
+  // With a missing/corrupt spilled record the split marker and
+  // the original record must survive, and the new error must
+  // still read back on later requests -- from task metadata,
+  // since persist strips a spilled task to inline empties and
+  // never rewrites the damaged record.
+  for (const rec of [undefined, {}]) {
+    const store = new Map([["tasks", [
+      baseTask({ id: "run", status: "running", claimed_by: "w",
+        claim_id: "c1", heartbeat_at: Date.now() / 1000 - 10000,
+        _spilled_payload_v1: true }),
+      baseTask({ id: "parent" }),
+      baseTask({ id: "child", depends_on: ["parent"],
+        _spilled_payload_v1: true }),
+      baseTask({ id: "grandchild", depends_on: ["child"],
+        _spilled_payload_v1: true }),
+    ]]]);
+    if (rec !== undefined) {
+      store.set("task-payload:run", rec);
+      store.set("task-payload:child", rec);
+    }
+    store.set("task-payload:grandchild", {});
+    const h = hubOfStore(store);
+    let listed = await (await get(h, "/api/tasks")).json();
+    let byId = Object.fromEntries(listed.tasks.map(t => [t.id, t]));
+    assert.equal(byId.run.status, "pending");
+    assert.equal(byId.run.error, "heartbeat expired, requeued");
+    let stored = Object.fromEntries(
+      store.get("tasks").map(t => [t.id, t]));
+    assert.equal(stored.run._spilled_payload_v1, true);
+    assert.equal(stored.run._transition_error_v1,
+      "heartbeat expired, requeued");
+    assert.equal(stored.run.error, "");  // storage form
+    if (rec === undefined)
+      assert.equal(store.has("task-payload:run"), false);
+    else assert.deepEqual(store.get("task-payload:run"), rec);
+    // a later read (fresh load from storage) still shows it,
+    // in the JSON tasks and the summary Markdown alike
+    const summary = await (await get(h, "/api/summary")).json();
+    assert.equal(summary.tasks.find(t => t.id === "run").error,
+      "heartbeat expired, requeued");
+    assert.match(summary.markdown, /heartbeat expired, requeued/);
+    // cancel cascades transitively over damaged payloads
+    assert.equal((await post(h, "/api/tasks/parent/cancel", {}))
+      .status, 200);
+    listed = await (await get(h, "/api/tasks")).json();
+    byId = Object.fromEntries(listed.tasks.map(t => [t.id, t]));
+    assert.equal(byId.child.status, "failed");
+    assert.equal(byId.child.error, "dependency parent failed");
+    assert.equal(byId.grandchild.status, "failed");
+    assert.equal(byId.grandchild.error, "dependency child failed");
+    stored = Object.fromEntries(store.get("tasks").map(t => [t.id, t]));
+    for (const [id, error] of [["child", "dependency parent failed"],
+        ["grandchild", "dependency child failed"]]) {
+      assert.equal(stored[id]._spilled_payload_v1, true);
+      assert.equal(stored[id]._transition_error_v1, error);
+      assert.equal(stored[id].cascade_failed, true);
+    }
+    if (rec === undefined)
+      assert.equal(store.has("task-payload:child"), false);
+    else assert.deepEqual(store.get("task-payload:child"), rec);
+    assert.deepEqual(store.get("task-payload:grandchild"), {});
+    // the rollback precheck still sees every damaged record
+    const report = await (await post(h,
+      "/api/maintenance/rollback-payloads", {})).json();
+    assert.deepEqual(report.missing_payload_ids,
+      ["run", "child", "grandchild"]);
+    assert.deepEqual(report.corrupt_payload_ids,
+      rec === undefined ? ["grandchild"]
+        : ["run", "child", "grandchild"]);
+    // archive + restore carry the metadata with the task
+    const archived = await (await post(h,
+      "/api/maintenance/archive",
+      { task_ids: ["child", "grandchild"] })).json();
+    assert.deepEqual([...archived.archived].sort(),
+      ["child", "grandchild"]);
+    assert.equal(store.get("archived:child")._transition_error_v1,
+      "dependency parent failed");
+    assert.equal(store.get("archived:child")._spilled_payload_v1,
+      true);
+    const restored = await (await post(h,
+      "/api/maintenance/unarchive",
+      { task_ids: ["child", "grandchild"] })).json();
+    assert.deepEqual([...restored.restored].sort(),
+      ["child", "grandchild"]);
+    listed = await (await get(h, "/api/tasks")).json();
+    byId = Object.fromEntries(listed.tasks.map(t => [t.id, t]));
+    assert.equal(byId.child.error, "dependency parent failed");
+    assert.equal(byId.grandchild.error, "dependency child failed");
+  }
+  // complete payload control: the error lands in the payload
+  // record itself, result/artifacts preserved, no metadata left
+  let store = new Map([
+    ["tasks", [
+      baseTask({ id: "run", status: "running", claimed_by: "w",
+        claim_id: "c1", heartbeat_at: Date.now() / 1000 - 10000,
+        _spilled_payload_v1: true }),
+      baseTask({ id: "parent" }),
+      baseTask({ id: "child", depends_on: ["parent"],
+        _spilled_payload_v1: true }),
+    ]],
+    ["task-payload:run", { result: "old-result", error: "older",
+      artifacts: [{ name: "r", url: "https://example.com/r" }] }],
+    ["task-payload:child", { result: "", error: "older",
+      artifacts: [] }],
+  ]);
+  let h = hubOfStore(store);
+  await get(h, "/api/tasks");  // reap
+  assert.equal(store.get("task-payload:run").error,
+    "heartbeat expired, requeued");
+  assert.equal(store.get("task-payload:run").result, "old-result");
+  assert.equal("_transition_error_v1" in
+    store.get("tasks").find(t => t.id === "run"), false);
+  await post(h, "/api/tasks/parent/cancel", {});
+  assert.equal(store.get("task-payload:child").error,
+    "dependency parent failed");
+  assert.equal("_transition_error_v1" in
+    store.get("tasks").find(t => t.id === "child"), false);
+  // payload repaired after the transition: claiming and then
+  // submitting a result supersedes and clears the metadata
+  store = new Map([
+    ["tasks", [baseTask({ id: "run", _spilled_payload_v1: true,
+      _transition_error_v1: "heartbeat expired, requeued" })]],
+    ["task-payload:run", {}],
+  ]);
+  h = hubOfStore(store);
+  store.set("task-payload:run",
+    { result: "", error: "older", artifacts: [] });
+  const claim = await (await post(h, "/api/claim",
+    { worker: "w" })).json();
+  assert.equal(claim.task.id, "run");
+  const done = await post(h, "/api/message", { type: "result",
+    task_id: "run", worker: "w", claim_id: claim.task.claim_id,
+    ok: true, result: "fresh" });
+  assert.equal(done.status, 200);
+  const listed = await (await get(h, "/api/tasks")).json();
+  assert.equal(listed.tasks[0].status, "done");
+  assert.equal(listed.tasks[0].result, "fresh");
+  assert.equal(listed.tasks[0].error, "");
+  assert.equal("_transition_error_v1" in store.get("tasks")[0],
+    false);
+});
+
+test("bare key spelling a scoped result key needs attribution",
+  async () => {
+  // Storage slot of a processed record (mirrors the worker's
+  // processedEntryKey derivation) so a legacy record can be
+  // seeded exactly where the scoped lookup will find it.
+  const processedSlot = (key) => {
+    if (/^[A-Za-z0-9._~-]{1,256}$/.test(key))
+      return "processed:" + key;
+    const bytes = new TextEncoder().encode(key);
+    const fnv = (seed) => {
+      let hash = seed;
+      for (const b of bytes) {
+        hash ^= BigInt(b);
+        hash = (hash * 1099511628211n) & ((1n << 64n) - 1n);
+      }
+      return hash.toString(16).padStart(16, "0");
+    };
+    return "processed:hash:" + fnv(14695981039346656037n) +
+      fnv(14695981039346656037n ^ 0x9e3779b97f4a7c15n);
+  };
+  const spelled = "run\0b\0k1";  // scoped internal key of k1
+  const running = () => baseTask({ id: "run", status: "running",
+    claimed_by: "b", claim_id: "claim-b",
+    heartbeat_at: Date.now() / 1000 });
+  // Old bare-key records in the scoped slot: unattributed, or
+  // attributed to another task/worker. None may deduplicate
+  // before the lease check -- the true holder's valid result
+  // applies normally and writes its own scoped record.
+  for (const legacy of [
+      { key: spelled, task_id: "run", ts: 1500 },
+      { key: spelled, task_id: "other", worker: "a", ts: 1500 },
+      { key: spelled, task_id: "run", worker: "a", ts: 1500 },
+      { key: spelled, task_id: "other", worker: "b", ts: 1500 }]) {
+    const store = new Map([["tasks", [running()]],
+      [processedSlot(spelled), legacy]]);
+    const h = hubOfStore(store);
+    const res = await post(h, "/api/message", { type: "result",
+      task_id: "run", worker: "b", claim_id: "claim-b",
+      ok: true, result: "b-result", idempotency_key: "k1" });
+    assert.equal(res.status, 200, JSON.stringify(legacy));
+    const out = await res.json();
+    assert.equal(out.deduplicated, false);
+    assert.equal(out.status, "done");
+    const listed = await (await get(h, "/api/tasks")).json();
+    assert.equal(listed.tasks[0].result, "b-result");
+    const record = store.get(processedSlot(spelled));
+    assert.equal(record.key, spelled);
+    assert.equal(record.task_id, "run");
+    assert.equal(record.worker, "b");
+    // replaying k1 now deduplicates through b's scoped record
+    const replay = await (await post(h, "/api/message",
+      { type: "result", task_id: "run", worker: "b", ok: true,
+        result: "b-result", idempotency_key: "k1" })).json();
+    assert.equal(replay.deduplicated, true);
+  }
+  // a non-holder presenting k1 against the same ambiguous
+  // record gets the usual 409, never a deduplicated replay,
+  // and the old record is left untouched
+  let legacy = { key: spelled, task_id: "run", ts: 1500 };
+  let store = new Map([["tasks", [running()]],
+    [processedSlot(spelled), legacy]]);
+  let h = hubOfStore(store);
+  let res = await post(h, "/api/message", { type: "result",
+    task_id: "run", worker: "a", claim_id: "claim-a", ok: true,
+    result: "a-result", idempotency_key: "k1" });
+  assert.equal(res.status, 409);
+  assert.equal(store.get("tasks")[0].status, "running");
+  assert.deepEqual(store.get(processedSlot(spelled)), legacy);
+  // a record whose attribution matches this task+worker is
+  // indistinguishable from a genuine scoped record: attribution
+  // decides and the replay deduplicates, terminal or running
+  for (const task of [
+      baseTask({ id: "run", status: "done", result: "done",
+        claimed_by: "b", finished_at: 2000 }),
+      running()]) {
+    store = new Map([["tasks", [task]],
+      [processedSlot(spelled),
+       { key: spelled, task_id: "run", worker: "b", ts: 1500 }]]);
+    h = hubOfStore(store);
+    res = await post(h, "/api/message", { type: "result",
+      task_id: "run", worker: "b", claim_id: "claim-b",
+      ok: true, result: "again", idempotency_key: "k1" });
+    assert.equal(res.status, 200, task.status);
+    assert.equal((await res.json()).deduplicated, true);
+    assert.equal(store.get("tasks")[0].status, task.status);
+  }
+  // a verified legacy record for the inner key still migrates
+  // even when an ambiguous record occupies the scoped slot
+  store = new Map([
+    ["tasks", [baseTask({ id: "run", status: "done",
+      result: "done", claimed_by: "b", finished_at: 2000 })]],
+    [processedSlot(spelled), legacy],
+    ["processed:k1",
+     { key: "k1", task_id: "run", worker: "b", ts: 1500 }],
+  ]);
+  h = hubOfStore(store);
+  res = await post(h, "/api/message", { type: "result",
+    task_id: "run", worker: "b", ok: true, result: "done",
+    idempotency_key: "k1" });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).deduplicated, true);
+  assert.equal(store.get(processedSlot(spelled)).migrated_from,
+    "legacy_record");
+});
+
+test("rollback report inventories archived creation keys",
+  async () => {
+  // Pre-archive code deduplicates creation against the active
+  // set alone, so an archived task's creation key would
+  // duplicate on replay after rollback. The check/conversion
+  // report lists those tasks (never the raw keys) as a warning
+  // precondition; safe_to_rollback speaks only to payloads and
+  // conversion does not clear the warning -- restoring the
+  // listed task does.
+  const store = new Map([
+    ["tasks", [baseTask({ id: "active", status: "done",
+      finished_at: 2000, idempotency_key: "active-key" })]],
+    ["archived:old", spilledDone("old", { status: "failed",
+      idempotency_key: "create-old",
+      _transition_error_v1: "dependency parent failed" })],
+    ["task-payload:old", { result: "", error: "older",
+      artifacts: [] }],
+    ["archived:same", baseTask({ id: "same", status: "done",
+      finished_at: 2000, idempotency_key: "active-key" })],
+    ["archived:nokey", baseTask({ id: "nokey", status: "done",
+      finished_at: 2000 })],
+    ["archived_count", 3],
+  ]);
+  const h = hubOfStore(store);
+  let report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.archived_create_key_count, 1);
+  assert.deepEqual(report.archived_create_key_task_ids, ["old"]);
+  assert.deepEqual(report.rollback_warnings,
+    ["archived_create_keys_present"]);
+  assert.equal(JSON.stringify(report).includes("create-old"),
+    false);
+  // conversion inlines the payload (materialising the
+  // transition error) and reaches payload-safe, but the
+  // archived creation key warning stands
+  report = await (await post(h,
+    "/api/maintenance/rollback-payloads",
+    { convert: true })).json();
+  assert.equal(report.converted, true);
+  assert.equal(report.safe_to_rollback, true);
+  assert.equal(report.archived_create_key_count, 1);
+  assert.deepEqual(report.archived_create_key_task_ids, ["old"]);
+  assert.deepEqual(report.rollback_warnings,
+    ["archived_create_keys_present"]);
+  assert.equal(store.get("archived:old").error,
+    "dependency parent failed");
+  assert.equal("_transition_error_v1" in store.get("archived:old"),
+    false);
+  assert.equal("_spilled_payload_v1" in store.get("archived:old"),
+    false);
+  assert.equal(store.get("archived:old").idempotency_key,
+    "create-old");
+  // restoring the listed task clears the precondition, and a
+  // creation replay then deduplicates against the active set
+  const restored = await (await post(h,
+    "/api/maintenance/unarchive", { task_ids: ["old"] })).json();
+  assert.deepEqual(restored.restored, ["old"]);
+  report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.archived_create_key_count, 0);
+  assert.deepEqual(report.archived_create_key_task_ids, []);
+  assert.deepEqual(report.rollback_warnings, []);
+  const replay = await post(h, "/api/tasks",
+    { title: "again", prompt: "p",
+      idempotency_key: "create-old" });
+  assert.equal(replay.status, 200);
+  const replayBody = await replay.json();
+  assert.equal(replayBody.deduplicated, true);
+  assert.equal(replayBody.task.id, "old");
+});
