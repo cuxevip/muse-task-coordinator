@@ -88,7 +88,7 @@
 - [x] Worker/VPS 中枢部署
 - [x] 优先级、heartbeat 重派、协作者注册、完成通知
 - [x] v0.5：事件日志与 trace、幂等键、产物（artifact）引用、能力匹配领取、/health 与 /api/summary、/api/state、看板导出 Markdown、orchestrator_demo
-- [x] v0.6（文档与部署）：API/架构/部署/示例文档（docs/）、角色与 SOP 模板及双账本格式约定（docs/SOP_TEMPLATES.json，写进任务 context/prompt）、Docker Compose 部署与 SQLite 备份脚本（deploy/）
+- [x] v0.6（文档与部署）：API/架构/部署/示例文档（docs/）、角色与 SOP 模板及双账本格式约定（docs/SOP_TEMPLATES.json，role/expected_output/acceptance/budget/双账本为建任务顶层字段）、Docker Compose 部署与 SQLite 备份脚本（deploy/）
 - [x] v0.6（代码）：验收标准/期望产出结构化字段、结果护栏校验、`input_required`/`canceled` 状态、双账本结构化字段、能力卡与并发校验、停滞检测
 - [ ] 停滞反思重规划（自动改计划）、多方独立方案聚合模式
 - [ ] v0.7：补偿任务（Saga）、多中枢联邦与任务迁移、A2A 兼容层评估

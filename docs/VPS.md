@@ -1,0 +1,214 @@
+# VPS 使用与安装教程
+
+[English](VPS.en.md) · [部署总览](DEPLOYMENT.md) · [API](API.md) · [Worker 教程](WORKER.md)
+
+VPS 版与 Cloudflare Worker 版使用同一套 API，适合需要自托管数据、内网部署或完全控制备份的场景。中枢是 Python 标准库程序，零第三方依赖，SQLite 保存队列；生产部署二选一：
+
+- **systemd**：直接装到 Debian/Ubuntu VPS，系统用户运行。
+- **Docker Compose**：容器运行，SQLite 放在命名卷。
+
+两种方式默认都只监听本机 `127.0.0.1:9529`。对外访问必须经 HTTPS 反向代理，不要把无令牌或明文 HTTP 的中枢裸露公网。下文全部使用占位符，真实令牌、域名与 IP 不要提交进仓库。
+
+## 1. 准备
+
+- 一台 Debian/Ubuntu VPS，具备 `sudo` 权限。
+- systemd 方式需要 Python 3；Docker 方式需要 Docker Engine 与 Compose 插件。
+- 若对外提供服务，准备已解析到 VPS 的域名与 HTTPS 证书。
+
+```bash
+git clone https://github.com/jimu2000/muse-task-coordinator.git
+cd muse-task-coordinator
+python3 -m unittest discover -s tests
+```
+
+## 2. 方式一：systemd 安装
+
+在仓库根目录运行一键安装脚本：
+
+```bash
+sudo sh deploy/install.sh
+```
+
+脚本会：
+
+- 创建系统用户 `coordinator`（无登录 shell）；
+- 把 `coordinator/`、`worker_client.py` 与 `app.py` 复制到 `/opt/muse-task-coordinator/`；
+- 首次安装时把示例配置复制为 `/etc/muse-coordinator.env` 并设为 `600`；
+- 安装并启用 `muse-coordinator` systemd 服务，但不会替你生成或填入令牌。
+
+生成随机长令牌并存入密码管理器，再编辑配置：
+
+```bash
+openssl rand -hex 32   # 示例；输出不要贴到聊天或提交到 Git
+sudoedit /etc/muse-coordinator.env
+sudo chmod 600 /etc/muse-coordinator.env
+```
+
+配置示例（把占位符换成自己的令牌）：
+
+```ini
+HOST=127.0.0.1
+PORT=9529
+DB_PATH=/opt/muse-task-coordinator/coordinator.db
+COORDINATOR_TOKEN=<your-random-token>
+```
+
+可选通知变量也可写入同一文件：`BARK_KEY`、`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`、`NOTIFY_WEBHOOK_URL`。它们与令牌同等敏感，不要提交。
+
+启动并验证：
+
+```bash
+sudo systemctl start muse-coordinator
+sudo systemctl status muse-coordinator --no-pager
+curl http://127.0.0.1:9529/health
+
+read -rsp 'Coordinator token: ' TOKEN; echo
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9529/api/tasks
+```
+
+常用运维命令：
+
+```bash
+sudo systemctl restart muse-coordinator
+sudo journalctl -u muse-coordinator -f
+sudo systemctl stop muse-coordinator
+```
+
+服务以 `coordinator` 用户运行，带 `NoNewPrivileges`、`ProtectSystem=strict`、`PrivateTmp` 等加固；只有 `/opt/muse-task-coordinator` 可写。重启后，原 `running` 任务会自动回到 `pending` 等待重新领取。
+
+## 3. 方式二：Docker Compose 安装
+
+```bash
+cd deploy
+cp muse-coordinator.env.example .env
+chmod 600 .env
+# 再编辑 .env，把 COORDINATOR_TOKEN 换成随机长令牌；.env 不要提交
+docker compose up -d --build
+docker compose ps
+curl http://127.0.0.1:9529/health
+```
+
+说明：
+
+- 先 `chmod 600 .env` 再写入令牌，避免令牌短暂处于宽松权限。
+- 镜像基于 `python:3.12-slim`，入口为 `python3 -m coordinator.server`，非 root 运行，零第三方依赖。
+- 容器内监听 `0.0.0.0:9529`，但 Compose 只把宿主机 `127.0.0.1:9529` 映射进去；SQLite 在命名卷 `coordinator-data` 的 `/data/coordinator.db`。
+- 通知变量写进 `.env` 即可，变量名与 systemd 方式相同。
+
+常用运维命令（在 `deploy/` 目录执行）：
+
+```bash
+docker compose logs -f coordinator
+docker compose restart coordinator
+docker compose down        # 停止容器；命名卷默认保留
+```
+
+不要用 `docker compose down -v`，除非确认要删除 SQLite 数据卷。
+
+## 4. 对外访问：HTTPS 反向代理
+
+中枢本身只监听本机。需要协作者从外网接入时，用 nginx 等反向代理提供 HTTPS。示例文件是 `deploy/nginx.conf.example`，核心配置如下：
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name coordinator.example.com;
+    ssl_certificate     /etc/letsencrypt/live/coordinator.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/coordinator.example.com/privkey.pem;
+    location / {
+        proxy_pass http://127.0.0.1:9529;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+    }
+}
+```
+
+把域名与证书路径换成自己的，测试配置后再重载 nginx。防火墙只开放 SSH 与 HTTPS，不要直接开放 `9529` 到公网。看板与 API 同等敏感；不要把令牌放进 URL，长期浏览器访问应另加访问控制。
+
+## 5. 创建任务与接入协作者
+
+```bash
+export HUB='https://coordinator.example.com'
+read -rsp 'Coordinator token: ' TOKEN; echo
+
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -X POST "$HUB/api/tasks" \
+  -d '{"title":"调研","prompt":"查资料并汇总","context":"任务背景与验收标准","priority":10}'
+```
+
+协作者在任意机器上运行客户端（需有本仓库的 `worker_client.py` 与 Python 3）：
+
+```bash
+python3 worker_client.py \
+  --hub "$HUB" \
+  --token "$TOKEN" \
+  --worker muse-2 \
+  --caps research,coding \
+  --tools git,web \
+  --max-concurrency 1 \
+  --command '<agent 命令>'
+```
+
+- 客户端自动注册能力卡、领取任务、每 60 秒发心跳并回传结果；先加 `--once` 验证单轮。
+- 命令从标准输入读取任务信封 JSON，标准输出作为结果；非零退出回传失败并触发重试。
+- 标准输出为 `{"result":"...","artifacts":[{"name":"报告","url":"https://example.com/report"}]}` 时附产物引用。
+- `--command` 只运行可信命令；能力声明不是沙箱或权限证明。
+- 完整字段、状态与错误码见 [API.md](API.md)。
+
+编排演示：
+
+```bash
+MUSE_HUB_URL="$HUB" COORDINATOR_TOKEN="$TOKEN" python3 orchestrator_demo.py --wait
+```
+
+## 6. 备份与恢复
+
+使用在线备份脚本，不要在服务运行时直接复制 `.db` 主文件：
+
+```bash
+# systemd 版（默认备份 /opt/muse-task-coordinator/coordinator.db）
+sudo sh deploy/backup_sqlite.sh
+
+# Docker 版：在容器内在线备份，再把快照拷出
+docker compose -f deploy/docker-compose.yml exec -T \
+  -e DB_PATH=/data/coordinator.db -e BACKUP_DIR=/data/backups \
+  coordinator sh -s < deploy/backup_sqlite.sh
+docker compose -f deploy/docker-compose.yml cp \
+  coordinator:/data/backups ./muse-coordinator-backups
+```
+
+脚本用 Python 标准库在线备份 API 生成一致性快照，默认保留 14 天（`BACKUP_KEEP_DAYS` 可调），备份目录与文件权限收紧。建议用 cron 或 systemd timer 每日备份，并同步到异机；只备在本机不算备份。
+
+恢复必须停服后进行，并恢复属主与 `600` 权限、删除旧的 `-wal`/`-shm`/`-journal` 附属文件。systemd 与 Docker 的完整恢复命令见 [DEPLOYMENT.md](DEPLOYMENT.md#备份与恢复vps-sqlite)。升级前先备份，并实际演练一次恢复。
+
+## 7. 更新与令牌轮换
+
+更新前先备份，再拉取新代码并跑测试：
+
+```bash
+git pull
+python3 -m unittest discover -s tests
+```
+
+- systemd：重新运行 `sudo sh deploy/install.sh` 覆盖程序文件（已有 `/etc/muse-coordinator.env` 不会被覆盖），然后 `sudo systemctl restart muse-coordinator` 并检查 `/health`。注意安装脚本会把程序目录属主重置为 `coordinator`，数据库文件保留在原目录。
+- Docker：在 `deploy/` 运行 `docker compose up -d --build` 重建并滚动重启，命名卷数据保留；随后检查 `/health` 与日志。
+- 轮换令牌：把 env 文件中的 `COORDINATOR_TOKEN` 改为新随机值，重启中枢，再逐个更新协作者。旧令牌在重启后失效，预留短暂停机窗口。
+
+## 8. 常见问题
+
+| 现象 | 检查 |
+|---|---|
+| 服务起不来 | `journalctl -u muse-coordinator` 或 `docker compose logs coordinator`；常见原因是 env 文件缺失、令牌未改、端口被占用、数据库目录不可写 |
+| `/health` 正常但 API 未授权 | 请求头是否为 `Authorization: Bearer <token>`，令牌是否与 env 文件一致，改后是否重启 |
+| 外网打不开 | 中枢只监听本机是预期行为；检查 HTTPS 反代、域名解析、证书与防火墙，不要直接开放 `9529` |
+| 领取返回 `204` | 没有满足依赖与能力的待领取任务，或协作者并发已满 |
+| 任务反复重派 | 协作者未发心跳、执行超时，或结果被护栏拒绝；查看 `/api/events` 与任务状态 |
+| 恢复后打不开数据库 | 恢复文件属主不是 `coordinator` 或权限不对；按部署文档恢复属主与 `600`，并清理旧附属文件 |
+
+## 9. 安全清单
+
+- `COORDINATOR_TOKEN` 至少 32 字节随机值，只放 `600` 的 env 文件与密码管理器。
+- 中枢只绑本机或内网，对外一律 HTTPS；防火墙不开放 `9529`。
+- 通知密钥与令牌同等管理；任务与结果中不放密码、私钥或长期凭据。
+- 定期备份并验证可恢复；升级前先备份。
+- 不想维护服务器时，改用 [Worker 教程](WORKER.md)。

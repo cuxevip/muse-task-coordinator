@@ -2,11 +2,54 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { CoordinatorHub } from "../src/worker.js";
 
+// Durable Object storage double: values are structured-cloned in and out
+// (like the real thing, so unsaved mutations never leak into the store),
+// put() accepts an entries object, list/delete work by prefix/key list.
+// store.failPutWhen(entries) may be set to make matching puts throw.
+function makeState(store) {
+  return { storage: {
+    get: async k => Array.isArray(k)
+      ? new Map(k.filter(x => store.has(x))
+          .map(x => [x, structuredClone(store.get(x))]))
+      : structuredClone(store.get(k)),
+    put: async (k, v) => {
+      const entries = typeof k === "object" ? k : { [k]: v };
+      if (Object.keys(entries).length > 128)
+        throw new RangeError("put supports up to 128 pairs");
+      if (store.failPutWhen && store.failPutWhen(entries))
+        throw new Error("injected storage failure");
+      for (const [key, value] of Object.entries(entries))
+        store.set(key, structuredClone(value));
+    },
+    delete: async k => {
+      const keys = Array.isArray(k) ? k : [k];
+      if (keys.length > 128)
+        throw new RangeError("delete supports up to 128 keys");
+      let n = 0;
+      for (const key of keys)
+        if (store.delete(key)) n++;
+      return n;
+    },
+    transaction: async fn => {
+      const snapshot = new Map(
+        [...store.entries()].map(([k, v]) => [k, structuredClone(v)]));
+      try { return await fn(makeState(store).storage); }
+      catch (e) {
+        for (const k of [...store.keys()]) store.delete(k);
+        for (const [k, v] of snapshot) store.set(k, v);
+        throw e;
+      }
+    },
+    list: async ({ prefix = "" } = {}) => new Map(
+      [...store.entries()].filter(([k]) => k.startsWith(prefix)).sort()
+        .map(([k, v]) => [k, structuredClone(v)])),
+  } };
+}
 function hub(env = {}) {
   const store = new Map();
-  const state = { storage: {
-    get: async k => store.get(k), put: async (k, v) => store.set(k, v) } };
-  return new CoordinatorHub(state, env);
+  const h = new CoordinatorHub(makeState(store), env);
+  h.store = store;
+  return h;
 }
 const post = (h, path, body, headers = {}) => h.fetch(new Request("https://hub" + path, {
   method: "POST", headers: { "content-type": "application/json", ...headers },
@@ -33,7 +76,7 @@ test("auth and retry", async () => {
   const auth = { authorization: "Bearer secret-token" };
   const x = await (await post(h, "/api/tasks", { title: "X", prompt: "p" }, auth)).json();
   await post(h, "/api/claim", { worker: "w" }, auth);
-  await post(h, "/api/message", { type: "result", task_id: x.task.id, ok: false, error: "boom" }, auth);
+  await post(h, "/api/message", { type: "result", task_id: x.task.id, worker: "w", ok: false, error: "boom" }, auth);
   const list = await (await h.fetch(new Request("https://hub/api/tasks", { headers: auth }))).json();
   assert.equal(list.counts.failed, 1);
 });
@@ -334,9 +377,7 @@ test("legacy stored tasks and workers get new-field defaults", async () => {
     ["workers", { w: { name: "w", registered_at: 1000, tasks_done: 3,
       tasks_failed: 1, capabilities: ["code"], last_seen: Date.now() / 1000 } }],
   ]);
-  const state = { storage: {
-    get: async k => store.get(k), put: async (k, v) => store.set(k, v) } };
-  const h = new CoordinatorHub(state, {});
+  const h = new CoordinatorHub(makeState(store), {});
   const list = await (await get(h, "/api/tasks")).json();
   assert.equal(list.tasks[0].role, "general");
   assert.equal(list.tasks[0].updated_at, 1000);
@@ -347,4 +388,258 @@ test("legacy stored tasks and workers get new-field defaults", async () => {
   assert.deepEqual(workers.workers[0].tools, []);
   assert.equal(workers.workers[0].active_count, 1);
   assert.equal(workers.workers[0].completed_count, 3);
+});
+
+test("sk- credential pattern matches the Python guardrail", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  const leaked = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true,
+    result: "key sk-" + "A".repeat(20), idempotency_key: "sk-1" });
+  assert.equal(leaked.status, 422);
+  assert.match((await leaked.json()).error, /credential/);
+  // short sk- prose is not a credential; the rejected key was not consumed
+  const ok = await (await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "sk-short is fine",
+    idempotency_key: "sk-1" })).json();
+  assert.equal(ok.deduplicated, false); assert.equal(ok.status, "done");
+});
+
+test("max_concurrency rejects fractional and out-of-range values", async () => {
+  const h = hub();
+  const ids = [];
+  for (const title of ["A", "B", "C"])
+    ids.push((await (await post(h, "/api/tasks", { title, prompt: "p" })).json()).task.id);
+  for (const bad of [1.5, 0, 33, -1, "1.5", true]) {
+    const res = await post(h, "/api/workers",
+      { worker: "bad", max_concurrency: bad });
+    assert.equal(res.status, 400, `max_concurrency=${bad}`);
+    assert.match((await res.json()).error, /max_concurrency/);
+  }
+  // integer 2 still admits exactly two concurrent claims
+  assert.equal((await post(h, "/api/workers",
+    { worker: "duo", max_concurrency: 2 })).status, 201);
+  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
+  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
+  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 204);
+  // claim-time card updates and message-claims validate too, claiming nothing
+  assert.equal((await post(h, "/api/claim",
+    { worker: "frac", max_concurrency: 1.5 })).status, 400);
+  assert.equal((await post(h, "/api/message", { type: "claim",
+    task_id: ids[2], worker: "frac", max_concurrency: 1.5 })).status, 400);
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.running, 2);
+  assert.equal(list.tasks.find(t => t.id === ids[2]).status, "pending");
+  const workers = await (await get(h, "/api/workers")).json();
+  assert.equal(workers.workers.find(w => w.name === "duo").max_concurrency, 2);
+  assert.equal(workers.workers.some(w => w.name === "bad"), false);
+});
+
+test("stall maintenance runs before heartbeat reap", async () => {
+  const h = hub({ HEARTBEAT_TIMEOUT_SEC: "0", STALL_TIMEOUT_SEC: "0" });
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  await new Promise(r => setTimeout(r, 10));
+  // heartbeat is already expired, but maintenance still detects the stall
+  const first = await (await post(h, "/api/maintenance/stalls", {})).json();
+  assert.deepEqual(first, { ok: true, detected: [a.task.id] });
+  // other routes keep reaping: the task is requeued, stall_count kept
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].status, "pending");
+  assert.equal(list.tasks[0].stall_count, 1);
+});
+
+test("request body byte cap aborts oversized bodies with 413", async () => {
+  const h = hub();
+  const big = await post(h, "/api/tasks",
+    { title: "x".repeat(1024 * 1024), prompt: "p" });
+  assert.equal(big.status, 413);
+  // streamed body without a declared length is counted while reading
+  const chunk = new TextEncoder().encode("x".repeat(600 * 1024));
+  const stream = new ReadableStream({
+    start(c) { c.enqueue(chunk); c.enqueue(chunk); c.close(); } });
+  const streamed = await h.fetch(new Request("https://hub/api/tasks", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: stream, duplex: "half" }));
+  assert.equal(streamed.status, 413);
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks.length, 0);  // nothing was created
+  assert.equal((await post(h, "/api/tasks", { title: "ok", prompt: "p" })).status, 201);
+});
+
+test("late input_required and result cannot reopen a canceled task", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  const b = await (await post(h, "/api/tasks",
+    { title: "B", prompt: "p", depends_on: [a.task.id] })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  await post(h, `/api/tasks/${a.task.id}/cancel`, {});
+  const ask = await post(h, "/api/message", { type: "input_required",
+    task_id: a.task.id, worker: "w", input_request: { question: "?" } });
+  assert.equal(ask.status, 409);
+  const late = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "done",
+    idempotency_key: "late-1" });
+  assert.equal(late.status, 409);
+  let list = await (await get(h, "/api/tasks")).json();
+  const byId = Object.fromEntries(list.tasks.map(t => [t.id, t]));
+  assert.equal(byId[a.task.id].status, "canceled");
+  assert.equal(byId[b.task.id].status, "failed");  // cascade not undone
+  assert.equal((await post(h, `/api/tasks/${a.task.id}/approve`, {})).status, 409);
+
+  // wrong worker cannot finish or park someone else's running task
+  const c = await (await post(h, "/api/tasks", { title: "C", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  assert.equal((await post(h, "/api/message", { type: "result",
+    task_id: c.task.id, worker: "other", ok: true, result: "x" })).status, 409);
+  assert.equal((await post(h, "/api/message", { type: "input_required",
+    task_id: c.task.id, worker: "other",
+    input_request: { question: "?" } })).status, 409);
+  const done = { type: "result", task_id: c.task.id, worker: "w", ok: true,
+    result: "done", idempotency_key: "res-c" };
+  assert.equal((await (await post(h, "/api/message", done)).json()).status, "done");
+  // replaying the accepted result stays idempotent after completion
+  const replay = await (await post(h, "/api/message", done)).json();
+  assert.equal(replay.deduplicated, true); assert.equal(replay.status, "done");
+  list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.done, 1); assert.equal(list.counts.canceled, 1);
+});
+
+test("non-array artifacts are rejected without consuming the key", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  const bad = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "done",
+    artifacts: { name: "r", url: "https://example.com/r" },
+    idempotency_key: "art-1" });
+  assert.equal(bad.status, 422);
+  assert.match((await bad.json()).error, /artifacts must be an array/);
+  let list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.running, 1);
+  const fixed = await (await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "done",
+    artifacts: [{ name: "r", url: "https://example.com/r" }],
+    idempotency_key: "art-1" })).json();
+  assert.equal(fixed.deduplicated, false); assert.equal(fixed.status, "done");
+});
+
+test("result and idempotency key commit atomically or not at all", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  const msg = { type: "result", task_id: a.task.id, worker: "w", ok: true,
+    result: "done", idempotency_key: "atomic-1" };
+  h.store.failPutWhen = entries =>
+    Object.keys(entries).some(k => k.startsWith("processed:"));
+  await assert.rejects(post(h, "/api/message", msg));
+  h.store.failPutWhen = null;
+  let list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.running, 1);  // result was not half-applied
+  const retry = await (await post(h, "/api/message", msg)).json();
+  assert.equal(retry.deduplicated, false); assert.equal(retry.status, "done");
+  const replay = await (await post(h, "/api/message", msg)).json();
+  assert.equal(replay.deduplicated, true);
+  assert.equal(h.store.has("processed:atomic-1"), true);
+  assert.equal(h.store.has("processed_keys"), false);  // no growing array
+});
+
+test("events are per-record, detail-capped, and commit with the ledger", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  const big = "x".repeat(64 * 1024);
+  for (let i = 0; i < 5; i++)
+    await post(h, `/api/tasks/${a.task.id}/ledger`,
+      { task_ledger: { known_facts: [big] } });
+  assert.equal(h.store.has("events"), false);  // no single array value
+  const eventKeys = [...h.store.keys()].filter(k => k.startsWith("event:"));
+  assert.ok(eventKeys.length >= 6);
+  for (const k of eventKeys)
+    assert.ok(JSON.stringify(h.store.get(k)).length < 8192, k);
+  let evs = await (await get(h, "/api/events?type=ledger_updated")).json();
+  assert.equal(evs.events.length, 5);
+  assert.equal(evs.events[0].detail.truncated, true);
+  assert.ok(evs.events[0].detail.keys.includes("task_ledger"));
+
+  // a failed commit leaves both the ledger and its event unwritten
+  h.store.failPutWhen = entries => "tasks" in entries &&
+    Object.keys(entries).some(k => k.startsWith("event:"));
+  await assert.rejects(post(h, `/api/tasks/${a.task.id}/ledger`,
+    { task_ledger: { known_facts: ["new"] } }));
+  h.store.failPutWhen = null;
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.tasks[0].task_ledger.known_facts[0].length, 64 * 1024);
+  evs = await (await get(h, "/api/events?type=ledger_updated")).json();
+  assert.equal(evs.events.length, 5);
+  await post(h, `/api/tasks/${a.task.id}/ledger`,
+    { task_ledger: { known_facts: ["new"] } });
+  evs = await (await get(h, "/api/events?type=ledger_updated")).json();
+  assert.equal(evs.events.length, 6);
+});
+
+test("legacy events array migrates to records and retention prunes", async () => {
+  const store = new Map([
+    ["tasks", []],
+    ["events", [{ seq: 1, ts: 1, type: "legacy", task_id: "", worker: "",
+                  detail: { blob: "x".repeat(10000) } }]],
+  ]);
+  const h = new CoordinatorHub(makeState(store), {});
+  await post(h, "/api/tasks", { title: "A", prompt: "p" });
+  assert.equal(store.has("events"), false);
+  assert.equal(store.get("event:000000000001").detail.truncated, true);
+  const evs = await (await get(h, "/api/events")).json();
+  assert.deepEqual(evs.events.map(e => e.seq), [1, 2]);
+
+  const many = new Map([
+    ["tasks", []],
+    ["events", Array.from({ length: 10005 }, (_, i) => (
+      { seq: i + 1, ts: 1, type: "legacy", task_id: "", worker: "",
+        detail: {} }))],
+  ]);
+  const h2 = new CoordinatorHub(makeState(many), {});
+  await post(h2, "/api/tasks", { title: "A", prompt: "p" });
+  const keys = [...many.keys()].filter(k => k.startsWith("event:")).sort();
+  assert.equal(many.has("events"), false);
+  assert.equal(keys.length, 10000);  // EVENT_LIMIT, oldest pruned
+  assert.equal(keys[0], "event:000000000007");
+  assert.equal(keys.at(-1), "event:000000010006");
+});
+
+test("slow POST body cannot overwrite a concurrent cancel", async () => {
+  const h = hub();
+  const x = await (await post(h, "/api/tasks", { title: "X", prompt: "p" })).json();
+  const y = await (await post(h, "/api/tasks", { title: "Y", prompt: "p" })).json();
+  let controller;
+  const stream = new ReadableStream({ start(c) { controller = c; } });
+  const pending = h.fetch(new Request(
+    `https://hub/api/tasks/${x.task.id}/ledger`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: stream, duplex: "half" }));
+  await new Promise(r => setTimeout(r, 10));  // first request waits on body
+  const canceled = await (await post(h, `/api/tasks/${y.task.id}/cancel`, {})).json();
+  assert.equal(canceled.status, "canceled");
+  controller.enqueue(new TextEncoder().encode(
+    JSON.stringify({ task_ledger: { known_facts: ["late"] } })));
+  controller.close();
+  assert.equal((await pending).status, 200);
+  const list = await (await get(h, "/api/tasks")).json();
+  const byId = Object.fromEntries(list.tasks.map(t => [t.id, t]));
+  assert.equal(byId[y.task.id].status, "canceled");  // not rolled back
+  assert.deepEqual(byId[x.task.id].task_ledger.known_facts, ["late"]);
+});
+
+test("cascade recording over 128 events commits in one transaction", async () => {
+  const h = hub();
+  const parent = await (await post(h, "/api/tasks",
+    { title: "P", prompt: "p" })).json();
+  for (let i = 0; i < 130; i++)
+    await post(h, "/api/tasks",
+      { title: "D" + i, prompt: "p", depends_on: [parent.task.id] });
+  const canceled = await post(h, `/api/tasks/${parent.task.id}/cancel`, {});
+  assert.equal(canceled.status, 200);
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.canceled, 1); assert.equal(list.counts.failed, 130);
+  const eventKeys = [...h.store.keys()].filter(k => k.startsWith("event:"));
+  assert.equal(eventKeys.length, 131 + 1 + 130);
 });

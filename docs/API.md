@@ -27,7 +27,11 @@
 {
   "title": "审查补丁",
   "prompt": "审查该补丁的正确性与安全性，只报可复现问题。",
-  "context": "仓库约束与相关背景；协作者无共享记忆，背景必须自带。验收标准：附文件/行号与测试结果。",
+  "context": "仓库约束与相关背景；协作者无共享记忆，背景必须自带。",
+  "role": "review",
+  "expected_output": "Markdown 报告，结论与证据分开",
+  "acceptance": "附文件/行号与测试结果",
+  "budget": {"max_workers": 1, "max_rounds": 2},
   "depends_on": [],
   "priority": 10,
   "required_capabilities": ["review"],
@@ -36,21 +40,21 @@
 }
 ```
 
-- `title`/`prompt` 必填（缺省为 `"task"`/`""`，不建议省略）；`context` 写清背景、约束、验收标准与期望产出格式（角色/验收/预算等约定写法见 [SOP_TEMPLATES.json](SOP_TEMPLATES.json) 与 [EXAMPLES.md](EXAMPLES.md)，它们是写进 `context`/`prompt` 的约定，不是独立字段）。
+- `title`/`prompt` 必填（缺省为 `"task"`/`""`，不建议省略）；`context` 只写背景与约束。`role`、`expected_output`、`acceptance`、`budget`、`task_ledger`、`progress_ledger` 是建任务的顶层结构化字段（模板见 [SOP_TEMPLATES.json](SOP_TEMPLATES.json) 与 [EXAMPLES.md](EXAMPLES.md)），验收标准必须写进顶层 `acceptance`——只写进 `context` 不会启用结果护栏，未声明 `acceptance_passed:true` 的成功结果也能完成任务。
 - `depends_on` 为已有任务 id 列表；依赖全部 `done` 后任务才可领取。依赖失败会级联标记。
 - `priority` 整数，大的先领；同级按创建时间 FIFO。
 - `required_capabilities`：领取者能力必须全部覆盖（别名 `caps` 亦可）；不满足的任务不会被领走。
 - `idempotency_key`：同键重复建任务只生效一次，返回原任务信封 + `deduplicated:true`（HTTP 200）。编排脚本重跑安全。
 - `artifacts`：`[{name,url}]` 产物引用（也接受字符串或 `ref`/`path` 别名），大结果外置、只传引用。
-- 返回任务信封：`{protocol:1, type:"task", task:{id,title,prompt,depends_on,created_at,context,priority,idempotency_key,required_capabilities,artifacts}, deduplicated}`。
+- 返回任务信封：`{protocol:1, type:"task", task:{id,title,prompt,depends_on,created_at,context,priority,idempotency_key,required_capabilities,artifacts,status,role,expected_output,acceptance,budget,task_ledger,progress_ledger}, deduplicated}`。
 
 ## 协作者 `POST /api/workers` / `GET /api/workers`
 
 ```json
-{"worker": "muse-2", "capabilities": ["research", "coding"], "meta": {"tools": ["web", "git"], "model_tier": "high", "max_concurrency": 1}}
+{"worker": "muse-2", "capabilities": ["research", "coding"], "tools": ["web", "git"], "model_tier": "high", "cost_level": "standard", "max_concurrency": 1}
 ```
 
-`capabilities` 是领取匹配依据；`meta` 为自由格式能力卡补充（工具、模型层级、并发上限等，仅展示/约定，不做强制校验）。首次 `claim` 也会自动注册；显式注册可先发布完整能力卡。能力声明只是声明，不是沙箱证明，协作者须自行约束工具权限。
+`capabilities` 是领取匹配依据；能力卡 `tools`、`model_tier`、`cost_level`、`max_concurrency` 必须放请求顶层（放进 `meta` 不会被读取，工具列表为空、层级为 `unknown`）；`meta` 仅作自由格式补充信息。首次 `claim` 也会自动注册；显式注册可先发布完整能力卡。能力声明只是声明，不是沙箱证明，协作者须自行约束工具权限。
 
 ## 领取 `POST /api/claim`
 
@@ -73,7 +77,7 @@
 结果：
 
 ```json
-{"type": "result", "task_id": "<id>", "worker": "muse-2", "ok": true,
+{"type": "result", "task_id": "<id>", "worker": "muse-2", "ok": true, "acceptance_passed": true,
  "result": "结论与证据……", "artifacts": [{"name": "report.md", "url": "https://example.com/report.md"}],
  "idempotency_key": "<每次回传一个新键>"}
 ```
@@ -83,7 +87,7 @@
 - 返回 `{ok, deduplicated}`；任务不存在 404，未知 `type` 400。
 - 结果带 `idempotency_key` 时重复回传只生效一次（Trace 记 `message_deduplicated`），重试不会重复计数。
 - 失败自动重试：`MAX_RETRIES=2`，即首次失败后最多再试 2 次（共 3 次尝试），超限置 `failed`；依赖它的任务级联失败。
-- `result` 只放结论与证据摘要，大产物走 `artifacts` 引用，不要把凭据/私钥写进结果或产物。
+- `result` 只放结论与证据摘要，大产物走 `artifacts` 引用，不要把凭据/私钥写进结果或产物。任务顶层 `acceptance` 非空时，成功结果须带 `acceptance_passed:true`（确已通过验收才声明），否则返回 422。
 
 ## 状态与事件
 
@@ -97,4 +101,4 @@
 
 ## English summary
 
-Both hubs (Python stdlib `coordinator/server.py` and Cloudflare Worker) expose the same API. With `COORDINATOR_TOKEN` set, every route except `GET /health` requires `Authorization: Bearer <token>` (401 otherwise). Create tasks with `POST /api/tasks` (`title`, `prompt`, self-contained `context`, `depends_on`, `priority`, `required_capabilities`, `artifacts`, `idempotency_key`; duplicates return 200 + `deduplicated:true`). Register workers via `POST /api/workers`, claim atomically via `POST /api/claim` (200 + envelope with `upstream_results`, or 204 when nothing eligible is ready), and post `heartbeat`/`result` messages to `POST /api/message`. Statuses: `pending`/`running`/`done`/`failed`/`input_required`/`canceled`; failures retry up to `MAX_RETRIES=2`, stale heartbeats (300s) requeue. Status: `/api/tasks`, `/api/summary`, `/api/state`, `/api/events`, `/api/export.md`, board at `/`. v0.6 adds role/expected_output/acceptance/budget, dual ledgers, capability cards with max_concurrency, approve/cancel/ledger/templates/stalls endpoints, and result guardrails (acceptance_passed, 50KB cap, credential-pattern rejection, HTTP 422).
+Both hubs (Python stdlib `coordinator/server.py` and Cloudflare Worker) expose the same API. With `COORDINATOR_TOKEN` set, every route except `GET /health` requires `Authorization: Bearer <token>` (401 otherwise). Create tasks with `POST /api/tasks` (`title`, `prompt`, self-contained `context`, `depends_on`, `priority`, `required_capabilities`, `artifacts`, `idempotency_key`, plus top-level `role`/`expected_output`/`acceptance`/`budget`/ledgers — acceptance criteria belong in top-level `acceptance`, not only in `context`, or the result guardrail stays off; duplicates return 200 + `deduplicated:true`). Register workers via `POST /api/workers`, claim atomically via `POST /api/claim` (200 + envelope with `upstream_results`, or 204 when nothing eligible is ready), and post `heartbeat`/`result` messages to `POST /api/message`. Statuses: `pending`/`running`/`done`/`failed`/`input_required`/`canceled`; failures retry up to `MAX_RETRIES=2`, stale heartbeats (300s) requeue. Status: `/api/tasks`, `/api/summary`, `/api/state`, `/api/events`, `/api/export.md`, board at `/`. v0.6 adds role/expected_output/acceptance/budget, dual ledgers, capability cards with max_concurrency, approve/cancel/ledger/templates/stalls endpoints, and result guardrails (acceptance_passed, 50KB cap, credential-pattern rejection, HTTP 422).

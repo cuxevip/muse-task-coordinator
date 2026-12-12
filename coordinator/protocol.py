@@ -18,7 +18,7 @@ result raises ResultRejected and leaves the task running for resubmission.
 """
 import json, re, time
 from .queue import (Task, TaskStatus, MAX_RETRIES, merge_artifacts,
-                    normalize_capabilities, default_progress_ledger)
+                    default_progress_ledger)
 
 PROTOCOL_VERSION = 1
 MAX_RESULT_BYTES = 50000  # 50 KB; larger output travels as artifact reference
@@ -36,21 +36,46 @@ SECRET_PATTERNS = [
 class ResultRejected(ValueError):
     """Result failed a guard; web maps this to 422."""
 
+class InvalidTransition(ValueError):
+    """Result/input for a task not running under this worker; web -> 409.
+
+    Terminal states (done/failed/canceled) and other workers' claims are
+    never reopened by a late message. An already-processed idempotency
+    key is checked first and stays an idempotent no-op.
+    """
+
 def validate_result(task, msg):
     """Return a rejection reason, or None if the result may be applied."""
     if msg.get("ok") and str(getattr(task, "acceptance", "") or "").strip() \
             and msg.get("acceptance_passed") is not True:
         return "acceptance criteria require acceptance_passed=true"
-    serialized = json.dumps({"result": msg.get("result"), "error": msg.get("error"),
-                             "artifacts": msg.get("artifacts") or []},
-                            ensure_ascii=False, default=str)
+    payload = {"result": msg.get("result"), "error": msg.get("error"),
+               "artifacts": msg.get("artifacts") or []}
+    serialized = json.dumps(payload, ensure_ascii=False, default=str)
     if len(serialized.encode("utf-8")) > MAX_RESULT_BYTES:
         return ("result payload exceeds 50 KB; upload large output as an "
                 "artifact and send its URI")
-    if any(pat.search(serialized) for pat in SECRET_PATTERNS):
+    # Scan the raw strings, not the JSON serialization: escaping turns a
+    # newline/tab after "Bearer" into a literal backslash sequence, which
+    # would slip past the credential patterns. Recurse so nested
+    # result/artifact structures are covered too.
+    if any(pat.search(text) for text in _raw_strings(payload)
+           for pat in SECRET_PATTERNS):
         return ("result appears to contain a credential or private key; "
                 "redact it before submission")
     return None
+
+def _raw_strings(value):
+    """Every string in a nested dict/list structure, keys included."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _raw_strings(k)
+            yield from _raw_strings(v)
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            yield from _raw_strings(item)
 
 def task_envelope(task, queue=None):
     env = {"protocol": PROTOCOL_VERSION, "type": "task", "task": {
@@ -118,39 +143,72 @@ def apply_message(queue, msg):
     """Apply a worker message to the queue. Returns affected task or None.
 
     A result carrying an already-seen idempotency_key is a no-op (trace
-    records message_deduplicated), so retries never double-count.
+    records message_deduplicated), so retries never double-count. The
+    whole message -- dedup check, guards, transition, key marking --
+    runs under the queue lock, so concurrent copies of the same result
+    apply exactly once. Result/input_required are only accepted from
+    the worker currently claiming a running task (InvalidTransition
+    otherwise); a guarded result raises ResultRejected and leaves the
+    task running for resubmission.
     """
+    task, _deduplicated = apply_message_detailed(queue, msg)
+    return task
+
+def apply_message_detailed(queue, msg):
+    """apply_message plus the actual deduplication outcome.
+
+    Returns (task|None, deduplicated). Callers that report or notify on
+    the outcome must use this instead of reading was_processed() before
+    applying: a concurrent duplicate could win in between.
+    """
+    with queue._lock:
+        return _apply_message_locked(queue, msg)
+
+def _require_claim(t, worker, typ):
+    if t.status != TaskStatus.RUNNING or t.claimed_by != worker:
+        raise InvalidTransition(
+            f"{typ} rejected: task is {t.status.value}"
+            + (f" claimed by {t.claimed_by}" if t.claimed_by else "")
+            + f", not running under {worker or 'anon'}")
+
+def _apply_message_locked(queue, msg):
     if msg.get("type") == "register":
         queue.register_worker(msg.get("worker","anon"), msg.get("capabilities"),
                               tools=msg.get("tools"), model_tier=msg.get("model_tier"),
                               cost_level=msg.get("cost_level"),
                               max_concurrency=msg.get("max_concurrency"))
-        return None
+        return None, False
     queue.touch_worker(msg.get("worker",""))
     t = queue.get(msg.get("task_id", ""))
-    if t is None: return None
+    if t is None: return None, False
     typ = msg.get("type"); worker = msg.get("worker", "")
     if typ == "claim":
-        required = set(getattr(t, "required_capabilities", []) or [])
-        if required and "capabilities" in msg and \
-                not required <= set(normalize_capabilities(msg.get("capabilities"))):
-            queue.record_event("task_claim_rejected", t.id, worker=worker,
-                               detail={"required_capabilities": sorted(required)})
-            return t
-        if t.status == TaskStatus.PENDING:
-            t.status = TaskStatus.RUNNING; t.claimed_by = worker
-            t.heartbeat_at = t.updated_at = time.time()
-            if isinstance(getattr(t, "progress_ledger", None), dict):
-                t.progress_ledger = {**default_progress_ledger(),
-                                     **t.progress_ledger, "stalled": False}
-            queue.record_event("task_claimed", t.id, worker=worker)
+        # No capabilities field -> fall back to the registered card;
+        # an explicit field (even []) overrides it. Capability and
+        # max_concurrency checks are atomic with the claim itself.
+        if msg.get("capabilities") is not None:
+            caps = msg.get("capabilities")
+        elif msg.get("caps") is not None:
+            caps = msg.get("caps")
+        else:
+            caps = None
+        t, _holds, _reason = queue.claim_task(t.id, worker, caps)
     elif typ == "heartbeat":
-        t.heartbeat_at = t.updated_at = time.time()
-        progress = msg.get("progress")
-        if isinstance(progress, dict) and progress:
-            t.progress_ledger = {**default_progress_ledger(),
-                                 **(getattr(t, "progress_ledger", {}) or {}), **progress}
+        # Liveness ping: only the claiming worker of a running task may
+        # refresh it; a late/stale ping is a harmless no-op. Any accepted
+        # heartbeat clears `stalled` (stall_count is kept), so a later
+        # stall is detected and counted again.
+        if t.status == TaskStatus.RUNNING and t.claimed_by == worker:
+            t.heartbeat_at = t.updated_at = time.time()
+            progress = msg.get("progress")
+            merged = {**default_progress_ledger(),
+                      **(getattr(t, "progress_ledger", {}) or {})}
+            if isinstance(progress, dict) and progress:
+                merged = {**merged, **progress}
+            merged["stalled"] = False
+            t.progress_ledger = merged
     elif typ == "input_required":
+        _require_claim(t, worker, typ)
         req = msg.get("input_request")
         if isinstance(req, str): req = {"question": req}
         elif not isinstance(req, dict):
@@ -163,13 +221,19 @@ def apply_message(queue, msg):
         if key and queue.was_processed(key):
             queue.record_event("message_deduplicated", t.id, worker=worker,
                                detail={"idempotency_key": key})
-            return t
+            return t, True
+        _require_claim(t, worker, typ)
         reason = validate_result(t, msg)
         if reason:
             queue.record_event("result_rejected", t.id, worker=worker,
                                detail={"reason": reason})
             raise ResultRejected(reason)
-        if key: queue.mark_processed(key)
+        if key and not queue.mark_processed(key):
+            # Unreachable under the queue lock; kept as a hard guard so a
+            # duplicate can never be applied twice.
+            queue.record_event("message_deduplicated", t.id, worker=worker,
+                               detail={"idempotency_key": key})
+            return t, True
         if msg.get("artifacts"):
             t.artifacts = merge_artifacts(getattr(t, "artifacts", []), msg["artifacts"])
         if msg.get("ok"):
@@ -193,4 +257,4 @@ def apply_message(queue, msg):
             queue.cascade_failed(t.id)
     else:
         raise ValueError(f"unknown message type: {typ}")
-    return t
+    return t, False

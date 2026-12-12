@@ -31,7 +31,9 @@ curl -H "Authorization: Bearer <token>" http://127.0.0.1:9529/api/tasks
 
 ```bash
 cd deploy
-cp muse-coordinator.env.example .env        # 改 COORDINATOR_TOKEN 为随机长令牌；.env 勿提交
+cp muse-coordinator.env.example .env
+chmod 600 .env                              # 先收紧权限，再写入令牌
+# 编辑 .env：改 COORDINATOR_TOKEN 为随机长令牌；.env 勿提交
 docker compose up -d --build
 curl http://127.0.0.1:9529/health
 ```
@@ -52,11 +54,42 @@ python3 worker_client.py --hub https://coordinator.example.com --token <token> \
 ```bash
 # systemd 版（默认路径）
 sudo sh deploy/backup_sqlite.sh
-# Docker 版：先把卷内库拷出，或对宿主机路径指定 DB_PATH
-DB_PATH=/path/to/coordinator.db BACKUP_DIR=/var/backups/muse-coordinator sh deploy/backup_sqlite.sh
+# Docker 版：在容器内对活动库在线备份（勿先拷贝运行中的 .db 主文件，
+# 事务未提交时拷出的副本可能不一致），再把备份快照拷出卷
+docker compose -f deploy/docker-compose.yml exec -T \
+  -e DB_PATH=/data/coordinator.db -e BACKUP_DIR=/data/backups \
+  coordinator sh -s < deploy/backup_sqlite.sh
+docker compose -f deploy/docker-compose.yml cp \
+  coordinator:/data/backups ./muse-coordinator-backups
 ```
 
-脚本用 Python 标准库 `sqlite3` 在线备份 API（一致性快照，无需停服、不依赖 `sqlite3` CLI），产物 `coordinator-<UTC时间戳>.db`，默认保留 14 天（`BACKUP_KEEP_DAYS` 可调）。恢复：停服后把备份文件拷回 `DB_PATH` 再启动；重启后 `running` 任务自动回 `pending`。Worker 版数据在 Durable Object storage，备份策略取决于 Cloudflare 账号工具，本项目不内置导出。
+脚本用 Python 标准库 `sqlite3` 在线备份 API（一致性快照，无需停服、不依赖 `sqlite3` CLI；`umask 077` 使备份目录/文件创建即 700/600），产物 `coordinator-<UTC时间戳>.db`，默认保留 14 天（`BACKUP_KEEP_DAYS` 可调）。若只能拷文件，必须先停止容器再拷。
+
+恢复（停服后拷回，并恢复服务账号属主与 600 权限，否则 `coordinator` 用户打不开恢复库）：
+
+```bash
+# systemd 版
+sudo systemctl stop muse-coordinator
+sudo cp <备份文件> /opt/muse-task-coordinator/coordinator.db
+sudo rm -f /opt/muse-task-coordinator/coordinator.db-wal \
+           /opt/muse-task-coordinator/coordinator.db-shm \
+           /opt/muse-task-coordinator/coordinator.db-journal
+sudo chown coordinator:coordinator /opt/muse-task-coordinator/coordinator.db
+sudo chmod 600 /opt/muse-task-coordinator/coordinator.db
+sudo systemctl start muse-coordinator
+
+# Docker 版（拷入卷的文件默认属 root，须在容器内改回 coordinator 属主）
+docker compose -f deploy/docker-compose.yml stop coordinator
+docker compose -f deploy/docker-compose.yml cp \
+  <备份文件> coordinator:/data/coordinator.db
+docker compose -f deploy/docker-compose.yml run --rm --user root coordinator \
+  sh -c 'rm -f /data/coordinator.db-wal /data/coordinator.db-shm /data/coordinator.db-journal \
+         && chown coordinator:coordinator /data/coordinator.db \
+         && chmod 600 /data/coordinator.db'
+docker compose -f deploy/docker-compose.yml start coordinator
+```
+
+重启后 `running` 任务自动回 `pending`。Worker 版数据在 Durable Object storage，备份策略取决于 Cloudflare 账号工具，本项目不内置导出。
 
 建议用 cron/systemd timer 每日跑一次备份，并把备份同步到异机；只备在本机不算备份。
 
@@ -72,4 +105,4 @@ DB_PATH=/path/to/coordinator.db BACKUP_DIR=/var/backups/muse-coordinator sh depl
 
 ## English summary
 
-Two hubs, one API. Cloudflare: `cd cloudflare-worker && npx wrangler secret put COORDINATOR_TOKEN && npx wrangler deploy`. VPS systemd: `sudo sh deploy/install.sh`, set `COORDINATOR_TOKEN` in `/etc/muse-coordinator.env` (mode 600), `systemctl start muse-coordinator`. VPS Docker: `cd deploy && cp muse-coordinator.env.example .env` (set a long random token), `docker compose up -d --build` — stdlib-only image (`python:3.12-slim`, entrypoint `python3 -m coordinator.server`, no FastAPI), SQLite on the `coordinator-data` volume at `/data/coordinator.db`, bound to `127.0.0.1:9529`. Env: `HOST`, `PORT` (9529), `DB_PATH`, `COORDINATOR_TOKEN`, optional `BARK_KEY` / `TELEGRAM_BOT_TOKEN`+`TELEGRAM_CHAT_ID` / `NOTIFY_WEBHOOK_URL`. Back up with `deploy/backup_sqlite.sh` (Python stdlib online backup, 14-day retention); restore by copying the file back to `DB_PATH` while stopped. Always put HTTPS in front for external access and never commit real tokens, domains, or IPs.
+Two hubs, one API. Cloudflare: `cd cloudflare-worker && npx wrangler secret put COORDINATOR_TOKEN && npx wrangler deploy`. VPS systemd: `sudo sh deploy/install.sh`, set `COORDINATOR_TOKEN` in `/etc/muse-coordinator.env` (mode 600), `systemctl start muse-coordinator`. VPS Docker: `cd deploy && cp muse-coordinator.env.example .env && chmod 600 .env` (chmod before writing the token; then set a long random token in `.env`), `docker compose up -d --build` — stdlib-only image (`python:3.12-slim`, entrypoint `python3 -m coordinator.server`, no FastAPI), SQLite on the `coordinator-data` volume at `/data/coordinator.db`, bound to `127.0.0.1:9529`. Env: `HOST`, `PORT` (9529), `DB_PATH`, `COORDINATOR_TOKEN`, optional `BARK_KEY` / `TELEGRAM_BOT_TOKEN`+`TELEGRAM_CHAT_ID` / `NOTIFY_WEBHOOK_URL`. Back up with `deploy/backup_sqlite.sh` (Python stdlib online backup against the live DB, `umask 077`, 14-day retention) — for Docker run it inside the container (`docker compose -f deploy/docker-compose.yml exec -T -e DB_PATH=/data/coordinator.db -e BACKUP_DIR=/data/backups coordinator sh -s < deploy/backup_sqlite.sh`) and copy the snapshot out; never copy the live `.db` file first (stop the container if you must copy files). Restore while stopped, then restore ownership/permissions before starting (`chown coordinator:coordinator` + `chmod 600` on the DB file; for Docker do the chown inside the container via `docker compose run --rm --user root coordinator sh -c '...'`, since copied-in files are root-owned), and remove stale `-wal`/`-shm`/`-journal` sidecars. Always put HTTPS in front for external access and never commit real tokens, domains, or IPs.

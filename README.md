@@ -1,6 +1,6 @@
 # Muse 任务协调器 Muse Task Coordinator
 
-当前版本 v0.6.0 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [示例](docs/EXAMPLES.md)
+当前版本 v0.6.0 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [示例](docs/EXAMPLES.md)
 
 多 Muse 任务自动化分发与共同协作：任务队列 + 并行子代理 + 协作协议 + Web 看板。
 
@@ -28,8 +28,8 @@ curl -X POST localhost:9529/api/message -d '{"type":"result","task_id":"<id>","w
 ```
 
 ## 部署中枢
-- Cloudflare Worker：`cloudflare-worker/`（wrangler deploy + secret 令牌，见其 README）
-- VPS：`sudo sh deploy/install.sh`（systemd 托管，见 deploy/README.md）；或 Docker：`cd deploy && cp muse-coordinator.env.example .env && docker compose up -d --build`（标准库镜像，SQLite 命名卷）
+- Cloudflare Worker：`cloudflare-worker/`（wrangler deploy + secret 令牌，完整步骤见 [docs/WORKER.md](docs/WORKER.md)）
+- VPS：`sudo sh deploy/install.sh`（systemd 托管，完整步骤见 [docs/VPS.md](docs/VPS.md)）；或 Docker：`cd deploy && cp muse-coordinator.env.example .env && chmod 600 .env`（先收紧权限再改令牌，改完 `docker compose up -d --build`；标准库镜像，SQLite 命名卷）
 - 备份：`sh deploy/backup_sqlite.sh`（SQLite 在线备份，默认保留 14 天）；完整部署/备份/安全清单见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 - 协作者：`python3 worker_client.py --hub <中枢地址> --token <令牌> --worker muse-2 --caps research,coding --command '<agent 命令>'`
 - 编排演示：`MUSE_HUB_URL=<中枢地址> COORDINATOR_TOKEN=<令牌> python3 orchestrator_demo.py [--wait]`（DAG 下发，幂等可重跑）
@@ -42,9 +42,8 @@ python3 -m unittest discover -s tests
 
 ## v0.6.0 FULL 包合并：审批/护栏/账本 + 文档部署
 - 合并 FULL 包优点（Python 与 Worker 同步）：`input_required`/`canceled` 状态与 approve/cancel/ledger/templates/stalls 接口、role/expected_output/acceptance/budget 任务契约、结果护栏（验收/50KB/凭据模式）、双账本、能力卡（tools/model_tier/cost_level/max_concurrency 并发领取）、停滞检测。Python 测试 39/39，Worker 测试 12/12。
-- 合并 FULL 包文档部署优点（按本项目 API 改写）：新增 `docs/API.md`（中英）、`docs/ARCHITECTURE.md`、`docs/DEPLOYMENT.md`（中英）、`docs/EXAMPLES.md`、`docs/SOP_TEMPLATES.json`（角色/SOP/双账本约定模板，写进任务 context/prompt）
+- 合并 FULL 包文档部署优点（按本项目 API 改写）：新增 `docs/API.md`（中英）、`docs/ARCHITECTURE.md`、`docs/DEPLOYMENT.md`（中英）、`docs/EXAMPLES.md`、`docs/SOP_TEMPLATES.json`（角色/SOP/双账本模板，role/expected_output/acceptance/budget/双账本为建任务顶层字段）
 - 新增 Docker 部署：`deploy/Dockerfile` + `deploy/docker-compose.yml`（python:3.12-slim，入口 `coordinator/server.py`，零第三方依赖，SQLite 命名卷，只绑本机 9529）与 `deploy/backup_sqlite.sh`（标准库在线备份）
-- 仅文档与部署文件，`coordinator/`、`cloudflare-worker/`、`tests/` 代码未改
 
 ## v0.5.0 可观测与去重
 - 合并 Node 版优点：事件 Trace、idempotency_key 去重、artifacts 产物引用、`/health`、`/api/summary`、`/api/events`

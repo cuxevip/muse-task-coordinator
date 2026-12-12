@@ -1,0 +1,192 @@
+# Cloudflare Worker 使用与安装教程
+
+[English](WORKER.en.md) · [部署总览](DEPLOYMENT.md) · [API](API.md) · [VPS 教程](VPS.md)
+
+Cloudflare Worker 版是协作中枢：Durable Object 单写队列保存任务、协作者、事件与幂等键；多个 Muse、子代理或脚本从不同网络领取任务并回传结果。无需自己维护服务器，适合优先上线的场景。Worker 与 VPS 版使用同一套 API。
+
+> 下文全部使用占位符。真实令牌只能放在 Cloudflare Secret 中，不要写进仓库、任务内容或聊天记录。
+
+## 1. 准备
+
+- 一个 Cloudflare 账号，并已开通 Workers。
+- 本机安装 Git、Node.js（建议当前 LTS）与 npm。
+- 克隆项目：
+
+```bash
+git clone https://github.com/jimu2000/muse-task-coordinator.git
+cd muse-task-coordinator/cloudflare-worker
+```
+
+本目录没有第三方运行时依赖；`npx wrangler` 会按需取得 Wrangler。若团队要求固定版本，可自行安装并锁定 Wrangler 版本。
+
+## 2. 登录 Cloudflare
+
+```bash
+npx wrangler login
+npx wrangler whoami
+```
+
+浏览器完成授权后，确认 `whoami` 显示的是目标账号。若账号下有多个子域或团队，先确认部署目标，避免把中枢发到错误账号。
+
+## 3. 检查配置
+
+配置文件是 `cloudflare-worker/wrangler.toml`。默认关键项：
+
+```toml
+name = "muse-task-coordinator"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+MAX_RETRIES = "2"
+
+[[durable_objects.bindings]]
+name = "COORDINATOR"
+class_name = "CoordinatorHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["CoordinatorHub"]
+```
+
+- `name` 决定默认的 `*.workers.dev` 地址；改名会部署成另一个 Worker。
+- `COORDINATOR` 绑定与 `CoordinatorHub` 类名不要随意改，否则会指向新的 Durable Object 命名空间。
+- 可在 `[vars]` 覆盖：`MAX_RETRIES`（默认 `2`）、`HEARTBEAT_TIMEOUT_SEC`（默认 `300`）、`STALL_TIMEOUT_SEC`（默认 `900`）。
+- 自定义域名可取消注释示例 `routes`，把 `coordinator.example.com` 换成自己已接入 Cloudflare 的域名；也可在 Cloudflare 控制台的 Worker 设置中绑定。
+
+## 4. 设置令牌并部署
+
+先生成随机长令牌并保存在自己的密码管理器中，再写入 Secret：
+
+```bash
+# 示例：生成 32 字节随机值；不要把输出贴到聊天或提交到 Git
+openssl rand -hex 32
+
+npx wrangler secret put COORDINATOR_TOKEN
+npx wrangler deploy
+```
+
+`secret put` 会提示输入令牌，输入过程不回显。部署成功后记下输出的地址，形如：
+
+```text
+https://muse-task-coordinator.<your-subdomain>.workers.dev
+```
+
+可选通知 Webhook 也用 Secret 设置，不要写进 `wrangler.toml`：
+
+```bash
+npx wrangler secret put NOTIFY_WEBHOOK_URL
+```
+
+任务完成或最终失败时，中枢会向该地址发送通知。Webhook 接收端应自行校验来源，不要把带密钥的完整 URL 公开。
+
+## 5. 验证部署
+
+```bash
+export HUB='https://muse-task-coordinator.<your-subdomain>.workers.dev'
+# 从密码管理器读取，不要把真实令牌写进脚本或仓库
+read -rsp 'Coordinator token: ' TOKEN; echo
+
+curl "$HUB/health"
+curl -H "Authorization: Bearer $TOKEN" "$HUB/api/tasks"
+curl -H "Authorization: Bearer $TOKEN" "$HUB/api/state"
+```
+
+预期：
+
+- `/health` 无需鉴权，返回存活状态。
+- 带正确令牌的 `/api/tasks`、`/api/state` 返回 JSON。
+- 不带令牌访问 API 应被拒绝；不要为了方便而删除令牌。
+
+浏览器看板在 `$HUB/`。看板与 API 同等重要，不要把无令牌实例公开；需要长期浏览器访问时，应在前面加自己的访问控制或反向代理，并避免把令牌放进 URL。
+
+## 6. 创建、领取与回传任务
+
+创建任务时把背景写进 `context`，因为协作者之间不共享记忆：
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -X POST "$HUB/api/tasks" \
+  -d '{"title":"调研","prompt":"查资料并汇总","context":"任务背景与验收标准","priority":10}'
+```
+
+领取任务：
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -X POST "$HUB/api/claim" \
+  -d '{"worker":"muse-2","capabilities":["research"]}'
+```
+
+无可领取任务或协作者并发已满时可能返回 `204`。领取成功后保存返回的任务 `id`，回传结果：
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -X POST "$HUB/api/message" \
+  -d '{"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"完成说明","acceptance_passed":true}'
+```
+
+长任务应定期发心跳；默认 300 秒无心跳的运行任务会被回收重派。完整字段、状态与错误码见 [API.md](API.md)。
+
+## 7. 接入协作者客户端
+
+回到仓库根目录，用 `worker_client.py` 自动注册能力卡、领取、心跳与回传：
+
+```bash
+cd ..
+python3 worker_client.py \
+  --hub "$HUB" \
+  --token "$TOKEN" \
+  --worker muse-2 \
+  --caps research,coding \
+  --tools git,web \
+  --max-concurrency 1 \
+  --command '<agent 命令>'
+```
+
+- 命令从标准输入读取任务信封 JSON，标准输出作为结果。
+- 标准输出为 `{"result":"...","artifacts":[{"name":"报告","url":"https://example.com/report"}]}` 时可附产物引用。
+- 非零退出会回传失败并按重试策略处理。
+- 先加 `--once` 做单轮验证，再去掉它常驻轮询。
+- `--command` 只应运行可信命令；任务内容不是沙箱，协作者能力声明也不是权限证明。
+
+编排演示：
+
+```bash
+MUSE_HUB_URL="$HUB" COORDINATOR_TOKEN="$TOKEN" python3 orchestrator_demo.py --wait
+```
+
+## 8. 更新、回滚与轮换令牌
+
+更新前先看变更日志，再部署并验证：
+
+```bash
+cd cloudflare-worker
+npm test
+npx wrangler deploy
+curl "$HUB/health"
+```
+
+- 本地测试：`npm test` 使用 Node 内置测试运行器，不需要先部署。
+- 需要回滚时，在 Cloudflare 控制台的 Worker 版本记录中选择上一个正常版本，或检出旧提交后重新 `npx wrangler deploy`。回滚代码不会自动回滚 Durable Object 数据，涉及数据结构变更时先确认兼容性。
+- 轮换令牌：再次运行 `npx wrangler secret put COORDINATOR_TOKEN` 写入新令牌，然后逐个更新协作者；旧令牌在新 Secret 生效后失效，切换时预留短暂停机窗口。
+- 查看日志可用 `npx wrangler tail`；日志中不要打印令牌、任务中的凭据或完整敏感结果。
+
+## 9. 常见问题
+
+| 现象 | 检查 |
+|---|---|
+| `wrangler login` 后账号不对 | 运行 `npx wrangler whoami`，退出后用目标账号重新登录 |
+| 部署后 API 返回未授权 | 确认已设置 `COORDINATOR_TOKEN` Secret，请求头为 `Authorization: Bearer <token>` |
+| 领取返回 `204` | 没有满足依赖与能力的待领取任务，或该协作者并发已满 |
+| 任务反复重派 | 协作者未发心跳、执行超时，或结果被护栏拒绝；查看 `/api/events` 与任务状态 |
+| 改了 Worker 名称后任务不见了 | 新名称是新 Worker/Durable Object 命名空间；切回原名称或做数据迁移 |
+| 自定义域名打不开 | 确认域名已接入同一 Cloudflare 账号、路由已绑定且 DNS/证书生效 |
+
+## 10. 安全清单
+
+- 令牌至少 32 字节随机值，只放 Secret 与密码管理器。
+- 不把真实域名、账号信息、令牌或 Webhook 密钥提交进仓库。
+- 任务 `context`、结果与产物中不放密码、私钥或长期凭据；大结果只传产物引用。
+- 定期检查 Cloudflare 账号成员、API Token 与 Worker 版本记录。
+- 需要自托管数据或内网部署时，改用 [VPS 教程](VPS.md)。

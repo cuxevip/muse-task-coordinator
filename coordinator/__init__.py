@@ -1,14 +1,18 @@
 """Muse Task Coordinator."""
-from .queue import Task, TaskQueue, TaskStatus, normalize_artifacts, merge_artifacts, normalize_capabilities
+from .queue import (Task, TaskQueue, TaskStatus, normalize_artifacts, merge_artifacts,
+                    normalize_capabilities, normalize_depends_on)
 from .dispatcher import Dispatcher
 from .summary import summarize, summary_dict
 from .store import SQLiteStore
 from .adapters import EchoAdapter, SubagentAdapter, CommandAdapter, HttpAdapter
-from .protocol import task_envelope, claim_msg, heartbeat_msg, result_msg, register_msg, apply_message
+from .protocol import (task_envelope, claim_msg, heartbeat_msg, result_msg, register_msg,
+                       apply_message, apply_message_detailed, InvalidTransition, ResultRejected)
 from .notify import Notifier
 
 __all__ = ["Task", "TaskQueue", "TaskStatus", "Dispatcher", "summarize", "summary_dict",
            "normalize_artifacts", "merge_artifacts", "normalize_capabilities", "SQLiteStore",
            "EchoAdapter", "SubagentAdapter", "CommandAdapter", "HttpAdapter", "Notifier",
-           "task_envelope", "claim_msg", "heartbeat_msg", "result_msg", "register_msg", "apply_message"]
+           "normalize_depends_on", "task_envelope", "claim_msg", "heartbeat_msg", "result_msg",
+           "register_msg", "apply_message", "apply_message_detailed", "InvalidTransition",
+           "ResultRejected"]
 __version__ = "0.6.0"

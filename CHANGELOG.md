@@ -1,5 +1,6 @@
 # 更新日志
 ## v0.6.0
+- 新增双语安装使用教程：`docs/WORKER.md` / `docs/WORKER.en.md`（Cloudflare 登录、配置、Secret、部署、验证、协作者接入、更新回滚与排障）与 `docs/VPS.md` / `docs/VPS.en.md`（systemd/Docker 安装、HTTPS 反代、协作者接入、备份恢复、更新与排障）；README 中英入口同步。
 - 文档与部署（合并 FULL 包优点，按本项目 API 改写）：新增 `docs/API.md`（中英双语，路由/信封/状态/事件全表，含 v0.6 新接口）、`docs/ARCHITECTURE.md`（中枢边界、单写语义、编排模式）、`docs/DEPLOYMENT.md`（中英双语，Worker/systemd/Docker 三种部署、备份恢复、安全清单）、`docs/EXAMPLES.md`、`docs/SOP_TEMPLATES.json`（角色/SOP/双账本约定模板）。
 - Docker 部署：`deploy/Dockerfile`（python:3.12-slim，非 root，/health 健康检查）+ `deploy/docker-compose.yml`（入口 `coordinator/server.py`，`DB_PATH=/data/coordinator.db` 命名卷，只绑 127.0.0.1:9529），标准库零依赖，不引入 FastAPI。
 - `deploy/backup_sqlite.sh`：Python 标准库在线备份 API 一致性快照，默认保留 14 天。

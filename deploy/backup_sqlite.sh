@@ -2,10 +2,11 @@
 # 一致性备份中枢 SQLite（Python 标准库在线备份 API，无需停服、不依赖 sqlite3 CLI）。
 # 用法：sh deploy/backup_sqlite.sh
 # 环境变量：DB_PATH（默认 /opt/muse-task-coordinator/coordinator.db，systemd 版路径；
-#           Docker 版请先拷出卷内 /data/coordinator.db 或指向其宿主机路径）
+#           Docker 版勿先拷贝运行中的库文件，须在容器内对活动库在线备份，见 docs/DEPLOYMENT.md）
 #           BACKUP_DIR（默认 /var/backups/muse-coordinator）
 #           BACKUP_KEEP_DAYS（默认 14，超期备份自动删除）
 set -eu
+umask 077  # 备份目录/文件创建即 700/600，不留 0644 读取窗口
 DB_PATH="${DB_PATH:-/opt/muse-task-coordinator/coordinator.db}"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/muse-coordinator}"
 BACKUP_KEEP_DAYS="${BACKUP_KEEP_DAYS:-14}"

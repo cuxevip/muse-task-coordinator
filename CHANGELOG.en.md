@@ -1,10 +1,10 @@
 # Changelog
 ## v0.6.0
+- Added bilingual installation and usage guides: `docs/WORKER.md` / `docs/WORKER.en.md` (Cloudflare sign-in, configuration, secrets, deployment, verification, worker onboarding, updates/rollback, troubleshooting) and `docs/VPS.md` / `docs/VPS.en.md` (systemd/Docker installation, HTTPS reverse proxy, worker onboarding, backup/restore, updates, troubleshooting); linked from both READMEs.
 - Merged FULL-package strengths in code (Python + Worker in sync): `input_required`/`canceled` with approve/cancel/ledger/templates/stalls endpoints, role/expected_output/acceptance/budget contract, result guardrails, dual ledgers, capability-card concurrency, stall detection. Python 39/39, Worker 12/12.
 - Docs & deployment (FULL-package strengths merged, rewritten for this project's API): `docs/API.md` (CN/EN, full route/envelope/status/event reference with unimplemented fields marked), `docs/ARCHITECTURE.md` (hub boundaries, single-writer semantics, orchestration patterns), `docs/DEPLOYMENT.md` (CN/EN, Worker/systemd/Docker, backup/restore, security checklist), `docs/EXAMPLES.md`, `docs/SOP_TEMPLATES.json` (role/SOP/ledger convention templates).
 - Docker deployment: `deploy/Dockerfile` (python:3.12-slim, non-root, /health healthcheck) + `deploy/docker-compose.yml` (`coordinator/server.py` entrypoint, `DB_PATH=/data/coordinator.db` named volume, 127.0.0.1:9529 only), stdlib-only, no FastAPI.
 - `deploy/backup_sqlite.sh`: consistent snapshot via the Python stdlib online backup API, 14-day retention by default.
-- Docs and deployment files only; `coordinator/`, `cloudflare-worker/`, `tests/` code unchanged.
 ## v0.5.0
 - Merged Node-build strengths: event trace (append-only, `/api/events` by task/type/seq), `idempotency_key` dedup for task creation and result messages, `artifacts` references in results/summary/board, unauthenticated `/health`, JSON `/api/summary`; events and dedup keys persisted in SQLite/DO across restarts.
 - Merged multi-muse-coordinator strengths: board Markdown export (`/api/export.md`), one-shot `/api/state`, `orchestrator_demo.py` (idempotent DAG), capability claiming (task `required_capabilities`, worker_client `--caps`, upstream_results in claim envelope).

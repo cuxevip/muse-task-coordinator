@@ -5,7 +5,9 @@ const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_HEARTBEAT_TIMEOUT_SEC = 300;
 const DEFAULT_STALL_TIMEOUT_SEC = 900;
 const RESULT_MAX_BYTES = 50000;  // 结果载荷上限 50KB，大产物走 artifacts 引用
+const BODY_MAX_BYTES = 1024 * 1024;  // 请求正文上限 1MiB，读取时按字节计数
 const EVENT_LIMIT = 10000;
+const EVENT_DETAIL_MAX_BYTES = 4096;  // 单条事件 detail 上限，超限只留摘要
 // ===== 配置区结束 =====
 const VERSION = "0.6.0";
 
@@ -21,7 +23,8 @@ const displayText = (v) => typeof v === "string" ? v : v == null ? "" : JSON.str
 // Artifact references: strings or {name,url|ref|path} -> [{name,url,kind?}], deduped.
 function normalizeArtifacts(list) {
   const out = [], seen = new Set();
-  for (const item of list || []) {
+  if (!Array.isArray(list)) return out;
+  for (const item of list) {
     let name = "", url = "", kind = "";
     if (typeof item === "string") { name = url = item.trim(); }
     else if (item && typeof item === "object") {
@@ -75,7 +78,9 @@ function normalizeWorker(w) {
   w.tools = w.tools || [];
   w.model_tier = w.model_tier || "unknown";
   w.cost_level = w.cost_level || "unknown";
-  w.max_concurrency = Math.max(1, Math.min(32, Number(w.max_concurrency) || 1));
+  // Legacy stored values: floor so a stored 1.5 can never admit a 2nd lease.
+  w.max_concurrency = Math.max(1, Math.min(32,
+    Math.floor(Number(w.max_concurrency)) || 1));
   w.tasks_done = w.tasks_done || 0;
   w.tasks_failed = w.tasks_failed || 0;
   return w;
@@ -91,15 +96,95 @@ function workerDict(w, tasks) {
     online: now() - w.last_seen <= 120 };
 }
 
+// max_concurrency is a lease count: only integers in [1, 32] are accepted.
+// A fractional cap (1.5) would admit an extra claim (1 < 1.5); out-of-range
+// values are rejected, not clamped, matching the Python hub's 400.
+function parseMaxConcurrency(v) {
+  let n = NaN;
+  if (typeof v === "string" && /^[+-]?\d+$/.test(v.trim())) n = Number(v.trim());
+  else if (typeof v === "number") n = v;
+  if (!Number.isInteger(n) || n < 1 || n > 32) {
+    const e = new Error("max_concurrency must be an integer between 1 and 32");
+    e.status = 400;
+    throw e;
+  }
+  return n;
+}
+
+// Event detail is a trace summary, never a payload store: oversized details
+// (e.g. a whole ledger body) are replaced by size + top-level keys so one
+// event record stays far below the Durable Object per-value size limit.
+function capEventDetail(detail) {
+  const obj = isObj(detail) ? detail : { value: detail };
+  let bytes;
+  try { bytes = new TextEncoder().encode(JSON.stringify(obj)).length; }
+  catch { return { truncated: true, reason: "unserializable detail" }; }
+  if (bytes <= EVENT_DETAIL_MAX_BYTES) return obj;
+  return { truncated: true, bytes, keys: Object.keys(obj).slice(0, 20) };
+}
+
+// Processed idempotency keys live in per-key records (no ever-growing array
+// value). Short plain keys embed directly; anything else is hashed with a
+// synchronous 128-bit FNV-1a pair (no non-storage await between loading the
+// task snapshot and saving it). The raw key is stored in the value and
+// compared exactly, so a hash collision cannot fake a duplicate.
+function fnv64(bytes, seed) {
+  let h = seed;
+  for (const b of bytes) {
+    h ^= BigInt(b);
+    h = (h * 1099511628211n) & ((1n << 64n) - 1n);
+  }
+  return h.toString(16).padStart(16, "0");
+}
+function processedEntryKey(key) {
+  if (/^[A-Za-z0-9._~-]{1,256}$/.test(key)) return "processed:" + key;
+  const bytes = new TextEncoder().encode(key);
+  return "processed:hash:" + fnv64(bytes, 14695981039346656037n) +
+    fnv64(bytes, 14695981039346656037n ^ 0x9e3779b97f4a7c15n);
+}
+
+// Read a request body with a hard byte cap enforced while streaming, so an
+// oversized body is aborted (413) before it is fully buffered or parsed.
+// Returns the decoded text, or null when the cap is exceeded.
+async function readBodyText(req) {
+  const declared = Number(req.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > BODY_MAX_BYTES) return null;
+  if (!req.body) return "";
+  if (typeof req.body.getReader !== "function") {
+    const text = await req.text();
+    return new TextEncoder().encode(text).length > BODY_MAX_BYTES ? null : text;
+  }
+  const reader = req.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > BODY_MAX_BYTES) {
+      try { await reader.cancel(); } catch {}
+      return null;
+    }
+    chunks.push(value);
+  }
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+  return new TextDecoder().decode(buf);
+}
+
 // Result guardrails: acceptance attestation, 50KB cap, credential patterns.
 // Returns an error string, or null when the result may be applied.
 const SECRET_PATTERNS = [
   /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/,
   /Bearer\s+[A-Za-z0-9._~+/=-]{16,}/i,
   /\b(?:ghp|github_pat|xox[baprs]|sk_live|sk_test)_[A-Za-z0-9_-]{12,}\b/,
+  /\bsk-[A-Za-z0-9_-]{20,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
 ];
 function validateResult(t, body) {
+  if (body.artifacts != null && !Array.isArray(body.artifacts))
+    return "artifacts must be an array";
   if (body.ok && t.acceptance && body.acceptance_passed !== true)
     return "acceptance criteria require acceptance_passed=true";
   const serialized = JSON.stringify({ result: body.result ?? null,
@@ -185,23 +270,126 @@ const TEMPLATES = { roles: ["research", "implementation", "review", "synthesis",
 
 /** Durable Object hub: single-writer queue, strongly consistent claims. */
 export class CoordinatorHub {
-  constructor(state, env) { this.state = state; this.env = env; }
+  constructor(state, env) {
+    this.state = state; this.env = env;
+    this._persistedEventSeqs = new Set();  // seqs stored as event:<seq> records
+    this._legacyEventSeqs = new Set();     // seqs still only in the old array
+    this._legacyEventsPending = false;
+    this._pendingWorkers = null;  // worker card write riding the next persist
+  }
   async load() { return (await this.state.storage.get("tasks")) || []; }
-  async save(tasks) { await this.state.storage.put("tasks", tasks); }
   async loadWorkers() {
     const w = (await this.state.storage.get("workers")) || {};
     for (const rec of Object.values(w)) normalizeWorker(rec);
     return w;
   }
-  async saveWorkers(w) { await this.state.storage.put("workers", w); }
-  async loadEvents() { return (await this.state.storage.get("events")) || []; }
-  async saveEvents(e) { await this.state.storage.put("events", e.slice(-EVENT_LIMIT)); }
-  async loadProcessed() { return (await this.state.storage.get("processed_keys")) || []; }
-  // Append to the trace; caller persists via saveEvents(events).
+  // Events are individual records (event:<seq>), never one growing array
+  // value: a single Durable Object value has a byte limit, and repeated
+  // large ledger bodies would push an array value past it. The legacy
+  // "events" array (pre-split deployments) is merged on load and migrated
+  // to per-event records by persist(), then deleted.
+  eventKey(seq) { return "event:" + String(seq).padStart(12, "0"); }
+  async loadEvents() {
+    const legacy = await this.state.storage.get("events");
+    const bySeq = new Map();
+    this._legacyEventSeqs = new Set();
+    this._legacyEventsPending = legacy != null;
+    if (Array.isArray(legacy))
+      for (const ev of legacy)
+        if (ev && Number.isFinite(ev.seq)) {
+          bySeq.set(ev.seq, ev); this._legacyEventSeqs.add(ev.seq);
+        }
+    this._persistedEventSeqs = new Set();
+    if (typeof this.state.storage.list === "function") {
+      const listed = await this.state.storage.list({ prefix: "event:" });
+      for (const ev of listed.values())
+        if (ev && Number.isFinite(ev.seq)) {
+          bySeq.set(ev.seq, ev); this._persistedEventSeqs.add(ev.seq);
+        }
+    }
+    const events = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    for (const ev of events) ev.detail = capEventDetail(ev.detail ?? {});
+    return events.slice(-EVENT_LIMIT);
+  }
+  // Commit new event records together with any other entries (tasks,
+  // workers, a processed idempotency key) in ONE storage.put, so a ledger
+  // update and its event — or a result and its idempotency key — land
+  // atomically or not at all. Legacy migration and retention pruning run
+  // afterwards, best-effort: their failure leaves work for the next persist
+  // (load dedupes by seq) instead of failing an already-committed request.
+  async persist(events, entries = {}) {
+    const kept = events.slice(-EVENT_LIMIT);
+    const out = { ...entries };
+    if (this._pendingWorkers) out.workers = this._pendingWorkers;
+    for (const ev of kept)
+      if (!this._persistedEventSeqs.has(ev.seq) &&
+          !this._legacyEventSeqs.has(ev.seq))
+        out[this.eventKey(ev.seq)] = ev;
+    const outKeys = Object.keys(out);
+    if (outKeys.length > 128 &&
+        typeof this.state.storage.transaction === "function") {
+      // One put() takes at most 128 pairs; a big cascade can record more
+      // events than that in one request. Chunk inside a transaction so
+      // the commit is still all-or-nothing.
+      await this.state.storage.transaction(async txn => {
+        for (let i = 0; i < outKeys.length; i += 100)
+          await txn.put(Object.fromEntries(
+            outKeys.slice(i, i + 100).map(k => [k, out[k]])));
+      });
+    } else if (outKeys.length) {
+      await this.state.storage.put(out);
+    }
+    for (const ev of kept)
+      if (!this._legacyEventSeqs.has(ev.seq))
+        this._persistedEventSeqs.add(ev.seq);
+    if (out.workers && out.workers === this._pendingWorkers)
+      this._pendingWorkers = null;
+    await this.cleanupEvents(kept);
+    return kept;
+  }
+  async cleanupEvents(kept) {
+    const storage = this.state.storage;
+    if (typeof storage.delete !== "function") {
+      this._legacyEventsPending = false; this._legacyEventSeqs.clear();
+      return;
+    }
+    try {
+      if (this._legacyEventsPending) {
+        const migrate = kept.filter(ev => this._legacyEventSeqs.has(ev.seq) &&
+                                          !this._persistedEventSeqs.has(ev.seq));
+        for (let i = 0; i < migrate.length; i += 100) {
+          const chunk = migrate.slice(i, i + 100);
+          await storage.put(Object.fromEntries(
+            chunk.map(ev => [this.eventKey(ev.seq), ev])));
+          for (const ev of chunk) this._persistedEventSeqs.add(ev.seq);
+        }
+        await storage.delete("events");
+        this._legacyEventsPending = false; this._legacyEventSeqs.clear();
+      }
+      const keptSeqs = new Set(kept.map(ev => ev.seq));
+      const prune = [...this._persistedEventSeqs]
+        .filter(seq => !keptSeqs.has(seq));
+      for (let i = 0; i < prune.length; i += 100) {  // delete() caps at 128
+        const chunk = prune.slice(i, i + 100);
+        await storage.delete(chunk.map(seq => this.eventKey(seq)));
+        for (const seq of chunk) this._persistedEventSeqs.delete(seq);
+      }
+    } catch { /* retried on the next persist; the main commit already landed */ }
+  }
+  async saveEvents(events) { return this.persist(events); }
+  async saveTasksAndEvents(tasks, events, extra = {}) {
+    return this.persist(events, { tasks, ...extra });
+  }
+  // Legacy processed-keys array: read-only fallback for pre-split records;
+  // new keys are written as processed:<key> records (see processedEntryKey).
+  async loadLegacyProcessed() {
+    return (await this.state.storage.get("processed_keys")) || [];
+  }
+  // Append to the trace; caller persists via saveEvents/saveTasksAndEvents.
   record(events, type, taskId = "", worker = "", detail = {}) {
     const seq = (events.length ? events[events.length - 1].seq : 0) + 1;
     events.push({ seq, ts: now(), type, task_id: taskId || "", worker: worker || "",
-                  detail: isObj(detail) ? detail : { value: detail } });
+                  detail: capEventDetail(detail) });
     return events;
   }
   reap(tasks, events) {
@@ -227,22 +415,27 @@ export class CoordinatorHub {
   // Capability card: only fields actually provided overwrite the stored card,
   // so a bare claim never resets a registered max_concurrency / tools / tier.
   async register(name, card, events) {
+    card = isObj(card) ? card : {};
+    // Validate before touching storage so a rejected card changes nothing.
+    const maxConcurrency = card.max_concurrency != null
+      ? parseMaxConcurrency(card.max_concurrency) : undefined;
     const workers = await this.loadWorkers();
     const isNew = !workers[name];
     const w = normalizeWorker(workers[name] ||
       { name, registered_at: now(), tasks_done: 0, tasks_failed: 0 });
-    card = isObj(card) ? card : {};
     const caps = card.capabilities ?? card.caps;
     if (caps != null) w.capabilities = normalizeCaps(caps);
     if (card.tools != null) w.tools = normalizeCaps(card.tools);
     if (card.model_tier != null) w.model_tier = String(card.model_tier);
     if (card.cost_level != null) w.cost_level = String(card.cost_level);
-    if (card.max_concurrency != null)
-      w.max_concurrency = Math.max(1, Math.min(32, Number(card.max_concurrency) || 1));
+    if (maxConcurrency !== undefined) w.max_concurrency = maxConcurrency;
     if (card.meta != null) w.meta = card.meta;
     if (card.metadata != null) w.metadata = card.metadata;
     w.last_seen = now();
-    workers[name] = w; await this.saveWorkers(workers);
+    workers[name] = w;
+    // Persisted by the caller's next persist(), atomically with its
+    // tasks/events, instead of a separate write here.
+    this._pendingWorkers = workers;
     if (isNew && events) this.record(events, "worker_registered", "", name,
                                      { capabilities: w.capabilities });
     return w;
@@ -264,10 +457,32 @@ export class CoordinatorHub {
     if (req.method === "GET" && url.pathname === "/health")  // no auth, no task data
       return json({ ok: true, status: "ok", version: VERSION, ts: now() });
     if (!this.authorized(req)) return json({ error: "unauthorized" }, 401);
+    this._pendingWorkers = null;
+    // POST: read and parse the body BEFORE loading the task snapshot. The
+    // Durable Object input gate only blocks other requests during storage
+    // operations, so awaiting the body after loading would let a concurrent
+    // request (e.g. a cancel) commit in between and then be overwritten by
+    // this request saving its stale whole-array snapshot. After the body,
+    // load-to-save contains storage awaits only.
+    let body = null;
+    if (req.method === "POST") {
+      const text = await readBodyText(req);
+      if (text === null)
+        return json({ error: "request body exceeds 1 MiB" }, 413);
+      try { body = text.trim() ? JSON.parse(text) : {}; }
+      catch { return json({ error: "bad json" }, 400); }
+      if (!isObj(body)) body = { value: body };
+    }
     const tasks = await this.load();
     tasks.forEach(normalizeTask);
     const events = await this.loadEvents();
-    if (this.reap(tasks, events)) { await this.save(tasks); await this.saveEvents(events); }
+    // Stall maintenance must see running tasks before heartbeat reap
+    // requeues them (stall timeout > heartbeat timeout by default), so it
+    // skips the reap like the Python hub; every other route reaps first.
+    const isStallMaintenance = req.method === "POST" &&
+      url.pathname === "/api/maintenance/stalls";
+    if (!isStallMaintenance && this.reap(tasks, events))
+      await this.saveTasksAndEvents(tasks, events);
     if (req.method === "GET" && url.pathname === "/api/workers") {
       const workers = await this.loadWorkers();
       return json({ workers: Object.values(workers).map(w => workerDict(w, tasks)) });
@@ -335,12 +550,13 @@ export class CoordinatorHub {
         { headers: { "content-type": "text/html; charset=utf-8" } });
     }
     if (req.method !== "POST") return json({ error: "not found" }, 404);
-    let body;
-    try { const text = await req.text(); body = text.trim() ? JSON.parse(text) : {}; }
-    catch { return json({ error: "bad json" }, 400); }
-    if (!isObj(body)) body = { value: body };
     if (url.pathname === "/api/workers") {
-      const w = await this.register(body.worker || "anon", body, events);
+      let w;
+      try { w = await this.register(body.worker || "anon", body, events); }
+      catch (e) {
+        if (e.status === 400) return json({ error: e.message }, 400);
+        throw e;
+      }
       await this.saveEvents(events);
       return json(workerDict(w, tasks), 201);
     }
@@ -372,13 +588,18 @@ export class CoordinatorHub {
       this.record(events, "task_created", t.id, "",
         { title: t.title, priority: t.priority, depends_on: t.depends_on, role: t.role,
           ...(key ? { idempotency_key: key } : {}) });
-      await this.save(tasks); await this.saveEvents(events);
+      await this.saveTasksAndEvents(tasks, events);
       return json({ ...envelope(t), deduplicated: false }, 201);
     }
     if (url.pathname === "/api/claim") {
       const worker = body.worker || "anon";
       let caps = body.capabilities ?? body.caps;
-      const w = await this.register(worker, body, events);  // card fields optional
+      let w;
+      try { w = await this.register(worker, body, events); }  // card fields optional
+      catch (e) {
+        if (e.status === 400) return json({ error: e.message }, 400);
+        throw e;
+      }
       if (caps == null) caps = w.capabilities || [];
       if (activeCount(tasks, worker) >= w.max_concurrency) {
         await this.saveEvents(events);
@@ -390,7 +611,7 @@ export class CoordinatorHub {
       next.heartbeat_at = now(); next.updated_at = now();
       next.progress_ledger = { ...next.progress_ledger, stalled: false };
       this.record(events, "task_claimed", next.id, next.claimed_by);
-      await this.save(tasks); await this.saveEvents(events);
+      await this.saveTasksAndEvents(tasks, events);
       return json(envelopeWithUpstream(next, tasks));
     }
     if (url.pathname === "/api/maintenance/stalls") {
@@ -405,7 +626,7 @@ export class CoordinatorHub {
           this.record(events, "stall_detected", t.id, t.claimed_by,
                       { stall_timeout_sec: timeout });
         }
-      if (detected.length) { await this.save(tasks); await this.saveEvents(events); }
+      if (detected.length) { await this.saveTasksAndEvents(tasks, events); }
       return json({ ok: true, detected });
     }
     const actionMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/(approve|cancel|ledger)$/);
@@ -420,7 +641,7 @@ export class CoordinatorHub {
         t.claimed_by = ""; t.heartbeat_at = 0; t.updated_at = now();
         t.context = (t.context || "") + `\n\nOwner response:\n${JSON.stringify(body)}`;
         this.record(events, "owner_approved", t.id, "", body);
-        await this.save(tasks); await this.saveEvents(events);
+        await this.saveTasksAndEvents(tasks, events);
         return json({ ok: true, status: t.status });
       }
       if (action === "cancel") {
@@ -430,7 +651,7 @@ export class CoordinatorHub {
         t.finished_at = now(); t.updated_at = now();
         this.record(events, "task_canceled", t.id, "", {});
         this.cascade(tasks, events, t.id);
-        await this.save(tasks); await this.saveEvents(events);
+        await this.saveTasksAndEvents(tasks, events);
         return json({ ok: true, status: t.status });
       }
       // ledger: shallow-merge both ledgers
@@ -438,7 +659,7 @@ export class CoordinatorHub {
       t.progress_ledger = mergeLedger(t.progress_ledger, body.progress_ledger);
       t.updated_at = now();
       this.record(events, "ledger_updated", t.id, "", body);
-      await this.save(tasks); await this.saveEvents(events);
+      await this.saveTasksAndEvents(tasks, events);
       return json({ ok: true, task_ledger: t.task_ledger,
                     progress_ledger: t.progress_ledger });
     }
@@ -446,6 +667,11 @@ export class CoordinatorHub {
       const t = tasks.find(x => x.id === body.task_id);
       if (!t) return json({ ok: false }, 404);
       let deduplicated = false;
+      let extraEntries = {};  // e.g. processed idempotency key, same commit
+      // Only the current claim may move a running task: a late message from
+      // a superseded/canceled claim must not reopen or finish the task.
+      const isCurrentClaim = t.status === "running" && !!body.worker &&
+        body.worker === t.claimed_by;
       if (body.type === "heartbeat") {
         t.heartbeat_at = now(); t.updated_at = now();
         if (isObj(body.progress))
@@ -453,16 +679,31 @@ export class CoordinatorHub {
         if (t.progress_ledger.stalled)
           t.progress_ledger = { ...t.progress_ledger, stalled: false };
       } else if (body.type === "input_required") {
+        if (!isCurrentClaim) {
+          this.record(events, "input_required_rejected", t.id, body.worker || "",
+                      { reason: "task is not running under this worker",
+                        status: t.status });
+          await this.saveEvents(events);
+          return json({ error: "task is not running under this worker",
+                        status: t.status }, 409);
+        }
         t.status = "input_required";
         t.input_request = body.input_request ?? {};
+        t.claimed_by = ""; t.heartbeat_at = 0;  // lease released while waiting
         t.updated_at = now();
         this.record(events, "input_required", t.id, body.worker || "",
                     isObj(t.input_request) ? t.input_request
                                            : { input_request: t.input_request });
       } else if (body.type === "claim") {
         const required = t.required_capabilities || [];
-        const w = body.worker
-          ? await this.register(body.worker, body, events) : null;
+        let w = null;
+        if (body.worker) {
+          try { w = await this.register(body.worker, body, events); }
+          catch (e) {
+            if (e.status === 400) return json({ error: e.message }, 400);
+            throw e;
+          }
+        }
         if (required.length && body.capabilities != null &&
             !required.every(c => normalizeCaps(body.capabilities).includes(c))) {
           this.record(events, "task_claim_rejected", t.id, body.worker || "",
@@ -479,11 +720,28 @@ export class CoordinatorHub {
         }
       } else if (body.type === "result") {
         const key = String(body.idempotency_key || "");
-        const processed = await this.loadProcessed();
-        if (key && processed.includes(key)) {
+        const entryKey = key ? processedEntryKey(key) : "";
+        const [legacyProcessed, processedEntry] = key
+          ? [await this.loadLegacyProcessed(),
+             await this.state.storage.get(entryKey)]
+          : [[], null];
+        if (key && (legacyProcessed.includes(key) ||
+                    processedEntry?.key === key)) {
+          // Already-accepted result: idempotent replay stays a no-op even
+          // though the task is no longer running under this worker.
           deduplicated = true;
           this.record(events, "message_deduplicated", t.id, body.worker || "",
                       { idempotency_key: key });
+        } else if (!isCurrentClaim) {
+          // Late result (canceled / requeued / another worker's claim):
+          // reject without consuming the idempotency key or touching the
+          // task, so dependents already cascaded to failed stay consistent.
+          this.record(events, "result_rejected", t.id, body.worker || "",
+                      { reason: "task is not running under this worker",
+                        status: t.status });
+          await this.saveEvents(events);
+          return json({ error: "task is not running under this worker",
+                        status: t.status }, 409);
         } else {
           const guardError = validateResult(t, body);
           if (guardError) {  // rejected: task untouched, key not consumed
@@ -492,8 +750,10 @@ export class CoordinatorHub {
             await this.saveEvents(events);
             return json({ error: guardError }, 422);
           }
-          if (key) { processed.push(key);
-            await this.state.storage.put("processed_keys", processed); }
+          // Normalize everything before the commit below; the idempotency
+          // key rides in extraEntries so it is persisted in the same atomic
+          // put as the task/event/worker writes. If that put fails, nothing
+          // is stored and the caller may retry with the same key.
           if (body.artifacts) t.artifacts = mergeArtifacts(t.artifacts, body.artifacts);
           let ev;
           if (body.ok) { t.status = "done"; t.result = body.result ?? ""; t.error = ""; ev = "task_done"; }
@@ -502,6 +762,9 @@ export class CoordinatorHub {
             const max = Number(this.env.MAX_RETRIES ?? DEFAULT_MAX_RETRIES);
             t.status = t.retries <= max ? "pending" : "failed";
             ev = t.status === "pending" ? "task_retry" : "task_failed";
+            if (t.status === "pending") {  // retry: free the worker slot
+              t.claimed_by = ""; t.heartbeat_at = 0;
+            }
           }
           t.finished_at = now(); t.updated_at = now();
           this.record(events, ev, t.id, body.worker || "",
@@ -513,11 +776,13 @@ export class CoordinatorHub {
             const w = workers[body.worker || ""];
             if (w) { w[t.status === "done" ? "tasks_done" : "tasks_failed"] =
                        (w[t.status === "done" ? "tasks_done" : "tasks_failed"] || 0) + 1;
-                     await this.saveWorkers(workers); }
+                     this._pendingWorkers = workers; }
           }
+          if (key) extraEntries[entryKey] =
+            { key, task_id: t.id, ts: now() };
         }
       } else return json({ error: "unknown message type" }, 400);
-      await this.save(tasks); await this.saveEvents(events);
+      await this.saveTasksAndEvents(tasks, events, extraEntries);
       if (!deduplicated && body.type === "result" &&
           (t.status === "done" || t.status === "failed")) await this.notify(t);
       return json({ ok: true, deduplicated, status: t.status });

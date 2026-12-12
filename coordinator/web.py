@@ -13,7 +13,8 @@ POST /api/claim     {"worker":"name","capabilities":[..]} -> next ready task
                     whose required_capabilities the worker holds (or 204;
                     also 204 when the worker is at max_concurrency)
 POST /api/message   protocol message (heartbeat/result/input_required,
-                    artifacts, idempotency_key); guarded result -> 422
+                    artifacts, idempotency_key); guarded result -> 422,
+                    result/input not from the claiming worker -> 409
 POST /api/tasks/{id}/approve  input_required -> pending, owner response
                     ({"response":..} or the body itself) appended to context
 POST /api/tasks/{id}/cancel   non-terminal -> canceled, dependents fail
@@ -25,7 +26,8 @@ import html, json, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from . import __version__
-from .protocol import task_envelope, apply_message, ResultRejected
+from .protocol import (task_envelope, apply_message_detailed,
+                       ResultRejected, InvalidTransition)
 from .queue import STALL_TIMEOUT_SEC
 from .summary import summarize, summary_dict
 
@@ -172,20 +174,24 @@ async function exportMarkdown() {{
                 persist(); self._send(201, json.dumps(w, ensure_ascii=False))
             elif path == "/api/tasks":
                 key = str(body.get("idempotency_key") or "")
-                dedup = bool(key and queue.get_by_idempotency_key(key))
                 try:
-                    t = queue.add(body.get("title", "task"), body.get("prompt", ""),
-                                  depends_on=body.get("depends_on"), context=body.get("context", ""),
-                                  priority=body.get("priority", 0),
-                                  idempotency_key=key, artifacts=body.get("artifacts"),
-                                  required_capabilities=body.get(
-                                      "required_capabilities", body.get("caps")),
-                                  role=body.get("role", "general"),
-                                  expected_output=body.get("expected_output", ""),
-                                  acceptance=body.get("acceptance", ""),
-                                  budget=body.get("budget"),
-                                  task_ledger=body.get("task_ledger"),
-                                  progress_ledger=body.get("progress_ledger"))
+                    # Dedup flag read in the same critical section as the
+                    # insert, so concurrent same-key posts report exactly
+                    # one creation.
+                    with queue._lock:
+                        dedup = bool(key and queue.get_by_idempotency_key(key))
+                        t = queue.add(body.get("title", "task"), body.get("prompt", ""),
+                                      depends_on=body.get("depends_on"), context=body.get("context", ""),
+                                      priority=body.get("priority", 0),
+                                      idempotency_key=key, artifacts=body.get("artifacts"),
+                                      required_capabilities=body.get(
+                                          "required_capabilities", body.get("caps")),
+                                      role=body.get("role", "general"),
+                                      expected_output=body.get("expected_output", ""),
+                                      acceptance=body.get("acceptance", ""),
+                                      budget=body.get("budget"),
+                                      task_ledger=body.get("task_ledger"),
+                                      progress_ledger=body.get("progress_ledger"))
                 except (ValueError, TypeError) as e:
                     return self._send(400, json.dumps({"error": str(e)}))
                 persist()
@@ -202,24 +208,22 @@ async function exportMarkdown() {{
                         max_concurrency=body.get("max_concurrency"))
                 except (ValueError, TypeError) as e:
                     return self._send(400, json.dumps({"error": str(e)}))
-                card = queue.get_worker(worker) or {}
-                if caps is None:
-                    caps = card.get("capabilities") or []
-                if card.get("active_count", 0) >= card.get("max_concurrency", 1):
-                    persist(); return self._send(204, b"")  # at capacity
-                ready = queue.ready(capabilities=caps)
-                if not ready: persist(); return self._send(204, b"")
-                msg = {"type": "claim", "task_id": ready[0].id, "worker": worker,
-                       "capabilities": caps}
-                apply_message(queue, msg); persist()
-                self._send(200, json.dumps(task_envelope(ready[0], queue),
+                # Capacity check + selection + claim are one atomic
+                # queue operation: concurrent claims by this worker can
+                # never both pass a stale active_count. caps=None inside
+                # claim_next falls back to the registered card.
+                t = queue.claim_next(worker, caps)
+                persist()
+                if t is None: return self._send(204, b"")  # at capacity / none ready
+                self._send(200, json.dumps(task_envelope(t, queue),
                                            ensure_ascii=False))
             elif path == "/api/message":
-                dedup = queue.was_processed(str(body.get("idempotency_key") or ""))
-                try: t = apply_message(queue, body)
+                try: t, dedup = apply_message_detailed(queue, body)
                 except ResultRejected as e:  # acceptance/size/secret guard
                     persist()
                     return self._send(422, json.dumps({"error": str(e)}))
+                except InvalidTransition as e:  # late / wrong-worker result
+                    return self._send(409, json.dumps({"error": str(e)}))
                 except ValueError as e:
                     return self._send(400, json.dumps({"error": str(e)}))
                 persist()

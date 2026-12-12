@@ -1,6 +1,6 @@
 # Muse Task Coordinator
 
-Current version v0.6.0 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Examples](docs/EXAMPLES.md)
+Current version v0.6.0 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Examples](docs/EXAMPLES.md)
 
 Automated multi-Muse task dispatch and collaboration: queue + parallel sub-agents + protocol + web board.
 
@@ -26,8 +26,8 @@ curl -X POST localhost:9529/api/message -d '{"type":"result","task_id":"<id>","w
 ```
 
 ## Deploy a hub
-- Cloudflare Worker: `cloudflare-worker/` (wrangler deploy + secret token)
-- VPS: `sudo sh deploy/install.sh` (systemd, see deploy/README.md); or Docker: `cd deploy && cp muse-coordinator.env.example .env && docker compose up -d --build` (stdlib-only image, SQLite named volume)
+- Cloudflare Worker: `cloudflare-worker/` (wrangler deploy + secret token; full guide in [docs/WORKER.en.md](docs/WORKER.en.md))
+- VPS: `sudo sh deploy/install.sh` (systemd; full guide in [docs/VPS.en.md](docs/VPS.en.md)); or Docker: `cd deploy && cp muse-coordinator.env.example .env && chmod 600 .env` (chmod before writing the token; then edit `.env` and run `docker compose up -d --build`; stdlib-only image, SQLite named volume)
 - Backup: `sh deploy/backup_sqlite.sh` (SQLite online backup, 14-day retention); full deployment/backup/security guide in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 - Collaborator: `python3 worker_client.py --hub <hub> --token <token> --worker muse-2 --caps research,coding --command '<agent command>'`
 - Orchestrator demo: `MUSE_HUB_URL=<hub> COORDINATOR_TOKEN=<token> python3 orchestrator_demo.py [--wait]` (idempotent DAG, safe to rerun)
@@ -40,9 +40,8 @@ python3 -m unittest discover -s tests
 
 ## v0.6.0 FULL-package merge: approval/guardrails/ledgers + docs & deployment
 - Merged FULL-package strengths (Python + Worker in sync): `input_required`/`canceled` with approve/cancel/ledger/templates/stalls endpoints, role/expected_output/acceptance/budget task contract, result guardrails (acceptance/50KB/credential patterns), dual ledgers, capability cards (tools/model_tier/cost_level/max_concurrency), stall detection. Python 39/39, Worker 12/12.
-- Merged FULL-package documentation/deployment strengths, rewritten for this project's API: `docs/API.md` (CN/EN), `docs/ARCHITECTURE.md`, `docs/DEPLOYMENT.md` (CN/EN), `docs/EXAMPLES.md`, `docs/SOP_TEMPLATES.json` (role/SOP/ledger conventions written into task context/prompt)
+- Merged FULL-package documentation/deployment strengths, rewritten for this project's API: `docs/API.md` (CN/EN), `docs/ARCHITECTURE.md`, `docs/DEPLOYMENT.md` (CN/EN), `docs/EXAMPLES.md`, `docs/SOP_TEMPLATES.json` (role/SOP/ledger templates; role/expected_output/acceptance/budget/ledgers are top-level task fields)
 - Docker deployment: `deploy/Dockerfile` + `deploy/docker-compose.yml` (python:3.12-slim, `coordinator/server.py` entrypoint, zero third-party deps, SQLite named volume, localhost:9529) and `deploy/backup_sqlite.sh` (stdlib online backup)
-- Docs and deployment files only; `coordinator/`, `cloudflare-worker/`, `tests/` code unchanged
 
 ## v0.5.0 observability & dedup
 Merged from the Node build: event trace, idempotency_key dedup, artifact references, `/health`, `/api/summary`, `/api/events`. Merged from multi-muse-coordinator: board Markdown export, `/api/state`, `orchestrator_demo.py`, capability-based claiming. Python and Worker hubs in sync; tests 26/26 + 5/5.

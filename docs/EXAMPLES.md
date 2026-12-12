@@ -9,12 +9,12 @@ export TOKEN=<your-token>
 
 ## 1. 建任务（带验收标准与能力要求）
 
-角色、验收标准、期望产出、预算目前是约定写法，写进 `context`/`prompt`（模板见 SOP_TEMPLATES.json），不是独立 API 字段。
+`role`、`expected_output`、`acceptance`、`budget` 是建任务的顶层结构化字段（模板见 SOP_TEMPLATES.json）；验收标准必须写进顶层 `acceptance` 才会启用结果护栏，只写进 `context` 时未声明验收通过的成功结果也能完成任务。`context` 只放背景与约束。
 
 ```bash
 curl -sS -X POST "$HUB/api/tasks" \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"title":"调研 API 行为","prompt":"查清公开 API 的实际行为并报告。角色：research。期望产出：Markdown 报告，结论与证据分开。","context":"背景：……约束：只查公开文档与实测。验收标准：引用证据，事实与猜测分开列，未知项单列。预算：1 名协作者，最多 2 轮。","priority":10,"required_capabilities":["research"],"idempotency_key":"api-research-001"}'
+  -d '{"title":"调研 API 行为","prompt":"查清公开 API 的实际行为并报告。","context":"背景：……约束：只查公开文档与实测。","role":"research","expected_output":"Markdown 报告，结论与证据分开","acceptance":"引用证据，事实与猜测分开列，未知项单列","budget":{"max_workers":1,"max_rounds":2},"priority":10,"required_capabilities":["research"],"idempotency_key":"api-research-001"}'
 ```
 
 同 `idempotency_key` 重跑返回原任务 + `deduplicated:true`，编排脚本可安全重跑。依赖任务把上游 id 放进 `depends_on`，领取信封会自动带 `upstream_results`。
@@ -24,26 +24,30 @@ curl -sS -X POST "$HUB/api/tasks" \
 ```bash
 curl -sS -X POST "$HUB/api/workers" \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"worker":"coder-1","capabilities":["coding"],"meta":{"tools":["git","python"],"model_tier":"high","max_concurrency":1}}'
+  -d '{"worker":"coder-1","capabilities":["research","coding"],"tools":["web","git","python"],"model_tier":"high","max_concurrency":1}'
 curl -sS "$HUB/api/workers" -H "Authorization: Bearer $TOKEN"
 ```
+
+能力卡 `tools`/`model_tier`/`cost_level`/`max_concurrency` 放请求顶层（放进 `meta` 不会被读取）；`capabilities` 须覆盖任务的 `required_capabilities`（上例任务要求 `research`），否则领取返回 204。
 
 ## 3. 领取、心跳、回传（裸 API）
 
 ```bash
 curl -sS -X POST "$HUB/api/claim" -H "Authorization: Bearer $TOKEN" \
-  -d '{"worker":"coder-1","capabilities":["coding"]}'        # 204 = 暂无可领任务
+  -d '{"worker":"coder-1","capabilities":["research","coding"]}'  # 204 = 暂无可领任务
 curl -sS -X POST "$HUB/api/message" -H "Authorization: Bearer $TOKEN" \
   -d '{"type":"heartbeat","task_id":"<id>","worker":"coder-1"}'
 curl -sS -X POST "$HUB/api/message" -H "Authorization: Bearer $TOKEN" \
-  -d '{"type":"result","task_id":"<id>","worker":"coder-1","ok":true,"result":"结论……","artifacts":[{"name":"report.md","url":"https://example.com/report.md"}],"idempotency_key":"<新键>"}'
+  -d '{"type":"result","task_id":"<id>","worker":"coder-1","ok":true,"acceptance_passed":true,"result":"结论……","artifacts":[{"name":"report.md","url":"https://example.com/report.md"}],"idempotency_key":"<新键>"}'
 ```
+
+任务顶层 `acceptance` 非空时，成功结果须带 `acceptance_passed:true`（确已通过验收才声明），缺失返回 422、任务状态不变。
 
 ## 4. 协作者常驻领取（worker_client.py）
 
 ```bash
 python3 worker_client.py --hub "$HUB" --token "$TOKEN" --worker coder-1 \
-  --caps coding --command '<agent 命令>'
+  --caps research,coding --command '<agent 命令>'
 ```
 
 命令从 stdin 读任务信封 JSON，stdout 作结果；stdout 输出 `{"result":"...","artifacts":[{"name":"report.md","url":"https://example.com/report.md"}]}` 可附产物引用。非零退出回传失败（中枢自动重试，上限 2 次）；执行中每 60 秒自动心跳。只对可信任务与命令使用，中枢本身从不执行命令。

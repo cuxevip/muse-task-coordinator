@@ -1,5 +1,6 @@
 # Muse Task Coordinator hub — Docker Compose (stdlib server, SQLite volume)
-# Usage: cp muse-coordinator.env.example .env  # set COORDINATOR_TOKEN, never commit .env
+# Usage: cp muse-coordinator.env.example .env && chmod 600 .env
+#        # then set COORDINATOR_TOKEN in .env (never commit .env)
 #        docker compose up -d --build
 # Binds localhost only; put an HTTPS reverse proxy in front for external access.
 services:

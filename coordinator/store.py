@@ -7,6 +7,7 @@ Older databases gain the new columns automatically on open.
 """
 import json, sqlite3, threading, time
 from .queue import (Task, TaskQueue, TaskStatus, normalize_artifacts,
+                    normalize_capabilities, normalize_depends_on,
                     default_task_ledger, default_progress_ledger)
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
@@ -35,6 +36,14 @@ NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT '
             ("stall_count","INTEGER DEFAULT 0"), ("input_request","TEXT"),
             ("updated_at","REAL DEFAULT 0"))
 
+def _safe_depends_on(raw):
+    """Stored depends_on, repaired: legacy rows may hold a non-list
+    (written before validation); treat those as no dependencies."""
+    try:
+        return normalize_depends_on(json.loads(raw or "[]"))
+    except Exception:
+        return []
+
 class SQLiteStore:
     def __init__(self, path="coordinator.db"):
         self.path = path; self._lock = threading.Lock()
@@ -47,42 +56,53 @@ class SQLiteStore:
                 self._db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
         self._db.commit()
     def save(self, queue):
+        """Persist one consistent queue snapshot.
+
+        Tasks, workers, events and processed keys all come from the
+        same snapshot taken under the queue lock, so a result applied
+        concurrently is either fully in this save (transition + key)
+        or fully in the next -- never key-without-transition, which
+        would make a post-crash retry look like a duplicate.
+        """
         with self._lock:
-            for t in queue.all():
-                self._db.execute(
-                    f"INSERT OR REPLACE INTO tasks({COLS}) VALUES ({','.join('?'*len(COLS.split(',')))})",
-                    (t.id, t.title, t.prompt, t.status.value, t.result, t.error, t.retries,
-                     t.created_at, t.finished_at, json.dumps(t.depends_on),
-                     getattr(t, "context", ""), getattr(t, "claimed_by", ""),
-                     getattr(t, "heartbeat_at", 0.0), getattr(t, "priority", 0),
-                     getattr(t, "idempotency_key", ""),
-                     json.dumps(getattr(t, "artifacts", []) or [], ensure_ascii=False),
-                     json.dumps(getattr(t, "required_capabilities", []) or []),
-                     getattr(t, "role", "general") or "general",
-                     getattr(t, "expected_output", "") or "",
-                     getattr(t, "acceptance", "") or "",
-                     json.dumps(getattr(t, "budget", {}) or {}, ensure_ascii=False),
-                     json.dumps(getattr(t, "task_ledger", {}) or {}, ensure_ascii=False),
-                     json.dumps(getattr(t, "progress_ledger", {}) or {}, ensure_ascii=False),
-                     int(getattr(t, "stall_count", 0) or 0),
-                     json.dumps(t.input_request, ensure_ascii=False)
-                     if getattr(t, "input_request", None) is not None else None,
-                     getattr(t, "updated_at", 0.0) or t.created_at))
-            for w in queue.workers():
-                self._db.execute("INSERT OR REPLACE INTO workers VALUES (?,?)",(w["name"],json.dumps(w)))
-            evs = queue.events(limit=1000) if queue._events else []
-            # persist the full in-memory trace, prune rows trimmed from memory
-            with queue._lock: all_evs=[dict(e) for e in queue._events]
-            for e in all_evs:
-                self._db.execute("INSERT OR REPLACE INTO events VALUES (?,?,?,?,?,?)",
-                    (e["seq"], e["ts"], e["type"], e["task_id"], e["worker"],
-                     json.dumps(e["detail"], ensure_ascii=False)))
-            if all_evs:
-                self._db.execute("DELETE FROM events WHERE seq < ?", (all_evs[0]["seq"],))
-            with queue._lock: keys=list(queue._processed)
-            for k in keys:
-                self._db.execute("INSERT OR IGNORE INTO processed_keys VALUES (?)", (k,))
-            self._db.commit()
+            snap = queue.snapshot()
+            try:
+                for t in snap["tasks"]:
+                    self._db.execute(
+                        f"INSERT OR REPLACE INTO tasks({COLS}) VALUES ({','.join('?'*len(COLS.split(',')))})",
+                        (t.id, t.title, t.prompt, t.status.value, t.result, t.error, t.retries,
+                         t.created_at, t.finished_at, json.dumps(t.depends_on),
+                         getattr(t, "context", ""), getattr(t, "claimed_by", ""),
+                         getattr(t, "heartbeat_at", 0.0), getattr(t, "priority", 0),
+                         getattr(t, "idempotency_key", ""),
+                         json.dumps(getattr(t, "artifacts", []) or [], ensure_ascii=False),
+                         json.dumps(getattr(t, "required_capabilities", []) or []),
+                         getattr(t, "role", "general") or "general",
+                         getattr(t, "expected_output", "") or "",
+                         getattr(t, "acceptance", "") or "",
+                         json.dumps(getattr(t, "budget", {}) or {}, ensure_ascii=False),
+                         json.dumps(getattr(t, "task_ledger", {}) or {}, ensure_ascii=False),
+                         json.dumps(getattr(t, "progress_ledger", {}) or {}, ensure_ascii=False),
+                         int(getattr(t, "stall_count", 0) or 0),
+                         json.dumps(t.input_request, ensure_ascii=False)
+                         if getattr(t, "input_request", None) is not None else None,
+                         getattr(t, "updated_at", 0.0) or t.created_at))
+                for w in snap["workers"]:
+                    self._db.execute("INSERT OR REPLACE INTO workers VALUES (?,?)",
+                                     (w["name"], json.dumps(w, ensure_ascii=False)))
+                all_evs = snap["events"]
+                for e in all_evs:
+                    self._db.execute("INSERT OR REPLACE INTO events VALUES (?,?,?,?,?,?)",
+                        (e["seq"], e["ts"], e["type"], e["task_id"], e["worker"],
+                         json.dumps(e["detail"], ensure_ascii=False)))
+                if all_evs:
+                    self._db.execute("DELETE FROM events WHERE seq < ?", (all_evs[0]["seq"],))
+                for k in snap["processed"]:
+                    self._db.execute("INSERT OR IGNORE INTO processed_keys VALUES (?)", (k,))
+                self._db.commit()
+            except Exception:
+                self._db.rollback()
+                raise
     def load(self, resume=True):
         """Load queue; running tasks go back to pending when resume (crash recovery)."""
         q = TaskQueue()
@@ -97,12 +117,13 @@ class SQLiteStore:
             if resume and status == TaskStatus.RUNNING: status = TaskStatus.PENDING
             t = Task(title=r[1], prompt=r[2], id=r[0], status=status, result=r[4] or "",
                      error=r[5] or "", retries=r[6] or 0, created_at=r[7] or time.time(),
-                     finished_at=r[8] or 0.0, depends_on=json.loads(r[9] or "[]"),
+                     finished_at=r[8] or 0.0, depends_on=_safe_depends_on(r[9]),
                      context=r[10] or "", claimed_by=r[11] or "",
                      heartbeat_at=r[12] or 0.0, priority=r[13] or 0,
                      idempotency_key=r[14] or "",
                      artifacts=normalize_artifacts(json.loads(r[15] or "[]")),
-                     required_capabilities=json.loads(r[16] or "[]"),
+                     required_capabilities=normalize_capabilities(
+                         json.loads(r[16] or "[]")),
                      role=r[17] or "general", expected_output=r[18] or "",
                      acceptance=r[19] or "",
                      budget=json.loads(r[20] or "{}"),
@@ -118,6 +139,9 @@ class SQLiteStore:
             try:
                 w=json.loads(data)
                 w.pop("online", None); w.pop("active_count", None)  # recomputed
+                mc=w.get("max_concurrency",1)
+                w["max_concurrency"]=mc if type(mc) is int and 1<=mc<=32 else 1
+                w["capabilities"]=normalize_capabilities(w.get("capabilities"))
                 q._workers[name]=w
             except Exception: pass
         q._events=[{"seq":r[0],"ts":r[1],"type":r[2],"task_id":r[3] or "",

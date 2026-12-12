@@ -59,7 +59,10 @@ def main():
         state = call("GET", "/api/state")
         statuses = [state["tasks"][t]["status"] for t in (arch, ui, integ)
                     if t in state["tasks"]]
-        if statuses and all(s in ("done", "failed") for s in statuses):
+        # canceled is terminal too: an owner-cancelled DAG must print
+        # its summary and exit 1 promptly, not wait for the timeout.
+        if len(statuses) == 3 and all(
+                s in ("done", "failed", "canceled") for s in statuses):
             print(call("GET", "/api/summary")["markdown"])
             return 0 if all(s == "done" for s in statuses) else 1
         time.sleep(3)

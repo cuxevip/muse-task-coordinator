@@ -13,6 +13,12 @@ acceptance criteria can complete.
 Command stdout becomes the result; stdout JSON {"result":..,"artifacts":
 [{"name":..,"url":..}]} attaches artifact references. Non-zero exit posts
 a failure (retry). Each result carries a fresh idempotency_key.
+Command success is not submission success: if the hub rejects the result
+(422 guard, 409 late/wrong claim, ...), run_once raises
+ResultSubmissionError with the hub's reason (never the raw output),
+--once exits non-zero, and a 422 additionally posts a sanitized failure
+so the task retries/fails explicitly instead of looping forever on the
+same rejected output after lease expiry.
 """
 import argparse, json, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
 
@@ -26,7 +32,22 @@ def call(hub, token, path, obj):
             body = r.read()
             return r.status, json.loads(body) if body else None
     except urllib.error.HTTPError as e:
-        return e.code, None
+        try:
+            body = e.read()
+            return e.code, json.loads(body) if body else None
+        except Exception:
+            return e.code, None
+
+class HubError(RuntimeError):
+    """Hub request failed; str() carries status + hub reason only."""
+
+class ResultSubmissionError(HubError):
+    """The hub did not accept the result; the round is not complete."""
+
+def _hub_reason(code, body):
+    if isinstance(body, dict) and body.get("error"):
+        return f"hub rejected result (HTTP {code}): {body['error']}"
+    return f"hub rejected result (HTTP {code})"
 
 def _concurrency(value):
     n = int(value)
@@ -43,15 +64,26 @@ def register_worker(hub, token, worker, capabilities=None, tools=None,
                  "cost_level": cost_level, "max_concurrency": max_concurrency})
 
 def run_once(hub, token, worker, command, capabilities=None):
+    """Claim and run one task.
+
+    True: result accepted by the hub. False: no task available.
+    Raises ResultSubmissionError if the hub rejects the result, and
+    HubError if the claim itself fails -- neither is reported as success.
+    """
     code, env = call(hub, token, "/api/claim",
                      {"worker": worker, "capabilities": list(capabilities or [])})
-    if code == 204 or not env:
+    if code == 204:
         return False
+    if code != 200 or not env or "task" not in env:
+        raise HubError(_hub_reason(code, env).replace("result", "claim", 1))
     tid = env["task"]["id"]
     stop = threading.Event()
     def beat():
         while not stop.wait(60):
-            call(hub, token, "/api/message", {"type":"heartbeat","task_id":tid,"worker":worker})
+            try:
+                call(hub, token, "/api/message", {"type":"heartbeat","task_id":tid,"worker":worker})
+            except Exception:
+                pass  # a missed ping must not kill the worker thread
     threading.Thread(target=beat, daemon=True).start()
     try:
         p = subprocess.run(command, shell=True, input=json.dumps(env),
@@ -69,11 +101,28 @@ def run_once(hub, token, worker, command, capabilities=None):
     except Exception as e:  # timeout / spawn failure -> retry via hub
         ok, result, error, artifacts = False, "", str(e), []
     stop.set()
-    call(hub, token, "/api/message", {"type": "result", "task_id": tid,
+    code, body = call(hub, token, "/api/message", {"type": "result", "task_id": tid,
          "worker": worker, "ok": ok, "result": result, "error": error,
          "artifacts": artifacts, "acceptance_passed": ok,
          "idempotency_key": uuid.uuid4().hex})
-    return True
+    if code == 200 and not (isinstance(body, dict) and body.get("ok") is False):
+        return True
+    reason = _hub_reason(code, body)
+    if code == 422:
+        # Deterministic guard rejection (oversize / credential-shaped /
+        # acceptance): resubmitting the same output can never succeed.
+        # Post a sanitized failure -- reason only, never the raw output --
+        # so retries are counted and the task eventually fails explicitly
+        # instead of being reclaimed and re-run forever.
+        try:
+            call(hub, token, "/api/message", {"type": "result", "task_id": tid,
+                 "worker": worker, "ok": False, "result": "",
+                 "error": reason[:500], "artifacts": [],
+                 "acceptance_passed": False,
+                 "idempotency_key": uuid.uuid4().hex})
+        except Exception:
+            pass
+    raise ResultSubmissionError(reason)
 
 def main():
     ap = argparse.ArgumentParser()
@@ -94,11 +143,35 @@ def main():
     a = ap.parse_args()
     caps = [c.strip() for c in a.caps.split(",") if c.strip()]
     tools = [t.strip() for t in a.tools.split(",") if t.strip()]
-    register_worker(a.hub, a.token, a.worker, caps, tools=tools,
-                    model_tier=a.model_tier, cost_level=a.cost_level,
-                    max_concurrency=a.max_concurrency)
+    try:
+        code, body = register_worker(a.hub, a.token, a.worker, caps, tools=tools,
+                        model_tier=a.model_tier, cost_level=a.cost_level,
+                        max_concurrency=a.max_concurrency)
+    except Exception as e:
+        print(f"worker registration failed: {e}", file=sys.stderr)
+        return 1
+    if code >= 400:
+        print(_hub_reason(code, body).replace("result", "registration", 1),
+              file=sys.stderr)
+        return 1
     while True:
-        worked = run_once(a.hub, a.token, a.worker, a.command, caps)
+        try:
+            worked = run_once(a.hub, a.token, a.worker, a.command, caps)
+        except HubError as e:
+            # Rejected result / failed claim: say why (hub reason only,
+            # no raw output), exit non-zero for --once, keep polling
+            # after a pause in resident mode.
+            print(str(e), file=sys.stderr)
+            if a.once:
+                return 1
+            time.sleep(a.interval)
+            continue
+        except Exception as e:  # hub unreachable etc.
+            print(f"hub request failed: {e}", file=sys.stderr)
+            if a.once:
+                return 1
+            time.sleep(a.interval)
+            continue
         if a.once:
             return 0
         if not worked:

@@ -227,10 +227,11 @@ class TestV050(unittest.TestCase):
         srv.shutdown()
     def test_store_persists_trace_artifacts_dedup(self):
         import os, tempfile
-        from coordinator import SQLiteStore, result_msg, apply_message
+        from coordinator import SQLiteStore, claim_msg, result_msg, apply_message
         path=tempfile.mktemp(suffix=".db")
         store=SQLiteStore(path); q=TaskQueue()
         a=q.add("A","p",idempotency_key="k1")
+        apply_message(q,claim_msg(a.id,"w"))
         apply_message(q,result_msg(a.id,"w",True,result="ok",
                       artifacts=[{"name":"out","ref":"https://example.com/o"}],
                       idempotency_key="res-1"))
@@ -241,7 +242,7 @@ class TestV050(unittest.TestCase):
         self.assertEqual(q2.add("A","p",idempotency_key="k1").id,a.id)  # dedup after restart
         self.assertTrue(q2.was_processed("res-1"))
         self.assertEqual([e["type"] for e in q2.events(task_id=a.id)],
-                         ["task_created","task_done","task_deduplicated"])
+                         ["task_created","task_claimed","task_done","task_deduplicated"])
         os.unlink(path)
     def test_dispatcher_dict_artifacts_and_trace(self):
         q=TaskQueue(); q.add("A","p")
@@ -454,7 +455,8 @@ class TestFullMerge(unittest.TestCase):
     def test_result_size_and_secret_guards(self):
         from coordinator import claim_msg, result_msg, apply_message
         from coordinator.protocol import ResultRejected
-        q=TaskQueue(); a=q.add("A","p"); apply_message(q,claim_msg(a.id,"w"))
+        q=TaskQueue(); q.register_worker("w",max_concurrency=32)
+        a=q.add("A","p"); apply_message(q,claim_msg(a.id,"w"))
         with self.assertRaises(ResultRejected):  # >50 KB payload
             apply_message(q,result_msg(a.id,"w",True,result="x"*60000,
                                        idempotency_key="big-1"))
@@ -594,7 +596,8 @@ class TestFullMerge(unittest.TestCase):
     def test_web_stalls_maintenance(self):
         import time as _t
         from coordinator import claim_msg, apply_message
-        q=TaskQueue(); a=q.add("A","p"); fresh=q.add("F","p")
+        q=TaskQueue(); q.register_worker("w",max_concurrency=2)
+        a=q.add("A","p"); fresh=q.add("F","p")
         apply_message(q,claim_msg(a.id,"w")); apply_message(q,claim_msg(fresh.id,"w"))
         a.updated_at=_t.time()-2000; a.heartbeat_at=_t.time()-2000
         srv,base=self._srv(q)
@@ -701,3 +704,344 @@ class TestFullMerge(unittest.TestCase):
         t=q.all()[0]
         self.assertEqual(t.status,TaskStatus.DONE); self.assertEqual(t.result,"done-ok")
         srv.shutdown()
+
+class TestCodeRabbitPR1(unittest.TestCase):
+    """Regressions for PR #1 review: credential-scan escaping, claim
+    capability/concurrency fallbacks, heartbeat stall clearing, atomic
+    dedup/approve/claim, depends_on + max_concurrency validation,
+    snapshot-consistent persistence, canceled terminal handling,
+    worker_client rejection reporting."""
+    def _srv(self, q, token="", notifier=None):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv=ThreadingHTTPServer(("127.0.0.1",0),
+                                make_handler(q,token=token,notifier=notifier))
+        threading.Thread(target=srv.serve_forever,daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def _post(self, base, path, obj):
+        import json, urllib.request, urllib.error
+        req=urllib.request.Request(base+path,data=json.dumps(obj).encode(),
+                                   headers={"Content-Type":"application/json"})
+        try:
+            with urllib.request.urlopen(req) as r:
+                body=r.read(); return r.status,json.loads(body) if body else None
+        except urllib.error.HTTPError as e:
+            body=e.read(); return e.code,json.loads(body) if body else None
+
+    def test_secret_scan_raw_strings_not_json_escaped(self):
+        from coordinator import claim_msg, result_msg, apply_message
+        from coordinator.protocol import ResultRejected
+        q=TaskQueue(); q.register_worker("w",max_concurrency=32)
+        payloads=[
+            {"result":"Bearer\n"+"A"*20},          # newline separator
+            {"result":"Bearer\t"+"A"*20},          # tab separator
+            {"result":"ok","error":"Bearer\n"+"B"*20},
+            {"result":{"nested":["Bearer\n"+"C"*20]}},
+            {"result":"ok","artifacts":[{"name":"Bearer\n"+"D"*20,"url":"x"}]},
+            {"result":"ok","artifacts":[{"name":"r","url":"sk-"+"e"*24}]},
+        ]
+        for i,payload in enumerate(payloads):
+            t=q.add(f"S{i}","p"); apply_message(q,claim_msg(t.id,"w"))
+            with self.assertRaises(ResultRejected,msg=str(payload)[:40]):
+                apply_message(q,result_msg(t.id,"w",True,**payload))
+            self.assertEqual(t.status,TaskStatus.RUNNING)
+        # size guard still applies to the serialized payload
+        t=q.add("big","p"); apply_message(q,claim_msg(t.id,"w"))
+        with self.assertRaises(ResultRejected):
+            apply_message(q,result_msg(t.id,"w",True,result="x"*60000))
+
+    def test_claim_without_capabilities_uses_registered_card(self):
+        from coordinator import claim_msg, apply_message
+        q=TaskQueue(); q.register_worker("coder",["coding"])
+        a=q.add("A","p",required_capabilities=["review"])
+        apply_message(q,claim_msg(a.id,"coder"))  # no capabilities field
+        self.assertEqual(a.status,TaskStatus.PENDING)  # coding != review
+        self.assertIn("task_claim_rejected",
+                      [e["type"] for e in q.events(task_id=a.id)])
+        q.register_worker("reviewer",["review"])
+        apply_message(q,claim_msg(a.id,"reviewer"))
+        self.assertEqual((a.status,a.claimed_by),(TaskStatus.RUNNING,"reviewer"))
+        # explicit empty capabilities override the registered card
+        b=q.add("B","p",required_capabilities=["review"])
+        apply_message(q,{"type":"claim","task_id":b.id,"worker":"reviewer",
+                         "capabilities":[]})
+        self.assertEqual(b.status,TaskStatus.PENDING)
+        # unregistered worker has no capabilities
+        apply_message(q,claim_msg(b.id,"stranger"))
+        self.assertEqual(b.status,TaskStatus.PENDING)
+
+    def test_plain_heartbeat_clears_stalled_keeps_count(self):
+        import time as _t
+        from coordinator import claim_msg, heartbeat_msg, apply_message
+        q=TaskQueue(); a=q.add("A","p"); apply_message(q,claim_msg(a.id,"w"))
+        a.updated_at=_t.time()-2000
+        self.assertEqual(q.detect_stalls(1),[a.id])
+        self.assertTrue(a.progress_ledger["stalled"]); self.assertEqual(a.stall_count,1)
+        apply_message(q,heartbeat_msg(a.id,"w"))  # no progress payload
+        self.assertFalse(a.progress_ledger["stalled"])
+        self.assertEqual(a.stall_count,1)  # cumulative count kept
+        a.updated_at=_t.time()-2000
+        self.assertEqual(q.detect_stalls(1),[a.id])  # detected again
+        self.assertEqual(a.stall_count,2)
+        # stale heartbeat from another worker changes nothing
+        apply_message(q,heartbeat_msg(a.id,"other"))
+        self.assertTrue(a.progress_ledger["stalled"])
+
+    def test_concurrent_duplicate_result_applies_once(self):
+        from coordinator import claim_msg, result_msg, apply_message
+        q=TaskQueue(); a=q.add("A","p"); apply_message(q,claim_msg(a.id,"w"))
+        msg=result_msg(a.id,"w",False,error="boom",idempotency_key="dup-1")
+        barrier=threading.Barrier(8)
+        def send():
+            barrier.wait(); apply_message(q,dict(msg))
+        threads=[threading.Thread(target=send) for _ in range(8)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(a.retries,1)  # not 8, not prematurely failed
+        self.assertEqual(a.status,TaskStatus.PENDING)
+        types=[e["type"] for e in q.events(task_id=a.id)]
+        self.assertEqual(types.count("task_retry"),1)
+        self.assertEqual(types.count("message_deduplicated"),7)
+
+    def test_web_duplicate_result_notifies_once_with_true_dedup_flag(self):
+        q=TaskQueue(); a=q.add("A","p")
+        notified=[]
+        class N:
+            def task_finished(self,t): notified.append(t.id)
+        srv,base=self._srv(q,notifier=N())
+        code,env=self._post(base,"/api/claim",{"worker":"w"})
+        self.assertEqual(code,200)
+        barrier=threading.Barrier(6); results=[]
+        def send():
+            barrier.wait()
+            results.append(self._post(base,"/api/message",
+                {"type":"result","task_id":a.id,"worker":"w","ok":True,
+                 "result":"ok","idempotency_key":"dup-web"}))
+        threads=[threading.Thread(target=send) for _ in range(6)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual([r[0] for r in results],[200]*6)
+        self.assertEqual(sum(1 for _,b in results if not b["deduplicated"]),1)
+        self.assertEqual(notified,[a.id])  # exactly one notification
+        srv.shutdown()
+
+    def test_depends_on_validated_before_task_or_key_stored(self):
+        q=TaskQueue()
+        for bad in (1,"some-id",[1],[None],[""],{"a":1}):
+            with self.assertRaises(ValueError,msg=repr(bad)):
+                q.add("A","p",depends_on=bad,idempotency_key="k-bad")
+            self.assertEqual(len(q.all()),0)
+            self.assertIsNone(q.get_by_idempotency_key("k-bad"))
+        # corrected retry with the same key creates the task
+        a=q.add("A","p",depends_on=[],idempotency_key="k-bad")
+        b=q.add("B","p",depends_on=[a.id,a.id],idempotency_key="k-b")
+        self.assertEqual(b.depends_on,[a.id])  # deduped
+        self.assertEqual(q.add("B2","p",depends_on=[a.id],
+                               idempotency_key="k-b").id,b.id)  # idempotent
+        srv,base=self._srv(q)
+        code,_=self._post(base,"/api/tasks",{"title":"C","prompt":"p",
+            "depends_on":1,"idempotency_key":"k-web"})
+        self.assertEqual(code,400)
+        code,env=self._post(base,"/api/tasks",{"title":"C","prompt":"p",
+            "depends_on":[],"idempotency_key":"k-web"})
+        self.assertEqual(code,201); self.assertFalse(env["deduplicated"])
+        srv.shutdown()
+
+    def test_max_concurrency_strict_int(self):
+        q=TaskQueue(); q.register_worker("w",max_concurrency=2)
+        for bad in (1.5,True,False,"2",0,33,-1,2.0):
+            with self.assertRaises(ValueError,msg=repr(bad)):
+                q.register_worker("w",max_concurrency=bad)
+            self.assertEqual(q.get_worker("w")["max_concurrency"],2)  # unchanged
+        for good in (1,32):
+            self.assertEqual(q.register_worker("w",max_concurrency=good)
+                             ["max_concurrency"],good)
+        srv,base=self._srv(q)
+        for bad in (1.5,True,"2"):
+            code,_=self._post(base,"/api/workers",
+                              {"worker":"x","max_concurrency":bad})
+            self.assertEqual(code,400,msg=repr(bad))
+        srv.shutdown()
+
+    def test_concurrent_approve_exactly_one_wins(self):
+        from coordinator import claim_msg, apply_message
+        from coordinator.protocol import input_required_msg
+        q=TaskQueue(); a=q.add("A","p",context="bg")
+        apply_message(q,claim_msg(a.id,"w"))
+        apply_message(q,input_required_msg(a.id,"w",{"question":"?"}))
+        barrier=threading.Barrier(6); outcomes=[]
+        def approve():
+            barrier.wait()
+            try:
+                q.approve_task(a.id,"answer"); outcomes.append("ok")
+            except ValueError:
+                outcomes.append("conflict")
+        threads=[threading.Thread(target=approve) for _ in range(6)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(outcomes.count("ok"),1)
+        self.assertEqual(outcomes.count("conflict"),5)
+        self.assertEqual(a.context.count("Owner response:"),1)
+        types=[e["type"] for e in q.events(task_id=a.id)]
+        self.assertEqual(types.count("owner_approved"),1)
+        self.assertEqual(a.status,TaskStatus.PENDING)
+
+    def test_store_save_uses_one_snapshot(self):
+        import os, tempfile
+        from coordinator import SQLiteStore, claim_msg, result_msg, apply_message
+        path=tempfile.mktemp(suffix=".db")
+        store=SQLiteStore(path); q=TaskQueue()
+        a=q.add("A","p"); apply_message(q,claim_msg(a.id,"w"))
+        orig_snapshot=q.snapshot
+        def snapshot_then_apply_result():
+            snap=orig_snapshot()
+            # Result lands after the snapshot, mid-save: it must be
+            # wholly absent from this save (old task state AND no key),
+            # never key-without-transition.
+            apply_message(q,result_msg(a.id,"w",True,result="late",
+                                       idempotency_key="res-snap"))
+            return snap
+        q.snapshot=snapshot_then_apply_result
+        store.save(q); store.close()
+        self.assertEqual(a.status,TaskStatus.DONE)  # applied in memory
+        q2=SQLiteStore(path).load()
+        self.assertFalse(q2.was_processed("res-snap"))
+        t=q2.get(a.id)
+        self.assertEqual(t.status,TaskStatus.PENDING)  # running->pending resume
+        # the retry is not mistaken for a duplicate: it can still land
+        apply_message(q2,claim_msg(a.id,"w"))
+        apply_message(q2,result_msg(a.id,"w",True,result="late",
+                                    idempotency_key="res-snap"))
+        self.assertEqual(t.status,TaskStatus.DONE)
+        os.unlink(path)
+
+    def test_concurrent_claim_never_exceeds_max_concurrency(self):
+        q=TaskQueue(); q.add("A","p"); q.add("B","p")
+        srv,base=self._srv(q)
+        self._post(base,"/api/workers",{"worker":"w","max_concurrency":1})
+        barrier=threading.Barrier(6); codes=[]
+        def claim():
+            barrier.wait()
+            codes.append(self._post(base,"/api/claim",{"worker":"w"})[0])
+        threads=[threading.Thread(target=claim) for _ in range(6)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(codes.count(200),1)
+        self.assertEqual(codes.count(204),5)
+        self.assertEqual(q.get_worker("w")["active_count"],1)
+        srv.shutdown()
+
+    def test_direct_claim_message_respects_max_concurrency(self):
+        from coordinator import claim_msg, result_msg, apply_message
+        q=TaskQueue(); q.register_worker("w",max_concurrency=1)
+        a=q.add("A","p"); b=q.add("B","p")
+        apply_message(q,claim_msg(a.id,"w"))
+        apply_message(q,claim_msg(b.id,"w"))  # /api/message path
+        self.assertEqual(b.status,TaskStatus.PENDING)
+        rejected=[e for e in q.events(task_id=b.id)
+                  if e["type"]=="task_claim_rejected"]
+        self.assertEqual(rejected[0]["detail"]["reason"],"max_concurrency")
+        apply_message(q,result_msg(a.id,"w",True,result="ok"))
+        apply_message(q,claim_msg(b.id,"w"))  # slot freed
+        self.assertEqual(b.status,TaskStatus.RUNNING)
+        # re-claiming own running task is a harmless no-op
+        apply_message(q,claim_msg(b.id,"w"))
+        self.assertEqual((b.status,b.claimed_by),(TaskStatus.RUNNING,"w"))
+
+    def test_canceled_terminal_survives_late_result_and_input(self):
+        from coordinator import claim_msg, result_msg, apply_message
+        from coordinator.protocol import input_required_msg, InvalidTransition
+        q=TaskQueue(); a=q.add("A","p"); dep=q.add("B","p",depends_on=[a.id])
+        apply_message(q,claim_msg(a.id,"w")); q.cancel_task(a.id)
+        self.assertEqual(dep.status,TaskStatus.FAILED)
+        with self.assertRaises(InvalidTransition):
+            apply_message(q,result_msg(a.id,"w",True,result="late"))
+        with self.assertRaises(InvalidTransition):
+            apply_message(q,input_required_msg(a.id,"w",{"question":"?"}))
+        self.assertEqual(a.status,TaskStatus.CANCELED)
+        self.assertEqual(dep.status,TaskStatus.FAILED)
+        srv,base=self._srv(q)
+        code,err=self._post(base,"/api/message",
+            {"type":"result","task_id":a.id,"worker":"w","ok":True,
+             "result":"late"})
+        self.assertEqual(code,409); self.assertIn("canceled",err["error"])
+        srv.shutdown()
+
+    def test_result_and_input_require_current_claim(self):
+        from coordinator import claim_msg, result_msg, apply_message
+        from coordinator.protocol import input_required_msg, InvalidTransition
+        q=TaskQueue(); a=q.add("A","p")
+        with self.assertRaises(InvalidTransition):  # never claimed
+            apply_message(q,result_msg(a.id,"w",True,result="x"))
+        apply_message(q,claim_msg(a.id,"w"))
+        with self.assertRaises(InvalidTransition):  # wrong worker
+            apply_message(q,result_msg(a.id,"other",True,result="x"))
+        with self.assertRaises(InvalidTransition):
+            apply_message(q,input_required_msg(a.id,"other",{"question":"?"}))
+        self.assertEqual((a.status,a.claimed_by),(TaskStatus.RUNNING,"w"))
+        apply_message(q,result_msg(a.id,"w",True,result="ok",
+                                   idempotency_key="res-own"))
+        self.assertEqual(a.status,TaskStatus.DONE)
+        # already-accepted key stays an idempotent no-op on the terminal task
+        apply_message(q,result_msg(a.id,"w",False,error="boom",
+                                   idempotency_key="res-own"))
+        self.assertEqual((a.status,a.retries),(TaskStatus.DONE,0))
+        with self.assertRaises(InvalidTransition):  # new key, terminal task
+            apply_message(q,result_msg(a.id,"w",True,result="again"))
+
+    def test_orchestrator_demo_canceled_dag_exits_1_with_summary(self):
+        import os, subprocess, sys
+        q=TaskQueue(); srv,base=self._srv(q)
+        env={**os.environ,"MUSE_HUB_URL":base,"COORDINATOR_TOKEN":""}
+        proc=subprocess.Popen([sys.executable,"orchestrator_demo.py",
+                               "--wait","--timeout","60"],
+                              stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                              text=True,env=env)
+        try:
+            deadline=time.time()+20
+            while len(q.all())<3 and time.time()<deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(q.all()),3)
+            roots=[t for t in q.all() if not t.depends_on]
+            for t in roots: q.cancel_task(t.id,reason="owner stop")
+            out,err=proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None: proc.kill()
+            srv.shutdown()
+        self.assertEqual(proc.returncode,1,err)  # not 2 (timeout)
+        self.assertIn("任务汇总",out)  # final summary printed
+        self.assertIn("canceled=2",out)
+
+    def test_worker_client_rejected_result_not_reported_as_success(self):
+        import sys; sys.path.insert(0,".")
+        from worker_client import run_once, ResultSubmissionError
+        q=TaskQueue(); q.add("A","p")
+        srv,base=self._srv(q)
+        marker="SECRET-MARKER-"
+        cmd=f"python3 -c \"print('{marker}'*4000)\""  # >50 KB output
+        with self.assertRaises(ResultSubmissionError) as cm:
+            run_once(base,"","muse-2",cmd)
+        self.assertIn("422",str(cm.exception))
+        self.assertIn("50 KB",str(cm.exception))  # hub reason reported
+        self.assertNotIn(marker,str(cm.exception))  # raw output not echoed
+        t=q.all()[0]
+        self.assertNotEqual(t.status,TaskStatus.DONE)
+        # sanitized failure was posted: retry counted, no raw output stored
+        self.assertEqual((t.status,t.retries),(TaskStatus.PENDING,1))
+        self.assertNotIn(marker,t.error); self.assertIn("422",t.error)
+        srv.shutdown()
+
+    def test_worker_client_once_exit_nonzero_on_rejection(self):
+        import subprocess, sys
+        q=TaskQueue(); q.add("A","p")
+        srv,base=self._srv(q)
+        marker="SECRET-MARKER-"
+        out=subprocess.run([sys.executable,"worker_client.py","--hub",base,
+            "--worker","muse-2","--once","--command",
+            f"python3 -c \"print('{marker}'*4000)\""],
+            capture_output=True,text=True,timeout=60)
+        srv.shutdown()
+        self.assertNotEqual(out.returncode,0)
+        self.assertIn("422",out.stderr)
+        self.assertNotIn(marker,out.stdout+out.stderr)

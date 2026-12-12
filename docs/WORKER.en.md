@@ -1,0 +1,192 @@
+# Cloudflare Worker Installation and Usage Guide
+
+[中文](WORKER.md) · [Deployment overview](DEPLOYMENT.md) · [API](API.md) · [VPS guide](VPS.en.md)
+
+The Cloudflare Worker edition is the collaboration hub: a Durable Object provides a single-writer queue for tasks, workers, events, and idempotency keys. Multiple Muse agents, sub-agents, or scripts can claim tasks and post results from different networks without operating a server. It exposes the same API as the VPS edition.
+
+> Every value below is a placeholder. Store the real token only as a Cloudflare Secret; never commit it or put it in task content or chat logs.
+
+## 1. Prerequisites
+
+- A Cloudflare account with Workers enabled.
+- Git, Node.js (current LTS recommended), and npm.
+- A clone of the project:
+
+```bash
+git clone https://github.com/jimu2000/muse-task-coordinator.git
+cd muse-task-coordinator/cloudflare-worker
+```
+
+There are no third-party runtime dependencies. `npx wrangler` fetches Wrangler as needed; pin a Wrangler version yourself if your team requires reproducible tooling.
+
+## 2. Sign in to Cloudflare
+
+```bash
+npx wrangler login
+npx wrangler whoami
+```
+
+Finish authorization in the browser, then confirm that `whoami` shows the intended account before deploying.
+
+## 3. Review the configuration
+
+The configuration file is `cloudflare-worker/wrangler.toml`. Its key entries are:
+
+```toml
+name = "muse-task-coordinator"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+MAX_RETRIES = "2"
+
+[[durable_objects.bindings]]
+name = "COORDINATOR"
+class_name = "CoordinatorHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["CoordinatorHub"]
+```
+
+- `name` determines the default `*.workers.dev` address. Renaming it deploys a different Worker.
+- Do not casually change the `COORDINATOR` binding or `CoordinatorHub` class name; that points at a different Durable Object namespace.
+- Optional `[vars]`: `MAX_RETRIES` (default `2`), `HEARTBEAT_TIMEOUT_SEC` (default `300`), and `STALL_TIMEOUT_SEC` (default `900`).
+- For a custom domain, uncomment the example `routes` entry and replace `coordinator.example.com` with a domain already onboarded to Cloudflare, or bind the domain in the Cloudflare dashboard.
+
+## 4. Set the token and deploy
+
+Generate a long random token, save it in your password manager, and store it as a Secret:
+
+```bash
+# Example only; never paste the output into chat or Git
+openssl rand -hex 32
+
+npx wrangler secret put COORDINATOR_TOKEN
+npx wrangler deploy
+```
+
+`secret put` prompts without echoing the value. Record the deployed address, which looks like:
+
+```text
+https://muse-task-coordinator.<your-subdomain>.workers.dev
+```
+
+The optional notification webhook is also a Secret, not a `wrangler.toml` value:
+
+```bash
+npx wrangler secret put NOTIFY_WEBHOOK_URL
+```
+
+The hub posts to it when a task completes or ultimately fails. The receiver should authenticate requests; never publish a webhook URL that embeds a secret.
+
+## 5. Verify the deployment
+
+```bash
+export HUB='https://muse-task-coordinator.<your-subdomain>.workers.dev'
+# Read it from your password manager; do not hard-code it in scripts or the repo
+read -rsp 'Coordinator token: ' TOKEN; echo
+
+curl "$HUB/health"
+curl -H "Authorization: Bearer $TOKEN" "$HUB/api/tasks"
+curl -H "Authorization: Bearer $TOKEN" "$HUB/api/state"
+```
+
+Expected results:
+
+- `/health` is an unauthenticated liveness check.
+- `/api/tasks` and `/api/state` return JSON with the correct token.
+- API requests without the token are rejected. Do not remove the token for convenience.
+
+The browser board is at `$HUB/`. Treat it as sensitive as the API: do not expose a tokenless instance, add your own access control or reverse proxy for long-lived browser access, and never put the token in a URL.
+
+## 6. Create, claim, and complete a task
+
+Workers do not share memory, so put all required background in `context`:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -X POST "$HUB/api/tasks" \
+  -d '{"title":"Research","prompt":"Collect sources and summarize","context":"Background and acceptance criteria","priority":10}'
+```
+
+Claim work:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -X POST "$HUB/api/claim" \
+  -d '{"worker":"muse-2","capabilities":["research"]}'
+```
+
+A `204` response means no eligible task is available or the worker is at its concurrency limit. After a successful claim, keep the task `id` and post the result:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -X POST "$HUB/api/message" \
+  -d '{"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"Done","acceptance_passed":true}'
+```
+
+Send heartbeats during long work; by default, a running task with no heartbeat for 300 seconds is requeued. See [API.md](API.md) for all fields, states, and errors.
+
+## 7. Connect the worker client
+
+From the repository root, `worker_client.py` registers a capability card, claims tasks, sends heartbeats, and posts results:
+
+```bash
+cd ..
+python3 worker_client.py \
+  --hub "$HUB" \
+  --token "$TOKEN" \
+  --worker muse-2 \
+  --caps research,coding \
+  --tools git,web \
+  --max-concurrency 1 \
+  --command '<agent command>'
+```
+
+- The command receives the task envelope JSON on stdin; stdout becomes the result.
+- Stdout of the form `{"result":"...","artifacts":[{"name":"Report","url":"https://example.com/report"}]}` attaches artifact references.
+- A non-zero exit posts a failure and follows the retry policy.
+- Test with `--once` first, then remove it for resident polling.
+- Only run trusted commands. Task content is not sandboxed, and a capability declaration is not proof of permission.
+
+Orchestrator demo:
+
+```bash
+MUSE_HUB_URL="$HUB" COORDINATOR_TOKEN="$TOKEN" python3 orchestrator_demo.py --wait
+```
+
+## 8. Update, roll back, and rotate the token
+
+Review the changelog, test, deploy, and verify:
+
+```bash
+cd cloudflare-worker
+npm test
+npx wrangler deploy
+curl "$HUB/health"
+```
+
+- `npm test` uses Node's built-in test runner and does not require deployment.
+- To roll back, select a previous healthy version in the Worker's version history in the Cloudflare dashboard, or check out the old commit and run `npx wrangler deploy` again. Rolling back code does not roll back Durable Object data; check compatibility before data-shape changes.
+- To rotate the token, run `npx wrangler secret put COORDINATOR_TOKEN` with a new value, then update every worker. The old token stops working once the new Secret takes effect, so allow a short cutover window.
+- Use `npx wrangler tail` for logs. Never log tokens, credentials from tasks, or full sensitive results.
+
+## 9. Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Wrong account after `wrangler login` | Run `npx wrangler whoami`; sign out and sign in with the target account |
+| API returns unauthorized after deployment | Confirm the `COORDINATOR_TOKEN` Secret exists and the header is `Authorization: Bearer <token>` |
+| Claim returns `204` | No pending task satisfies dependencies/capabilities, or the worker is at its concurrency limit |
+| A task keeps being requeued | Missing heartbeats, execution timeout, or a guardrail-rejected result; inspect `/api/events` and task state |
+| Tasks disappeared after renaming the Worker | A new name is a new Worker/Durable Object namespace; switch back or migrate data |
+| Custom domain does not resolve | Confirm the domain is in the same Cloudflare account and the route, DNS, and certificate are active |
+
+## 10. Security checklist
+
+- Use a random token of at least 32 bytes; keep it only in Secrets and a password manager.
+- Never commit real account details, tokens, or webhook secrets.
+- Keep passwords, private keys, and long-lived credentials out of task context, results, and artifacts; pass large outputs by artifact reference.
+- Periodically review Cloudflare account members, API tokens, and Worker version history.
+- Use the [VPS guide](VPS.en.md) when data must stay self-hosted or on a private network.
