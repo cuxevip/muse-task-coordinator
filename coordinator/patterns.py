@@ -281,8 +281,11 @@ def retry_delay(attempt, *, base=5.0, cap=300.0, retry_after=None, seed=""):
         return max(0.0, min(retry_after, cap))
     delay = min(cap, base * (2 ** min(attempt, 62)))
     if seed:
-        frac = int(hashlib.sha256(f"{seed}:{attempt}".encode()).hexdigest()[:8],
-                   16) / 0xFFFFFFFF
+        # surrogatepass: a seed carrying a lone surrogate hashes
+        # deterministically instead of raising UnicodeEncodeError.
+        frac = int(hashlib.sha256(
+            f"{seed}:{attempt}".encode("utf-8", "surrogatepass"))
+            .hexdigest()[:8], 16) / 0xFFFFFFFF
         delay *= 0.5 + frac  # 0.5x..1.5x, stable per task+attempt
     # Cap again after jitter: 1.5x of an already-capped delay would
     # otherwise exceed cap. min() after round() so rounding up cannot
@@ -374,8 +377,18 @@ def _idempotency_key(run_id, name):
     (and any separator/unicode inside either part) unambiguous, and
     the fixed-length hex digest stays within key length limits
     however long run_id/name are."""
-    payload = json.dumps([str(run_id), str(name)], ensure_ascii=False,
-                         separators=(",", ":")).encode("utf-8")
+    try:
+        payload = json.dumps([str(run_id), str(name)],
+                             ensure_ascii=False,
+                             separators=(",", ":")).encode("utf-8")
+    except UnicodeEncodeError:
+        # Lone surrogate in run_id/name: the ASCII-escaped form
+        # keeps the pair unambiguous (and distinct from its
+        # U+FFFD form) instead of crashing enqueue. Valid text
+        # keeps its existing digest above.
+        payload = json.dumps([str(run_id), str(name)],
+                             ensure_ascii=True,
+                             separators=(",", ":")).encode("utf-8")
     return "pattern-sha256:" + hashlib.sha256(payload).hexdigest()
 
 

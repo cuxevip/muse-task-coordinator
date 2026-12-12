@@ -1,5 +1,6 @@
 import re
-from .queue import TaskStatus
+from .queue import (TaskStatus, normalize_lone_surrogates,
+                    sanitize_text_value)
 
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+|<>])")
 
@@ -36,12 +37,14 @@ def summarize(queue):
         for a in getattr(t, "artifacts", []) or []:
             lines.append(_artifact_line(a))
         lines.append("")
-    return "\n".join(lines)
+    # Encodable output even for a directly-mutated task object.
+    return normalize_lone_surrogates("\n".join(lines))
 
 def summary_dict(queue, version=""):
     """JSON summary for /api/summary (same shape on Python and Worker hubs)."""
     workers=queue.workers()
-    return {"version": version, "counts": queue.counts(),
+    return sanitize_text_value(
+        {"version": version, "counts": queue.counts(),
             "total": len(queue.all()),
             "workers": {"total": len(workers),
                         "online": sum(1 for w in workers if w["online"]),
@@ -73,4 +76,4 @@ def summary_dict(queue, version=""):
                        "created_at": t.created_at, "finished_at": t.finished_at,
                        "updated_at": getattr(t, "updated_at", t.created_at)}
                       for t in queue.all()],
-            "markdown": summarize(queue)}
+            "markdown": summarize(queue)})

@@ -10,7 +10,8 @@ from .queue import (Task, TaskQueue, TaskStatus, recover_artifacts,
                     recover_capabilities, recover_capability_labels,
                     repair_depends_on, MAX_PROCESSED_KEYS,
                     QUOTA_RESETS_AT_MAX,
-                    default_task_ledger, default_progress_ledger)
+                    default_task_ledger, default_progress_ledger,
+                    normalize_lone_surrogates, sanitize_text_value)
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
  id TEXT PRIMARY KEY, title TEXT, prompt TEXT, status TEXT, result TEXT,
@@ -100,9 +101,10 @@ def _delivered_channels(value):
     channels=[]
     if isinstance(value, (list, tuple)):
         for channel in value:
-            if isinstance(channel, str) and channel \
-                    and channel not in channels:
-                channels.append(channel)
+            if isinstance(channel, str) and channel:
+                channel=normalize_lone_surrogates(channel)
+                if channel not in channels:
+                    channels.append(channel)
     return channels
 
 def _safe_depends_on(raw):
@@ -218,32 +220,54 @@ class SQLiteStore:
         with self._lock:
             snap = queue.snapshot()
             try:
+                # Persistence boundary, same U+FFFD rule as ingress
+                # and the envelope: even a directly-mutated task
+                # object cannot brick every save with a lone
+                # surrogate SQLite cannot bind -- the row lands in
+                # the normalized form the envelope ships and load
+                # reads back. Clean values pass through unchanged.
+                def _text(v):
+                    return normalize_lone_surrogates(v) \
+                        if isinstance(v, str) else v
+                def _json(v, **kw):
+                    return json.dumps(sanitize_text_value(v), **kw)
                 def row(t):
-                    return (t.id, t.title, t.prompt, t.status.value, t.result, t.error, t.retries,
-                         t.created_at, t.finished_at, json.dumps(t.depends_on),
-                         getattr(t, "context", ""), getattr(t, "claimed_by", ""),
-                         getattr(t, "heartbeat_at", 0.0), getattr(t, "priority", 0),
-                         getattr(t, "idempotency_key", ""),
-                         json.dumps(getattr(t, "artifacts", []) or [], ensure_ascii=False),
-                         json.dumps(getattr(t, "required_capabilities", []) or []),
-                         getattr(t, "role", "general") or "general",
-                         getattr(t, "expected_output", "") or "",
-                         getattr(t, "acceptance", "") or "",
-                         json.dumps(getattr(t, "budget", {}) or {}, ensure_ascii=False),
-                         json.dumps(getattr(t, "task_ledger", {}) or {}, ensure_ascii=False),
-                         json.dumps(getattr(t, "progress_ledger", {}) or {}, ensure_ascii=False),
+                    return (_text(t.id), _text(t.title), _text(t.prompt),
+                         t.status.value, _text(t.result),
+                         _text(t.error), t.retries,
+                         t.created_at, t.finished_at,
+                         _json(t.depends_on),
+                         _text(getattr(t, "context", "")),
+                         _text(getattr(t, "claimed_by", "")),
+                         getattr(t, "heartbeat_at", 0.0),
+                         getattr(t, "priority", 0),
+                         _text(getattr(t, "idempotency_key", "")),
+                         _json(getattr(t, "artifacts", []) or [],
+                               ensure_ascii=False),
+                         _json(getattr(t, "required_capabilities", [])
+                               or []),
+                         _text(getattr(t, "role", "general")
+                               or "general"),
+                         _text(getattr(t, "expected_output", "") or ""),
+                         _text(getattr(t, "acceptance", "") or ""),
+                         _json(getattr(t, "budget", {}) or {},
+                               ensure_ascii=False),
+                         _json(getattr(t, "task_ledger", {}) or {},
+                               ensure_ascii=False),
+                         _json(getattr(t, "progress_ledger", {}) or {},
+                               ensure_ascii=False),
                          int(getattr(t, "stall_count", 0) or 0),
-                         json.dumps(t.input_request, ensure_ascii=False)
+                         _json(t.input_request, ensure_ascii=False)
                          if getattr(t, "input_request", None) is not None else None,
                          getattr(t, "updated_at", 0.0) or t.created_at,
-                         getattr(t, "claim_id", "") or "",
+                         _text(getattr(t, "claim_id", "") or ""),
                          1 if getattr(t, "notified", False) else 0,
                          # Legacy marker round-trips as NULL until the
                          # create path migrates it to an operator
                          # scope; an explicitly empty creator stays "".
                          None if getattr(t, "created_by_legacy", False)
                          and not getattr(t, "created_by", "")
-                         else getattr(t, "created_by", "") or "",
+                         else _text(getattr(t, "created_by", "") or ""),
                          1 if getattr(t, "notification_recovery_pending",
                                       False) else 0,
                          json.dumps(_delivered_channels(getattr(
@@ -267,7 +291,7 @@ class SQLiteStore:
                 for table, tasks in (("tasks", snap["tasks"]),
                                      ("archived_tasks",
                                       snap.get("archived") or [])):
-                    rows={t.id: row(t) for t in tasks}
+                    rows={_text(t.id): row(t) for t in tasks}
                     hashes={tid: _row_hash(r) for tid, r in rows.items()}
                     committed=self._persisted_rows[table]
                     if committed is None:
@@ -297,12 +321,14 @@ class SQLiteStore:
                     pending_cache[table]=hashes
                 for w in snap["workers"]:
                     self._db.execute("INSERT OR REPLACE INTO workers VALUES (?,?)",
-                                     (w["name"], json.dumps(w, ensure_ascii=False)))
+                                     (_text(w["name"]),
+                                      _json(w, ensure_ascii=False)))
                 all_evs = snap["events"]
                 for e in all_evs:
                     self._db.execute("INSERT OR REPLACE INTO events VALUES (?,?,?,?,?,?)",
-                        (e["seq"], e["ts"], e["type"], e["task_id"], e["worker"],
-                         json.dumps(e["detail"], ensure_ascii=False)))
+                        (e["seq"], e["ts"], _text(e["type"]),
+                         _text(e["task_id"]), _text(e["worker"]),
+                         _json(e["detail"], ensure_ascii=False)))
                 if all_evs:
                     self._db.execute("DELETE FROM events WHERE seq < ?", (all_evs[0]["seq"],))
                 # Exact ordered sync of the retained dedup window, in
@@ -320,9 +346,9 @@ class SQLiteStore:
                 self._db.executemany(
                     "INSERT INTO processed_keys(key, seq, task_id, worker) "
                     "VALUES (?,?,?,?)",
-                    [(k, i,
-                      attribution.get(k, ("", ""))[0],
-                      attribution.get(k, ("", ""))[1])
+                    [(_text(k), i,
+                      _text(attribution.get(k, ("", ""))[0]),
+                      _text(attribution.get(k, ("", ""))[1]))
                      for i, k in enumerate(retained)])
                 self._db.commit()
                 # Only now does the hash cache describe the DB; a
@@ -402,7 +428,7 @@ class SQLiteStore:
             # happens only on an authorized operator replay.
             raw_created_by = r[28] if len(r) > 28 else None
             created_by_legacy = raw_created_by is None
-            created_by = raw_created_by \
+            created_by = normalize_lone_surrogates(raw_created_by) \
                 if isinstance(raw_created_by, str) else ""
             # Pending-notification marker: stored column, or derived
             # for a pre-identity terminal row still undelivered
@@ -445,26 +471,44 @@ class SQLiteStore:
             except Exception:
                 raw_channels = []
             delivered_channels = _delivered_channels(raw_channels)
-            t = Task(title=r[1], prompt=r[2], id=r[0], status=status, result=r[4] or "",
-                     error=r[5] or "", retries=r[6] or 0, created_at=r[7] or time.time(),
+            # Legacy repair, same FFFD rule as ingress: a JSON
+            # column can carry a "\\ud800" escape that loads as a
+            # lone surrogate (plain TEXT columns cannot), which
+            # would then fail every save and envelope encoding.
+            # Normalize on load so the repaired row re-saves and
+            # ships identically. Non-text stored junk passes
+            # through untouched, as before.
+            def _text(v):
+                return normalize_lone_surrogates(v) \
+                    if isinstance(v, str) else v
+            t = Task(title=_text(r[1]), prompt=_text(r[2]), id=r[0],
+                     status=status, result=_text(r[4] or ""),
+                     error=_text(r[5] or ""), retries=r[6] or 0,
+                     created_at=r[7] or time.time(),
                      finished_at=r[8] or 0.0, depends_on=deps,
-                     context=r[10] or "",
-                     claimed_by="" if resumed else (r[11] or ""),
+                     context=_text(r[10] or ""),
+                     claimed_by="" if resumed else _text(r[11] or ""),
                      heartbeat_at=0.0 if resumed else (r[12] or 0.0),
                      priority=r[13] or 0,
-                     idempotency_key=r[14] or "",
+                     idempotency_key=_text(r[14] or ""),
                      artifacts=artifacts,
                      required_capabilities=req_caps,
-                     role=r[17] or "general", expected_output=r[18] or "",
-                     acceptance=r[19] or "",
-                     budget=json.loads(r[20] or "{}"),
-                     task_ledger={**default_task_ledger(), **json.loads(r[21] or "{}")},
-                     progress_ledger={**default_progress_ledger(),
-                                      **json.loads(r[22] or "{}")},
+                     role=_text(r[17] or "general"),
+                     expected_output=_text(r[18] or ""),
+                     acceptance=_text(r[19] or ""),
+                     budget=sanitize_text_value(
+                         json.loads(r[20] or "{}")),
+                     task_ledger=sanitize_text_value(
+                         {**default_task_ledger(),
+                          **json.loads(r[21] or "{}")}),
+                     progress_ledger=sanitize_text_value(
+                         {**default_progress_ledger(),
+                          **json.loads(r[22] or "{}")}),
                      stall_count=r[23] or 0,
-                     input_request=json.loads(r[24]) if r[24] else None,
+                     input_request=sanitize_text_value(
+                         json.loads(r[24])) if r[24] else None,
                      updated_at=r[25] or r[7] or time.time(),
-                     claim_id="" if resumed else (r[26] or ""),
+                     claim_id="" if resumed else _text(r[26] or ""),
                      notified=notified,
                      created_by=created_by,
                      created_by_legacy=created_by_legacy,
@@ -519,10 +563,16 @@ class SQLiteStore:
                             "field": "worker_tools",
                             "kept": len(w["tools"]),
                             "dropped": tool_dropped}))
+                w=sanitize_text_value(w); w["name"]=name
                 q._workers[name]=w
             except Exception: pass
-        q._events=[{"seq":r[0],"ts":r[1],"type":r[2],"task_id":r[3] or "",
-                    "worker":r[4] or "","detail":json.loads(r[5] or "{}")} for r in ev_rows]
+        q._events=[{"seq":r[0],"ts":r[1],
+                    "type":normalize_lone_surrogates(r[2])
+                    if isinstance(r[2], str) else r[2],
+                    "task_id":normalize_lone_surrogates(r[3] or ""),
+                    "worker":normalize_lone_surrogates(r[4] or ""),
+                    "detail":sanitize_text_value(
+                        json.loads(r[5] or "{}"))} for r in ev_rows]
         q._event_seq=q._events[-1]["seq"] if q._events else 0
         # Restore the retained window oldest-first (eviction order);
         # a legacy DB holding more than the window (insert-only sync
@@ -535,7 +585,10 @@ class SQLiteStore:
         else:
             key_rows=[]
         q._processed={
-            r[0]: (r[1], r[2])
+            normalize_lone_surrogates(r[0])
+            if isinstance(r[0], str) else r[0]:
+            (normalize_lone_surrogates(r[1]),
+             normalize_lone_surrogates(r[2]))
             if isinstance(r[1], str) and r[1]
             and isinstance(r[2], str) and r[2] else None
             for r in key_rows}

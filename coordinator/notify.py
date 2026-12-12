@@ -24,6 +24,7 @@ on the delivered record (a deconfigured channel is no longer owed).
 """
 import inspect, json, urllib.request
 from .netguard import check_url, urlopen
+from .queue import normalize_lone_surrogates
 
 def _post(url, payload, headers=None):
     check_url(url)  # Bark key / result text must not go plaintext
@@ -59,7 +60,15 @@ class Notifier:
         never silently in "sent". With nothing configured every
         list is empty -- settled, not failed.
         """
-        skip=set(skip_channels or ())
+        # Channel payloads ship the U+FFFD-normalized text, like
+        # the envelope/ledger: a lone surrogate must not ride to
+        # a webhook/Bark/Telegram payload as an escape.
+        title=normalize_lone_surrogates(str(title))
+        body=normalize_lone_surrogates(str(body))
+        event=normalize_lone_surrogates(str(event))
+        task_id=normalize_lone_surrogates(str(task_id))
+        skip={normalize_lone_surrogates(c)
+              for c in (skip_channels or ()) if isinstance(c, str)}
         attempts=[]
         if self.bark_key:
             attempts.append(("bark", f"{self.bark_server}/push",
@@ -170,9 +179,10 @@ def _channel_list(value):
     channels = []
     if isinstance(value, (list, tuple, set)):
         for channel in value:
-            if isinstance(channel, str) and channel \
-                    and channel not in channels:
-                channels.append(channel)
+            if isinstance(channel, str) and channel:
+                channel=normalize_lone_surrogates(channel)
+                if channel not in channels:
+                    channels.append(channel)
     return channels
 
 def notifier_has_custom_entry(notifier):
@@ -186,8 +196,10 @@ def notifier_has_custom_entry(notifier):
 def _task_notification_text(task):
     """(title, body, event) the built-in path sends for a task."""
     ok = task.status.value == "done"
-    return (f"{'✅' if ok else '❌'} {task.title}",
-            (task.result or task.error or "")[:500],
+    return (normalize_lone_surrogates(
+                f"{'✅' if ok else '❌'} {task.title}"),
+            normalize_lone_surrogates(
+                str(task.result or task.error or "")[:500]),
             "task_done" if ok else "task_failed")
 
 def _accepted_kwargs(func, kwargs):

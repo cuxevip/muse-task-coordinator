@@ -107,14 +107,20 @@ function capJsonBytes(str, max) {
   return chars.slice(0, lo).join("");
 }
 // Heartbeat next_action truncation, the shared two-hub rule
-// (Python parity): first the first 500 Unicode code points,
-// then the longest prefix whose JSON serialization fits 512
-// bytes. Both steps cut on code-point boundaries, so a
-// surrogate pair / multi-byte character is never split, and
-// both hubs store the identical prefix (200 Han characters
-// keep 170: 2 quote bytes + 170*3 = 512).
-const capNextAction = (str) =>
-  capJsonBytes([...str].slice(0, 500).join(""), 512);
+// (Python parity): lone surrogate code points are first
+// normalized to U+FFFD (they cannot be UTF-8 encoded, so
+// storing one would break later serialization of the ledger),
+// then the first 500 Unicode code points, then the longest
+// prefix whose JSON serialization fits 512 bytes. The cuts
+// land on code-point boundaries, so a surrogate pair /
+// multi-byte character is never split, and both hubs store
+// the identical prefix (200 Han characters keep 170: 2 quote
+// bytes + 170*3 = 512).
+const capNextAction = (str) => capJsonBytes(
+  [...str].map(c => {
+    const cp = c.codePointAt(0);
+    return cp >= 0xD800 && cp <= 0xDFFF ? "\uFFFD" : c;
+  }).slice(0, 500).join(""), 512);
 // Explicit capacity error for a write that would enlarge the
 // active set past its byte budget. Raised BEFORE anything is
 // written (the whole commit -- tasks, events, workers, any
@@ -312,17 +318,23 @@ function parseReadPage(url) {
   const limit = rawLimit == null ? READ_PAGE_DEFAULT_LIMIT
     : Math.min(Number(rawLimit), READ_PAGE_MAX_LIMIT);
   if (limit < 1) return null;
-  return { limit, offset: rawOffset == null ? 0 : Number(rawOffset) };
+  // An offset past the safe-integer range (a few hundred digits
+  // parse to Infinity) is a controlled 400: echoed into the
+  // response it would produce unparseable JSON.
+  const offset = rawOffset == null ? 0 : Number(rawOffset);
+  if (!Number.isSafeInteger(offset)) return null;
+  return { limit, offset };
 }
 // The page itself is cut by CoordinatorHub.renderBudgetedPage:
 // count limit AND cumulative serialized-body byte budget, with
 // next_offset at the first unreturned task (see READ_PAGE_*).
 // Pagination fields shared by the JSON bounded reads, as a JSON
 // fragment for the chunk-assembled responses.
-const pageFieldsJson = (p) =>
-  `"total":${p.total},"limit":${p.limit},"offset":${p.offset},` +
-  `"has_more":${p.has_more},"next_offset":${p.next_offset},` +
-  `"page_bytes":${p.bytes},"page_byte_budget":${p.byte_budget}`;
+const pageFieldsJson = (p) => JSON.stringify({
+  total: p.total, limit: p.limit, offset: p.offset,
+  has_more: p.has_more, next_offset: p.next_offset,
+  page_bytes: p.bytes, page_byte_budget: p.byte_budget,
+}).slice(1, -1);  // JSON-serialized, never numeric interpolation
 // Archive maintenance request fields (Python archive_terminal /
 // unarchive_tasks validation): limit is an integer in
 // [1, MAX_TASKS]; omitted and explicit null are the same Python
@@ -1057,7 +1069,13 @@ export class CoordinatorHub {
         chunk.map(t => taskPayloadKey(t.id)));
       for (const t of chunk) {
         const rec = records?.get?.(taskPayloadKey(t.id));
-        if (requirePayloads && !isObj(rec)) {
+        // Strict (export) path: the record must carry all three
+        // payload fields with artifacts an array -- a {} record
+        // is corrupt, not an empty body. A complete record with
+        // empty result/error and no artifacts stays valid.
+        if (requirePayloads && !(isObj(rec) &&
+            "result" in rec && "error" in rec &&
+            Array.isArray(rec.artifacts))) {
           const e = new Error(
             `spilled payload record for task ${t.id} is missing ` +
             "or corrupt; aborting instead of rendering an empty " +
@@ -1136,36 +1154,64 @@ export class CoordinatorHub {
   // upstream_results JSON object ({dependency id: {title,
   // result, artifacts}}, one entry per existing dependency),
   // in UTF-8 bytes -- the same measure as the Python hub.
-  // Measured in small batches, dehydrating each batch before the
-  // next, so checking a dependent with thousands of spilled
-  // upstream results never holds them all in memory; the exact
-  // total is returned either way. Entries are retained for the
-  // claim envelope only while the running total stays within
-  // the cap (bounded by it, plus one batch); the moment it
-  // exceeds, they are dropped and only the count continues.
-  // Callers compare against UPSTREAM_MAX_BYTES BEFORE
-  // mutating/saving any lease.
-  async measureUpstream(t, tasks) {
-    const byId = new Map(tasks.map(x => [x.id, x]));
+  // `shared` is the per-claim scan state ({byId, entryBytes,
+  // entries, retainedBytes}): one task index and one
+  // serialized byte count per parent, reused by every
+  // candidate in the scan, so hundreds of candidates sharing
+  // the same parents hydrate/serialize each parent once, not
+  // once per candidate. Measured entries are retained only
+  // while their cumulative size stays within the cap, so the
+  // selected task's envelope usually needs no second read yet
+  // an over-cap scan never accumulates unbounded bodies;
+  // uncached parents are measured in small batches,
+  // dehydrating each batch before the next. The exact total is
+  // returned either way (the all-over-cap 413 reports the first
+  // candidate's exact bytes). Callers compare against
+  // UPSTREAM_MAX_BYTES BEFORE mutating/saving any lease, and
+  // assemble the envelope entries (upstreamEntries) only for
+  // the one selected task.
+  async measureUpstream(t, shared) {
     const upstream = repairDependsOn(t.depends_on)
-      .map(id => byId.get(id)).filter(Boolean);
-    let bytes = 2 + Math.max(0, upstream.length - 1);  // {} + commas
-    let entries = [];
-    for (let i = 0; i < upstream.length; i += 64) {
-      const batch = upstream.slice(i, i + 64);
+      .map(id => shared.byId.get(id)).filter(Boolean);
+    const uncached = upstream.filter(d => !shared.entryBytes.has(d.id));
+    for (let i = 0; i < uncached.length; i += 64) {
+      const batch = uncached.slice(i, i + 64);
       await this.hydratePayloads(batch);
       for (const d of batch) {
         const entry = { title: d.title, result: d.result,
                         artifacts: d.artifacts || [] };
-        bytes += serializedBytes(d.id) + 1 + serializedBytes(entry);
-        if (entries) {
-          if (bytes <= UPSTREAM_MAX_BYTES) entries.push([d.id, entry]);
-          else entries = null;  // over cap: release, keep counting
+        const entryBytes = serializedBytes(d.id) + 1 +
+          serializedBytes(entry);
+        shared.entryBytes.set(d.id, entryBytes);
+        if (shared.retainedBytes + entryBytes <= UPSTREAM_MAX_BYTES) {
+          shared.entries.set(d.id, entry);
+          shared.retainedBytes += entryBytes;
         }
       }
       for (const d of batch) this.dehydratePayload(d);
     }
-    return { bytes, entries };
+    let bytes = 2 + Math.max(0, upstream.length - 1);  // {} + commas
+    for (const d of upstream) bytes += shared.entryBytes.get(d.id);
+    return bytes;
+  }
+  // Assemble the upstream envelope entries for the SELECTED
+  // task only (already measured within the cap): reuse the
+  // entries retained during measurement, hydrating only any
+  // parent that was not retained (retention budget spent on
+  // earlier candidates), in small batches released as read.
+  async upstreamEntries(t, shared) {
+    const upstream = repairDependsOn(t.depends_on)
+      .map(id => shared.byId.get(id)).filter(Boolean);
+    const missing = upstream.filter(d => !shared.entries.has(d.id));
+    for (let i = 0; i < missing.length; i += 64) {
+      const batch = missing.slice(i, i + 64);
+      await this.hydratePayloads(batch);
+      for (const d of batch)
+        shared.entries.set(d.id, { title: d.title, result: d.result,
+                                   artifacts: d.artifacts || [] });
+      for (const d of batch) this.dehydratePayload(d);
+    }
+    return upstream.map(d => [d.id, shared.entries.get(d.id)]);
   }
   upstreamTooLarge(bytes) {
     return json({ error: "upstream_too_large: upstream results " +
@@ -2706,6 +2752,25 @@ export class CoordinatorHub {
     if (principal.role === "worker") return false;
     return !this.env.COORDINATOR_OWNER_TOKEN;
   }
+  // Who may trigger an undelivered terminal notification
+  // without applying a fresh result (no-key recovery replay, or
+  // a deduplicated replay re-notifying): the owner, the
+  // identity-bound terminal executor itself (its token binds
+  // the name, and that name must be the task's claimed_by --
+  // an earlier attempt's key replayed by a different worker
+  // never triggers the terminal executor's delivery), or a
+  // shared/anon principal in trusted mode with no separate
+  // owner token (owner-equivalent there). A shared collaborator
+  // WITH a separate owner token proves no executor identity --
+  // worker names are visible to every token holder -- so
+  // naming the executor is not enough. Python parity
+  // (recovery_authorized + claimed_by check).
+  notificationResendAuthorized(principal, t, workerName) {
+    if (this.ownerAuthorized(principal)) return true;
+    return principal?.role === "worker" &&
+      principal.name === t.claimed_by &&
+      workerName === t.claimed_by;
+  }
   rateLimited(principal, req, create = false) {
     const ip = req.headers.get("cf-connecting-ip") || "";
     const who = principal.name || principal.role;
@@ -2965,11 +3030,14 @@ export class CoordinatorHub {
       const rows = page.rendered.map(r => r.row).join("");
       const evs = events.slice(-30)
         .map(e => `#${e.seq} ${e.type} task=${e.task_id} worker=${e.worker}`).join("\n");
+      const nextPageLink = page.has_more
+        ? ` <a href="/?limit=${page.limit}&amp;offset=` +
+          `${page.next_offset}">下一页</a>` : "";
       const pageNote = page.has_more || page.offset
         ? `<p>第 ${page.count ? page.offset + 1 : page.offset}–` +
           `${page.offset + page.count} 条 / 共 ${page.total} 条` +
-          `（?limit=&amp;offset= 翻页，按 next_offset 前进；` +
-          `完整报告 GET /api/export.md）</p>` : "";
+          `${nextPageLink}` +
+          `（完整报告 GET /api/export.md）</p>` : "";
       const md = markdownFromChunks(
         page.rendered.map(r => r.md), tasks, page);
       return new Response(`<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5>` +
@@ -3240,30 +3308,40 @@ export class CoordinatorHub {
       // priority candidate's size), with no lease/card/event
       // from this request stored. A direct claim by id still
       // refuses its named over-cap task outright (below).
-      let next = null, upstream = null, firstOverBytes = null;
+      // One task index + per-parent byte cache for the whole
+      // scan (see measureUpstream): shared parents are
+      // hydrated/serialized once however many candidates
+      // depend on them, and only the selected task's upstream
+      // entries are assembled below.
+      const upstreamShared = {
+        byId: new Map(tasks.map(x => [x.id, x])),
+        entryBytes: new Map(), entries: new Map(),
+        retainedBytes: 0 };
+      let next = null, firstOverBytes = null;
       for (const candidate of candidates) {
-        const measured = await this.measureUpstream(candidate, tasks);
-        if (measured.bytes <= UPSTREAM_MAX_BYTES) {
-          next = candidate; upstream = measured; break;
-        }
-        if (firstOverBytes === null) firstOverBytes = measured.bytes;
+        const bytes = await this.measureUpstream(candidate,
+                                                 upstreamShared);
+        if (bytes <= UPSTREAM_MAX_BYTES) { next = candidate; break; }
+        if (firstOverBytes === null) firstOverBytes = bytes;
       }
       if (!next)
         return this.upstreamTooLarge(firstOverBytes);
+      const upstreamEntries =
+        await this.upstreamEntries(next, upstreamShared);
       next.status = "running"; next.claimed_by = worker;
       next.claim_id = crypto.randomUUID(); next.notified = false;
       next.cascade_failed = false;
       next.heartbeat_at = now(); next.updated_at = now();
       next.progress_ledger = { ...next.progress_ledger, stalled: false };
       this.record(events, "task_claimed", next.id, next.claimed_by);
-      // Upstream envelope: reuse the entries the measurement
-      // retained (within the cap); hydrate only the claimed
-      // task itself, capture the envelope, then release its
-      // payload so the commit below neither reads nor rewrites
-      // any spilled payload.
+      // Upstream envelope: entries assembled above for the
+      // selected task only; hydrate only the claimed task
+      // itself, capture the envelope, then release its payload
+      // so the commit below neither reads nor rewrites any
+      // spilled payload.
       await this.hydratePayload(next);
       const claimEnvelope =
-        envelopeWithUpstream(next, tasks, upstream.entries);
+        envelopeWithUpstream(next, tasks, upstreamEntries);
       this.dehydratePayload(next);
       // Card and lease commit atomically; a capacity refusal
       // discards both (the card never reaches storage).
@@ -3450,6 +3528,11 @@ export class CoordinatorHub {
       }
       if (!t) return json({ ok: false }, 404);
       let deduplicated = false;
+      // A deduplicated/recovery replay may re-trigger an
+      // undelivered terminal notification only for an
+      // authorized principal (notificationResendAuthorized);
+      // a fresh result's first notification is never gated.
+      let notificationResend = false;
       let extraEntries = {};  // e.g. processed idempotency key, same commit
       // Worker-card write for THIS request only (direct-claim
       // registration / terminal counter), committed explicitly
@@ -3589,9 +3672,14 @@ export class CoordinatorHub {
             // task stays pending, nothing from this request is
             // stored. (Re-claiming one's own running task above
             // takes no new lease and is not re-checked.)
-            const upstream = await this.measureUpstream(t, tasks);
-            if (upstream.bytes > UPSTREAM_MAX_BYTES)
-              return this.upstreamTooLarge(upstream.bytes);
+            const upstreamShared = {
+              byId: new Map(tasks.map(x => [x.id, x])),
+              entryBytes: new Map(), entries: new Map(),
+              retainedBytes: 0 };
+            const upstreamBytes =
+              await this.measureUpstream(t, upstreamShared);
+            if (upstreamBytes > UPSTREAM_MAX_BYTES)
+              return this.upstreamTooLarge(upstreamBytes);
             t.status = "running"; t.claimed_by = w.name;
             t.claim_id = crypto.randomUUID(); t.notified = false;
             t.cascade_failed = false;
@@ -3633,6 +3721,8 @@ export class CoordinatorHub {
           (t.status === "done" || t.status === "failed") &&
           !t.notified && !!body.worker &&
           body.worker === t.claimed_by &&
+          this.notificationResendAuthorized(principal, t,
+                                            body.worker) &&
           !await this.state.storage.get("notified:" + t.id) &&
           (t.notification_recovery_pending ||
            await this.state.storage.get(
@@ -3640,6 +3730,7 @@ export class CoordinatorHub {
         if (notificationRecovery &&
             !(key && (processedEntry?.key === key || legacyRecovery))) {
           deduplicated = true;
+          notificationResend = true;  // authorized above
           this.record(events, "message_deduplicated", t.id,
             body.worker || "",
             { deduplicated: true, notification_recovery: true });
@@ -3652,6 +3743,14 @@ export class CoordinatorHub {
           // never landed before the upgrade (exactly once: the
           // notified:<id> record still gates delivery).
           deduplicated = true;
+          // The idempotent response is always retained; the
+          // resend below is not: only an authorized principal
+          // (owner / identity-bound terminal executor / trusted
+          // shared) triggers it, so a shared collaborator or an
+          // earlier attempt's key holder cannot fire the
+          // terminal executor's pending delivery.
+          notificationResend = this.notificationResendAuthorized(
+            principal, t, body.worker || "");
           if (legacyRecovery)
             extraEntries[entryKey] = { key, task_id: t.id,
               worker: body.worker || "", ts: now(),
@@ -3718,11 +3817,14 @@ export class CoordinatorHub {
       await this.saveTasksAndEvents(tasks, events, extraEntries,
         [], null,
         body.type === "input_required" ? "reserve" : "budget");
-      // Notify after the commit; a deduplicated replay re-triggers
-      // delivery only when no notified record exists yet (crash between
-      // commit and notify), never a second send.
+      // Notify after the commit; a fresh result always gets its
+      // first notification, while a deduplicated/recovery
+      // replay re-triggers delivery only for an authorized
+      // principal and only when no notified record exists yet
+      // (crash between commit and notify), never a second send.
       if (body.type === "result" &&
-          (t.status === "done" || t.status === "failed"))
+          (t.status === "done" || t.status === "failed") &&
+          (!deduplicated || notificationResend))
         await this.notifyOnce(t);
       const out = { ok: true, deduplicated, status: t.status };
       if (body.type === "claim" && t.status === "running" &&

@@ -4,7 +4,9 @@ POLL_INTERVAL_SEC = 0.05  # 队列轮询间隔
 # ===== 配置区结束 =====
 import threading, time, uuid
 from concurrent.futures import ThreadPoolExecutor
-from .queue import TaskStatus, MAX_RETRIES, TERMINAL_STATUSES, merge_artifacts
+from .queue import (TaskStatus, MAX_RETRIES, TERMINAL_STATUSES,
+                    merge_artifacts, normalize_lone_surrogates,
+                    sanitize_text_value)
 from .protocol import validate_result
 from .notify import deliver_task_finished_detailed
 
@@ -40,7 +42,8 @@ class Dispatcher:
                 and task.claimed_by=="dispatcher"
                 and getattr(task,"claim_id","")==claim_id)
     def _commit_failure_locked(self, task, error):
-        task.error=error; task.retries+=1
+        task.error=normalize_lone_surrogates(str(error))
+        task.retries+=1
         task.status=TaskStatus.PENDING if task.retries<=MAX_RETRIES else TaskStatus.FAILED
         task.finished_at=task.updated_at=time.time()
         if task.status==TaskStatus.PENDING:
@@ -98,7 +101,8 @@ class Dispatcher:
                     except ValueError as e:
                         self._commit_failure_locked(task, str(e))
                     else:
-                        task.result=msg["result"]; task.error=""
+                        task.result=sanitize_text_value(msg["result"])
+                        task.error=""
                         task.artifacts=merged
                         task.status=TaskStatus.DONE
                         task.finished_at=task.updated_at=time.time()

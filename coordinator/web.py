@@ -78,7 +78,8 @@ from .notify import (deliver_task_finished_detailed,
 
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
 from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
-                    MAX_UPSTREAM_ENVELOPE_BYTES)
+                    MAX_UPSTREAM_ENVELOPE_BYTES, sanitize_text_value,
+                    normalize_lone_surrogates)
 from .summary import summarize, summary_dict
 
 TEMPLATES = {
@@ -101,7 +102,10 @@ TEMPLATES = {
 }
 
 def _task_dict(t):
-    return {"id": t.id, "title": t.title, "status": t.status.value,
+    # Sanitized output: read routes ship the same U+FFFD-normalized
+    # text the envelope does, never an unencodable lone surrogate.
+    return sanitize_text_value(
+        {"id": t.id, "title": t.title, "status": t.status.value,
             "claimed_by": t.claimed_by,
             # Legacy-marker tasks output "" until migrated (Worker parity)
             "created_by": getattr(t, "created_by", "") or "",
@@ -124,7 +128,7 @@ def _task_dict(t):
                 getattr(t, "notification_recovery_pending", False)),
             "notification_delivered_channels": list(getattr(
                 t, "notification_delivered_channels", []) or []),
-            "updated_at": getattr(t, "updated_at", t.created_at)}
+            "updated_at": getattr(t, "updated_at", t.created_at)})
 
 RATE_LIMIT_PER_MIN = 1200       # per principal+IP; worker poll is ~12/min
 RATE_LIMIT_CREATE_PER_MIN = 600  # task creation, per principal+IP
@@ -138,6 +142,13 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
     # absent) leaves the legacy shared-token mode available.
     identities_configured = worker_tokens is not None and worker_tokens != ""
     identities = parse_worker_tokens(worker_tokens)
+    # Ceiling labels take the same U+FFFD rule as required/
+    # declared capabilities, so all sides of the gate match.
+    for _spec in identities.values():
+        if _spec.get("capabilities") is not None:
+            _spec["capabilities"] = [
+                normalize_lone_surrogates(c)
+                for c in _spec["capabilities"]]
     check_token_strength("COORDINATOR_TOKEN", token)
     check_token_strength("COORDINATOR_OWNER_TOKEN", owner_token)
     all_tokens = [t for t in (token, owner_token) if t] + \
@@ -311,7 +322,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         declared = declared.split(",")
                     if isinstance(declared, (list, tuple)):
                         declared = [c for c in
-                                    (str(x).strip() for x in declared)
+                                    (normalize_lone_surrogates(
+                                        str(x).strip())
+                                     for x in declared)
                                     if c in ceiling]
                     # A non-list declaration is left as-is for the
                     # claim/register validation to refuse (400),
@@ -378,7 +391,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                                for t in queue.all())
                 evs = "\n".join(f"#{e['seq']} {e['type']} task={e['task_id']} worker={e['worker']}"
                                 for e in queue.events(limit=30))
-                self._send(200, f"""<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5>
+                self._send(200, normalize_lone_surrogates(
+                    f"""<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5>
 <title>Muse Task Coordinator</title><h1>任务看板 {queue.counts()}</h1>
 <p>协作者: {html.escape(", ".join(w["name"]+("●" if w["online"] else "○")+"["+",".join(w.get("capabilities") or [])+"]" for w in queue.workers()) or "无")}
 <button onclick="exportMarkdown()">导出汇总报告</button></p>
@@ -393,7 +407,8 @@ async function exportMarkdown() {{
 }}
 </script><table border=1 cellspacing=0 cellpadding=6><tr><th>任务<th>状态<th>执行者<th>结果/产物{rows}</table>
 <h2>事件 Trace</h2><pre>{html.escape(evs)}</pre>
-<pre id="summary">{html.escape(summarize(queue))}</pre>""", "text/html; charset=utf-8")
+<pre id="summary">{html.escape(summarize(queue))}</pre>"""),
+                    "text/html; charset=utf-8")
             else: self._send(404, "{}")
         def do_POST(self):
             path = urlparse(self.path).path
@@ -618,6 +633,25 @@ async function exportMarkdown() {{
                 # the executor's own identity remain the paths.
                 recovery_authorized = principal[0] in ("owner", "worker") \
                     or self._owner_authorized(principal)
+                def resend_authorized(claimed_by):
+                    # The deduplicated-replay resend gate, judged
+                    # against the TERMINAL executor: a bound worker
+                    # identity may trigger only its own terminal
+                    # notification. Worker A replaying its old
+                    # (retry) key after B re-claimed and finished
+                    # the task keeps its idempotent response, but
+                    # must not trigger B's pending delivery --
+                    # having *a* bound identity is not enough.
+                    # The owner and trusted-mode shared/anon (no
+                    # separate owner token) remain authorized, as
+                    # before; an untrusted shared collaborator
+                    # never is.
+                    if principal[0] == "owner":
+                        return True
+                    if principal[0] == "worker":
+                        return bool(claimed_by) \
+                            and principal[1] == claimed_by
+                    return self._owner_authorized(principal)
                 if body.get("type") in ("result", "input_required", "heartbeat") \
                         and not body.get("claim_id") and not (
                             body.get("type") == "result"
@@ -678,17 +712,28 @@ async function exportMarkdown() {{
                 # notification was never delivered (crash before notify);
                 # claim_notification keeps concurrent copies to one send.
                 # A replay-triggered resend is notification recovery,
-                # so it needs the same authorized principal as the
-                # claim_id-less recovery path: a shared collaborator
-                # (owner token separate) presenting even a matching
-                # scoped/legacy key gets its deduplicated response
-                # but does not trigger another executor's pending
+                # so it needs an authorized principal judged against
+                # the terminal executor (resend_authorized above): a
+                # shared collaborator (owner token separate) -- or
+                # worker A replaying its old key after B finished
+                # the task -- presenting even a matching scoped/
+                # legacy key gets its deduplicated response but
+                # does not trigger another executor's pending
                 # delivery. A fresh result applying now is the
                 # original delivery and is never gated here.
                 if t and body.get("type") == "result" and snap \
                         and snap.status.value in ("done", "failed") \
-                        and (not dedup or recovery_authorized):
+                        and (not dedup
+                             or resend_authorized(snap.claimed_by)):
                     notify_snap = queue.claim_notification(t.id)
+                    if notify_snap is not None and dedup \
+                            and not resend_authorized(
+                                notify_snap.claimed_by):
+                        # Re-judged at the moment the notification
+                        # is actually claimed, against that
+                        # snapshot's terminal executor.
+                        queue.release_notification(t.id)
+                        notify_snap = None
                     if notify_snap is not None:
                         if not notifier:
                             # No channel configured: nothing pending,

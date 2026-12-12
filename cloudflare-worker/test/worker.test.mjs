@@ -4010,6 +4010,11 @@ test("heartbeat next_action: 500 code points, then JSON <=512 bytes", async () =
     ["\u{1F600}".repeat(200), "\u{1F600}".repeat(127)],
     ["\u0001".repeat(500), "\u0001".repeat(85)],
     ["汉".repeat(499) + "a", "汉".repeat(170)],
+    // lone surrogates normalize to U+FFFD before truncation
+    // (valid pairs above stay intact)
+    ["\uD800x\uDC00", "\uFFFDx\uFFFD"],
+    ["a".repeat(499) + "\uD800" + "b", "a".repeat(499) + "\uFFFD"],
+    ["\uDC00".repeat(600), "\uFFFD".repeat(170)],
   ];
   for (const [input, expected] of cases) {
     const res = await post(h, "/api/message", { type: "heartbeat",
@@ -4217,6 +4222,28 @@ test("bounded reads: default page hydrates one page, export streams", async () =
                      "/api/summary?offset=x", "/api/state?limit="])
     assert.equal((await get(h, bad)).status, 400, bad);
   assert.equal(counter.keys, 0);
+  // offset past the safe-integer range (309 digits parse to
+  // Infinity) is a 400 on every paged route, never a 200 with
+  // unparseable JSON; the largest safe offset is a valid empty
+  // page whose metadata round-trips through JSON
+  const hugeOffset = "9".repeat(309);
+  for (const route of ["/api/tasks", "/api/summary", "/api/state", "/"])
+    assert.equal((await get(h, `${route}?offset=${hugeOffset}`)).status,
+                 400, route);
+  assert.equal((await get(h,
+    "/api/tasks?offset=9007199254740992")).status, 400);
+  listed = await (await get(h,
+    "/api/tasks?offset=9007199254740991")).json();
+  assert.deepEqual(listed.tasks, []);
+  assert.equal(listed.offset, 9007199254740991);
+  assert.equal(listed.has_more, false);
+  assert.equal(listed.next_offset, null);
+  // board: no JSON fields, but a next-page link generated from
+  // next_offset; the last page has no such link
+  let boardHtml = await (await get(h, "/?limit=2")).text();
+  assert.match(boardHtml, /href="\/\?limit=2&amp;offset=2">下一页<\/a>/);
+  boardHtml = await (await get(h, "/?limit=200&offset=299")).text();
+  assert.doesNotMatch(boardHtml, />下一页<\/a>/);
 
   // summary: whole-queue counts/total, one page of tasks and
   // markdown, one page of payloads hydrated
@@ -4703,4 +4730,192 @@ test("export.md aborts on missing/corrupt spilled payload", async () => {
       if (done) return;
     }
   }, /payload record for task p-11 is missing/);
+
+  // field-missing / malformed-shape records are corrupt too:
+  // {} must not backfill to an empty body and finish cleanly
+  for (const rec of [{}, { result: "", error: "" },
+                     { result: "r", artifacts: [] },
+                     { error: "e", artifacts: [] },
+                     { result: "", error: "", artifacts: "nope" }]) {
+    const badStore = new Map([
+      ["tasks", [spilledDone("a")]],
+      ["task-payload:a", rec],
+    ]);
+    const badRes = await get(hubOfStore(badStore), "/api/export.md");
+    await assert.rejects(badRes.text(),
+      /payload record for task a is missing/,
+      JSON.stringify(rec));
+  }
+  // a complete record with an empty body is valid and exports
+  const emptyStore = new Map([
+    ["tasks", [spilledDone("a")]],
+    ["task-payload:a", { result: "", error: "", artifacts: [] }],
+  ]);
+  const emptyText = await (await get(hubOfStore(emptyStore),
+    "/api/export.md")).text();
+  assert.match(emptyText, /\(a\)/);
+});
+
+test("claim scan reuses parent byte counts, assembles only selected", async () => {
+  // 90 spilled parents x ~49 KB: a dependent on all of them is
+  // over the 4 MiB upstream cap. Three such candidates sharing
+  // the same parents must hydrate/serialize each parent once
+  // per claim, not once per candidate.
+  const parentIds = Array.from({ length: 90 }, (_, i) => `par-${i}`);
+  const payloadOf = (id) => ({ result: "r".repeat(49000),
+    error: "", artifacts: [] });
+  const seed = (extra) => new Map([
+    ["tasks", [...parentIds.map(id => spilledDone(id)), ...extra]],
+    ...parentIds.map(id => ["task-payload:" + id, payloadOf(id)]),
+  ]);
+  // all candidates over cap: 413 with the FIRST candidate's
+  // exact bytes, each parent payload read exactly once
+  let store = seed([0, 1, 2].map(i => baseTask({
+    id: `blocked-${i}`, priority: 10 - i, depends_on: parentIds })));
+  let h = hubOfStore(store);
+  let counter = countPayloadGets(h);
+  let res = await post(h, "/api/claim", { worker: "w" });
+  assert.equal(res.status, 413);
+  const body = await res.json();
+  assert.equal(body.code, "upstream_too_large");
+  assert.equal(body.upstream_bytes, bytesOf(Object.fromEntries(
+    parentIds.map(id => [id, { title: "t",
+      result: "r".repeat(49000), artifacts: [] }]))));
+  assert.equal(counter.keys, 90);
+  for (let i = 0; i < 3; i++)
+    assert.equal(store.get("tasks")
+      .find(x => x.id === `blocked-${i}`).status, "pending");
+  // over-cap candidates skipped in order; only the selected
+  // task's upstream is assembled, from the retained entries,
+  // and the shared measurement is not repeated per candidate
+  store = seed([
+    baseTask({ id: "blocked-a", priority: 10, depends_on: parentIds }),
+    baseTask({ id: "blocked-b", priority: 9, depends_on: parentIds }),
+    baseTask({ id: "child", priority: 1,
+               depends_on: ["par-0", "par-1"] }),
+  ]);
+  h = hubOfStore(store);
+  counter = countPayloadGets(h);
+  res = await post(h, "/api/claim", { worker: "w" });
+  assert.equal(res.status, 200);
+  const claim = await res.json();
+  assert.equal(claim.task.id, "child");
+  assert.deepEqual(Object.keys(claim.upstream_results).sort(),
+    ["par-0", "par-1"]);
+  assert.equal(claim.upstream_results["par-0"].result.length, 49000);
+  assert.equal(counter.keys, 90);  // measured once, entries reused
+});
+
+test("terminal notification resend requires an authorized principal", async () => {
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const SHARED = "shared-token-0123456789abcdef012";
+  const TOK_A = "worker-a-token-0123456789abcdef0";
+  const TOK_B = "worker-b-token-0123456789abcdef0";
+  const bearer = (tok) => ({ authorization: `Bearer ${tok}` });
+  const origFetch = globalThis.fetch;
+  let attempts = 0;
+  // first send of each scenario fails, later sends succeed
+  const failFirst = () => {
+    attempts = 0;
+    globalThis.fetch = async () => {
+      attempts++;
+      return attempts === 1
+        ? new Response("busy", { status: 503 })
+        : new Response("ok");
+    };
+  };
+  try {
+    // shared collaborator + separate owner token: the fresh
+    // result's first notification still fires, but naming the
+    // executor proves nothing -- neither a keyed dedup replay
+    // nor a no-key recovery replay may resend; the owner can
+    failFirst();
+    let h = hub({ COORDINATOR_TOKEN: SHARED,
+      COORDINATOR_OWNER_TOKEN: OWNER,
+      NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    let a = await (await post(h, "/api/tasks",
+      { title: "A", prompt: "p" }, bearer(OWNER))).json();
+    await post(h, "/api/claim", { worker: "w" }, bearer(SHARED));
+    const msg = { type: "result", task_id: a.task.id, worker: "w",
+      ok: true, result: "done", idempotency_key: "authz-1" };
+    assert.equal((await post(h, "/api/message", msg,
+      bearer(SHARED))).status, 200);
+    assert.equal(attempts, 1);  // first notification retained
+    let replay = await post(h, "/api/message",
+      { ...msg, claim_id: "stale" }, bearer(SHARED));
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).deduplicated, true);
+    assert.equal(attempts, 1);  // dedup response, no resend
+    replay = await post(h, "/api/message",
+      { type: "result", task_id: a.task.id, worker: "w",
+        claim_id: "stale", ok: true, result: "done" },
+      bearer(SHARED));
+    assert.equal(replay.status, 409);  // no-key recovery refused
+    assert.equal(attempts, 1);
+    replay = await post(h, "/api/message",
+      { type: "result", task_id: a.task.id, worker: "w",
+        claim_id: "stale", ok: true, result: "done" },
+      bearer(OWNER));
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).deduplicated, true);
+    assert.equal(attempts, 2);  // owner triggers the resend
+    assert.equal(h.store.has("notified:" + a.task.id), true);
+
+    // identity-bound: A's keyed failure retries, B reclaims and
+    // completes; A replaying its old key gets the dedup
+    // response but must not trigger B's pending delivery --
+    // only B (terminal executor) can
+    failFirst();
+    h = hub({ COORDINATOR_OWNER_TOKEN: OWNER,
+      COORDINATOR_WORKER_TOKENS: JSON.stringify(
+        { "worker-a": TOK_A, "worker-b": TOK_B }),
+      NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    a = await (await post(h, "/api/tasks",
+      { title: "B", prompt: "p" }, bearer(OWNER))).json();
+    await post(h, "/api/claim", { worker: "worker-a" }, bearer(TOK_A));
+    await post(h, "/api/message",
+      { type: "result", task_id: a.task.id, worker: "worker-a",
+        ok: false, error: "boom", idempotency_key: "authz-a" },
+      bearer(TOK_A));
+    await post(h, "/api/claim", { worker: "worker-b" }, bearer(TOK_B));
+    const msgB = { type: "result", task_id: a.task.id,
+      worker: "worker-b", ok: true, result: "done",
+      idempotency_key: "authz-b" };
+    assert.equal((await post(h, "/api/message", msgB,
+      bearer(TOK_B))).status, 200);
+    assert.equal(attempts, 1);
+    replay = await post(h, "/api/message",
+      { type: "result", task_id: a.task.id, worker: "worker-a",
+        claim_id: "stale", ok: false, error: "boom",
+        idempotency_key: "authz-a" }, bearer(TOK_A));
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).deduplicated, true);
+    assert.equal(attempts, 1);  // not the terminal executor
+    replay = await post(h, "/api/message",
+      { ...msgB, claim_id: "stale" }, bearer(TOK_B));
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).deduplicated, true);
+    assert.equal(attempts, 2);  // terminal executor resends
+
+    // trusted shared mode (no owner token): the shared
+    // principal is owner-equivalent and may resend, keyed or not
+    failFirst();
+    h = hub({ COORDINATOR_TOKEN: SHARED,
+      NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    a = await (await post(h, "/api/tasks",
+      { title: "C", prompt: "p" }, bearer(SHARED))).json();
+    await post(h, "/api/claim", { worker: "w" }, bearer(SHARED));
+    const msgC = { type: "result", task_id: a.task.id, worker: "w",
+      ok: true, result: "done", idempotency_key: "authz-c" };
+    await post(h, "/api/message", msgC, bearer(SHARED));
+    assert.equal(attempts, 1);
+    replay = await post(h, "/api/message",
+      { type: "result", task_id: a.task.id, worker: "w",
+        claim_id: "stale", ok: true, result: "done" },
+      bearer(SHARED));
+    assert.equal(replay.status, 200);
+    assert.equal(attempts, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

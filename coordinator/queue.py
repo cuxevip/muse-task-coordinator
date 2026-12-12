@@ -15,7 +15,7 @@ QUOTA_REPORT_MAX_AGE_SEC = 7 * 86400  # older/reset-passed report = unknown, ask
 QUOTA_URGENT_PRIORITY = 900   # owner-marked urgent tasks bypass quota yielding
 MAX_UPSTREAM_ENVELOPE_BYTES = 4 * 1024 * 1024  # upstream_results cap (Worker parity)
 # ===== 配置区结束 =====
-import copy, json, math, threading, time, uuid
+import copy, json, math, re, threading, time, uuid
 from .identity import valid_worker_name
 from dataclasses import dataclass, field
 from enum import Enum
@@ -30,11 +30,115 @@ def default_task_ledger():
     return {"known_facts":[],"unknowns":[],"assumptions":[],"plan":[]}
 def default_progress_ledger():
     return {"completion":0,"stalled":False,"next_action":""}
+
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+def normalize_lone_surrogates(text):
+    """Lone surrogate code points -> U+FFFD; valid pairs -> astral.
+
+    A crafted JSON payload ("\\ud800") parses to a Python str that
+    neither UTF-8-encodes nor binds into SQLite, so storing it in
+    a ledger/envelope field poisons every later save and claim
+    encoding. The Worker hub's UTF-8 boundary replaces each lone
+    surrogate with U+FFFD (and a high+low pair is one astral
+    character there, as JSON.parse already yields here); applying
+    the same rule BEFORE storage/truncation keeps the in-memory
+    value, the SQLite row and the shipped envelope identical.
+    Text without surrogates is returned unchanged (same object).
+    """
+    if not isinstance(text, str) or not _SURROGATE_RE.search(text):
+        return text
+    out = []; i = 0; n = len(text)
+    while i < n:
+        code = ord(text[i])
+        if 0xD800 <= code <= 0xDBFF and i + 1 < n \
+                and 0xDC00 <= ord(text[i + 1]) <= 0xDFFF:
+            out.append(chr(0x10000 + ((code - 0xD800) << 10)
+                           + ord(text[i + 1]) - 0xDC00))
+            i += 2
+        elif 0xD800 <= code <= 0xDFFF:
+            out.append("\ufffd"); i += 1
+        else:
+            out.append(text[i]); i += 1
+    return "".join(out)
+
+def sanitize_text_value(value):
+    """normalize_lone_surrogates over a JSON-like value, deep-copied.
+
+    Every string (dict keys included) in dict/list/tuple/set/
+    frozenset containers is normalized; other scalars pass
+    through. Iterative, so a deeply nested ledger/budget cannot
+    blow the recursion limit in the sanitizer itself, and shared
+    or cyclic dict/list references keep their sharing. A cycle
+    routed through an immutable tuple/set cannot be rebuilt (and
+    is not JSON-serializable anyway): the original container is
+    kept for that back-edge instead of looping forever.
+    """
+    if isinstance(value, str):
+        return normalize_lone_surrogates(value)
+    if not isinstance(value, (dict, list, tuple, set, frozenset)):
+        return value
+    memo = {}; in_progress = set()
+    def frame(v):
+        if isinstance(v, dict):
+            children = [x for pair in v.items() for x in pair]
+        else:
+            children = list(v)
+        new = {} if isinstance(v, dict) else [] if isinstance(v, list) \
+            else None
+        if new is not None:
+            memo[id(v)] = new  # cycles resolve to the filling copy
+        in_progress.add(id(v))
+        return [v, new, children, 0, []]
+    stack = [frame(value)]; result = None
+    while stack:
+        orig, new, children, index, acc = stack[-1]
+        if index < len(children):
+            stack[-1][3] = index + 1
+            child = children[index]
+            if isinstance(child, str):
+                acc.append(normalize_lone_surrogates(child))
+            elif isinstance(child, (dict, list, tuple, set, frozenset)):
+                if id(child) in memo:
+                    acc.append(memo[id(child)])
+                elif id(child) in in_progress:
+                    acc.append(child)  # immutable-cycle back-edge
+                else:
+                    stack.append(frame(child))
+            else:
+                acc.append(child)
+            continue
+        if isinstance(orig, dict):
+            for i in range(0, len(acc), 2):
+                new[acc[i]] = acc[i + 1]
+            built = new
+        elif isinstance(orig, list):
+            new.extend(acc); built = new
+        elif isinstance(orig, tuple):
+            built = tuple(acc)
+        elif isinstance(orig, frozenset):
+            built = frozenset(acc)
+        else:
+            built = set(acc)
+        memo[id(orig)] = built
+        in_progress.discard(id(orig))
+        stack.pop()
+        if stack:
+            stack[-1][4].append(built)
+        else:
+            result = built
+    return result
+
 def normalize_ledger(ledger, default):
-    """Ledger dict merged over defaults; non-dict is a caller error."""
+    """Ledger dict merged over defaults; non-dict is a caller error.
+
+    Sanitized before storage: a lone surrogate anywhere in the
+    ledger (next_action included) would otherwise fail the
+    SQLite save and every later envelope encoding.
+    """
     if ledger is None: return default()
     if not isinstance(ledger, dict): raise ValueError("ledger must be an object")
-    return {**default(), **ledger}
+    return sanitize_text_value({**default(), **ledger})
 QUOTA_RESETS_AT_MAX = 253402300799  # 9999-12-31 epoch seconds
 
 def validate_weekly_quota(percent=None, resets_at=None):
@@ -91,7 +195,7 @@ def quota_tier(worker, now=None):
 def normalize_budget(budget):
     if budget is None: return {}
     if not isinstance(budget, dict): raise ValueError("budget must be an object")
-    return dict(budget)
+    return sanitize_text_value(budget)
 
 MAX_ARTIFACTS = 100
 MAX_CAPABILITIES = 64
@@ -103,17 +207,21 @@ def _artifact_entry(item):
     is new (limits apply) or a stored legacy reference being
     recovered/merged (preserved exactly, never clipped -- a clipped
     URL is a broken link, and the stored data predates the limits).
+    The one rewrite is lone surrogates -> U+FFFD: they cannot be
+    stored or shipped at all, on either path.
     """
     if isinstance(item, str):
-        name=url=item.strip()
+        name=url=normalize_lone_surrogates(item.strip())
     elif isinstance(item, dict):
-        url=str(item.get("url") or item.get("ref") or item.get("path") or "").strip()
-        name=str(item.get("name") or url).strip()
+        url=normalize_lone_surrogates(
+            str(item.get("url") or item.get("ref") or item.get("path") or "").strip())
+        name=normalize_lone_surrogates(str(item.get("name") or url).strip())
     else:
         return None
     if not name and not url: return None
     entry={"name":name or url,"url":url}
-    if isinstance(item, dict) and item.get("kind"): entry["kind"]=str(item["kind"])
+    if isinstance(item, dict) and item.get("kind"):
+        entry["kind"]=normalize_lone_surrogates(str(item["kind"]))
     return entry
 
 def _check_artifact_length(entry):
@@ -206,7 +314,9 @@ def _normalize_capabilities(caps, recover=False):
         raise ValueError("capabilities must be a list or comma string")
     out=[]; seen=set()
     for c in caps or []:
-        c=str(c).strip()
+        # Same FFFD rule on both sides of the gate (requirement and
+        # worker declaration), so matching semantics are unchanged.
+        c=normalize_lone_surrogates(str(c).strip())
         if len(c) > 128:
             if not recover:
                 raise ValueError("capability label too long")
@@ -241,7 +351,7 @@ def recover_capability_labels(caps):
     if not isinstance(caps, (list, tuple, set)): return []
     out=[]; seen=set()
     for c in caps:
-        c=str(c).strip()
+        c=normalize_lone_surrogates(str(c).strip())
         if c and c not in seen: seen.add(c); out.append(c)
     return out
 
@@ -267,7 +377,7 @@ def normalize_depends_on(depends_on):
     for dep in depends_on:
         if not isinstance(dep, str) or not dep.strip():
             raise ValueError("depends_on must be a list of task ids")
-        dep=dep.strip()
+        dep=normalize_lone_surrogates(dep.strip())
         if dep not in seen: seen.add(dep); out.append(dep)
     return out
 
@@ -312,9 +422,32 @@ class UpstreamTooLarge(ValueError):
 
 def upstream_result_entry(task):
     """One upstream_results entry, shared by the envelope builder and
-    the claim-path size check so both measure exactly what ships."""
-    return {"title": task.title, "result": task.result,
-            "artifacts": list(getattr(task, "artifacts", []) or [])}
+    the claim-path size check so both measure exactly what ships.
+    Sanitized here too, so even a directly-mutated/legacy parent
+    title/result/artifacts meter and ship as the same encodable
+    text instead of failing UTF-8 encoding after a lease."""
+    return sanitize_text_value(
+        {"title": task.title, "result": task.result,
+         "artifacts": list(getattr(task, "artifacts", []) or [])})
+
+def _upstream_contribution_bytes(dep, entry):
+    """Exact bytes one `"dep":entry` pair adds to upstream_results,
+    including its comma slot: for n>=1 entries the object total is
+    1 + sum(contributions) (the {} plus n-1 commas, folded in)."""
+    return 1 \
+        + len(json.dumps(dep, ensure_ascii=False,
+                         separators=(",", ":")).encode("utf-8")) \
+        + 1 \
+        + len(json.dumps(entry, ensure_ascii=False,
+                         separators=(",", ":")).encode("utf-8"))
+
+def _upstream_dep_bytes(dep, task):
+    """Contribution bytes for one upstream task id -- the unit
+    claim_next caches per scan, so a parent shared by many ready
+    candidates is serialized once per claim, not once per
+    candidate."""
+    return _upstream_contribution_bytes(
+        normalize_lone_surrogates(dep), upstream_result_entry(task))
 
 def _upstream_envelope_bytes(upstream_results, stop_over_cap=False):
     """Compact-JSON byte size of the upstream_results object.
@@ -332,14 +465,11 @@ def _upstream_envelope_bytes(upstream_results, stop_over_cap=False):
     meters in full (stop_over_cap=False), matching the Worker's
     exact upstream_bytes.
     """
-    total = 2  # the enclosing {}
-    for index, (dep, entry) in enumerate(upstream_results.items()):
-        total += (1 if index else 0) \
-            + len(json.dumps(dep, ensure_ascii=False,
-                             separators=(",", ":")).encode("utf-8")) \
-            + 1 \
-            + len(json.dumps(entry, ensure_ascii=False,
-                             separators=(",", ":")).encode("utf-8"))
+    if not upstream_results:
+        return 2  # {}
+    total = 1
+    for dep, entry in upstream_results.items():
+        total += _upstream_contribution_bytes(dep, entry)
         if stop_over_cap and total > MAX_UPSTREAM_ENVELOPE_BYTES:
             return total
     return total
@@ -363,12 +493,13 @@ def repair_depends_on(value):
     """
     if value is None: return [], 0
     if isinstance(value, str):
-        return ([value.strip()], 0) if value.strip() else ([], 1)
+        return ([normalize_lone_surrogates(value.strip())], 0) \
+            if value.strip() else ([], 1)
     if not isinstance(value, (list, tuple)): return [], 1
     out=[]; seen=set(); dropped=0
     for dep in value:
         if isinstance(dep, str) and dep.strip():
-            dep=dep.strip()
+            dep=normalize_lone_surrogates(dep.strip())
             if dep not in seen: seen.add(dep); out.append(dep)
         else:
             dropped+=1
@@ -519,7 +650,18 @@ class TaskQueue:
     def record_event(self, type, task_id="", worker="", detail=None):
         with self._lock:
             self._event_seq+=1
-            detail=dict(detail or {})
+            # Sanitize before storage: a lone surrogate in the
+            # detail/worker/task_id (e.g. a forged message naming
+            # one) must not poison the event trace's save/encoding
+            # -- and is preserved as U+FFFD instead of the whole
+            # detail being dropped as "unserializable".
+            detail=sanitize_text_value(dict(detail or {}))
+            type=normalize_lone_surrogates(type) \
+                if isinstance(type, str) else type
+            task_id=normalize_lone_surrogates(task_id) \
+                if isinstance(task_id, str) else task_id
+            worker=normalize_lone_surrogates(worker) \
+                if isinstance(worker, str) else worker
             try:
                 size=len(json.dumps(detail, ensure_ascii=False, default=str).encode())
             except Exception:
@@ -553,7 +695,17 @@ class TaskQueue:
         stopped by the terminal/claim check instead of the dedup
         record.
         """
+        # Keys are normalized at every entry point below (mark /
+        # was / attribution / migrate), so a key carrying a lone
+        # surrogate stores and replays as its U+FFFD form instead
+        # of failing the processed_keys SQLite binding.
+        key=normalize_lone_surrogates(key) \
+            if isinstance(key, str) else key
         if not key: return True
+        task_id=normalize_lone_surrogates(task_id) \
+            if isinstance(task_id, str) else task_id
+        worker=normalize_lone_surrogates(worker) \
+            if isinstance(worker, str) else worker
         with self._lock:
             if key in self._processed: return False
             self._processed[key]=(task_id, worker) \
@@ -562,6 +714,8 @@ class TaskQueue:
                 del self._processed[next(iter(self._processed))]
             return True
     def was_processed(self, key):
+        if isinstance(key, str):
+            key=normalize_lone_surrogates(key)
         with self._lock: return bool(key) and key in self._processed
     def processed_attribution(self, key):
         """(task_id, worker) bound in key's own record, or None.
@@ -570,6 +724,8 @@ class TaskQueue:
         bare key): it binds neither task nor executor and must never
         be migrated or used as a global dedup on separate evidence.
         """
+        if isinstance(key, str):
+            key=normalize_lone_surrogates(key)
         with self._lock:
             value=self._processed.get(key) if key else None
             if isinstance(value, tuple) and len(value)==2 \
@@ -586,6 +742,10 @@ class TaskQueue:
         time, and its attribution rides along. False when old is
         absent or new already present (nothing renamed).
         """
+        if isinstance(old, str):
+            old=normalize_lone_surrogates(old)
+        if isinstance(new, str):
+            new=normalize_lone_surrogates(new)
         with self._lock:
             if old not in self._processed or new in self._processed:
                 return False
@@ -599,7 +759,7 @@ class TaskQueue:
             role="general", expected_output="", acceptance="", budget=None,
             task_ledger=None, progress_ledger=None, stall_count=0,
             input_request=None, created_by=""):
-        key=str(idempotency_key or "")
+        key=normalize_lone_surrogates(str(idempotency_key or ""))
         # No length check yet: a stored legacy key may exceed the
         # current 256-char limit, and an authorized replay of that
         # exact key must return the original task (below). The
@@ -608,6 +768,13 @@ class TaskQueue:
         # Type/length validation before storing anything: a numeric title
         # used to poison the board (html.escape 500 forever), priority
         # 1e999 crashed, unbounded priority starved every other task.
+        # Every envelope text field is normalized before storage
+        # (lone surrogates -> U+FFFD, valid pairs -> astral), and
+        # the length/required checks judge the stored form: a raw
+        # surrogate title/prompt/context/role/... would otherwise
+        # fail the SQLite save and every envelope encoding, the
+        # same poisoning as heartbeat next_action.
+        cleaned={}
         for fname, value, cap in (("title", title, 500), ("prompt", prompt, 200000),
                                   ("context", context, 500000),
                                   ("role", role, 64),
@@ -615,8 +782,16 @@ class TaskQueue:
                                   ("acceptance", acceptance, 10000)):
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"{fname} must be a string")
+            value=normalize_lone_surrogates(value) \
+                if isinstance(value, str) else value
             if value and len(value) > cap:
                 raise ValueError(f"{fname} exceeds {cap} characters")
+            cleaned[fname]=value
+        title, prompt, context = (cleaned["title"], cleaned["prompt"],
+                                  cleaned["context"])
+        role, expected_output, acceptance = (
+            cleaned["role"], cleaned["expected_output"],
+            cleaned["acceptance"])
         if not str(title or "").strip():
             raise ValueError("title is required")
         if isinstance(priority, bool) or not isinstance(priority, (int, float)) \
@@ -635,8 +810,9 @@ class TaskQueue:
                task_ledger=normalize_ledger(task_ledger, default_task_ledger),
                progress_ledger=normalize_ledger(progress_ledger, default_progress_ledger),
                stall_count=int(stall_count or 0),
-               created_by=str(created_by or ""),
-               input_request=dict(input_request) if isinstance(input_request, dict) else None)
+               created_by=normalize_lone_surrogates(str(created_by or "")),
+               input_request=sanitize_text_value(input_request)
+               if isinstance(input_request, dict) else None)
         # Idempotency keys are scoped to the creating principal: another
         # creator reusing/guessing the same key gets its own task, never
         # this task's envelope, and cannot pre-claim the key. The one
@@ -721,7 +897,8 @@ class TaskQueue:
             return t
     def get_by_idempotency_key(self, key):
         with self._lock:
-            tid=self._idem.get(str(key or ""))
+            tid=self._idem.get(
+                normalize_lone_surrogates(str(key or "")))
             if not tid: return None
             return self._tasks.get(tid) or self._archived.get(tid)
     def get(self, tid):
@@ -781,10 +958,44 @@ class TaskQueue:
         self._notification_channel_unpersisted.pop(t.id, None)
         t.heartbeat_at=t.updated_at=time.time()
         if isinstance(getattr(t,"progress_ledger",None),dict):
-            t.progress_ledger={**default_progress_ledger(),
-                               **t.progress_ledger,"stalled":False}
+            t.progress_ledger=sanitize_text_value(
+                {**default_progress_ledger(),
+                 **t.progress_ledger,"stalled":False})
         self.record_event("task_claimed",t.id,worker=worker)
-    def _check_upstream_locked(self, t, worker):
+    def _upstream_total_locked(self, t, cache=None, stop_over_cap=False):
+        """Exact upstream_results byte total for t, from per-dep
+        contribution bytes.
+
+        `cache` is one claim scan's {dep_id: contribution} map:
+        a parent shared by many ready candidates is serialized
+        ONCE per scan and every later candidate just sums cached
+        integers -- the scan never assembles an upstream dict or
+        envelope for a candidate it has not selected. The cache
+        lives only for the scan, under the queue lock, so no
+        parent can change between metering and selection.
+        stop_over_cap returns as soon as the running total passes
+        the cap (a lower bound proving oversize, never reported);
+        deps past that point are not serialized until some
+        candidate (or the exact first-candidate total) needs them.
+        Only active dependencies count, matching the claim gate,
+        deduped exactly as the envelope's upstream_results object.
+        """
+        deps=[dep for dep in dict.fromkeys(t.depends_on or [])
+              if dep in self._tasks]
+        if not deps:
+            return 2  # {}
+        total=1
+        for dep in deps:
+            contribution=cache.get(dep) if cache is not None else None
+            if contribution is None:
+                contribution=_upstream_dep_bytes(dep, self._tasks[dep])
+                if cache is not None:
+                    cache[dep]=contribution
+            total+=contribution
+            if stop_over_cap and total > MAX_UPSTREAM_ENVELOPE_BYTES:
+                return total
+        return total
+    def _check_upstream_locked(self, t, worker, cache=None):
         """Refuse a fresh claim whose upstream envelope is oversize.
 
         Runs inside the claim critical section, before _claim_locked
@@ -792,34 +1003,31 @@ class TaskQueue:
         UpstreamTooLarge with the task still pending and no claim_id
         created, instead of leasing first and failing while encoding
         the envelope (which stranded the task running with the
-        client never receiving the lease). Only active dependencies
-        count, matching the claim gate (every parent done in the
-        active set) and deduping repeated ids exactly as the
-        envelope's upstream_results object does.
+        client never receiving the lease). The total is metered in
+        full (exact upstream_bytes), reusing the scan cache when
+        claim_next already measured some of these parents.
         """
-        try:
-            check_upstream_envelope_size({
-                dep: upstream_result_entry(self._tasks[dep])
-                for dep in (t.depends_on or []) if dep in self._tasks})
-        except UpstreamTooLarge as e:
+        total=self._upstream_total_locked(t, cache=cache)
+        if total > MAX_UPSTREAM_ENVELOPE_BYTES:
+            e=UpstreamTooLarge(total)
             self.record_event(
                 "task_claim_rejected", t.id, worker=worker,
                 detail={"reason": "upstream_too_large",
                         "upstream_bytes": e.upstream_bytes,
                         "limit_bytes": MAX_UPSTREAM_ENVELOPE_BYTES})
-            raise
-    def _upstream_oversize_locked(self, t):
+            raise e
+    def _upstream_oversize_locked(self, t, cache=None):
         """True when t's upstream envelope exceeds the cap.
 
         Early-stopping probe for claim_next's skip scan: it proves
         oversize without metering (or reporting) the full total of
-        every skipped candidate on every poll. No event and no
-        lease: a skipped candidate stays pending exactly as found.
+        every skipped candidate on every poll, reusing the scan's
+        per-parent byte cache. No event and no lease: a skipped
+        candidate stays pending exactly as found.
         """
-        return _upstream_envelope_bytes({
-            dep: upstream_result_entry(self._tasks[dep])
-            for dep in (t.depends_on or []) if dep in self._tasks},
-            stop_over_cap=True) > MAX_UPSTREAM_ENVELOPE_BYTES
+        return self._upstream_total_locked(
+            t, cache=cache, stop_over_cap=True) \
+            > MAX_UPSTREAM_ENVELOPE_BYTES
     def rollback_claim(self, tid, worker, claim_id):
         """Undo exactly the lease (tid, worker, claim_id) -> pending.
 
@@ -1021,10 +1229,17 @@ class TaskQueue:
             # event below when nothing fits) keeps it auditable.
             first_oversize = None
             skipped_oversize = 0
+            # One per-parent byte cache for the whole scan: shared
+            # upstream results serialize once per claim however
+            # many candidates depend on them, candidates are
+            # judged by summing cached integers, and the envelope
+            # itself is assembled only for the selected task
+            # (by the caller, after this returns it).
+            upstream_cache = {}
             for t in self._ready_locked(caps):
                 if self._quota_yield_reason_locked(worker, t, context):
                     continue
-                if self._upstream_oversize_locked(t):
+                if self._upstream_oversize_locked(t, upstream_cache):
                     if first_oversize is None:
                         first_oversize = t
                     skipped_oversize += 1
@@ -1046,8 +1261,12 @@ class TaskQueue:
                 # hub) instead of a silent 204, exact-metering the
                 # first such candidate for the structured response.
                 # _check_upstream_locked records the rejection event
-                # and raises before any lease is saved.
-                self._check_upstream_locked(first_oversize, worker)
+                # and raises before any lease is saved. It reuses
+                # the scan cache, serializing only the first
+                # candidate's parents the early-stopping probe had
+                # not needed yet, for its exact total.
+                self._check_upstream_locked(
+                    first_oversize, worker, cache=upstream_cache)
                 # Unreachable under the lock (the probe just proved
                 # oversize); if it ever fit, claim it rather than
                 # dropping a claimable task on the floor.
@@ -1097,12 +1316,14 @@ class TaskQueue:
             self._notification_claims.add(tid)
             return copy.deepcopy(t)
     def _record_delivered_channels_locked(self, t, channels):
-        merged=list(getattr(t, "notification_delivered_channels", [])
-                    or [])
+        merged=[normalize_lone_surrogates(c) for c in
+                (getattr(t, "notification_delivered_channels", [])
+                 or []) if isinstance(c, str) and c]
         for channel in channels or []:
-            if isinstance(channel, str) and channel \
-                    and channel not in merged:
-                merged.append(channel)
+            if isinstance(channel, str) and channel:
+                channel=normalize_lone_surrogates(channel)
+                if channel not in merged:
+                    merged.append(channel)
         t.notification_delivered_channels=merged
         return merged
     def complete_notification(self, tid, delivered_channels=None,
@@ -1422,8 +1643,10 @@ class TaskQueue:
                 w["capabilities"]=normalize_capabilities(capabilities)
             if tools is not None:
                 w["tools"]=normalize_capabilities(tools)
-            if model_tier is not None: w["model_tier"]=str(model_tier)
-            if cost_level is not None: w["cost_level"]=str(cost_level)
+            if model_tier is not None:
+                w["model_tier"]=normalize_lone_surrogates(str(model_tier))
+            if cost_level is not None:
+                w["cost_level"]=normalize_lone_surrogates(str(cost_level))
             if max_concurrency is not None: w["max_concurrency"]=max_concurrency
             self._apply_quota_report_locked(
                 w, weekly_free_quota_percent,
@@ -1431,7 +1654,9 @@ class TaskQueue:
             w.setdefault("capabilities",[]); w.setdefault("tools",[])
             w.setdefault("model_tier","unknown"); w.setdefault("cost_level","unknown")
             w.setdefault("max_concurrency",1)
-            w.update(meta=dict(meta or {}) if meta is not None else w.get("meta",{}), last_seen=now)
+            w.update(meta=sanitize_text_value(dict(meta or {}))
+                     if meta is not None else w.get("meta",{}),
+                     last_seen=now)
             self._workers[name]=w; out=self._worker_dict_locked(w, now)
             if is_new: self.record_event("worker_registered", worker=name,
                                          detail={"capabilities":normalize_capabilities(capabilities)})
@@ -1886,7 +2111,8 @@ class TaskQueue:
                 for t in self._tasks.values():
                     if pid in (t.depends_on or []) and t.status in (TaskStatus.PENDING, TaskStatus.INPUT_REQUIRED):
                         t.status=TaskStatus.FAILED
-                        t.error=f"dependency {pid} {reason}"
+                        t.error=normalize_lone_surrogates(
+                            f"dependency {pid} {reason}")
                         t.finished_at=now; t.updated_at=now
                         t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
                         t.input_request=None
@@ -1913,8 +2139,10 @@ class TaskQueue:
             if t is None: return None
             if t.status!=TaskStatus.INPUT_REQUIRED:
                 raise ValueError("task is not awaiting input")
+            response=sanitize_text_value(response)
             text=response if isinstance(response, str) else json.dumps(response or {}, ensure_ascii=False)
-            t.context=(t.context or "")+"\n\nOwner response:\n"+text
+            t.context=normalize_lone_surrogates(t.context or "") \
+                +"\n\nOwner response:\n"+text
             t.status=TaskStatus.PENDING; t.input_request=None
             t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
             t.updated_at=time.time()
@@ -1932,7 +2160,8 @@ class TaskQueue:
                 raise ValueError("task is already terminal")
             worker=t.claimed_by
             t.status=TaskStatus.CANCELED; t.finished_at=time.time(); t.updated_at=t.finished_at
-            if reason: t.error=str(reason)
+            if reason:
+                t.error=normalize_lone_surrogates(str(reason))
             t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
             self.record_event("task_canceled", t.id, worker=worker,
                               detail={"reason":str(reason or "")})
@@ -1943,11 +2172,18 @@ class TaskQueue:
         for led in (task_ledger, progress_ledger):
             if led is not None and not isinstance(led, dict):
                 raise ValueError("ledger must be an object")
+        # Owner ledger writes are a ledger ingress like heartbeat:
+        # normalize before the merge (next_action included), so
+        # the stored ledger, its SQLite row and the envelope agree.
+        task_ledger=sanitize_text_value(task_ledger) \
+            if task_ledger is not None else None
+        progress_ledger=sanitize_text_value(progress_ledger) \
+            if progress_ledger is not None else None
         with self._lock:
             t=self._tasks.get(tid)
             if t is None: return None
-            if task_ledger: t.task_ledger={**default_task_ledger(), **(t.task_ledger or {}), **task_ledger}
-            if progress_ledger: t.progress_ledger={**default_progress_ledger(), **(t.progress_ledger or {}), **progress_ledger}
+            if task_ledger: t.task_ledger=sanitize_text_value({**default_task_ledger(), **(t.task_ledger or {}), **task_ledger})
+            if progress_ledger: t.progress_ledger=sanitize_text_value({**default_progress_ledger(), **(t.progress_ledger or {}), **progress_ledger})
             t.updated_at=time.time()
             self.record_event("ledger_updated", t.id,
                               detail={"task_ledger":task_ledger or {},
@@ -1964,7 +2200,9 @@ class TaskQueue:
             for t in self._tasks.values():
                 if t.status!=TaskStatus.RUNNING: continue
                 if now-(getattr(t,"updated_at",0) or t.created_at)<=timeout: continue
-                led={**default_progress_ledger(), **(t.progress_ledger or {})}
+                led=sanitize_text_value(
+                    {**default_progress_ledger(),
+                     **(t.progress_ledger or {})})
                 if led.get("stalled"): continue
                 led["stalled"]=True; led["stall_detected_at"]=now
                 t.progress_ledger=led; t.stall_count=int(t.stall_count or 0)+1

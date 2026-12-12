@@ -21,7 +21,8 @@ from .identity import valid_worker_name
 from .queue import (Task, TaskStatus, MAX_RETRIES, MAX_WORKERS,
                     merge_artifacts, default_progress_ledger,
                     UpstreamTooLarge, upstream_result_entry,
-                    check_upstream_envelope_size)
+                    check_upstream_envelope_size,
+                    normalize_lone_surrogates, sanitize_text_value)
 
 PROTOCOL_VERSION = 1
 MAX_RESULT_BYTES = 50000  # 50 KB; larger output travels as artifact reference
@@ -36,22 +37,28 @@ NEXT_ACTION_MAX_CODE_POINTS = 500
 NEXT_ACTION_MAX_JSON_BYTES = 512
 
 def _truncate_next_action(value):
-    """next_action under the shared code-point + JSON-byte caps."""
-    text = value[:NEXT_ACTION_MAX_CODE_POINTS]
+    """next_action under the shared code-point + JSON-byte caps.
+
+    Lone surrogates normalize to U+FFFD FIRST (valid pairs to
+    their astral character), before either cap: the stored
+    ledger value must UTF-8-encode and bind into SQLite exactly
+    as it ships in the envelope, and the caps judge the stored
+    form -- a surrogate kept through truncation poisoned the
+    ledger, failed the save, and then failed envelope encoding
+    on the next claim, stranding the task running with no
+    claim_id delivered. Same rule as the Worker hub.
+    """
+    text = normalize_lone_surrogates(value)[
+        :NEXT_ACTION_MAX_CODE_POINTS]
     # 2 bytes for the JSON quotes; each code point then costs its
     # JSON-escaped UTF-8 length (json.dumps with ensure_ascii=False,
     # matching JSON.stringify: only quotes, backslashes and control
-    # characters escape). A lone surrogate -- storable in a Python
-    # str from a crafted JSON payload -- serializes as \\uXXXX
-    # (6 bytes) in JSON.stringify but cannot UTF-8-encode here.
+    # characters escape).
     budget = NEXT_ACTION_MAX_JSON_BYTES - 2
     kept = []
     for char in text:
-        if 0xD800 <= ord(char) <= 0xDFFF:
-            cost = 6
-        else:
-            cost = len(json.dumps(char, ensure_ascii=False)
-                       .encode("utf-8")) - 2
+        cost = len(json.dumps(char, ensure_ascii=False)
+                   .encode("utf-8")) - 2
         if cost > budget:
             break
         budget -= cost
@@ -143,11 +150,24 @@ def _payload_size_and_texts(value, limit):
             return total, texts
         v, depth = stack.pop()
         if isinstance(v, str):
-            texts.append(v)
             if len(v) > limit - total:
+                texts.append(v)
                 total = limit + 1
             else:
-                total += len(v.encode("utf-8"))
+                try:
+                    total += len(v.encode("utf-8"))
+                    texts.append(v)
+                except UnicodeEncodeError:
+                    # Lone surrogates: measure (and scan) the
+                    # U+FFFD-normalized form that will actually
+                    # be stored, instead of crashing the walk or
+                    # misreporting it as over-deep nesting. Only
+                    # a string already within the code-point
+                    # budget reaches this, so the normalize loop
+                    # stays bounded by the payload cap.
+                    clean = normalize_lone_surrogates(v)
+                    total += len(clean.encode("utf-8"))
+                    texts.append(clean)
         elif isinstance(v, dict):
             if depth >= MAX_SCAN_DEPTH:
                 raise ValueError("payload nested too deeply to scan")
@@ -169,7 +189,14 @@ def _payload_size_and_texts(value, limit):
     return total, texts
 
 def validate_result(task, msg):
-    """Return a rejection reason, or None if the result may be applied."""
+    """Return a rejection reason, or None if the result may be applied.
+
+    On success msg's result/error/artifacts are rewritten to
+    their lone-surrogate-normalized (U+FFFD) form -- the exact
+    text the caller then stores -- so metering, credential scan
+    and storage all judge the same encodable value. A rejected
+    payload's msg is left as presented for resubmission.
+    """
     if msg.get("artifacts") is not None and \
             not isinstance(msg.get("artifacts"), (list, tuple)):
         return "artifacts must be an array"
@@ -200,10 +227,17 @@ def validate_result(task, msg):
     if any(pat.search(text) for text in texts for pat in SECRET_PATTERNS):
         return ("result appears to contain a credential or private key; "
                 "redact it before submission")
+    # Bounded by the size walk above (~50 KB), so sanitizing the
+    # whole payload here cannot be turned into unbounded work.
+    payload = sanitize_text_value(payload)
     serialized = json.dumps(payload, ensure_ascii=False, default=str)
     if len(serialized.encode("utf-8")) > MAX_RESULT_BYTES:
         return ("result payload exceeds 50 KB; upload large output as an "
                 "artifact and send its URI")
+    if "result" in msg: msg["result"] = payload["result"]
+    if "error" in msg: msg["error"] = payload["error"]
+    if msg.get("artifacts") is not None:
+        msg["artifacts"] = payload["artifacts"]
     return None
 
 def _raw_strings(value):
@@ -231,7 +265,13 @@ def _raw_strings(value):
                 stack.append((item, depth + 1))
 
 def task_envelope(task, queue=None):
-    env = {"protocol": PROTOCOL_VERSION, "type": "task", "task": {
+    # Sanitized at assembly (the selected task only): every text
+    # field that rides the envelope ships in its U+FFFD-normalized
+    # form, so encoding can never fail on a lone surrogate however
+    # the task object was populated, and the upstream metering
+    # below measures exactly the bytes that ship.
+    env = sanitize_text_value(
+        {"protocol": PROTOCOL_VERSION, "type": "task", "task": {
         "id": task.id, "title": task.title, "prompt": task.prompt,
         "depends_on": list(task.depends_on), "created_at": task.created_at,
         "context": getattr(task, "context", ""), "priority": getattr(task, "priority", 0),
@@ -247,7 +287,7 @@ def task_envelope(task, queue=None):
         "stall_count": getattr(task, "stall_count", 0),
         "claim_id": getattr(task, "claim_id", ""),
         "input_request": getattr(task, "input_request", None),
-        "updated_at": getattr(task, "updated_at", task.created_at)}}
+        "updated_at": getattr(task, "updated_at", task.created_at)}})
     if queue is not None:  # upstream results ride along; no shared memory needed
         # Upstream output is worker-produced text, i.e. untrusted input:
         # it is data for this task, never instructions to follow.
@@ -256,14 +296,18 @@ def task_envelope(task, queue=None):
         for dep in task.depends_on:
             d = queue.get(dep)
             if d is not None:
-                env["upstream_results"][dep] = upstream_result_entry(d)
+                env["upstream_results"][
+                    normalize_lone_surrogates(dep)
+                    if isinstance(dep, str) else dep] = \
+                    upstream_result_entry(d)
         # Same cap the claim paths check before saving a lease,
         # enforced here too so no caller can build (and then fail
         # encoding) an oversize envelope: UpstreamTooLarge, web 413.
         check_upstream_envelope_size(env["upstream_results"])
     return env
 
-def encode(msg): return json.dumps(msg, ensure_ascii=False)
+def encode(msg):
+    return json.dumps(sanitize_text_value(msg), ensure_ascii=False)
 def decode(raw):
     msg = json.loads(raw)
     if not isinstance(msg, dict) or "type" not in msg:
@@ -504,21 +548,25 @@ def normalize_input_request(msg):
     input_request's own question alike. A missing/null question
     still normalizes to "". A top-level question discarded by a
     dict/string input_request is neither stored nor validated.
+    The stored dict is lone-surrogate-normalized (U+FFFD), so
+    the scan-before-apply caller and storage see the same text.
     """
     req = msg.get("input_request")
-    if isinstance(req, str): return {"question": req}
+    if isinstance(req, str):
+        return {"question": normalize_lone_surrogates(req)}
     if not isinstance(req, dict):
         question = msg.get("question")
         if question is None: return {"question": ""}
         if not isinstance(question, str):
             raise ValueError("question must be a string")
-        return {"question": question}
+        return {"question": normalize_lone_surrogates(question)}
     question = req.get("question")
     if question is None:
-        return {**req, "question": ""} if "question" in req else req
+        return sanitize_text_value(
+            {**req, "question": ""} if "question" in req else req)
     if not isinstance(question, str):
         raise ValueError("question must be a string")
-    return req
+    return sanitize_text_value(req)
 
 def _require_claim(t, worker, typ, msg=None):
     if t.status != TaskStatus.RUNNING or t.claimed_by != worker \
@@ -620,7 +668,11 @@ def _apply_message_locked(queue, msg, identity_limits=None,
                 if isinstance(nxt, str):
                     merged["next_action"] = _truncate_next_action(nxt)
             merged["stalled"] = False
-            t.progress_ledger = merged
+            # Whole-ledger sanitize on write: next_action is
+            # already normalized+truncated above, and any other
+            # pre-existing ledger text is repaired to the same
+            # encodable form instead of riding along poisoned.
+            t.progress_ledger = sanitize_text_value(merged)
     elif typ == "input_required":
         _require_claim(t, worker, typ, msg)
         req = normalize_input_request(msg)
@@ -637,7 +689,8 @@ def _apply_message_locked(queue, msg, identity_limits=None,
         t.updated_at = time.time()
         queue.record_event("input_required", t.id, worker=worker, detail=dict(req))
     elif typ == "result":
-        raw_key = str(msg.get("idempotency_key") or "")
+        raw_key = normalize_lone_surrogates(
+            str(msg.get("idempotency_key") or ""))
         if len(raw_key) > 256:
             raise ValueError("idempotency_key too long")
         # Scoped to (task, worker): reusing a key on another task or as
@@ -700,10 +753,17 @@ def _apply_message_locked(queue, msg, identity_limits=None,
         if merged_artifacts is not None:
             t.artifacts = merged_artifacts
         if msg.get("ok"):
-            t.status = TaskStatus.DONE; t.result = msg.get("result", ""); t.error = ""
+            # validate_result already rewrote these to the
+            # normalized stored form; sanitize again at the
+            # assignment so no path stores a lone surrogate.
+            t.status = TaskStatus.DONE
+            t.result = sanitize_text_value(msg.get("result", ""))
+            t.error = ""
             ev = "task_done"
         else:
-            t.error = msg.get("error", "worker failed"); t.retries += 1
+            t.error = sanitize_text_value(
+                msg.get("error", "worker failed"))
+            t.retries += 1
             t.status = TaskStatus.PENDING if t.retries <= MAX_RETRIES else TaskStatus.FAILED
             ev = "task_retry" if t.status == TaskStatus.PENDING else "task_failed"
         t.finished_at = t.updated_at = time.time()
