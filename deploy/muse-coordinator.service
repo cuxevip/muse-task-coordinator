@@ -1,0 +1,21 @@
+# ===== 配置区（部署时改路径/用户）=====
+[Unit]
+Description=Muse Task Coordinator hub
+After=network.target
+
+[Service]
+Type=simple
+User=coordinator
+WorkingDirectory=/opt/muse-task-coordinator
+EnvironmentFile=/etc/muse-coordinator.env
+ExecStart=/usr/bin/python3 -m coordinator.server
+Restart=on-failure
+RestartSec=3
+# 加固
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/muse-task-coordinator
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

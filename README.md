@@ -1,6 +1,6 @@
 # Muse 任务协调器 Muse Task Coordinator
 
-当前版本 v0.2.0 · [English](README.en.md)
+当前版本 v0.3.0 · [English](README.en.md)
 
 多 Muse 任务自动化分发与共同协作：任务队列 + 并行子代理 + 协作协议 + Web 看板。
 
@@ -12,6 +12,7 @@
 - SQLite 持久化 `coordinator/store.py`：断点续跑，崩溃后 running 自动回 pending
 - Web 看板 `coordinator/web.py`：队列看板 + 协作 API（claim/message），标准库零依赖
 - 结果汇总：Markdown 汇总报告
+- 协作中枢部署：Cloudflare Worker（Durable Object 单写队列）或 VPS（systemd+SQLite+nginx），同一 API、Bearer 令牌鉴权，`worker_client.py` 协作者客户端
 
 ## 共同协作
 ```bash
@@ -20,6 +21,11 @@ python3 -c "from coordinator import TaskQueue; from coordinator.web import serve
 curl -X POST localhost:9529/api/claim -d '{"worker":"muse-2"}'
 curl -X POST localhost:9529/api/message -d '{"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"..."}'
 ```
+
+## 部署中枢
+- Cloudflare Worker：`cloudflare-worker/`（wrangler deploy + secret 令牌，见其 README）
+- VPS：`sudo sh deploy/install.sh`（systemd 托管，见 deploy/README.md）
+- 协作者：`python3 worker_client.py --hub <中枢地址> --token <令牌> --worker muse-2 --command '<agent 命令>'`
 
 ## 快速开始
 ```bash
@@ -31,5 +37,6 @@ python3 -m unittest discover -s tests
 - [x] Muse 子代理 worker 适配器
 - [x] 任务持久化（SQLite）与断点续跑
 - [x] Web 面板：队列看板、协作 API
+- [x] Cloudflare Worker / VPS 协作中枢部署
 - [ ] Bark/Telegram 完成通知
 - [ ] 任务优先级与超时回收（heartbeat 过期重派）

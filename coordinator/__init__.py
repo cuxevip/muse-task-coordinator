@@ -9,4 +9,4 @@ from .protocol import task_envelope, claim_msg, heartbeat_msg, result_msg, apply
 __all__ = ["Task", "TaskQueue", "TaskStatus", "Dispatcher", "summarize", "SQLiteStore",
            "EchoAdapter", "SubagentAdapter", "CommandAdapter", "HttpAdapter",
            "task_envelope", "claim_msg", "heartbeat_msg", "result_msg", "apply_message"]
-__version__ = "0.2.0"
+__version__ = "0.3.0"

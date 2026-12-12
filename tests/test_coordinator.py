@@ -90,3 +90,36 @@ class TestCollaboration(unittest.TestCase):
         self.assertEqual(q.get(tid).status, TaskStatus.DONE)
         with urllib.request.urlopen(base + "/") as r: self.assertIn("任务看板", r.read().decode())
         srv.shutdown()
+
+
+class TestHubDeployment(unittest.TestCase):
+    def _srv(self, token=""):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        q = TaskQueue(); q.add("A", "p")
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(q, token=token))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return q, srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def test_token_auth(self):
+        import urllib.request, urllib.error
+        q, srv, base = self._srv(token="secret-token")
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(base + "/api/tasks")
+        self.assertEqual(cm.exception.code, 401)
+        req = urllib.request.Request(base + "/api/tasks",
+            headers={"Authorization": "Bearer secret-token"})
+        with urllib.request.urlopen(req) as r: self.assertEqual(r.status, 200)
+        srv.shutdown()
+    def test_worker_client_roundtrip(self):
+        import sys
+        sys.path.insert(0, ".")
+        from worker_client import run_once
+        q, srv, base = self._srv()
+        worked = run_once(base, "", "muse-2",
+            "python3 -c \"import sys,json; print('got:'+json.load(sys.stdin)['task']['title'])\"")
+        self.assertTrue(worked)
+        self.assertEqual(q.all()[0].status, TaskStatus.DONE)
+        self.assertEqual(q.all()[0].result, "got:A")
+        self.assertFalse(run_once(base, "", "muse-2", "true"))  # queue empty
+        srv.shutdown()

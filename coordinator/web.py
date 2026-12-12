@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .protocol import task_envelope, apply_message
 from .summary import summarize
 
-def make_handler(queue, store=None):
+def make_handler(queue, store=None, token=""):
     def persist():
         if store: store.save(queue)
     class H(BaseHTTPRequestHandler):
@@ -24,7 +24,10 @@ def make_handler(queue, store=None):
         def _json(self):
             n = int(self.headers.get("Content-Length", 0))
             return json.loads(self.rfile.read(n) or b"{}")
+        def _authorized(self):
+            return not token or self.headers.get("Authorization") == f"Bearer {token}"
         def do_GET(self):
+            if not self._authorized(): return self._send(401, '{"error":"unauthorized"}')
             if self.path == "/api/tasks":
                 self._send(200, json.dumps({"counts": queue.counts(), "tasks": [
                     {"id": t.id, "title": t.title, "status": t.status.value,
@@ -40,6 +43,7 @@ def make_handler(queue, store=None):
 <pre>{html.escape(summarize(queue))}</pre>""", "text/html; charset=utf-8")
             else: self._send(404, "{}")
         def do_POST(self):
+            if not self._authorized(): return self._send(401, '{"error":"unauthorized"}')
             try: body = self._json()
             except Exception: return self._send(400, '{"error":"bad json"}')
             if self.path == "/api/tasks":
@@ -58,5 +62,5 @@ def make_handler(queue, store=None):
             else: self._send(404, "{}")
     return H
 
-def serve(queue, host="127.0.0.1", port=9529, store=None):
-    ThreadingHTTPServer((host, port), make_handler(queue, store)).serve_forever()
+def serve(queue, host="127.0.0.1", port=9529, store=None, token=""):
+    ThreadingHTTPServer((host, port), make_handler(queue, store, token)).serve_forever()

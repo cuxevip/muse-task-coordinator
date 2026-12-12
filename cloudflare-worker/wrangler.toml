@@ -1,0 +1,18 @@
+# ===== 配置区（部署时改）=====
+name = "muse-task-coordinator"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+# 自定义域名示例（取消注释并改成你的域名）：
+# routes = [{ pattern = "coordinator.example.com", custom_domain = true }]
+# ===== 配置区结束 =====
+
+[vars]
+MAX_RETRIES = "2"
+
+[[durable_objects.bindings]]
+name = "COORDINATOR"
+class_name = "CoordinatorHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["CoordinatorHub"]
