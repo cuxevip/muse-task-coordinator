@@ -23,7 +23,9 @@ from .queue import (Task, TaskStatus, MAX_RETRIES, MAX_WORKERS,
                     UpstreamTooLarge, upstream_result_entry,
                     check_upstream_envelope_size, has_lone_surrogate,
                     validate_idempotency_key, _metered_json_bytes,
-                    normalize_lone_surrogates, sanitize_text_value)
+                    normalize_lone_surrogates, sanitize_text_value,
+                    normalize_json_value, normalize_js_number,
+                    dumps_js_json, _deepcopy_value)
 
 PROTOCOL_VERSION = 1
 MAX_RESULT_BYTES = 50000  # 50 KB; larger output travels as artifact reference
@@ -200,10 +202,13 @@ def validate_result(task, msg):
     """Return a rejection reason, or None if the result may be applied.
 
     On success msg's result/error/artifacts are rewritten to
-    their lone-surrogate-normalized (U+FFFD) form -- the exact
-    text the caller then stores -- so metering, credential scan
-    and storage all judge the same encodable value. A rejected
-    payload's msg is left as presented for resubmission. The one
+    their stored form -- lone surrogates normalized to
+    U+FFFD and numbers rewritten by JS double semantics
+    (1.0 -> 1, -0.0 -> 0, a past-range integer / non-finite
+    -> null) -- the exact value the caller then stores, so
+    metering, credential scan, SQLite binding and every
+    later envelope all judge the same encodable value. A
+    rejected payload's msg is left as presented for resubmission. The one
     exception to the return-a-reason contract: object keys that
     collide after normalization raise ValueError (web 400, like
     every other hub object ingress), before the key is consumed
@@ -239,9 +244,12 @@ def validate_result(task, msg):
     if any(pat.search(text) for text in texts for pat in SECRET_PATTERNS):
         return ("result appears to contain a credential or private key; "
                 "redact it before submission")
-    # Bounded by the size walk above (~50 KB), so sanitizing the
-    # whole payload here cannot be turned into unbounded work.
-    payload = sanitize_text_value(payload)
+    # Bounded by the size walk above (~50 KB), so normalizing
+    # the whole payload here cannot be turned into unbounded
+    # work. This is the one rewrite to stored form (text +
+    # JS numbers + object keys); metering below judges
+    # exactly the value that will be stored.
+    payload = normalize_json_value(payload)
     # Exactly the Worker's JSON.stringify byte count, under the
     # shared metering rule (_metered_json_bytes): compact
     # separators (default separators added a space after every
@@ -253,6 +261,14 @@ def validate_result(task, msg):
             > MAX_RESULT_BYTES:
         return ("result payload exceeds 50 KB; upload large output as an "
                 "artifact and send its URI")
+    # The normalized form above is by construction bindable
+    # JSON text (every string encodable, every number a JS
+    # double or null, no cycles / non-JSON scalars): metering
+    # a 401-digit integer as null while storing it verbatim
+    # was what committed done + key in memory and then
+    # failed the SQLite save outright. A key collision /
+    # non-JSON value raised ValueError in the normalize
+    # above (web 400), still before any commit.
     if "result" in msg: msg["result"] = payload["result"]
     if "error" in msg: msg["error"] = payload["error"]
     if msg.get("artifacts") is not None:
@@ -304,6 +320,10 @@ def task_envelope(task, queue=None):
         "task_ledger": dict(getattr(task, "task_ledger", {}) or {}),
         "progress_ledger": dict(getattr(task, "progress_ledger", {}) or {}),
         "stall_count": getattr(task, "stall_count", 0),
+        "quota_yield_since": normalize_js_number(
+            getattr(task, "quota_yield_since", 0) or 0)
+            if isinstance(getattr(task, "quota_yield_since", 0),
+                          (int, float)) else 0,
         "claim_id": getattr(task, "claim_id", ""),
         "input_request": getattr(task, "input_request", None),
         "updated_at": getattr(task, "updated_at", task.created_at)}})
@@ -337,7 +357,9 @@ def encode(msg):
     # and keeps its replay behaviour.
     if isinstance(msg, dict) and msg.get("type") == "result":
         validate_idempotency_key(msg.get("idempotency_key"))
-    return json.dumps(sanitize_text_value(msg), ensure_ascii=False)
+    return dumps_js_json(sanitize_text_value(msg),
+                         ensure_ascii=False,
+                         separators=(", ", ": "))
 def decode(raw):
     msg = json.loads(raw)
     if not isinstance(msg, dict) or "type" not in msg:
@@ -659,11 +681,11 @@ def normalize_input_request(msg):
         return {"question": normalize_lone_surrogates(question)}
     question = req.get("question")
     if question is None:
-        return sanitize_text_value(
+        return normalize_json_value(
             {**req, "question": ""} if "question" in req else req)
     if not isinstance(question, str):
         raise ValueError("question must be a string")
-    return sanitize_text_value(req)
+    return normalize_json_value(req)
 
 def _require_claim(t, worker, typ, msg=None):
     if t.status != TaskStatus.RUNNING or t.claimed_by != worker \
@@ -761,7 +783,8 @@ def _apply_message_locked(queue, msg, identity_limits=None,
                 # keys (that bypassed the owner-only ledger route).
                 comp = progress.get("completion")
                 if isinstance(comp, (int, float)) and not isinstance(comp, bool):
-                    merged["completion"] = max(0, min(100, comp))
+                    merged["completion"] = normalize_js_number(
+                        max(0, min(100, comp)))
                 nxt = progress.get("next_action")
                 if isinstance(nxt, str):
                     merged["next_action"] = _truncate_next_action(nxt)
@@ -783,6 +806,7 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             raise ResultRejected("input_request appears to contain a "
                                  "credential; redact it before submission")
         t.status = TaskStatus.INPUT_REQUIRED; t.input_request = req
+        t.quota_yield_since = 0.0
         t.claimed_by = ""; t.heartbeat_at = 0.0; t.claim_id = ""
         t.updated_at = time.time()
         queue.record_event("input_required", t.id, worker=worker, detail=dict(req))
@@ -822,10 +846,16 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             # slot, attribution rides along) and treat the replay as
             # the dedup it is, so the caller can also recover an
             # undelivered terminal notification from the snapshot.
-            queue.migrate_processed_key(raw_key, key)
+            migrated = queue.migrate_processed_key(raw_key, key)
+            # The event reports the migration that actually
+            # happened: when the target scoped slot is already
+            # occupied by another record, migrate returns
+            # False, nothing moved, and the event must not
+            # claim a migration -- the dedup response itself
+            # is unchanged either way.
             queue.record_event("message_deduplicated", t.id, worker=worker,
                                detail={"deduplicated": True,
-                                       "legacy_key_migrated": True})
+                                       "legacy_key_migrated": migrated})
             return t, True, False
         if _terminal_notification_recovery(
                 queue, t, worker, raw_key,
@@ -859,6 +889,34 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             queue.record_event("result_rejected", t.id, worker=worker,
                                detail={"reason": str(e)})
             raise ResultRejected(str(e))
+        # SQLite-writable proof before ANY commit: the exact
+        # result/error/artifacts this transition will store
+        # must normalize and serialize to bindable JSON text.
+        # Only then may the idempotency key be marked and the
+        # terminal/retry transition applied -- never the
+        # reverse, or a save failure strands a committed
+        # terminal state whose replay dedups against a record
+        # that never reached disk.
+        try:
+            # msg's result/error are already normalized and
+            # merged artifacts are plain string references;
+            # only a retained legacy field (the old result on
+            # a failure, the old artifacts when none merged)
+            # still needs the proof.
+            retained = []
+            if not msg.get("ok"):
+                retained.append(t.result)
+            if merged_artifacts is None:
+                retained.append(getattr(t, "artifacts", []))
+            for value in retained:
+                dumps_js_json(normalize_json_value(value),
+                              ensure_ascii=False).encode("utf-8")
+        except Exception:
+            reason = ("result payload is not JSON data; send "
+                      "plain JSON values or an artifact reference")
+            queue.record_event("result_rejected", t.id, worker=worker,
+                               detail={"reason": reason})
+            raise ResultRejected(reason)
         if key and not queue.mark_processed(
                 key, t.id, worker, replace_unverified=True):
             # Unreachable under the queue lock (the verified
@@ -874,18 +932,20 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             t.artifacts = merged_artifacts
         if msg.get("ok"):
             # validate_result already rewrote these to the
-            # normalized stored form; sanitize again at the
-            # assignment so no path stores a lone surrogate.
+            # normalized stored form; normalize again at the
+            # assignment so no path stores a lone surrogate
+            # or a non-JS number.
             t.status = TaskStatus.DONE
-            t.result = sanitize_text_value(msg.get("result", ""))
+            t.result = _deepcopy_value(msg.get("result", ""))
             t.error = ""
             ev = "task_done"
         else:
-            t.error = sanitize_text_value(
+            t.error = _deepcopy_value(
                 msg.get("error", "worker failed"))
             t.retries += 1
             t.status = TaskStatus.PENDING if t.retries <= MAX_RETRIES else TaskStatus.FAILED
             ev = "task_retry" if t.status == TaskStatus.PENDING else "task_failed"
+        t.quota_yield_since = 0.0  # terminal/retry: clear
         t.finished_at = t.updated_at = time.time()
         if t.status == TaskStatus.PENDING:  # retry: free the worker slot
             t.claimed_by = ""; t.heartbeat_at = 0.0; t.claim_id = ""

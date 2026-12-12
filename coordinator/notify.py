@@ -22,15 +22,25 @@ of re-sending to them, re-attempting only the channels still owed.
 `notified` settles only when every currently-configured channel is
 on the delivered record (a deconfigured channel is no longer owed).
 """
-import inspect, json, urllib.request
+import inspect, urllib.request
 from .netguard import check_url, urlopen
-from .queue import channel_identity, normalize_lone_surrogates
+from .queue import (channel_identity, normalize_lone_surrogates,
+                    dumps_js_json, sanitize_text_value, _js_string)
 
 def _post(url, payload, headers=None):
     check_url(url)  # Bark key / result text must not go plaintext
-    req=urllib.request.Request(url, data=json.dumps(payload).encode(),
+    req=urllib.request.Request(url, data=dumps_js_json(payload, separators=(", ", ": ")).encode(),
         headers={"Content-Type":"application/json", **(headers or {})})
     with urlopen(req, timeout=10) as r: r.read(65536)
+
+def _task_body_text(task):
+    """Result/error as notification text: a structured value
+    ships as its JS JSON form, never a Python repr slice."""
+    value = task.result or task.error or ""
+    if isinstance(value, str):
+        return value
+    return dumps_js_json(sanitize_text_value(value),
+                         ensure_ascii=False)
 
 class Notifier:
     def __init__(self, bark_key=BARK_KEY, bark_server=BARK_SERVER,
@@ -63,10 +73,10 @@ class Notifier:
         # Channel payloads ship the U+FFFD-normalized text, like
         # the envelope/ledger: a lone surrogate must not ride to
         # a webhook/Bark/Telegram payload as an escape.
-        title=normalize_lone_surrogates(str(title))
-        body=normalize_lone_surrogates(str(body))
-        event=normalize_lone_surrogates(str(event))
-        task_id=normalize_lone_surrogates(str(task_id))
+        title=normalize_lone_surrogates(_js_string(title))
+        body=normalize_lone_surrogates(_js_string(body))
+        event=normalize_lone_surrogates(_js_string(event))
+        task_id=normalize_lone_surrogates(_js_string(task_id))
         # skip_channels names are identities, matched by
         # channel_identity (valid surrogate pairs merged before
         # the first comparison, lone surrogates kept exact),
@@ -106,7 +116,7 @@ class Notifier:
             task, "notification_delivered_channels", []) or [])
         outcome=self.notify_detailed(
             f"{'✅' if ok else '❌'} {task.title}",
-            (task.result or task.error or "")[:500],
+            _task_body_text(task)[:500],
             event="task_done" if ok else "task_failed", task_id=task.id,
             skip_channels=already)
         # Record this attempt's deliveries on the task handed in
@@ -209,7 +219,7 @@ def _task_notification_text(task):
     return (normalize_lone_surrogates(
                 f"{'✅' if ok else '❌'} {task.title}"),
             normalize_lone_surrogates(
-                str(task.result or task.error or "")[:500]),
+                _task_body_text(task)[:500]),
             "task_done" if ok else "task_failed")
 
 def _accepted_kwargs(func, kwargs):

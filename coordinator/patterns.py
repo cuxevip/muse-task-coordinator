@@ -34,6 +34,7 @@ import hashlib
 import json
 import math
 import re
+from .queue import _js_string
 
 # Keys a spec may carry that TaskQueue.add accepts directly.
 _TASK_KEYS = ("title", "prompt", "context", "priority", "artifacts",
@@ -47,7 +48,7 @@ def _spec(step, *, name, pattern, depends_on=(), extra_context=""):
         raise ValueError("each step needs a non-empty title")
     spec = {k: step[k] for k in _TASK_KEYS if k in step}
     spec.setdefault("prompt", step.get("prompt", ""))
-    ctx = str(spec.get("context") or "")
+    ctx = _js_string(spec.get("context") or "")
     note = f"[pattern:{pattern} step:{name}]"
     if step.get("output_key"):
         # Text convention only: no state slot is stored anywhere; the
@@ -162,11 +163,11 @@ def maker_checker(maker, checker, *, max_iterations=3, prefix="loop"):
                        "下一轮 maker 的依赖；不要用 ok=false 或 "
                        "acceptance_passed=false 表示否决。若裁决为通过，"
                        "编排者须及时取消尾部轮次。")
-            if criteria is not None and str(criteria).strip():
+            if criteria is not None and _js_string(criteria).strip():
                 verdict += ("\n原审查标准（acceptance，本轮仅作审查依据、"
-                            f"不作护栏）：{criteria}")
+                            f"不作护栏）：{_js_string(criteria)}")
         else:
-            if not str(c.get("acceptance") or "").strip():
+            if not _js_string(c.get("acceptance") or "").strip():
                 c["acceptance"] = ("逐条核对验收标准；通过才回 "
                                    "acceptance_passed=true（escalate 退出"
                                    "循环），不通过列明缺陷。")

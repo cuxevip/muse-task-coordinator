@@ -7127,6 +7127,349 @@ class TestCodeRabbitPR4(unittest.TestCase):
         self.assertTrue(ev["detail"]["truncated"])
         self.assertEqual(ev["detail"]["bytes"], 4097)
 
+    def test_result_numbers_normalized_before_commit_sqlite(self):
+        # Round 18 #2: metering a past-range integer as null
+        # while storing it verbatim committed done + the
+        # idempotency key in memory, then failed the SQLite
+        # save (the integer cannot bind). Numbers now rewrite
+        # to JS double form at ingress -- before the terminal
+        # transition and key marking -- and the exact stored
+        # form is proved serializable first.
+        import os, tempfile
+        from coordinator import (SQLiteStore, claim_msg, result_msg,
+                                 apply_message)
+        from coordinator.protocol import apply_message_detailed
+        q = TaskQueue(); q.register_worker("w", max_concurrency=8)
+        task = q.add("T", "p")
+        apply_message(q, claim_msg(task.id, "w"))
+        apply_message(q, result_msg(
+            task.id, "w", True, result=10 ** 400,
+            error="x" * 49700, idempotency_key="huge",
+            claim_id=task.claim_id))
+        self.assertEqual(task.status, TaskStatus.DONE)
+        self.assertIsNone(task.result)  # past double range -> null
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path)
+        try:
+            store.save(q); store.close()
+            store = SQLiteStore(path)
+            q2 = store.load()
+            self.assertIsNone(q2.get(task.id).result)
+            _t, dedup = apply_message_detailed(q2, result_msg(
+                task.id, "w", True, result="replay",
+                idempotency_key="huge"))
+            self.assertTrue(dedup)  # key reached disk with done
+        finally:
+            store.close()
+            if os.path.exists(path):
+                os.unlink(path)
+        # Every numeric shape stores in JS form, nested and
+        # as object keys alike.
+        task2 = q.add("T2", "p")
+        apply_message(q, claim_msg(task2.id, "w"))
+        apply_message(q, result_msg(
+            task2.id, "w", True,
+            result={"one": 1.0, "zero": -0.0,
+                    "big": 12345678901234567890,
+                    "exp": 1e21, "small": 1e-5,
+                    "inf": float("inf"), "nan": float("nan"),
+                    1.0: "numeric-key",
+                    "list": [2.0, -0.0, 10 ** 400]},
+            idempotency_key="shapes", claim_id=task2.claim_id))
+        stored = task2.result
+        self.assertIs(type(stored["one"]), int)
+        self.assertEqual(stored["one"], 1)
+        self.assertIs(type(stored["zero"]), int)
+        self.assertEqual(stored["zero"], 0)
+        self.assertEqual(stored["big"], 12345678901234567000)
+        self.assertEqual(stored["exp"], 1e21)
+        self.assertEqual(stored["small"], 1e-5)
+        self.assertIsNone(stored["inf"])
+        self.assertIsNone(stored["nan"])
+        self.assertEqual(stored["1"], "numeric-key")
+        self.assertEqual(stored["list"], [2, 0, None])
+        # A structured error stores the same way and survives
+        # SQLite with its type (result_json/error_json).
+        task3 = q.add("T3", "p")
+        apply_message(q, claim_msg(task3.id, "w"))
+        apply_message(q, result_msg(
+            task3.id, "w", False,
+            error={"code": 1.0, "detail": [10 ** 400]},
+            idempotency_key="err", claim_id=task3.claim_id))
+        self.assertEqual(task3.error, {"code": 1, "detail": [None]})
+        store = SQLiteStore(path)
+        try:
+            store.save(q); store.close()
+            store = SQLiteStore(path)
+            q3 = store.load()
+            self.assertEqual(q3.get(task2.id).result, stored)
+            self.assertEqual(q3.get(task3.id).error,
+                             {"code": 1, "detail": [None]})
+        finally:
+            store.close()
+            if os.path.exists(path):
+                os.unlink(path)
+        # A non-JSON / colliding payload is refused BEFORE
+        # the key or the lease moves: corrected resubmission
+        # under the same key still applies.
+        task4 = q.add("T4", "p")
+        apply_message(q, claim_msg(task4.id, "w"))
+        for bad in ({"x": object()}, {1: "a", "1": "b"}):
+            with self.assertRaises(ValueError):
+                apply_message(q, result_msg(
+                    task4.id, "w", True, result=bad,
+                    idempotency_key="bad", claim_id=task4.claim_id))
+            self.assertEqual(task4.status, TaskStatus.RUNNING)
+            self.assertFalse(q.was_processed(
+                f"{task4.id}\0w\0bad"))
+        apply_message(q, result_msg(
+            task4.id, "w", True, result="ok",
+            idempotency_key="bad", claim_id=task4.claim_id))
+        self.assertEqual(task4.status, TaskStatus.DONE)
+
+    def test_store_migrates_yield_and_result_json_columns(self):
+        # A pre-round-18 DB has none of the three columns:
+        # opening it adds them, the legacy string result
+        # loads as itself, and the yield stamp defaults 0.
+        import os, sqlite3, tempfile
+        from coordinator import SQLiteStore
+        fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd)
+        try:
+            store = SQLiteStore(path); q = TaskQueue()
+            task = q.add("T", "p"); task.result = "legacy"
+            task.status = TaskStatus.DONE
+            store.save(q); store.close()
+            conn = sqlite3.connect(path)
+            for table in ("tasks", "archived_tasks"):
+                for col in ("quota_yield_since", "result_json",
+                            "error_json"):
+                    conn.execute(
+                        f"ALTER TABLE {table} DROP COLUMN {col}")
+            conn.commit(); conn.close()
+            store = SQLiteStore(path)
+            try:
+                cols = {row[1] for row in store._db.execute(
+                    "PRAGMA table_info(tasks)")}
+                self.assertTrue(
+                    {"quota_yield_since", "result_json",
+                     "error_json"} <= cols)
+                loaded = store.load().get(task.id)
+                self.assertEqual(loaded.result, "legacy")
+                self.assertEqual(loaded.quota_yield_since, 0.0)
+            finally:
+                store.close()
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_other_inbound_numbers_js_form(self):
+        # Round 18 #2/#4 audit: every other inbound numeric
+        # field takes the same JS double rule -- create
+        # budget/ledgers/input_request, ledger updates,
+        # worker meta/quota, heartbeat completion,
+        # input_required extras, owner approve response, and
+        # text-coerced artifact/capability/model fields.
+        from coordinator import claim_msg, apply_message
+        from coordinator.protocol import (heartbeat_msg,
+                                          input_required_msg)
+        q = TaskQueue()
+        task = q.add(
+            "T", "p", budget={"tokens": 1.0, "cap": 10 ** 400},
+            task_ledger={"estimate": -0.0},
+            progress_ledger={"completion": 50.0},
+            input_request={"question": "q", "weight": 2.0},
+            artifacts=[{"name": 1.0, "url": "https://x.invalid",
+                        "kind": 2.0}],
+            required_capabilities=[1.0])
+        self.assertEqual(task.budget, {"tokens": 1, "cap": None})
+        self.assertEqual(task.task_ledger["estimate"], 0)
+        self.assertIs(type(task.progress_ledger["completion"]), int)
+        self.assertEqual(task.input_request["weight"], 2)
+        self.assertEqual(task.artifacts[0]["name"], "1")
+        self.assertEqual(task.artifacts[0]["kind"], "2")
+        self.assertEqual(task.required_capabilities, ["1"])
+        q.update_ledger(task.id, task_ledger={"score": 3.0},
+                        progress_ledger={"ratio": 10 ** 400})
+        self.assertEqual(task.task_ledger["score"], 3)
+        self.assertIsNone(task.progress_ledger["ratio"])
+        card = q.register_worker(
+            "w", ["1"], meta={"limits": {"daily": 1.0},
+                              "cap": 10 ** 400},
+            tools=[2.0], model_tier=1.0, cost_level=-0.0,
+            weekly_free_quota_percent=80.0,
+            weekly_free_quota_resets_at=1765684800.0)
+        self.assertEqual(card["meta"],
+                         {"limits": {"daily": 1}, "cap": None})
+        self.assertEqual(card["tools"], ["2"])
+        self.assertEqual(card["model_tier"], "1")
+        self.assertEqual(card["cost_level"], "0")
+        self.assertIs(type(card["weekly_free_quota_percent"]), int)
+        self.assertIs(
+            type(card["weekly_free_quota_resets_at"]), int)
+        apply_message(q, claim_msg(task.id, "w"))
+        apply_message(q, heartbeat_msg(
+            task.id, "w", progress={"completion": 25.0},
+            claim_id=task.claim_id))
+        self.assertIs(type(task.progress_ledger["completion"]), int)
+        self.assertEqual(task.progress_ledger["completion"], 25)
+        apply_message(q, input_required_msg(
+            task.id, "w",
+            {"question": "which?", "weight": 1.0,
+             "cap": 10 ** 400},
+            claim_id=task.claim_id))
+        self.assertEqual(task.input_request["weight"], 1)
+        self.assertIsNone(task.input_request["cap"])
+        q.approve_task(task.id, {"answer": 1.0, "cap": 10 ** 400})
+        self.assertIn('"answer": 1', task.context)
+        self.assertIn('"cap": null', task.context)
+
+    def test_legacy_key_migrated_event_truthful_when_slot_occupied(self):
+        # Round 18 #3: the bare record binds this task+worker
+        # but the target scoped slot is already occupied by
+        # another record, so nothing migrates. The dedup
+        # response stands; the event must not claim a
+        # migration that never happened.
+        from coordinator import result_msg, apply_message
+        from coordinator.protocol import apply_message_detailed
+        q = TaskQueue(); q.register_worker("w", max_concurrency=4)
+        task = q.add("T", "p")
+        task.status = TaskStatus.DONE; task.claimed_by = "w"
+        task.result = "ok"
+        scoped = f"{task.id}\0w\0legacy"
+        q._processed["legacy"] = (task.id, "w")
+        q._processed[scoped] = ("other-task", "other-worker")
+        _t, dedup = apply_message_detailed(q, result_msg(
+            task.id, "w", True, result="ok",
+            idempotency_key="legacy"))
+        self.assertTrue(dedup)
+        events = [e for e in q.events()
+                  if e["type"] == "message_deduplicated"]
+        self.assertEqual(len(events), 1)
+        self.assertIs(events[0]["detail"]["legacy_key_migrated"],
+                      False)
+        self.assertEqual(list(q._processed), ["legacy", scoped])
+        self.assertEqual(q.processed_attribution("legacy"),
+                         (task.id, "w"))
+        self.assertEqual(q.processed_attribution(scoped),
+                         ("other-task", "other-worker"))
+        # Success control: an unoccupied slot migrates and
+        # the event reports true.
+        task2 = q.add("T2", "p")
+        task2.status = TaskStatus.DONE; task2.claimed_by = "w"
+        q._processed["legacy-2"] = (task2.id, "w")
+        _t, dedup = apply_message_detailed(q, result_msg(
+            task2.id, "w", True, result="ok",
+            idempotency_key="legacy-2"))
+        self.assertTrue(dedup)
+        events = [e for e in q.events()
+                  if e["type"] == "message_deduplicated"]
+        self.assertIs(events[-1]["detail"]["legacy_key_migrated"],
+                      True)
+        self.assertNotIn("legacy-2", q._processed)
+        self.assertEqual(q.processed_attribution(
+            f"{task2.id}\0w\0legacy-2"), (task2.id, "w"))
+
+    def test_record_event_cycle_terminates_shared_container_ok(self):
+        # Round 18 #5: a self-containing detail expanded
+        # forever in event metering, holding the queue lock.
+        # Path-cycle detection routes it to the existing
+        # truncated summary; a merely shared acyclic
+        # container is not a cycle and records in full.
+        import threading as _threading
+        from coordinator.queue import _metered_json_bytes
+        q = TaskQueue()
+        cyclic = []
+        cyclic.append(cyclic)
+        outcome = []
+        worker = _threading.Thread(
+            target=lambda: outcome.append(q.record_event(
+                "probe", detail={"cyclic": cyclic})),
+            daemon=True)
+        worker.start(); worker.join(5)
+        self.assertFalse(worker.is_alive(),
+                         "record_event hung on a cyclic detail")
+        self.assertTrue(outcome[0]["detail"]["truncated"])
+        self.assertEqual(outcome[0]["detail"]["reason"],
+                         "unserializable detail")
+        # The lock is free and the trace keeps working.
+        ev = q.record_event("probe", detail={"ok": True})
+        self.assertEqual(ev["detail"], {"ok": True})
+        # Dict and tuple-routed cycles likewise.
+        loop = {}
+        loop["self"] = loop
+        ev = q.record_event("probe", detail={"loop": loop})
+        self.assertTrue(ev["detail"]["truncated"])
+        inner = []
+        routed = (inner,)
+        inner.append(routed)
+        ev = q.record_event("probe", detail={"routed": routed})
+        self.assertTrue(ev["detail"]["truncated"])
+        with self.assertRaises(ValueError):
+            _metered_json_bytes({"cyclic": cyclic}, float("inf"))
+        # Shared but acyclic: recorded and metered per
+        # occurrence, never refused as a cycle.
+        shared = [1.0, {"n": 2.0}]
+        ev = q.record_event(
+            "probe", detail={"a": shared, "b": shared})
+        self.assertNotIn("truncated", ev["detail"])
+        self.assertEqual(ev["detail"],
+                         {"a": [1, {"n": 2}],
+                          "b": [1, {"n": 2}]})
+        self.assertEqual(
+            _metered_json_bytes({"a": shared, "b": shared},
+                                float("inf")),
+            len('{"a":[1,{"n":2}],"b":[1,{"n":2}]}'))
+
+    def test_processed_window_replacement_moves_to_end(self):
+        # Round 18 #6: at a full retained window, replacing
+        # the mismatched oldest record kept its oldest slot,
+        # so the next accepted result evicted the
+        # just-acknowledged key and its replay met 409
+        # instead of dedup. Replacement moves to the end;
+        # only same-result legacy migration keeps its slot.
+        import coordinator.queue as queue_mod
+        from coordinator import claim_msg, result_msg, apply_message
+        from coordinator.protocol import apply_message_detailed
+        old = queue_mod.MAX_PROCESSED_KEYS
+        queue_mod.MAX_PROCESSED_KEYS = 3
+        try:
+            q = TaskQueue()
+            q.register_worker("w", max_concurrency=4)
+            task = q.add("T", "p")
+            apply_message(q, claim_msg(task.id, "w"))
+            scoped = f"{task.id}\0w\0res-1"
+            q._processed[scoped] = None  # baseline bare, oldest
+            q._processed["k2"] = None
+            q._processed["k3"] = None
+            _t, dedup = apply_message_detailed(q, result_msg(
+                task.id, "w", True, result="ok",
+                idempotency_key="res-1", claim_id=task.claim_id))
+            self.assertFalse(dedup)
+            self.assertEqual(list(q._processed),
+                             ["k2", "k3", scoped])
+            q.mark_processed("k4")
+            self.assertEqual(list(q._processed),
+                             ["k3", scoped, "k4"])
+            _t, dedup = apply_message_detailed(q, result_msg(
+                task.id, "w", True, result="ok",
+                idempotency_key="res-1"))
+            self.assertTrue(dedup)  # replay still dedups
+            # Migration of the same accepted result keeps
+            # the original (oldest) slot instead.
+            q2 = TaskQueue()
+            q2._processed["bare"] = ("task-1", "w")
+            q2._processed["k2"] = None
+            q2._processed["k3"] = None
+            self.assertTrue(
+                q2.migrate_processed_key("bare", "scoped"))
+            self.assertEqual(list(q2._processed),
+                             ["scoped", "k2", "k3"])
+            q2.mark_processed("k4")
+            self.assertEqual(list(q2._processed),
+                             ["k2", "k3", "k4"])
+        finally:
+            queue_mod.MAX_PROCESSED_KEYS = old
+
     def test_channel_mixed_surrogate_pair_lone_identity_restart(self):
         # Round 17 #3: "custom\ud83d\ude00\ud800" (valid pair +
         # lone surrogate) kept its pair spelling in memory but
@@ -7903,6 +8246,77 @@ class TestUpstreamEnvelopeCap(unittest.TestCase):
                 self._assert_unleased(c)
         finally:
             queue_mod._upstream_dep_bytes = orig
+
+    def test_upstream_86_parents_float_ones_actual_bytes(self):
+        # Round 18 #4: 86 parents each submitting 24,000
+        # copies of 1.0 metered as "1" (under the 4 MiB cap)
+        # but Python json.dumps shipped "1.0", doubling every
+        # element and blowing the sent envelope past the cap
+        # the check approved. Results now store as integer 1
+        # and the claim body encodes with JS number spelling,
+        # so metered bytes == sent bytes.
+        import json, os, tempfile
+        from coordinator import (SQLiteStore, claim_msg, result_msg,
+                                 apply_message,
+                                 MAX_UPSTREAM_ENVELOPE_BYTES)
+        from coordinator.queue import check_upstream_envelope_size
+        from coordinator.protocol import task_envelope
+        q = TaskQueue()
+        q.register_worker("w", max_concurrency=4)
+        parents = []
+        for i in range(86):
+            parent = q.add(f"P{i}", "p")
+            apply_message(q, claim_msg(parent.id, "w"))
+            apply_message(q, result_msg(
+                parent.id, "w", True, result=[1.0] * 24000,
+                idempotency_key=f"p{i}",
+                claim_id=parent.claim_id))
+            self.assertEqual(parent.status, TaskStatus.DONE)
+            self.assertIs(type(parent.result[0]), int)
+            parents.append(parent)
+        child = q.add("child", "p",
+                      depends_on=[p.id for p in parents])
+        expected = len(json.dumps(
+            {p.id: {"title": p.title, "result": [1] * 24000,
+                    "artifacts": []} for p in parents},
+            ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8"))
+        self.assertLessEqual(expected, MAX_UPSTREAM_ENVELOPE_BYTES)
+        env = task_envelope(child, q)
+        self.assertEqual(
+            check_upstream_envelope_size(env["upstream_results"]),
+            expected)
+        # The structured results also persist: save, reload,
+        # then claim over HTTP and measure the actual body.
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path)
+        try:
+            store.save(q); store.close()
+            store = SQLiteStore(path)
+            q2 = store.load()
+            child2 = q2.get(child.id)
+            self.assertEqual(q2.get(parents[0].id).result,
+                             [1] * 24000)
+            srv, base = self._srv(q2, store=store)
+            try:
+                code, raw = self._req_raw(
+                    base, "/api/claim", {"worker": "w"})
+            finally:
+                srv.shutdown(); srv.server_close()
+            self.assertEqual(code, 200)
+            out = json.loads(raw)
+            self.assertEqual(out["task"]["id"], child2.id)
+            sent = len(json.dumps(
+                out["upstream_results"], ensure_ascii=False,
+                separators=(",", ":")).encode("utf-8"))
+            self.assertEqual(sent, expected)
+            self.assertLessEqual(sent, MAX_UPSTREAM_ENVELOPE_BYTES)
+            self.assertNotIn(b"1.0", raw)
+            self.assertEqual(child2.status, TaskStatus.RUNNING)
+        finally:
+            store.close()
+            if os.path.exists(path):
+                os.unlink(path)
 
     def test_create_depends_on_over_8192_is_400(self):
         q = TaskQueue()

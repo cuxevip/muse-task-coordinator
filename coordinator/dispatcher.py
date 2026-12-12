@@ -6,7 +6,7 @@ import threading, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 from .queue import (TaskStatus, MAX_RETRIES, TERMINAL_STATUSES,
                     merge_artifacts, normalize_lone_surrogates,
-                    sanitize_text_value, legacy_capability_labels)
+                    legacy_capability_labels, _deepcopy_value)
 from .protocol import validate_result
 from .notify import deliver_task_finished_detailed
 
@@ -45,6 +45,7 @@ class Dispatcher:
         task.error=normalize_lone_surrogates(str(error))
         task.retries+=1
         task.status=TaskStatus.PENDING if task.retries<=MAX_RETRIES else TaskStatus.FAILED
+        task.quota_yield_since=0.0  # terminal/retry: clear
         task.finished_at=task.updated_at=time.time()
         if task.status==TaskStatus.PENDING:
             task.claimed_by=""; task.heartbeat_at=0.0; task.claim_id=""
@@ -64,6 +65,7 @@ class Dispatcher:
             task.status=TaskStatus.RUNNING; task.heartbeat_at=time.time()
             task.updated_at=task.heartbeat_at
             task.claimed_by="dispatcher"; task.claim_id=claim_id
+            task.quota_yield_since=0.0  # claimed: clear
             task.notified=False
             task.notification_recovery_pending=False  # new attempt
             task.notification_delivered_channels=[]
@@ -74,11 +76,15 @@ class Dispatcher:
         try:
             out=self.worker(task)
             if isinstance(out, dict):
-                msg={"ok":True,"result":str(out.get("result") or ""),
+                msg={"ok":True,
+                     "result":out.get("result")
+                         if out.get("result") is not None else "",
                      "error":"","artifacts":out.get("artifacts") or [],
                      "acceptance_passed":out.get("acceptance_passed")}
             else:
-                msg={"ok":True,"result":out or "","error":"","artifacts":[],
+                msg={"ok":True,
+                     "result":out if out is not None else "",
+                     "error":"","artifacts":[],
                      "acceptance_passed":None}
             # Guard before mutating: a rejected payload (credential-shaped
             # artifact, oversize, missing acceptance attestation) counts
@@ -103,10 +109,15 @@ class Dispatcher:
                     except ValueError as e:
                         self._commit_failure_locked(task, str(e))
                     else:
-                        task.result=sanitize_text_value(msg["result"])
+                        # validate_result rewrote msg to the
+                        # stored JS form and proved it
+                        # serializes bindably before this
+                        # terminal transition commits.
+                        task.result=_deepcopy_value(msg["result"])
                         task.error=""
                         task.artifacts=merged
                         task.status=TaskStatus.DONE
+                        task.quota_yield_since=0.0
                         task.finished_at=task.updated_at=time.time()
                         self.queue.record_event("task_done", task.id, worker="dispatcher",
                             detail={"artifacts":len(getattr(task,"artifacts",[]) or [])})
@@ -181,6 +192,7 @@ class Dispatcher:
             if doomed:
                 for t in doomed:
                     t.status=TaskStatus.FAILED; t.error="dependency failed"
+                    t.quota_yield_since=0.0
                     t.finished_at=t.updated_at=time.time()
                     t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
                     # No executor, no notification owed (cascade
@@ -217,6 +229,7 @@ class Dispatcher:
                 return True  # waiting on owner/external worker, not dead
             for t in pending:  # dependency cycle among pending tasks
                 t.status=TaskStatus.FAILED; t.error="dependency cycle"
+                t.quota_yield_since=0.0
                 t.finished_at=t.updated_at=time.time()
                 t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
                 t.notified=True; t.notification_recovery_pending=False

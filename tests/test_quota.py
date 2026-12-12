@@ -153,6 +153,112 @@ class TestWeeklyQuotaDispatch(unittest.TestCase):
         self.assertEqual(
             q.get_worker("w")["weekly_free_quota_resets_at"],
             QUOTA_RESETS_AT_MAX)
+    def test_quota_yield_window_anti_starvation(self):
+        # Architecture: yielding holds only within 60s of the
+        # FIRST yield (persisted quota_yield_since). A high
+        # worker who never claims -- however often it
+        # refreshes its registration -- cannot starve the
+        # task; after the window low/unknown may claim.
+        q = self._q()
+        task = q.add("A", "p", required_capabilities=["coding"])
+        self.assertIsNone(q.claim_next("low"))
+        since = task.quota_yield_since
+        self.assertGreater(since, 0)
+        # Repeated yields and a registration refresh do not
+        # extend the window.
+        self.assertIsNone(q.claim_next("unknown"))
+        q.register_worker("high", ["coding"],
+                          weekly_free_quota_percent=90)
+        self.assertIsNone(q.claim_next("low"))
+        self.assertEqual(task.quota_yield_since, since)
+        task.quota_yield_since = time.time() - 59
+        self.assertIsNone(q.claim_next("low"))
+        self.assertLess(task.quota_yield_since,
+                        time.time() - 58)
+        task.quota_yield_since = time.time() - 60
+        claimed = q.claim_next("low")
+        self.assertEqual(claimed.id, task.id)
+        self.assertEqual(task.quota_yield_since, 0)  # claimed
+        # Unknown tier likewise, direct claim likewise.
+        q = self._q()
+        task = q.add("A", "p", required_capabilities=["coding"])
+        _t, holds, reason = q.claim_task(task.id, "unknown")
+        self.assertFalse(holds)
+        self.assertEqual(reason, "quota_priority")
+        self.assertGreater(task.quota_yield_since, 0)
+        task.quota_yield_since = time.time() - 61
+        _t, holds, reason = q.claim_task(task.id, "unknown")
+        self.assertTrue(holds)
+        self.assertIsNone(reason)
+        self.assertEqual(task.quota_yield_since, 0)
+        # High claiming inside the window clears the stamp.
+        q = self._q()
+        task = q.add("A", "p", required_capabilities=["coding"])
+        self.assertIsNone(q.claim_next("low"))
+        self.assertGreater(task.quota_yield_since, 0)
+        self.assertEqual(q.claim_next("high").id, task.id)
+        self.assertEqual(task.quota_yield_since, 0)
+
+    def test_quota_yield_window_urgent_exhausted_terminal(self):
+        # Urgent bypasses even inside the window (and clears
+        # on claim); exhausted is hard-blocked, neither
+        # starting nor released by the window; terminal
+        # transitions clear the stamp.
+        q = self._q()
+        urgent = q.add("U", "p", priority=900,
+                       required_capabilities=["coding"])
+        urgent.quota_yield_since = time.time()
+        self.assertEqual(q.claim_next("zero").id, urgent.id)
+        self.assertEqual(urgent.quota_yield_since, 0)
+        task = q.add("A", "p", required_capabilities=["coding"])
+        self.assertIsNone(q.claim_next("zero"))
+        self.assertEqual(task.quota_yield_since, 0)  # not started
+        task.quota_yield_since = time.time() - 3600
+        self.assertIsNone(q.claim_next("zero"))  # not released
+        q.cancel_task(task.id)
+        self.assertEqual(task.quota_yield_since, 0)  # terminal
+        # Cascade failure is terminal too.
+        q = self._q()
+        parent = q.add("P", "p", required_capabilities=["coding"])
+        child = q.add("C", "p", depends_on=[parent.id])
+        child.quota_yield_since = time.time()
+        q.cancel_task(parent.id)
+        self.assertEqual(child.status.value, "failed")
+        self.assertEqual(child.quota_yield_since, 0)
+
+    def test_quota_yield_since_persists(self):
+        # The first-yield stamp is a persisted task field:
+        # the window survives a restart instead of restarting
+        # (and a refresh after restart still cannot extend it).
+        import os, tempfile
+        from coordinator import SQLiteStore
+        q = self._q()
+        task = q.add("A", "p", required_capabilities=["coding"])
+        self.assertIsNone(q.claim_next("low"))
+        since = task.quota_yield_since
+        self.assertGreater(since, 0)
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path)
+        try:
+            store.save(q); store.close()
+            store = SQLiteStore(path)
+            q2 = store.load()
+            task2 = q2.get(task.id)
+            self.assertAlmostEqual(task2.quota_yield_since,
+                                   since, places=3)
+            q2.register_worker("high", ["coding"],
+                               weekly_free_quota_percent=90)
+            self.assertIsNone(q2.claim_next("low"))
+            self.assertAlmostEqual(task2.quota_yield_since,
+                                   since, places=3)
+            task2.quota_yield_since = time.time() - 61
+            self.assertEqual(q2.claim_next("low").id, task.id)
+            self.assertEqual(task2.quota_yield_since, 0)
+        finally:
+            store.close()
+            if os.path.exists(path):
+                os.unlink(path)
+
     def test_worker_client_reports_startup_quota_only_at_registration(self):
         # Regression: resident polling must not re-send the startup
         # quota on every claim, or quota_reported_at refreshes

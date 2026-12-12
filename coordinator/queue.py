@@ -11,6 +11,7 @@ MAX_PROCESSED_KEYS = 50000   # result idempotency keys kept (oldest evicted)
 PRIORITY_MIN, PRIORITY_MAX = -1000, 1000  # clamp: no priority starvation
 QUOTA_HIGH_PERCENT = 50       # weekly free quota >= this = high tier
 QUOTA_YIELD_FRESH_SEC = 900   # high-quota worker seen this recently gets first claim
+QUOTA_YIELD_WINDOW_SEC = 60   # first yield starts this anti-starvation window
 QUOTA_REPORT_MAX_AGE_SEC = 7 * 86400  # older/reset-passed report = unknown, ask again
 QUOTA_URGENT_PRIORITY = 900   # owner-marked urgent tasks bypass quota yielding
 MAX_UPSTREAM_ENVELOPE_BYTES = 4 * 1024 * 1024  # upstream_results cap (Worker parity)
@@ -391,6 +392,74 @@ def validate_idempotency_key(key):
             "idempotency_key must not contain lone surrogates")
     return key
 
+def _all_small_ints(values):
+    """True for a flat array of exact-double integers.
+
+    The C-loop check (type set + min/max) behind the flat
+    integer-array fast paths in normalize/meter/encode: a
+    24,000-element result array must not cost a Python
+    stack frame -- or even a Python generator step -- per
+    element on every pass over it.
+    """
+    return bool(values) \
+        and set(map(type, values)) == {int} \
+        and -9007199254740992 <= min(values) \
+        and max(values) <= 9007199254740992
+
+def _deepcopy_value(value, memo=None):
+    """Deep copy a JSON-like value, flat arrays in C loops.
+
+    copy.deepcopy dispatching per element made snapshotting
+    a task with a 24,000-element result array cost more
+    than validating it. Atomic scalars and flat atomic
+    containers copy directly; nested containers recurse
+    with a memo, so shared/cyclic references keep their
+    sharing exactly as deepcopy holds them. Anything else
+    falls back to copy.deepcopy.
+    """
+    if value is None or isinstance(
+            value, (str, int, float, bool)):
+        return value
+    if memo is None:
+        memo = {}
+    if id(value) in memo:
+        return memo[id(value)]
+    if isinstance(value, list):
+        if set(map(type, value)) <= {str, int, float, bool,
+                                     type(None)}:
+            copied = list(value)
+            memo[id(value)] = copied
+            return copied
+        copied = []
+        memo[id(value)] = copied
+        copied.extend(_deepcopy_value(item, memo)
+                      for item in value)
+        return copied
+    if isinstance(value, dict):
+        if set(map(type, value.values())) <= {
+                str, int, float, bool, type(None)} \
+                and set(map(type, value)) <= {
+                    str, int, float, bool, type(None)}:
+            copied = dict(value)
+            memo[id(value)] = copied
+            return copied
+        copied = {}
+        memo[id(value)] = copied
+        for key, item in value.items():
+            copied[_deepcopy_value(key, memo)] = \
+                _deepcopy_value(item, memo)
+        return copied
+    if isinstance(value, (tuple, set, frozenset)):
+        if set(map(type, value)) <= {str, int, float, bool,
+                                     type(None)}:
+            return value if isinstance(value, tuple) \
+                else type(value)(value)
+        copied = type(value)(
+            _deepcopy_value(item, memo) for item in value)
+        memo[id(value)] = copied
+        return copied
+    return copy.deepcopy(value, memo)
+
 def sanitize_text_value(value):
     """normalize_lone_surrogates over a JSON-like value, deep-copied.
 
@@ -415,6 +484,33 @@ def sanitize_text_value(value):
     if not isinstance(value, (dict, list, tuple, set, frozenset)):
         return value
     memo = {}; in_progress = set()
+    def scalar_container(v):
+        # Fast path for the common large flat result array:
+        # a list/tuple/set of scalars copies in one pass
+        # instead of a stack frame per element. Sharing is
+        # preserved through memo exactly as the frame walk.
+        if isinstance(v, dict):
+            return None
+        if set(map(type, v)) <= {int, float, bool, type(None)}:
+            return list(v) if isinstance(v, list) else \
+                tuple(v) if isinstance(v, tuple) else \
+                type(v)(v)
+        out = []
+        for child in v:
+            if type(child) is str:
+                out.append(normalize_lone_surrogates(child))
+            elif isinstance(child, (dict, list, tuple, set,
+                                    frozenset)):
+                return None
+            else:
+                out.append(child)
+        if isinstance(v, tuple):
+            return tuple(out)
+        if isinstance(v, frozenset):
+            return frozenset(out)
+        if isinstance(v, set):
+            return set(out)
+        return out
     def frame(v):
         if isinstance(v, dict):
             children = [x for pair in v.items() for x in pair]
@@ -426,6 +522,10 @@ def sanitize_text_value(value):
             memo[id(v)] = new  # cycles resolve to the filling copy
         in_progress.add(id(v))
         return [v, new, children, 0, []]
+    if not isinstance(value, dict):
+        built = scalar_container(value)
+        if built is not None:
+            return built
     stack = [frame(value)]; result = None
     while stack:
         orig, new, children, index, acc = stack[-1]
@@ -440,7 +540,12 @@ def sanitize_text_value(value):
                 elif id(child) in in_progress:
                     acc.append(child)  # immutable-cycle back-edge
                 else:
-                    stack.append(frame(child))
+                    built = scalar_container(child)
+                    if built is not None:
+                        memo[id(child)] = built
+                        acc.append(built)
+                    else:
+                        stack.append(frame(child))
             else:
                 acc.append(child)
             continue
@@ -469,6 +574,76 @@ def sanitize_text_value(value):
             result = built
     return result
 
+def normalize_js_number(value):
+    """One inbound number in the form the JS hub stores.
+
+    JSON.parse yields an IEEE-754 double and JSON.stringify
+    writes that double back: 1.0 and -0.0 store as the integer
+    1 / 0, an integer past the safe range rounds to its double
+    (12345678901234567890 -> 12345678901234567000), a magnitude
+    at or past 1e21 stays the double JSON.stringify writes in
+    exponent form, and NaN / +/-Infinity / an integer past the
+    double range store as null. Rewriting at ingress -- not
+    merely metering that way -- is what makes the stored
+    value, its SQLite row and every later envelope agree: a
+    401-digit integer metered as null but stored verbatim
+    could not bind into SQLite at all, after the terminal
+    transition and idempotency key had already committed.
+    Booleans and non-numbers pass through untouched.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return value
+    if type(value) is int and abs(value) <= 9007199254740992:
+        return value  # exactly representable: already canonical
+    try:
+        number = float(value)
+    except OverflowError:
+        return None  # past the double range: Infinity -> null
+    if not math.isfinite(number):
+        return None
+    if number == 0:
+        return 0  # -0 stores as 0
+    if number.is_integer() and abs(number) < 1e21:
+        if abs(number) <= 9007199254740992:
+            return int(number)
+        # Past the safe range the stored integer is the
+        # shortest decimal JSON.stringify writes (and
+        # JSON.parse reads back as this double), not the
+        # double's exact binary expansion:
+        # 12345678901234567890 stores as 12345678901234567000.
+        return int(_js_json_number_string(number))
+    return number
+
+def _js_string(value):
+    """String(value) for a scalar a caller coerced to text.
+
+    The text-coerced inbound fields (artifact name/url/kind,
+    capability/tool labels, model_tier/cost_level, cancel
+    reason) take the same JS number rule as stored numbers:
+    1.0 coerces to "1", never Python's "1.0", -0.0 to "0", a
+    big integer to its rounded double, Infinity to
+    "Infinity"; booleans/null likewise ("true"/"false"/
+    "null"). Strings pass through; anything else keeps the
+    historical str() coercion.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except OverflowError:
+            return "Infinity" if value > 0 else "-Infinity"
+        if math.isnan(number):
+            return "NaN"
+        if math.isinf(number):
+            return "Infinity" if number > 0 else "-Infinity"
+        return _js_json_number_string(number)
+    return str(value)
+
 def _js_json_number_string(value):
     """One number as JSON.stringify writes it (shared metering rule).
 
@@ -484,6 +659,8 @@ def _js_json_number_string(value):
     so metering with it refused payloads the Worker accepted
     at exactly the cap (and accepted some it refused).
     """
+    if type(value) is int and abs(value) <= 9007199254740992:
+        return str(value)  # exact double, plain decimal form
     try:
         number = float(value)
     except OverflowError:
@@ -492,6 +669,9 @@ def _js_json_number_string(value):
         return "null"
     if number == 0:
         return "0"  # -0 stringifies as "0"
+    if number.is_integer() \
+            and abs(number) <= 9007199254740992:
+        return str(int(number))  # exact plain decimal
     sign = "-" if number < 0 else ""
     # Shortest round-trip digits: Python repr and ECMAScript
     # both produce the shortest digit string that rounds to
@@ -522,6 +702,145 @@ def _js_json_number_string(value):
     return (sign + head + "e" + ("+" if n - 1 >= 0 else "-")
             + str(abs(n - 1)))
 
+def _json_object_key(key):
+    """One object key as JSON storage holds it (a string).
+
+    A numeric key takes its JS number string (1.0 -> "1",
+    -0.0 -> "0", a past-range integer -> "null"), bool/None
+    keys "true"/"false"/"null", and a string key the usual
+    lone-surrogate normalization. Any other key type is not a
+    JSON object key and raises ValueError: the value could
+    not be stored or shipped without inventing a spelling.
+    """
+    if isinstance(key, str):
+        return normalize_lone_surrogates(key)
+    if isinstance(key, bool):
+        return "true" if key else "false"
+    if key is None:
+        return "null"
+    if isinstance(key, (int, float)):
+        return _js_json_number_string(key)
+    raise ValueError("object keys must be strings or JSON scalars")
+
+def normalize_json_value(value):
+    """An inbound JSON-like value in stored (JS hub) form.
+
+    Deep-copied with every string lone-surrogate-normalized
+    (sanitize_text_value's rule), every number rewritten by
+    normalize_js_number, object keys stringified by
+    _json_object_key, and tuple/set/frozenset containers
+    becoming the JSON array they serialize as. Two keys that
+    collide after normalization (1 and "1", a lone surrogate
+    and its U+FFFD spelling) raise ValueError instead of
+    silently overwriting, as do a container cycle and a
+    non-JSON scalar (bytes, an arbitrary object): none of
+    those can bind into SQLite or ship in an envelope, so
+    ingress refuses them BEFORE anything commits -- the
+    caller keeps its task/lease/idempotency key and can
+    resubmit corrected. A container shared by two fields
+    without a cycle is duplicated, exactly as JSON storage
+    holds it, never refused. Iterative, so a deeply nested
+    ledger/budget cannot blow the recursion limit here.
+    """
+    if isinstance(value, str):
+        return normalize_lone_surrogates(value)
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float)):
+        return normalize_js_number(value)
+    if not isinstance(value, (dict, list, tuple, set, frozenset)):
+        raise ValueError("value must be JSON data")
+    def scalar_list(children):
+        # Fast path for a flat scalar array (the 24,000x1.0
+        # result shape): one pass, no frame per element.
+        if _all_small_ints(children):
+            return list(children)
+        if children and set(map(type, children)) == {float} \
+                and -9007199254740992 <= min(children) \
+                and max(children) <= 9007199254740992:
+            ints = list(map(int, children))
+            if list(map(float, ints)) == list(children):
+                return ints  # integral doubles -> integers
+        out = []
+        for child in children:
+            if type(child) is int:
+                out.append(child
+                           if abs(child) <= 9007199254740992
+                           else normalize_js_number(child))
+            elif type(child) is float:
+                out.append(
+                    int(child) if child.is_integer()
+                    and abs(child) <= 9007199254740992
+                    else normalize_js_number(child))
+            elif type(child) is str:
+                out.append(normalize_lone_surrogates(child))
+            elif child is None or type(child) is bool:
+                out.append(child)
+            else:
+                return None
+        return out
+    if isinstance(value, (list, tuple, set, frozenset)):
+        built = scalar_list(value)
+        if built is not None:
+            return built
+    def frame(v):
+        if isinstance(v, dict):
+            return [v, list(v.items()), 0, {}, None]
+        return [v, list(v), 0, [], None]
+    path = {id(value)}
+    stack = [frame(value)]; result = None
+    while stack:
+        orig, children, index, out, pending_key = stack[-1]
+        if index < len(children):
+            stack[-1][2] = index + 1
+            if isinstance(orig, dict):
+                raw_key, child = children[index]
+                key = _json_object_key(raw_key)
+                if key in out:
+                    raise ValueError(
+                        "object keys collide after normalization")
+                stack[-1][4] = key
+            else:
+                child = children[index]
+            if isinstance(child, str):
+                built = normalize_lone_surrogates(child)
+            elif isinstance(child, bool) or child is None:
+                built = child
+            elif isinstance(child, (int, float)):
+                built = normalize_js_number(child)
+            elif isinstance(child, (dict, list, tuple, set,
+                                    frozenset)):
+                if id(child) in path:
+                    raise ValueError(
+                        "value contains a circular reference")
+                if not isinstance(child, dict):
+                    built = scalar_list(child)
+                    if built is not None:
+                        if isinstance(orig, dict):
+                            out[stack[-1][4]] = built
+                        else:
+                            out.append(built)
+                        continue
+                path.add(id(child))
+                stack.append(frame(child))
+                continue
+            else:
+                raise ValueError("value must be JSON data")
+            if isinstance(orig, dict):
+                out[stack[-1][4]] = built
+            else:
+                out.append(built)
+            continue
+        path.discard(id(orig))
+        stack.pop()
+        if not stack:
+            result = out
+        elif isinstance(stack[-1][0], dict):
+            stack[-1][3][stack[-1][4]] = out
+        else:
+            stack[-1][3].append(out)
+    return result
+
 def _metered_json_bytes(value, limit):
     """Exact compact-JSON byte count under the shared rule.
 
@@ -535,19 +854,36 @@ def _metered_json_bytes(value, limit):
     limit=float("inf") meters exactly (upstream envelope and
     event-detail totals are reported, never early-stopped).
     The walk is iterative; nesting depth is the caller's bound
-    (validate_result's size walk caps it before metering).
-    Non-JSON scalars/containers a direct Python caller may
-    pass (a set, an arbitrary object) meter as the quoted
-    str() the old json.dumps(default=str) metering wrote.
-    Every byte-capped guard meters by this one rule: result
-    payload, upstream envelope, event detail.
+    (validate_result's size walk caps it before metering). A
+    container cycle on the current traversal path raises
+    ValueError (record_event's existing unserializable-detail
+    branch then stores its truncated summary instead of
+    expanding the cycle forever under the queue lock); a
+    container merely SHARED by two fields is not a cycle --
+    it leaves the path when its first branch finishes and
+    meters again for the second, as JSON serialization
+    writes it twice. A set/frozenset meters as the JSON
+    array normalize_json_value stores it as; a non-JSON
+    scalar a direct Python caller may pass meters as the
+    quoted str() the old json.dumps(default=str) metering
+    wrote. Every byte-capped guard meters by this one rule:
+    result payload, upstream envelope, event detail.
     """
     total = 0
-    stack = [value]
+    stack = [(value, False)]; path = set()
     while stack:
         if total > limit:
             return total
-        v = stack.pop()
+        v, exiting = stack.pop()
+        if exiting:
+            path.discard(id(v))
+            continue
+        if isinstance(v, (dict, list, tuple, set, frozenset)):
+            if id(v) in path:
+                raise ValueError(
+                    "value contains a circular reference")
+            path.add(id(v))
+            stack.append((v, True))
         if isinstance(v, str):
             total += len(json.dumps(
                 v, ensure_ascii=False).encode("utf-8"))
@@ -577,12 +913,19 @@ def _metered_json_bytes(value, limit):
                             "or None")
                     return limit + 1
                 total += 1  # colon
-                stack.append(item)
+                stack.append((item, False))
                 if total > limit:
                     return total
-        elif isinstance(v, (list, tuple)):
+        elif isinstance(v, (list, tuple, set, frozenset)):
             total += 2 + max(0, len(v) - 1)  # brackets + commas
-            stack.extend(v)
+            if _all_small_ints(v):
+                # Flat integer array: digit count in C loops
+                # instead of a stack frame per element.
+                total += len(json.dumps(
+                    list(v), separators=(",", ":"))) \
+                    - 2 - max(0, len(v) - 1)
+            else:
+                stack.extend((item, False) for item in v)
         elif isinstance(v, bool):
             total += 4 if v else 5
         elif v is None:
@@ -599,16 +942,156 @@ def _metered_json_bytes(value, limit):
                 return limit + 1
     return total
 
+def _python_int_string(value):
+    try:
+        return str(value)
+    except ValueError:
+        return "null"  # past the digit cap: JS double is null
+
+def _dumps_json_value(value, ensure_ascii=True,
+                      separators=(", ", ": "), js_numbers=False):
+    """Iterative JSON encoding, JS or Python number spelling.
+
+    js_numbers=True is JSON.stringify: numbers by
+    _js_json_number_string (1.0 -> 1, -0.0 -> 0, 1e-5 ->
+    0.00001, a past-range integer / non-finite -> null), so
+    the bytes actually sent are exactly the bytes
+    _metered_json_bytes counted -- Python json.dumps wrote
+    1.0 / 1e-05 / Infinity and an upstream envelope metered
+    under the 4 MiB cap shipped megabytes past it. The
+    default Python spelling preserves a directly-mutated
+    1.0 / -0.0 in a stored JSON column (the fingerprint
+    contract: 1 -> 1.0 is a persisted change), while still
+    encoding iteratively -- a ledger nested past the C
+    encoder's recursion limit binds into SQLite instead of
+    failing every save. Object keys stringify as JSON
+    requires (JS number spelling under js_numbers, Python
+    repr otherwise); tuple/set/frozenset encode as arrays.
+    A cycle raises ValueError and a non-JSON scalar
+    TypeError, as json.dumps did; a shared acyclic
+    container encodes once per occurrence.
+    """
+    item_sep, key_sep = separators
+    out = []; stack = [(value, False)]; path = set()
+    while stack:
+        v, exiting = stack.pop()
+        if exiting == "raw":  # separator / pre-encoded key
+            out.append(v)
+            continue
+        if exiting:
+            path.discard(id(v))
+            out.append("}" if isinstance(v, dict) else "]")
+            continue
+        if isinstance(v, str):
+            out.append(json.dumps(v, ensure_ascii=ensure_ascii))
+        elif isinstance(v, bool):
+            out.append("true" if v else "false")
+        elif v is None:
+            out.append("null")
+        elif isinstance(v, (int, float)):
+            if js_numbers:
+                out.append(_js_json_number_string(v))
+            elif isinstance(v, float):
+                if math.isnan(v):
+                    out.append("NaN")
+                elif math.isinf(v):
+                    out.append("Infinity" if v > 0 else "-Infinity")
+                else:
+                    out.append(repr(v))
+            else:
+                # Past Python's int-to-string digit cap the
+                # exact spelling cannot even be produced;
+                # the JS double it rounds to is null.
+                out.append(_python_int_string(v))
+        elif isinstance(v, dict):
+            if id(v) in path:
+                raise ValueError(
+                    "Circular reference detected")
+            path.add(id(v))
+            out.append("{")
+            stack.append((v, True))
+            items = list(v.items())
+            for index in range(len(items) - 1, -1, -1):
+                key, item = items[index]
+                if isinstance(key, str):
+                    key_text = key
+                elif isinstance(key, bool):
+                    key_text = "true" if key else "false"
+                elif key is None:
+                    key_text = "null"
+                elif isinstance(key, (int, float)):
+                    key_text = _js_json_number_string(key) \
+                        if js_numbers else (
+                            repr(key) if isinstance(key, float)
+                            and math.isfinite(key) else
+                            "Infinity" if key == float("inf") else
+                            "-Infinity" if key == float("-inf") else
+                            "NaN" if isinstance(key, float) else
+                            _python_int_string(key))
+                else:
+                    raise TypeError(
+                        "keys must be str, int, float, bool "
+                        "or None")
+                # Reverse push: separator, key, key_sep, item
+                # pop in that order.
+                stack.append((item, False))
+                stack.append((key_sep, "raw"))
+                stack.append((json.dumps(
+                    key_text, ensure_ascii=ensure_ascii), "raw"))
+                if index:
+                    stack.append((item_sep, "raw"))
+        elif isinstance(v, (list, tuple, set, frozenset)):
+            if id(v) in path:
+                raise ValueError(
+                    "Circular reference detected")
+            if _all_small_ints(v):
+                # Flat integer array in C loops (the upstream
+                # envelope's 24,000-element result shape).
+                out.append(json.dumps(
+                    list(v), separators=(item_sep, ":")))
+                continue
+            path.add(id(v))
+            out.append("[")
+            stack.append((v, True))
+            items = list(v)
+            for index in range(len(items) - 1, -1, -1):
+                stack.append((items[index], False))
+                if index:
+                    stack.append((item_sep, "raw"))
+        else:
+            raise TypeError(
+                f"Object of type {type(v).__name__} is not "
+                "JSON serializable")
+    return "".join(out)
+
+def dumps_js_json(value, ensure_ascii=True,
+                  separators=(",", ":")):
+    """JSON.stringify(value): compact, JS number spelling.
+
+    The one encoder for bytes that leave the hub (claim
+    envelope, web responses, protocol encode, adapter /
+    notifier payloads) and for the result/error JSON
+    columns, so sent/stored bytes match the shared metering
+    rule exactly. ensure_ascii mirrors json.dumps: the
+    claim path passes False (UTF-8, as metered); identity
+    spellings that must escape pass True.
+    """
+    return _dumps_json_value(
+        value, ensure_ascii=ensure_ascii,
+        separators=separators, js_numbers=True)
+
 def normalize_ledger(ledger, default):
     """Ledger dict merged over defaults; non-dict is a caller error.
 
-    Sanitized before storage: a lone surrogate anywhere in the
-    ledger (next_action included) would otherwise fail the
-    SQLite save and every later envelope encoding.
+    Normalized before storage: a lone surrogate anywhere in
+    the ledger (next_action included) would otherwise fail
+    the SQLite save and every later envelope encoding, and a
+    number stores in JS double form (1.0 -> 1, a past-range
+    integer -> null) like every other inbound field.
     """
     if ledger is None: return default()
     if not isinstance(ledger, dict): raise ValueError("ledger must be an object")
-    return sanitize_text_value({**default(), **ledger})
+    return normalize_json_value({**default(), **ledger})
 QUOTA_RESETS_AT_MAX = 253402300799  # 9999-12-31 epoch seconds
 
 def validate_weekly_quota(percent=None, resets_at=None):
@@ -638,7 +1121,12 @@ def validate_weekly_quota(percent=None, resets_at=None):
                 or not 0 <= resets_at <= QUOTA_RESETS_AT_MAX \
                 or not math.isfinite(resets_at):
             raise ValueError("weekly_free_quota_resets_at must be epoch seconds")
-    return percent, resets_at
+    # Stored in JS double form like every inbound number:
+    # 80.0 -> 80, -0.0 -> 0, an integral reset time -> int.
+    return (normalize_js_number(percent)
+            if percent is not None else None,
+            normalize_js_number(resets_at)
+            if resets_at is not None else None)
 
 def quota_tier(worker, now=None):
     """high (>=50% weekly free left) / low (>0) / exhausted (0) /
@@ -665,7 +1153,7 @@ def quota_tier(worker, now=None):
 def normalize_budget(budget):
     if budget is None: return {}
     if not isinstance(budget, dict): raise ValueError("budget must be an object")
-    return sanitize_text_value(budget)
+    return normalize_json_value(budget)
 
 MAX_ARTIFACTS = 100
 MAX_CAPABILITIES = 64
@@ -683,15 +1171,17 @@ def _artifact_entry(item):
     if isinstance(item, str):
         name=url=normalize_lone_surrogates(item.strip())
     elif isinstance(item, dict):
-        url=normalize_lone_surrogates(
-            str(item.get("url") or item.get("ref") or item.get("path") or "").strip())
-        name=normalize_lone_surrogates(str(item.get("name") or url).strip())
+        url=normalize_lone_surrogates(_js_string(
+            item.get("url") or item.get("ref")
+            or item.get("path") or "").strip())
+        name=normalize_lone_surrogates(
+            _js_string(item.get("name") or url).strip())
     else:
         return None
     if not name and not url: return None
     entry={"name":name or url,"url":url}
     if isinstance(item, dict) and item.get("kind"):
-        entry["kind"]=normalize_lone_surrogates(str(item["kind"]))
+        entry["kind"]=normalize_lone_surrogates(_js_string(item["kind"]))
     return entry
 
 def _check_artifact_length(entry):
@@ -786,7 +1276,7 @@ def _normalize_capabilities(caps, recover=False):
     for c in caps or []:
         # Same FFFD rule on both sides of the gate (requirement and
         # worker declaration), so matching semantics are unchanged.
-        c=normalize_lone_surrogates(str(c).strip())
+        c=normalize_lone_surrogates(_js_string(c).strip())
         if len(c) > 128:
             if not recover:
                 raise ValueError("capability label too long")
@@ -923,10 +1413,12 @@ class UpstreamTooLarge(ValueError):
 def upstream_result_entry(task):
     """One upstream_results entry, shared by the envelope builder and
     the claim-path size check so both measure exactly what ships.
-    Sanitized here too, so even a directly-mutated/legacy parent
-    title/result/artifacts meter and ship as the same encodable
-    text instead of failing UTF-8 encoding after a lease."""
-    return sanitize_text_value(
+    Normalized here too, so even a directly-mutated/legacy
+    parent title/result/artifacts meter and ship as the same
+    encodable JS-form value instead of failing UTF-8
+    encoding after a lease (a stored 1.0 ships as 1, a
+    past-range integer as null -- the metered form)."""
+    return normalize_json_value(
         {"title": task.title, "result": task.result,
          "artifacts": list(getattr(task, "artifacts", []) or [])})
 
@@ -1065,6 +1557,15 @@ class Task:
     # configured channel is delivered or no longer configured.
     # Cleared by a fresh claim (that attempt owes a new notice).
     notification_delivered_channels: list = field(default_factory=list)
+    # First quota yield for the current pending round (epoch
+    # seconds, 0 = not yielded): a low/unknown-quota worker
+    # defers to an eligible high-quota worker only within
+    # QUOTA_YIELD_WINDOW_SEC of this instant, so a high
+    # worker who never actually claims cannot starve the
+    # task forever. Persisted with the task; set once (a
+    # registration refresh or a repeated yield never extends
+    # it) and cleared on claim and on terminal transitions.
+    quota_yield_since: float = 0.0
     # Persistence revision: bumped on every attribute assignment
     # (direct mutation included), so the store can tell a changed
     # row from an untouched archived one by (identity, revision)
@@ -1079,6 +1580,19 @@ class Task:
         if name != "_revision":
             object.__setattr__(
                 self, "_revision", getattr(self, "_revision", 0) + 1)
+
+    def __deepcopy__(self, memo):
+        # Snapshot copies (apply outcome, persistence,
+        # notification claim) must be independent of the live
+        # task, but a flat 24,000-element result array copies
+        # in C loops via _deepcopy_value instead of
+        # copy.deepcopy's per-element dispatch.
+        copied = copy.copy(self)
+        memo[id(self)] = copied
+        for name, value in self.__dict__.items():
+            object.__setattr__(
+                copied, name, _deepcopy_value(value, memo))
+        return copied
 
 def _scc_units(order, edges):
     """Strongly connected components of `order` under `edges`.
@@ -1179,12 +1693,24 @@ class TaskQueue:
     def record_event(self, type, task_id="", worker="", detail=None):
         with self._lock:
             self._event_seq+=1
-            # Sanitize before storage: a lone surrogate in the
+            # Normalize before storage: a lone surrogate in the
             # detail/worker/task_id (e.g. a forged message naming
             # one) must not poison the event trace's save/encoding
             # -- and is preserved as U+FFFD instead of the whole
-            # detail being dropped as "unserializable".
-            detail=sanitize_text_value(dict(detail or {}))
+            # detail being dropped as "unserializable". Numbers
+            # store in JS double form (1.0 -> 1, past-range ->
+            # null) like every inbound field. A detail that
+            # cannot normalize (a container cycle, a non-JSON
+            # scalar, colliding keys) takes the same truncated
+            # summary the metering failure below produces --
+            # never an unbounded walk under the queue lock. A
+            # merely shared acyclic container normalizes (and
+            # meters) once per occurrence, never refused.
+            try:
+                detail=normalize_json_value(dict(detail or {}))
+            except Exception:
+                detail={"truncated":True,
+                        "reason":"unserializable detail"}
             type=normalize_lone_surrogates(type) \
                 if isinstance(type, str) else type
             task_id=normalize_lone_surrogates(task_id) \
@@ -1234,9 +1760,18 @@ class TaskQueue:
         bind this task+worker is a baseline bare key that merely
         has the scoped shape (or binds someone else), never proof
         this result already applied -- the caller applies it and
-        this call upgrades that record in place (same eviction
-        slot) to the verified scoped record. A record already
-        bound to this task+worker stays a duplicate (False).
+        this call replaces that record with the verified scoped
+        one at the END of the retained window: the result was
+        accepted just now, so its dedup record is the newest,
+        not however old the mismatched record it displaced was
+        (at a full window, keeping the displaced record's
+        oldest slot let the very next result evict this
+        just-acknowledged key, and its replay then met 409
+        instead of the dedup response). Only migrate_
+        processed_key -- the same already-accepted result under
+        its old bare key -- keeps the original slot. A record
+        already bound to this task+worker stays a duplicate
+        (False).
         """
         # A key is an identity, never normalized or coerced into
         # another key: a non-string key, or a lone surrogate
@@ -1257,8 +1792,11 @@ class TaskQueue:
                         and self._processed.get(key)
                         != (task_id, worker)):
                     return False
-                # Upgrade the unverified same-shape record;
-                # assigning an existing key keeps its slot.
+                # Replace the unverified same-shape record and
+                # move it to the retained window's end (delete
+                # + reinsert): this acceptance is new, however
+                # old the displaced record was.
+                del self._processed[key]
                 self._processed[key]=(task_id, worker)
                 self._processed_revision+=1
                 return True
@@ -1372,6 +1910,15 @@ class TaskQueue:
                 or (isinstance(priority, float) and not math.isfinite(priority)):
             raise ValueError("priority must be a finite number")
         priority = max(PRIORITY_MIN, min(PRIORITY_MAX, int(priority)))
+        try:
+            stall_count = int(stall_count or 0)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("stall_count must be an integer")
+        if not 0 <= stall_count <= 9223372036854775807:
+            # The SQLite INTEGER column cannot bind past this;
+            # refuse at ingress instead of after the create
+            # (and its idempotency key) has committed.
+            raise ValueError("stall_count out of range")
         # Validate/normalize every field before storing anything: a bad
         # depends_on (or ledger/budget) must not leave a task or consume
         # the idempotency key, so a corrected retry can still create it.
@@ -1383,9 +1930,9 @@ class TaskQueue:
                acceptance=str(acceptance or ""), budget=normalize_budget(budget),
                task_ledger=normalize_ledger(task_ledger, default_task_ledger),
                progress_ledger=normalize_ledger(progress_ledger, default_progress_ledger),
-               stall_count=int(stall_count or 0),
-               created_by=normalize_lone_surrogates(str(created_by or "")),
-               input_request=sanitize_text_value(input_request)
+               stall_count=stall_count,
+               created_by=normalize_lone_surrogates(_js_string(created_by or "")),
+               input_request=normalize_json_value(input_request)
                if isinstance(input_request, dict) else None)
         # Idempotency keys are scoped to the creating principal: another
         # creator reusing/guessing the same key gets its own task, never
@@ -1544,6 +2091,7 @@ class TaskQueue:
             if isinstance(getattr(t,"progress_ledger",None),dict) \
             else None
         t.status=TaskStatus.RUNNING; t.claimed_by=worker
+        t.quota_yield_since=0.0  # claimed: the yield round ends
         t.claim_id=uuid.uuid4().hex; t.notified=False
         t.notification_recovery_pending=False  # new attempt, new notice
         t.notification_delivered_channels=[]  # ...owed on every channel
@@ -1673,8 +2221,10 @@ class TaskQueue:
                 type(max_concurrency) is not int
                 or not 1 <= max_concurrency <= 32):
             raise ValueError("max_concurrency must be between 1 and 32")
-        validate_weekly_quota(weekly_free_quota_percent,
-                              weekly_free_quota_resets_at)
+        (weekly_free_quota_percent,
+         weekly_free_quota_resets_at) = validate_weekly_quota(
+            weekly_free_quota_percent,
+            weekly_free_quota_resets_at)
         with self._lock:
             t=self._tasks.get(tid)
             if t is None:
@@ -1807,8 +2357,10 @@ class TaskQueue:
                 type(max_concurrency) is not int
                 or not 1 <= max_concurrency <= 32):
             raise ValueError("max_concurrency must be between 1 and 32")
-        validate_weekly_quota(weekly_free_quota_percent,
-                              weekly_free_quota_resets_at)
+        (weekly_free_quota_percent,
+         weekly_free_quota_resets_at) = validate_weekly_quota(
+            weekly_free_quota_percent,
+            weekly_free_quota_resets_at)
         with self._lock:
             if not valid_worker_name(worker): return None
             if capabilities is None:
@@ -2481,7 +3033,7 @@ class TaskQueue:
                     if type(cap_mc) is int and 1<=cap_mc<=32:
                         limit=min(limit, cap_mc)
                 candidates.append((name, caps, limit))
-        return {"tier":tier, "candidates":candidates,
+        return {"tier":tier, "candidates":candidates, "now":now,
                 "counts":counts if counts is not None
                 else self._active_counts_locked()}
     def _quota_yield_reason_locked(self, worker, task, context=None):
@@ -2496,6 +3048,22 @@ class TaskQueue:
         running count is consulted. High-quota workers never
         yield; urgent tasks (priority>=900, owner-marked) bypass
         yielding so work never stalls waiting for quota.
+
+        Anti-starvation: yielding is bounded by the task's
+        first yield. The first time a low/unknown worker is
+        turned away for an eligible high-quota candidate,
+        task.quota_yield_since stamps that instant (persisted
+        with the task) and the yield holds only within
+        QUOTA_YIELD_WINDOW_SEC of it; a repeated yield, and a
+        high worker merely refreshing its registration, never
+        move the stamp, so the window cannot be extended by
+        polling. Once it has passed, a low/unknown worker may
+        claim even though the high candidate is still eligible
+        -- the high worker had its minute. An exhausted worker
+        is not yielding but hard-blocked (non-urgent), so it
+        neither starts the window nor is released by it.
+        Claiming (any worker) and terminal transitions clear
+        the stamp, so the next pending round yields afresh.
         """
         if (getattr(task, "priority", 0) or 0) >= QUOTA_URGENT_PRIORITY:
             return None
@@ -2508,6 +3076,18 @@ class TaskQueue:
         for name, caps, limit in context["candidates"]:
             if not required <= caps: continue
             if counts.get(name,0) < limit:
+                now=context.get("now") or time.time()
+                since=getattr(task, "quota_yield_since", 0) or 0
+                if isinstance(since, bool) \
+                        or not isinstance(since, (int, float)) \
+                        or not math.isfinite(since) or since <= 0 \
+                        or since > now:
+                    # First yield of this round (a future stamp
+                    # is clock skew, not a longer window).
+                    task.quota_yield_since=now
+                    return "quota_priority"
+                if now - since >= QUOTA_YIELD_WINDOW_SEC:
+                    return None  # window passed: may claim
                 return "quota_priority"
         return None
     # ---- collaborator registry ----
@@ -2526,12 +3106,16 @@ class TaskQueue:
             # Strict int: 1.5 / true / "2" are caller errors, not 1.
             if type(max_concurrency) is not int or not 1<=max_concurrency<=32:
                 raise ValueError("max_concurrency must be between 1 and 32")
-        validate_weekly_quota(weekly_free_quota_percent,
-                              weekly_free_quota_resets_at)
-        # Sanitize meta before touching the card: an object-key
-        # collision in it refuses the whole registration instead
-        # of leaving a half-updated card behind the 400.
-        clean_meta=sanitize_text_value(dict(meta or {})) \
+        (weekly_free_quota_percent,
+         weekly_free_quota_resets_at) = validate_weekly_quota(
+            weekly_free_quota_percent,
+            weekly_free_quota_resets_at)
+        # Normalize meta before touching the card: an object-key
+        # collision (or a cycle / non-JSON value) in it refuses
+        # the whole registration instead of leaving a
+        # half-updated card behind the 400, and its numbers
+        # store in JS double form like every inbound field.
+        clean_meta=normalize_json_value(dict(meta or {})) \
             if meta is not None else None
         now=time.time()
         with self._lock:
@@ -2544,9 +3128,9 @@ class TaskQueue:
             if tools is not None:
                 w["tools"]=normalize_capabilities(tools)
             if model_tier is not None:
-                w["model_tier"]=normalize_lone_surrogates(str(model_tier))
+                w["model_tier"]=normalize_lone_surrogates(_js_string(model_tier))
             if cost_level is not None:
-                w["cost_level"]=normalize_lone_surrogates(str(cost_level))
+                w["cost_level"]=normalize_lone_surrogates(_js_string(cost_level))
             if max_concurrency is not None: w["max_concurrency"]=max_concurrency
             self._apply_quota_report_locked(
                 w, weekly_free_quota_percent,
@@ -3021,6 +3605,7 @@ class TaskQueue:
                             f"dependency {pid} {reason}")
                         t.finished_at=now; t.updated_at=now
                         t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
+                        t.quota_yield_since=0.0  # terminal: clear
                         t.input_request=None
                         t.notified=True  # no notification owed (above)
                         t.notification_recovery_pending=False
@@ -3045,8 +3630,11 @@ class TaskQueue:
             if t is None: return None
             if t.status!=TaskStatus.INPUT_REQUIRED:
                 raise ValueError("task is not awaiting input")
-            response=sanitize_text_value(response)
-            text=response if isinstance(response, str) else json.dumps(response or {}, ensure_ascii=False)
+            response=normalize_json_value(response)
+            text=response if isinstance(response, str) else dumps_js_json(
+                response if response is not None else {},
+                ensure_ascii=False,
+                separators=(", ", ": "))
             t.context=normalize_lone_surrogates(t.context or "") \
                 +"\n\nOwner response:\n"+text
             t.status=TaskStatus.PENDING; t.input_request=None
@@ -3066,11 +3654,12 @@ class TaskQueue:
                 raise ValueError("task is already terminal")
             worker=t.claimed_by
             t.status=TaskStatus.CANCELED; t.finished_at=time.time(); t.updated_at=t.finished_at
+            t.quota_yield_since=0.0  # terminal: clear
             if reason:
-                t.error=normalize_lone_surrogates(str(reason))
+                t.error=normalize_lone_surrogates(_js_string(reason))
             t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
             self.record_event("task_canceled", t.id, worker=worker,
-                              detail={"reason":str(reason or "")})
+                              detail={"reason":_js_string(reason or "")})
             self.cascade_failed(t.id, reason="canceled")
             return t
     def update_ledger(self, tid, task_ledger=None, progress_ledger=None):
@@ -3081,9 +3670,9 @@ class TaskQueue:
         # Owner ledger writes are a ledger ingress like heartbeat:
         # normalize before the merge (next_action included), so
         # the stored ledger, its SQLite row and the envelope agree.
-        task_ledger=sanitize_text_value(task_ledger) \
+        task_ledger=normalize_json_value(task_ledger) \
             if task_ledger is not None else None
-        progress_ledger=sanitize_text_value(progress_ledger) \
+        progress_ledger=normalize_json_value(progress_ledger) \
             if progress_ledger is not None else None
         with self._lock:
             t=self._tasks.get(tid)

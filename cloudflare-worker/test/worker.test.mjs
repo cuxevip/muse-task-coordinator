@@ -3573,6 +3573,148 @@ test("quota yield only to a currently eligible high-quota worker", async () => {
   assert.equal(h.store.get("tasks")[0].claimed_by, "low");
 });
 
+test("quota yield window: 60s from first yield, then low/unknown may claim",
+  async () => {
+  // Anti-starvation: yielding is bounded by the FIRST yield
+  // (persisted quota_yield_since), not by how fresh the
+  // high-quota worker keeps its registration/polls.
+  const realNow = Date.now;
+  let fakeMs = Math.floor(realNow() / 1000) * 1000;
+  Date.now = () => fakeMs;
+  try {
+    const fakeSec = () => fakeMs / 1000;
+    const card = (name, pct) => ({ name, capabilities: ["coding"],
+      tools: [], model_tier: "unknown", cost_level: "unknown",
+      max_concurrency: 1, tasks_done: 0, tasks_failed: 0,
+      registered_at: fakeSec(), last_seen: fakeSec(),
+      weekly_free_quota_percent: pct,
+      quota_reported_at: pct == null ? null : fakeSec(),
+      weekly_free_quota_resets_at: null });
+    const scenario = (stampAgeSec, claimant, pct, taskOver = {}) => {
+      const store = new Map([
+        ["tasks", [baseTask({ id: "target",
+          required_capabilities: ["coding"],
+          quota_yield_since: stampAgeSec == null
+            ? 0 : fakeSec() - stampAgeSec, ...taskOver })]],
+        ["workers", { [claimant]: card(claimant, pct),
+                      high: card("high", 90) }],
+      ]);
+      return { store, h: hubOfStore(store) };
+    };
+    const claim = (h, worker) => post(h, "/api/claim",
+      { worker, capabilities: ["coding"] });
+
+    // first yield stamps the task and persists across the 204;
+    // a repeat poll inside the window keeps the original stamp
+    let { store, h } = scenario(null, "low", 10);
+    assert.equal((await claim(h, "low")).status, 204);
+    const firstStamp = store.get("tasks")[0].quota_yield_since;
+    assert.equal(firstStamp, fakeSec());
+    assert.equal(store.get("tasks")[0].status, "pending");
+    fakeMs += 30000;
+    // refreshing the high worker's registration (fresh
+    // last_seen/quota) does not extend the window
+    assert.equal((await post(h, "/api/workers",
+      { worker: "high", capabilities: ["coding"],
+        weekly_free_quota_percent: 90 })).status, 201);
+    assert.equal(store.get("workers").high.last_seen, fakeSec());
+    assert.equal((await claim(h, "low")).status, 204);
+    assert.equal(store.get("tasks")[0].quota_yield_since, firstStamp);
+    // at first-yield + 60s the low worker may claim despite
+    // the fresh high card; claiming clears the stamp
+    fakeMs += 30000;
+    assert.equal((await post(h, "/api/workers",
+      { worker: "high", capabilities: ["coding"],
+        weekly_free_quota_percent: 90 })).status, 201);
+    const won = await claim(h, "low");
+    assert.equal(won.status, 200);
+    assert.equal((await won.json()).task.id, "target");
+    assert.equal(store.get("tasks")[0].claimed_by, "low");
+    assert.equal(store.get("tasks")[0].quota_yield_since, 0);
+
+    // unknown tier: yields inside the window (stamp kept),
+    // claims once it has passed
+    ({ store, h } = scenario(59, "unknown", null));
+    assert.equal((await claim(h, "unknown")).status, 204);
+    assert.equal(store.get("tasks")[0].quota_yield_since,
+      fakeSec() - 59);
+    ({ store, h } = scenario(61, "unknown", null));
+    assert.equal((await claim(h, "unknown")).status, 200);
+    assert.equal(store.get("tasks")[0].quota_yield_since, 0);
+
+    // exhausted still claims nothing non-urgent after the
+    // window, and its attempt does not restamp the task
+    ({ store, h } = scenario(3600, "empty", 0));
+    assert.equal((await claim(h, "empty")).status, 204);
+    assert.equal(store.get("tasks")[0].quota_yield_since,
+      fakeSec() - 3600);
+
+    // urgent bypasses yielding entirely, window or not
+    ({ store, h } = scenario(0, "low", 10, { priority: 900 }));
+    assert.equal((await claim(h, "low")).status, 200);
+    assert.equal(store.get("tasks")[0].quota_yield_since, 0);
+
+    // direct claim by id: first yield stamps, window expiry
+    // lets the same low worker take it and clears the stamp
+    ({ store, h } = scenario(null, "low", 10));
+    let direct = await (await post(h, "/api/message",
+      { type: "claim", task_id: "target", worker: "low",
+        capabilities: ["coding"] })).json();
+    assert.equal(direct.status, "pending");
+    assert.equal(store.get("tasks")[0].quota_yield_since, fakeSec());
+    fakeMs += 61000;
+    direct = await (await post(h, "/api/message",
+      { type: "claim", task_id: "target", worker: "low",
+        capabilities: ["coding"] })).json();
+    assert.equal(direct.status, "running");
+    assert.ok(direct.claim_id);
+    assert.equal(store.get("tasks")[0].quota_yield_since, 0);
+
+    // a yielded task's first stamp persists even when every
+    // claimable candidate is blocked (here: own payload
+    // missing -> 409), without storing this request's card
+    // update or pruning the existing trace
+    {
+      const oldSeen = fakeSec() - 100;
+      const store2 = new Map([
+        ["tasks", [
+          baseTask({ id: "yielded", priority: 10,
+            required_capabilities: ["coding"] }),
+          baseTask({ id: "blocked", priority: 9,
+            required_capabilities: ["blockedcap"],
+            _spilled_payload_v1: true }),
+        ]],
+        ["workers", {
+          low: { ...card("low", 10), last_seen: oldSeen,
+            capabilities: ["coding", "blockedcap"] },
+          high: card("high", 90),
+        }],
+        ["event:000000000001", { seq: 1, ts: oldSeen,
+          type: "task_created", task_id: "yielded", worker: "",
+          detail: {} }],
+      ]);
+      const h2 = hubOfStore(store2);
+      assert.equal((await post(h2, "/api/claim",
+        { worker: "low",
+          capabilities: ["coding", "blockedcap"] })).status, 409);
+      assert.equal(store2.get("tasks")[0].quota_yield_since,
+        fakeSec());
+      assert.equal(store2.get("tasks")[1].status, "pending");
+      assert.equal(store2.has("event:000000000001"), true);
+      assert.equal(store2.get("workers").low.last_seen, oldSeen);
+    }
+
+    // terminal transition clears a live stamp
+    ({ store, h } = scenario(10, "low", 10));
+    assert.equal((await post(h, "/api/tasks/target/cancel", {}))
+      .status, 200);
+    assert.equal(store.get("tasks")[0].status, "canceled");
+    assert.equal(store.get("tasks")[0].quota_yield_since, 0);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 test("notification retry never writes back the pre-wait snapshot", async () => {
   const store = new Map([["tasks", [
     baseTask({ id: "a", status: "done", finished_at: 2000,
@@ -6175,19 +6317,38 @@ test("bare key spelling a scoped result key needs attribution",
         result: "b-result", idempotency_key: "k1" })).json();
     assert.equal(replay.deduplicated, true);
   }
-  // a non-holder presenting k1 against the same ambiguous
-  // record gets the usual 409, never a deduplicated replay,
-  // and the old record is left untouched
+  // The lease holder's own name with a wrong or missing
+  // claim_id hits the seeded scoped slot (run\0b\0k1) and
+  // still gets the usual 409, never a deduplicated replay:
+  // the ambiguous old record must not bypass the lease check,
+  // and neither task nor record changes.
   let legacy = { key: spelled, task_id: "run", ts: 1500 };
+  for (const claimId of ["wrong-claim", undefined]) {
+    const store0 = new Map([["tasks", [running()]],
+      [processedSlot(spelled), legacy]]);
+    const h0 = hubOfStore(store0);
+    const body = { type: "result", task_id: "run", worker: "b",
+      ok: true, result: "b-result", idempotency_key: "k1" };
+    if (claimId !== undefined) body.claim_id = claimId;
+    const res0 = await post(h0, "/api/message", body);
+    assert.equal(res0.status, 409, String(claimId));
+    assert.equal(store0.get("tasks")[0].status, "running");
+    assert.equal(store0.get("tasks")[0].claimed_by, "b");
+    assert.equal(store0.get("tasks")[0].claim_id, "claim-b");
+    assert.deepEqual(store0.get(processedSlot(spelled)), legacy);
+  }
+  // Control: the same slot with the correct claim_id applies
+  // the holder's result normally (not a deduplicated replay).
   let store = new Map([["tasks", [running()]],
     [processedSlot(spelled), legacy]]);
   let h = hubOfStore(store);
   let res = await post(h, "/api/message", { type: "result",
-    task_id: "run", worker: "a", claim_id: "claim-a", ok: true,
-    result: "a-result", idempotency_key: "k1" });
-  assert.equal(res.status, 409);
-  assert.equal(store.get("tasks")[0].status, "running");
-  assert.deepEqual(store.get(processedSlot(spelled)), legacy);
+    task_id: "run", worker: "b", claim_id: "claim-b", ok: true,
+    result: "b-result", idempotency_key: "k1" });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).deduplicated, false);
+  assert.equal(store.get("tasks")[0].status, "done");
+  assert.equal(store.get(processedSlot(spelled)).worker, "b");
   // a record whose attribution matches this task+worker is
   // indistinguishable from a genuine scoped record: attribution
   // decides and the replay deduplicates, terminal or running

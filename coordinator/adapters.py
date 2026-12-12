@@ -7,8 +7,9 @@
 - CommandAdapter: run a shell command, task JSON on stdin, stdout = result.
 - HttpAdapter: POST envelope to a collaborator endpoint, expect result message JSON.
 """
-import json, time, urllib.request
+import time, urllib.request
 from .protocol import task_envelope, decode
+from .queue import dumps_js_json
 from .netguard import check_url, urlopen
 from .procutil import run_capped
 
@@ -35,7 +36,7 @@ class CommandAdapter:
         self.command, self.timeout = command, timeout
     def __call__(self, task):
         # No hub credentials in the child env; output capped while reading.
-        rc, out, err = run_capped(self.command, json.dumps(task_envelope(task)),
+        rc, out, err = run_capped(self.command, dumps_js_json(task_envelope(task), separators=(", ", ": ")),
                                   timeout=self.timeout)
         if rc != 0: raise RuntimeError(err.strip()[-500:] or f"exit {rc}")
         return out.strip()
@@ -45,7 +46,7 @@ class HttpAdapter:
         check_url(url, allow_http)  # task envelope must not go plaintext
         self.url, self.timeout, self.headers = url, timeout, headers or {}
     def __call__(self, task):
-        req = urllib.request.Request(self.url, data=json.dumps(task_envelope(task)).encode(),
+        req = urllib.request.Request(self.url, data=dumps_js_json(task_envelope(task), separators=(", ", ": ")).encode(),
             headers={"Content-Type": "application/json", **self.headers})
         with urlopen(req, timeout=self.timeout) as r:
             msg = decode(r.read(1024 * 1024).decode())

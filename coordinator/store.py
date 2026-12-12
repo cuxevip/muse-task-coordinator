@@ -12,7 +12,9 @@ from .queue import (Task, TaskQueue, TaskStatus, recover_artifacts,
                     QUOTA_RESETS_AT_MAX, has_lone_surrogate,
                     channel_identity, materialize_deep_snapshots,
                     default_task_ledger, default_progress_ledger,
-                    normalize_lone_surrogates, sanitize_text_value)
+                    normalize_lone_surrogates, sanitize_text_value,
+                    _dumps_json_value, dumps_js_json,
+                    normalize_js_number)
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
  id TEXT PRIMARY KEY, title TEXT, prompt TEXT, status TEXT, result TEXT,
@@ -27,7 +29,9 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
  claim_id TEXT DEFAULT '', notified INTEGER DEFAULT 0,
  created_by TEXT DEFAULT '',
  notification_recovery_pending INTEGER DEFAULT 0,
- notification_delivered_channels TEXT DEFAULT '[]')"""
+ notification_delivered_channels TEXT DEFAULT '[]',
+ quota_yield_since REAL DEFAULT 0,
+ result_json TEXT, error_json TEXT)"""
 # Archived terminal tasks: same columns, own table, out of the
 # active quota but retained complete and restorable (queue.
 # archive_terminal). Create-idempotency records are rebuilt from
@@ -76,7 +80,8 @@ COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
         "depends_on,context,claimed_by,heartbeat_at,priority,idempotency_key,artifacts,"
         "required_capabilities,role,expected_output,acceptance,budget,task_ledger,"
         "progress_ledger,stall_count,input_request,updated_at,claim_id,notified,created_by,"
-        "notification_recovery_pending,notification_delivered_channels")
+        "notification_recovery_pending,notification_delivered_channels,"
+        "quota_yield_since,result_json,error_json")
 NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT ''"),
             ("artifacts","TEXT DEFAULT '[]'"), ("required_capabilities","TEXT DEFAULT '[]'"),
             ("role","TEXT DEFAULT 'general'"), ("expected_output","TEXT DEFAULT ''"),
@@ -95,7 +100,18 @@ NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT '
             ("notification_recovery_pending","INTEGER DEFAULT 0"),
             # Per-channel delivery record: a retry after restart
             # still skips channels already delivered.
-            ("notification_delivered_channels","TEXT DEFAULT '[]'"))
+            ("notification_delivered_channels","TEXT DEFAULT '[]'"),
+            # First quota yield of the current pending round
+            # (queue.Task.quota_yield_since): persisted so the
+            # 60-second anti-starvation window survives restart.
+            ("quota_yield_since","REAL DEFAULT 0"),
+            # Structured result/error in JS JSON form; the
+            # plain result/error TEXT columns keep the string
+            # form (or the same JSON text for a structured
+            # value, so an older hub still sees the content).
+            # NULL means the TEXT column is the value itself.
+            ("result_json","TEXT"),
+            ("error_json","TEXT"))
 
 def _row_hash(row):
     """Content hash of one stored task row (tuple in COLS order).
@@ -166,7 +182,7 @@ def _capability_labels_json(labels):
                        else normalize_lone_surrogates(label))
         else:
             out.append(sanitize_text_value(label))
-    return json.dumps(out)
+    return _dumps_json_value(out)
 
 def _worker_json(worker):
     """Worker card as stored JSON, capability identity preserved.
@@ -182,7 +198,7 @@ def _worker_json(worker):
         {k: v for k, v in worker.items() if k != "capabilities"})
     payload["capabilities"]=json.loads(_capability_labels_json(
         worker.get("capabilities") or []))
-    return json.dumps(payload)
+    return _dumps_json_value(payload)
 
 def _safe_depends_on(raw):
     """Stored depends_on, repaired -> (kept_ids, dropped_count).
@@ -427,17 +443,52 @@ class SQLiteStore:
                     return normalize_lone_surrogates(v) \
                         if isinstance(v, str) else v
                 def _json(v, **kw):
-                    return json.dumps(sanitize_text_value(v), **kw)
+                    # Preserving encoder: a directly-mutated
+                    # 1.0 / -0.0 in a JSON column round-trips
+                    # as itself (fingerprint contract), while
+                    # the iterative walk binds a ledger nested
+                    # past the C encoder's recursion limit.
+                    return _dumps_json_value(
+                        sanitize_text_value(v), **kw)
+                def _int_col(v, lo, hi):
+                    try:
+                        return max(lo, min(hi, int(v or 0)))
+                    except (TypeError, ValueError, OverflowError):
+                        return 0
+                def _float_col(v):
+                    if isinstance(v, bool) \
+                            or not isinstance(v, (int, float)):
+                        return 0.0
+                    number = normalize_js_number(v)
+                    return float(number) if number is not None else 0.0
+                def _value_columns(v):
+                    # (TEXT column, JSON column): a string
+                    # value is itself with a NULL JSON column;
+                    # a structured value encodes once to JS
+                    # JSON text carried by both (an older hub
+                    # reading only TEXT still sees the
+                    # content; the JSON column carries type).
+                    if isinstance(v, str):
+                        return _text(v), None
+                    encoded = dumps_js_json(
+                        sanitize_text_value(v),
+                        ensure_ascii=False)
+                    return encoded, encoded
                 def row(t):
+                    result_text, result_json = _value_columns(t.result)
+                    error_text, error_json = _value_columns(t.error)
                     return (_text(t.id), _text(t.title), _text(t.prompt),
-                         t.status.value, _text(t.result),
-                         _text(t.error), t.retries,
-                         t.created_at, t.finished_at,
+                         t.status.value, result_text,
+                         error_text,
+                         _int_col(t.retries, 0, 9223372036854775807),
+                         _float_col(t.created_at),
+                         _float_col(t.finished_at),
                          _json(t.depends_on),
                          _text(getattr(t, "context", "")),
                          _text(getattr(t, "claimed_by", "")),
-                         getattr(t, "heartbeat_at", 0.0),
-                         getattr(t, "priority", 0),
+                         _float_col(getattr(t, "heartbeat_at", 0.0)),
+                         _int_col(getattr(t, "priority", 0),
+                                  -1000, 1000),
                          _text(getattr(t, "idempotency_key", "")),
                          _json(getattr(t, "artifacts", []) or [],
                                ensure_ascii=False),
@@ -454,10 +505,12 @@ class SQLiteStore:
                                ensure_ascii=False),
                          _json(getattr(t, "progress_ledger", {}) or {},
                                ensure_ascii=False),
-                         int(getattr(t, "stall_count", 0) or 0),
+                         _int_col(getattr(t, "stall_count", 0),
+                                  0, 9223372036854775807),
                          _json(t.input_request, ensure_ascii=False)
                          if getattr(t, "input_request", None) is not None else None,
-                         getattr(t, "updated_at", 0.0) or t.created_at,
+                         _float_col(getattr(t, "updated_at", 0.0)
+                                    or t.created_at),
                          _text(getattr(t, "claim_id", "") or ""),
                          1 if getattr(t, "notified", False) else 0,
                          # Legacy marker round-trips as NULL until the
@@ -472,9 +525,16 @@ class SQLiteStore:
                          # identity binds as a \ud800 JSON escape
                          # and loads back exact, never merged
                          # into its U+FFFD spelling.
-                         json.dumps(_delivered_channels(getattr(
-                             t, "notification_delivered_channels",
-                             []) or []), ensure_ascii=True))
+                         _dumps_json_value(_delivered_channels(
+                             getattr(
+                                 t,
+                                 "notification_delivered_channels",
+                                 []) or [])),
+                         # Persisted first-yield stamp (0 = the
+                         # current pending round never yielded).
+                         max(0.0, _float_col(getattr(
+                             t, "quota_yield_since", 0.0))),
+                         result_json, error_json)
                 # Active and archived sets sync EXACTLY, deletions
                 # included, in this transaction: an insert-only sync
                 # would resurrect an archived task as active on
@@ -571,8 +631,7 @@ class SQLiteStore:
                     channels=_delivered_channels(getattr(
                         t, "notification_delivered_channels",
                         []) or [])
-                    desired=json.dumps(channels,
-                                       ensure_ascii=True) \
+                    desired=_dumps_json_value(channels) \
                         if channels else None
                     if existing_side.get(tid) == desired:
                         continue
@@ -804,9 +863,38 @@ class SQLiteStore:
             def _text(v):
                 return normalize_lone_surrogates(v) \
                     if isinstance(v, str) else v
+            def _stored_value(text, json_text):
+                # result_json/error_json carry a structured
+                # value's type; NULL means the TEXT column is
+                # the (string) value itself, as every legacy
+                # row holds it. A corrupt JSON column falls
+                # back to the TEXT content, never loses it.
+                if json_text is not None:
+                    try:
+                        return sanitize_text_value(
+                            json.loads(json_text))
+                    except Exception:
+                        pass
+                return _text(text or "")
+            quota_yield_since = r[31] if len(r) > 31 else 0
+            if isinstance(quota_yield_since, bool) \
+                    or not isinstance(quota_yield_since,
+                                      (int, float)) \
+                    or quota_yield_since != quota_yield_since \
+                    or quota_yield_since in (float("inf"),
+                                             float("-inf")) \
+                    or quota_yield_since < 0 or resumed \
+                    or status in (TaskStatus.DONE,
+                                  TaskStatus.FAILED,
+                                  TaskStatus.CANCELED):
+                quota_yield_since = 0.0
             t = Task(title=_text(r[1]), prompt=_text(r[2]), id=r[0],
-                     status=status, result=_text(r[4] or ""),
-                     error=_text(r[5] or ""), retries=r[6] or 0,
+                     status=status,
+                     result=_stored_value(
+                         r[4], r[32] if len(r) > 32 else None),
+                     error=_stored_value(
+                         r[5], r[33] if len(r) > 33 else None),
+                     retries=r[6] or 0,
                      created_at=r[7] or time.time(),
                      finished_at=r[8] or 0.0, depends_on=deps,
                      context=_text(r[10] or ""),
@@ -836,7 +924,8 @@ class SQLiteStore:
                      created_by=created_by,
                      created_by_legacy=created_by_legacy,
                      notification_recovery_pending=recovery_pending,
-                     notification_delivered_channels=delivered_channels)
+                     notification_delivered_channels=delivered_channels,
+                     quota_yield_since=float(quota_yield_since))
             return t
         for r in rows:
             t = build(r)
@@ -869,6 +958,8 @@ class SQLiteStore:
                             or _v != _v or _v in (float("inf"), float("-inf")) \
                             or _v < 0 or (_hi is not None and _v > _hi):
                         w[_f] = None
+                    else:
+                        w[_f] = normalize_js_number(_v)
                 mc=w.get("max_concurrency",1)
                 w["max_concurrency"]=mc if type(mc) is int and 1<=mc<=32 else 1
                 # A recovered card's capabilities are the other side

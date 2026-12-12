@@ -57,7 +57,8 @@ const serializedBytes = (v) =>
 // Admission reserve per non-terminal task (create/unarchive and
 // other enlarging owner writes must leave it free): the bounded
 // non-payload growth of claiming and completing one task --
-// claimed_by (<=64) + claim_id (36) + timestamps, heartbeat
+// claimed_by (<=64) + claim_id (36) + timestamps (including
+// quota_yield_since), heartbeat
 // progress (next_action JSON capped at 512 bytes below), stall
 // fields, finished_at/status/retries, or a cascade-failure error
 // on a dependent -- stays under 1024 bytes. The result/error/
@@ -304,6 +305,7 @@ const MAX_ARTIFACT_NAME = 500, MAX_ARTIFACT_URL = 4096;
 const PRIORITY_MIN = -1000, PRIORITY_MAX = 1000;
 const QUOTA_HIGH_PERCENT = 50;      // weekly free quota >= this = high tier
 const QUOTA_YIELD_FRESH_SEC = 900;  // high-quota worker seen this recently claims first
+const QUOTA_YIELD_WINDOW_SEC = 60;  // anti-starvation: yielding ends 60s after it starts
 const QUOTA_REPORT_MAX_AGE_SEC = 7 * 86400;  // older/reset-passed = unknown, ask again
 const QUOTA_URGENT_PRIORITY = 900;  // owner-marked urgent bypasses quota yielding
 const QUOTA_RESETS_AT_MAX = 253402300799;  // 9999-12-31 epoch seconds (Python parity)
@@ -599,6 +601,9 @@ function normalizeTask(t) {
   t.artifacts = normalizeArtifacts(t.artifacts, true);
   t.required_capabilities = t.required_capabilities || [];
   t.claim_id = t.claim_id || "";
+  // First quota yield for the current pending spell (epoch
+  // seconds, 0 = not yielding); see quotaYieldReason.
+  t.quota_yield_since = validQuotaValue(t.quota_yield_since, null) || 0;
   // Legacy tasks predate created_by: an ABSENT field (stored back as
   // null once normalized) is the legacy marker, distinct from an
   // explicitly empty creator, which round-trips as "" and never
@@ -694,6 +699,15 @@ function activeCounts(tasks) {
 // Quota-first dispatch (Python parity): exhausted claims nothing
 // non-urgent; low/unknown yields to a fresh high-quota worker with a
 // free slot who holds the required capabilities; urgent bypasses.
+// Anti-starvation: a task yields only within
+// QUOTA_YIELD_WINDOW_SEC of its FIRST yield
+// (task.quota_yield_since, stamped by the caller that actually
+// yields it and persisted with that claim attempt). Once the
+// window passes, an otherwise eligible low/unknown worker may
+// claim it however fresh the high-quota worker's registration
+// or polls stay -- refreshing last_seen never extends the
+// window. Claiming or reaching a terminal state clears the
+// stamp, so a later pending spell yields afresh.
 // Yielding is only to a worker who could actually claim this task
 // right now: in identity mode (identities != null) that means a
 // currently configured identity -- a stale registry card for a
@@ -714,6 +728,10 @@ function quotaYieldReason(worker, task, workers, counts, identities) {
   const tier = quotaTier(workers[worker] || {});
   if (tier === "exhausted") return "quota_exhausted";
   if (tier === "high") return null;
+  const yieldSince = validQuotaValue(task.quota_yield_since, null) || 0;
+  if (yieldSince && (yieldSince > now() ||
+      now() - yieldSince >= QUOTA_YIELD_WINDOW_SEC))
+    return null;  // window over (a future stamp never yields)
   const required = task.required_capabilities || [];
   for (const [name, other] of Object.entries(workers)) {
     if (name === worker || quotaTier(other) !== "high") continue;
@@ -741,6 +759,16 @@ function quotaYieldReason(worker, task, workers, counts, identities) {
       return "quota_priority";
   }
   return null;
+}
+// Stamp the first yield of this pending spell; later yields in
+// the window keep the original time. Returns true when the
+// stamp changed, so the caller knows the tasks value must be
+// persisted even when the claim itself returns 204/refused.
+function stampQuotaYield(task) {
+  const since = validQuotaValue(task.quota_yield_since, null) || 0;
+  if (since && since <= now()) return false;
+  task.quota_yield_since = now();
+  return true;
 }
 function dispatchOrder(workers, tasks) {
   const rank = { high: 0, low: 1, unknown: 2, exhausted: 3 };
@@ -2764,7 +2792,8 @@ export class CoordinatorHub {
       t.status = "pending";
       this.setTransitionError(t, "heartbeat expired, requeued");
       t.claimed_by = "";
-      t.heartbeat_at = 0; t.claim_id = ""; t.updated_at = now(); changed = true;
+      t.heartbeat_at = 0; t.claim_id = ""; t.quota_yield_since = 0;
+      t.updated_at = now(); changed = true;
     }
     return changed;
   }
@@ -2792,6 +2821,7 @@ export class CoordinatorHub {
         t.notification_recovery_pending = false;
         t.finished_at = now(); t.updated_at = now();
         t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
+        t.quota_yield_since = 0;  // terminal: yield spell ends
         t.input_request = null;
         this.record(events, "dependency_failed", t.id, "",
           { dependency: parentId, notification: "not_required" });
@@ -3726,7 +3756,8 @@ export class CoordinatorHub {
         created_by: creator,
         status: "pending", result: "", error: "", retries: 0, created_at: ts,
         updated_at: ts, finished_at: 0, depends_on: dependsOn,
-        claim_id: "", notified: false, cascade_failed: false,
+        claim_id: "", quota_yield_since: 0,
+        notified: false, cascade_failed: false,
         context: body.context || "",
         claimed_by: "", heartbeat_at: 0,
         priority: Math.max(PRIORITY_MIN, Math.min(PRIORITY_MAX, Math.trunc(body.priority || 0))),
@@ -3773,6 +3804,12 @@ export class CoordinatorHub {
         throw e;
       }
       const { max_concurrency: _claimCeiling, ...card } = body;
+      // Events already persisted before this request: a
+      // refused claim below may persist only a quota-yield
+      // stamp, and must pass these (never an empty list, whose
+      // retention cleanup would prune the whole trace, and
+      // never this request's own registration event).
+      const persistedEvents = events.slice();
       let w, workers;
       try {
         ({ card: w, workers } =
@@ -3802,10 +3839,27 @@ export class CoordinatorHub {
       // (identity-configured, assigned caps, free slot).
       const counts = activeCounts(tasks);
       const identities = cfg.identitiesConfigured ? cfg.identities : null;
-      const candidates = ready(tasks, capsSet).filter(t =>
-        !quotaYieldReason(worker, t, allWorkers, counts, identities));
+      let quotaYieldStamped = false;
+      const candidates = ready(tasks, capsSet).filter(t => {
+        const reason = quotaYieldReason(worker, t, allWorkers,
+                                        counts, identities);
+        if (reason === "quota_priority")
+          quotaYieldStamped = stampQuotaYield(t) || quotaYieldStamped;
+        return !reason;
+      });
       if (!candidates.length) {
-        await this.saveEvents(events, { workers });
+        // Persist a first-yield stamp with the card/events, or
+        // the 60s window would restart on every poll. A legacy
+        // active set too full to store the stamp still answers
+        // 204 (card/events only) rather than failing the poll.
+        if (quotaYieldStamped) {
+          try {
+            await this.saveTasksAndEvents(tasks, events, { workers });
+          } catch (e) {
+            if (e.code !== "tasks_storage_limit") throw e;
+            await this.saveEvents(events, { workers });
+          }
+        } else await this.saveEvents(events, { workers });
         return new Response(null, { status: 204 });
       }
       // Upstream envelope cap, measured in batches BEFORE the
@@ -3821,7 +3875,10 @@ export class CoordinatorHub {
       // candidate is claimable does the claim return the
       // explicit refusal for the first, highest-priority
       // candidate (413 over cap / 409 payload_missing), with
-      // no lease/card/event from this request stored. A direct
+      // no lease/card/event from this request stored (a
+      // first-yield stamp on a yielded task is the one
+      // exception: it must survive or the window restarts).
+      // A direct
       // claim by id still refuses its named task outright
       // (below). A complete empty own payload claims normally.
       // One task index + per-parent byte cache for the whole
@@ -3856,13 +3913,22 @@ export class CoordinatorHub {
         }
         firstBlocker ??= { bytes: measured.bytes };
       }
-      if (!next)
+      if (!next) {
+        if (quotaYieldStamped) {
+          try {
+            await this.saveTasksAndEvents(tasks, persistedEvents);
+          }
+          catch (e) {
+            if (e.code !== "tasks_storage_limit") throw e;
+          }
+        }
         return firstBlocker.ownPayload
           ? this.ownPayloadMissing(firstBlocker.taskId)
           : firstBlocker.parentId
           ? this.payloadMissing(firstBlocker.taskId,
                                 firstBlocker.parentId)
           : this.upstreamTooLarge(firstBlocker.bytes);
+      }
       let upstreamEntries;
       try {
         upstreamEntries =
@@ -3875,6 +3941,7 @@ export class CoordinatorHub {
       }
       next.status = "running"; next.claimed_by = worker;
       next.claim_id = crypto.randomUUID(); next.notified = false;
+      next.quota_yield_since = 0;  // claimed: yield spell ends
       next.cascade_failed = false;
       next.heartbeat_at = now(); next.updated_at = now();
       next.progress_ledger = { ...next.progress_ledger, stalled: false };
@@ -4002,6 +4069,7 @@ export class CoordinatorHub {
           return json({ error: "task is not awaiting input" }, 409);
         t.status = "pending"; t.input_request = null; t.approved_at = now();
         t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
+        t.quota_yield_since = 0;
         t.updated_at = now();
         t.context = (t.context || "") + `\n\nOwner response:\n${JSON.stringify(body)}`;
         this.record(events, "owner_approved", t.id, "", body);
@@ -4015,7 +4083,8 @@ export class CoordinatorHub {
         if (["done", "failed", "canceled"].includes(t.status))
           return json({ error: "task is already terminal" }, 409);
         t.status = "canceled"; t.claimed_by = ""; t.heartbeat_at = 0;
-        t.claim_id = ""; t.finished_at = now(); t.updated_at = now();
+        t.claim_id = ""; t.quota_yield_since = 0;
+        t.finished_at = now(); t.updated_at = now();
         this.record(events, "task_canceled", t.id, "", {});
         await this.cascade(tasks, events, t.id);
         // Cancel (+cascade) is a recovery transition: it makes
@@ -4166,6 +4235,7 @@ export class CoordinatorHub {
         t.status = "input_required";
         t.input_request = inputRequest;
         t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
+        t.quota_yield_since = 0;
         // lease released while waiting
         t.updated_at = now();
         this.record(events, "input_required", t.id, body.worker || "",
@@ -4249,6 +4319,7 @@ export class CoordinatorHub {
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: "max_concurrency" });
           } else if (yieldReason) {
+            if (yieldReason === "quota_priority") stampQuotaYield(t);
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: yieldReason });
           } else {
@@ -4281,6 +4352,7 @@ export class CoordinatorHub {
             claimAuthorized = true;
             t.status = "running"; t.claimed_by = w.name;
             t.claim_id = crypto.randomUUID(); t.notified = false;
+            t.quota_yield_since = 0;  // claimed: yield spell ends
             t.cascade_failed = false;
             t.heartbeat_at = now(); t.updated_at = now();
             t.progress_ledger = { ...t.progress_ledger, stalled: false };
@@ -4433,6 +4505,7 @@ export class CoordinatorHub {
               t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
             }
           }
+          t.quota_yield_since = 0;  // terminal or retry-pending
           t.finished_at = now(); t.updated_at = now();
           this.record(events, ev, t.id, body.worker || "",
             { retries: t.retries, error: displayText(t.error),
