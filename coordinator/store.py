@@ -67,35 +67,59 @@ class SQLiteStore:
             for suffix in ("", "-wal", "-shm", "-journal"):
                 try: os.chmod(path + suffix, 0o600)
                 except OSError: pass
-        self._db.execute(SCHEMA); self._db.execute(WORKERS_SCHEMA)
-        self._db.execute(EVENTS_SCHEMA); self._db.execute(PROCESSED_SCHEMA)
-        cols=[r[1] for r in self._db.execute("PRAGMA table_info(tasks)")]
-        # Distinguish "column did not exist" (pre-identity rows: the
-        # only principal who could create tasks was the owner, so
-        # their idempotency scope migrates to "owner") from a row in
-        # a current-schema DB whose creator is explicitly empty
-        # (must round-trip as "", never silently become "owner").
-        # The migration is stamped into the rows here, at the moment
-        # the column is added -- afterwards the two cases would be
-        # indistinguishable, both reading back as ''.
-        created_by_missing = "created_by" not in cols
-        for col, ddl in NEW_COLS:
-            if col not in cols:
-                self._db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
-        if created_by_missing:
+        # The whole schema migration is ONE transaction, begun before
+        # any ALTER: the created_by column and its backfill must land
+        # together or not at all. If the ALTER committed alone (crash
+        # or failure before the UPDATE), the column would exist with
+        # '' rows and pre-identity tasks would be indistinguishable
+        # from explicitly-empty creators forever -- their owner scope
+        # could never be stamped on a later open. BEGIN IMMEDIATE
+        # also serialises concurrent openers, so two processes
+        # migrating the same legacy DB cannot both see a column
+        # missing and race the ALTER.
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            self._db.execute(SCHEMA); self._db.execute(WORKERS_SCHEMA)
+            self._db.execute(EVENTS_SCHEMA)
+            self._db.execute(PROCESSED_SCHEMA)
+            cols=[r[1] for r in self._db.execute(
+                "PRAGMA table_info(tasks)")]
+            # Distinguish "column did not exist" (pre-identity rows:
+            # the only principal who could create tasks was the
+            # owner, so their idempotency scope migrates to "owner")
+            # from a row in a current-schema DB whose creator is
+            # explicitly empty (must round-trip as "", never silently
+            # become "owner"). The migration is stamped into the rows
+            # here, in the same transaction that adds the column --
+            # afterwards the two cases would be indistinguishable,
+            # both reading back as ''.
+            created_by_missing = "created_by" not in cols
+            for col, ddl in NEW_COLS:
+                if col not in cols:
+                    self._db.execute(
+                        f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+            if created_by_missing:
+                self._db.execute(
+                    "UPDATE tasks SET created_by='owner' "
+                    "WHERE created_by IS NULL OR created_by=''")
+            # Processed-key order is the eviction order; legacy tables
+            # have no seq column, so backfill it from insertion rowid.
+            pcols=[r[1] for r in self._db.execute(
+                "PRAGMA table_info(processed_keys)")]
+            if "seq" not in pcols:
+                self._db.execute(
+                    "ALTER TABLE processed_keys ADD COLUMN seq INTEGER")
             self._db.execute(
-                "UPDATE tasks SET created_by='owner' "
-                "WHERE created_by IS NULL OR created_by=''")
-        # Processed-key order is the eviction order; legacy tables
-        # have no seq column, so backfill it from insertion rowid.
-        pcols=[r[1] for r in self._db.execute(
-            "PRAGMA table_info(processed_keys)")]
-        if "seq" not in pcols:
-            self._db.execute(
-                "ALTER TABLE processed_keys ADD COLUMN seq INTEGER")
-        self._db.execute(
-            "UPDATE processed_keys SET seq=rowid WHERE seq IS NULL")
-        self._db.commit()
+                "UPDATE processed_keys SET seq=rowid WHERE seq IS NULL")
+            self._db.commit()
+        except Exception:
+            # Roll the ALTERs back with the failed backfill: the DB
+            # stays in its pre-migration shape and the next open
+            # retries the whole migration instead of finding a
+            # half-migrated schema it can no longer repair.
+            self._db.rollback()
+            self._db.close()
+            raise
     def save(self, queue):
         """Persist one consistent queue snapshot.
 

@@ -277,6 +277,21 @@ class TaskQueue:
             return True
     def was_processed(self, key):
         with self._lock: return bool(key) and key in self._processed
+    def migrate_processed_key(self, old, new):
+        """Rename a processed key in place, keeping its eviction slot.
+
+        Used when a pre-scoping bare result key is verified as one
+        task+worker's committed result and migrated to scoped form:
+        the record's age (hence eviction order) is the original
+        processing time, not the migration time. False when old is
+        absent or new already present (nothing renamed).
+        """
+        with self._lock:
+            if old not in self._processed or new in self._processed:
+                return False
+            self._processed = {
+                (new if k == old else k): True for k in self._processed}
+            return True
 
     def add(self, title, prompt, depends_on=None, context="", priority=0,
             idempotency_key="", artifacts=None, required_capabilities=None,
@@ -409,6 +424,15 @@ class TaskQueue:
                 self.record_event("task_claim_rejected",t.id,
                                   detail={"reason":"worker_required"})
                 return t,False,"worker_required"
+            if not valid_worker_name(worker):
+                # Same name rule as register_worker, enforced at claim
+                # time too: a claim under an unregistrable name would
+                # hold the task with no card and no quota accounting.
+                self.record_event(
+                    "task_claim_rejected",t.id,
+                    worker=worker if isinstance(worker,str) else "",
+                    detail={"reason":"invalid_worker_name"})
+                return t,False,"invalid_worker_name"
             if capabilities is None:
                 card=self._workers.get(worker) or {}
                 caps=_stored_capability_set(card.get("capabilities"))
@@ -450,7 +474,7 @@ class TaskQueue:
         registered card; an explicit value overrides it.
         """
         with self._lock:
-            if not worker: return None
+            if not valid_worker_name(worker): return None
             if capabilities is None:
                 card=self._workers.get(worker) or {}
                 caps=_stored_capability_set(card.get("capabilities"))

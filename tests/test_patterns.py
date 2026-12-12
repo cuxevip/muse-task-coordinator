@@ -286,6 +286,51 @@ class RunCappedTest(unittest.TestCase):
                          f"background process {pid} was left running")
 
     @staticmethod
+    def _read_pidfile(pidfile):
+        """Grandchild pid, or None until the pid file is completely
+        written ("<pid> <pgid>\\n"): existence alone does not mean the
+        grandchild is ready or its pid is fully recorded."""
+        try:
+            with open(pidfile) as f:
+                content = f.read()
+        except OSError:
+            return None
+        if not content.endswith("\n"):
+            return None
+        fields = content.split()
+        if len(fields) != 2 or not all(x.isdigit() for x in fields):
+            return None
+        return int(fields[0])
+
+    def _wait_pidfile(self, pidfile, timeout=10):
+        deadline = time.monotonic() + timeout
+        while True:
+            pid = self._read_pidfile(pidfile)
+            if pid is not None:
+                return pid
+            if time.monotonic() >= deadline:
+                self.fail(f"grandchild pid file {pidfile} not "
+                          f"completely written within {timeout}s")
+            time.sleep(0.01)
+
+    @staticmethod
+    def _force_kill_pidfile_group(pidfile):
+        """Last-resort cleanup so a failing test leaves no sleeper:
+        SIGKILL the recorded process group (shell + parent +
+        grandchild), not just the grandchild."""
+        try:
+            with open(pidfile) as f:
+                fields = f.read().split()
+            pid, pgid = int(fields[0]), int(fields[1])
+        except (OSError, ValueError, IndexError):
+            return
+        for kill, target in ((os.killpg, pgid), (os.kill, pid)):
+            try:
+                kill(target, getattr(signal, "SIGKILL", signal.SIGTERM))
+            except OSError:
+                pass
+
+    @staticmethod
     def _background_cmd(pidfile, parent_tail, *, ignore_term=False,
                         redirect_grandchild=False):
         # Parent spawns a grandchild that records its pid then sleeps
@@ -298,7 +343,8 @@ class RunCappedTest(unittest.TestCase):
             "import os,signal,time;"
             + ("signal.signal(signal.SIGTERM,signal.SIG_IGN);"
                if ignore_term else "")
-            + f"f=open({pidfile!r},'w');f.write(str(os.getpid()));"
+            + f"f=open({pidfile!r},'w');"
+              "f.write(f'{os.getpid()} {os.getpgid(0)}\\n');"
               "f.close();time.sleep(30)")
         popen_kw = (",stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,"
                     "stderr=subprocess.DEVNULL" if redirect_grandchild
@@ -330,18 +376,12 @@ class RunCappedTest(unittest.TestCase):
                     fn(make_cmd(pidfile), input_text, timeout=timeout,
                        **kwargs)
                 elapsed = time.monotonic() - start
-                with open(pidfile) as f:
-                    pid = int(f.read())
+                pid = self._wait_pidfile(pidfile, timeout=3)
                 self._assert_pid_dead(pid)
                 return elapsed, caught.exception
             finally:
                 mod._THREAD_JOIN_TIMEOUT = original
-                try:
-                    with open(pidfile) as f:
-                        os.kill(int(f.read()),
-                                getattr(signal, "SIGKILL", signal.SIGTERM))
-                except (OSError, ValueError):
-                    pass
+                self._force_kill_pidfile_group(pidfile)
 
     def test_normal_roundtrip(self):
         cmd = (f"{sys.executable} -c \"import sys;"
@@ -375,6 +415,35 @@ class RunCappedTest(unittest.TestCase):
                 rc, out, err = fn(err_over, "", cap=1024)
                 self.assertEqual((rc, out), (0, "ok\n"))
                 self.assertEqual(err, "e" * 1024)
+
+    def test_stderr_truncation_keeps_bounded_tail(self):
+        # stderr is diagnostic: when it exceeds the cap the retained
+        # text must be the bounded tail (where the actual error is),
+        # not the head. Short stderr is returned unchanged, exactly
+        # cap is unchanged, and stdout over-cap still raises (covered
+        # above).
+        for name, _mod, fn in self.IMPLS:
+            with self.subTest(impl=name):
+                short = (f"{sys.executable} -c \"import sys;"
+                         "sys.stderr.write('short error\\n');print('ok')\"")
+                self.assertEqual(fn(short, "", cap=1024),
+                                 (0, "ok\n", "short error\n"))
+                exact = (f"{sys.executable} -c \"import sys;"
+                         "sys.stderr.write('s'*1024)\"")
+                self.assertEqual(fn(exact, "", cap=1024),
+                                 (0, "", "s" * 1024))
+                # Far beyond one read chunk, so tail-keeping must trim
+                # across chunks, not just within the last one.
+                over = (f"{sys.executable} -c \"import sys;"
+                        "sys.stderr.write('a'*200000+'b'*1024+'TAIL')\"")
+                rc, out, err = fn(over, "", cap=1024)
+                self.assertEqual((rc, out), (0, ""))
+                self.assertEqual(err, "b" * 1020 + "TAIL")
+                self.assertNotIn("a", err)
+                small = (f"{sys.executable} -c \"import sys;"
+                         "sys.stderr.write('0123456789ABCDE')\"")
+                self.assertEqual(fn(small, "", cap=10),
+                                 (0, "", "56789ABCDE"))
 
     def test_reader_decode_error_propagates(self):
         # Non-UTF-8 output used to die in the reader thread and return
@@ -476,20 +545,157 @@ class RunCappedTest(unittest.TestCase):
         # The command runs in its own session, so terminal SIGINT no
         # longer reaches it directly: KeyboardInterrupt must terminate
         # the group (shell + background grandchild) before propagating.
+        # SIGINT is injected only once the grandchild is ready (pid
+        # file completely written), under its own readiness timeout --
+        # not after a fixed delay that can fire before the grandchild
+        # exists on a loaded machine.
         for name, mod, fn in self.IMPLS:
             with self.subTest(impl=name):
-                timer = threading.Timer(
-                    1.0, lambda: os.kill(os.getpid(), signal.SIGINT))
-                timer.start()
+                captured = {}
+                stop = threading.Event()
+                injected = threading.Event()
+                errors = []
+
+                def make_cmd(pidfile):
+                    captured["pidfile"] = pidfile
+                    return self._background_cmd(pidfile, "time.sleep(30)")
+
+                def watcher():
+                    deadline = time.monotonic() + 10
+                    while not stop.is_set():
+                        pidfile = captured.get("pidfile")
+                        if pidfile and self._read_pidfile(pidfile):
+                            break
+                        if time.monotonic() >= deadline:
+                            errors.append(
+                                "grandchild pid file not completely "
+                                "written within 10s readiness timeout")
+                            break
+                        stop.wait(0.01)
+                    if stop.is_set():
+                        return
+                    injected.set()
+                    os.kill(os.getpid(), signal.SIGINT)
+
+                thread = threading.Thread(target=watcher, daemon=True)
+                thread.start()
                 try:
                     elapsed, _exc = self._assert_background_killed(
-                        mod, fn,
-                        lambda pidfile: self._background_cmd(
-                            pidfile, "time.sleep(30)"),
-                        KeyboardInterrupt)
+                        mod, fn, make_cmd, KeyboardInterrupt)
                 finally:
-                    timer.cancel()
+                    stop.set()
+                    thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(errors, [])
+                self.assertTrue(injected.is_set())
                 self.assertLess(elapsed, 5)
+
+    @unittest.skipUnless(os.name == "posix",
+                         "process-group termination is POSIX")
+    def test_thread_start_failure_reclaims_command(self):
+        # If creating/starting an I/O thread fails after the command
+        # spawned, the command must be terminated and reclaimed before
+        # the exception propagates, and only threads that actually
+        # started may be joined (joining an unstarted thread raises).
+        # Fail each of the three starts in turn, after the grandchild
+        # is ready so the reclaim is observable.
+        for name, mod, fn in self.IMPLS:
+            for fail_at in (1, 2, 3):
+                with self.subTest(impl=name, fail_at=fail_at):
+                    with tempfile.TemporaryDirectory() as td:
+                        pidfile = os.path.join(td, "pid")
+                        cmd = self._background_cmd(pidfile,
+                                                   "time.sleep(30)")
+                        real_thread = threading.Thread
+                        starts = []
+                        case = self
+
+                        class FailingThread(real_thread):
+                            def start(self):
+                                starts.append(1)
+                                if len(starts) == fail_at:
+                                    case._wait_pidfile(pidfile,
+                                                       timeout=10)
+                                    raise RuntimeError(
+                                        "can't start new thread "
+                                        "(injected)")
+                                return super().start()
+                        original_join = mod._THREAD_JOIN_TIMEOUT
+                        mod._THREAD_JOIN_TIMEOUT = 0.3
+                        # Both impls use the stdlib threading module.
+                        threading.Thread = FailingThread
+                        try:
+                            start = time.monotonic()
+                            with self.assertRaisesRegex(
+                                    RuntimeError, "injected"):
+                                fn(cmd, "", timeout=30)
+                            elapsed = time.monotonic() - start
+                            pid = self._wait_pidfile(pidfile, timeout=3)
+                            self._assert_pid_dead(pid)
+                        finally:
+                            threading.Thread = real_thread
+                            mod._THREAD_JOIN_TIMEOUT = original_join
+                            self._force_kill_pidfile_group(pidfile)
+                        self.assertLess(elapsed, 5)
+
+    @unittest.skipUnless(os.name == "posix",
+                         "process-group termination is POSIX")
+    def test_interrupt_during_cleanup_still_sigkills(self):
+        # Ctrl+C during cleanup must not skip the SIGKILL: the
+        # grandchild ignores SIGTERM, so only force-termination ends
+        # it. Interrupt both during the terminate grace and at the
+        # SIGKILL itself; cleanup must still force-kill, reclaim
+        # bounded, and only then propagate KeyboardInterrupt.
+        for name, mod, fn in self.IMPLS:
+            for point in ("grace", "reclaim"):
+                with self.subTest(impl=name, point=point):
+                    with tempfile.TemporaryDirectory() as td:
+                        pidfile = os.path.join(td, "pid")
+                        cmd = self._background_cmd(
+                            pidfile, "print('hi',flush=True)",
+                            ignore_term=True)
+                        original_signal = mod._signal_tree
+                        original_join = mod._THREAD_JOIN_TIMEOUT
+                        mod._THREAD_JOIN_TIMEOUT = 0.3
+                        calls, timers, injected = [], [], []
+
+                        def signal_wrapper(p, force,
+                                           _orig=original_signal,
+                                           _point=point):
+                            calls.append(force)
+                            if not injected and (
+                                    (_point == "grace" and not force)
+                                    or (_point == "reclaim" and force)):
+                                injected.append(True)
+                                if _point == "grace":
+                                    timer = threading.Timer(
+                                        0.1, lambda: os.kill(
+                                            os.getpid(), signal.SIGINT))
+                                    timers.append(timer)
+                                    timer.start()
+                                else:
+                                    # Interrupt before the SIGKILL
+                                    # lands; the retry must still kill.
+                                    os.kill(os.getpid(), signal.SIGINT)
+                            return _orig(p, force)
+
+                        mod._signal_tree = signal_wrapper
+                        try:
+                            start = time.monotonic()
+                            with self.assertRaises(KeyboardInterrupt):
+                                fn(cmd, "", timeout=30)
+                            elapsed = time.monotonic() - start
+                            pid = self._wait_pidfile(pidfile, timeout=3)
+                            self._assert_pid_dead(pid)
+                        finally:
+                            mod._signal_tree = original_signal
+                            mod._THREAD_JOIN_TIMEOUT = original_join
+                            for timer in timers:
+                                timer.cancel()
+                            self._force_kill_pidfile_group(pidfile)
+                        self.assertTrue(calls and calls[0] is False)
+                        self.assertIn(True, calls)
+                        self.assertLess(elapsed, 5)
 
     @unittest.skipUnless(os.name == "posix",
                          "process-group termination is POSIX")

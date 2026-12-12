@@ -1568,7 +1568,10 @@ class TestCodeRabbitPR4(unittest.TestCase):
     recovery, create-scan coverage of every envelope field.
     Round 2: dispatcher merge-before-store, touch_worker quota,
     required-capability preservation, created_by empty round-trip,
-    ordered processed-key window, stored-input hub-token scan."""
+    ordered processed-key window, stored-input hub-token scan.
+    Round 3: invalid worker name on direct claim vs quota, atomic
+    created_by migration, pre-upgrade bare result-key notification
+    recovery scoped to task+executor."""
     OWNER = "owner-token-0123456789abcdef01234"
     SHARED = "shared-token-0123456789abcdef0123"
     W2 = "worker2-token-0123456789abcdef012"
@@ -2143,3 +2146,252 @@ class TestCodeRabbitPR4(unittest.TestCase):
                              {"question": "which region?"})
         finally:
             srv.shutdown(); srv.server_close()
+
+    def test_direct_claim_invalid_worker_name_rejected_not_quota(self):
+        from coordinator import claim_msg, heartbeat_msg, result_msg
+        from coordinator import apply_message
+        from coordinator.queue import MAX_WORKERS
+        # under quota: an unregistrable name must not claim (it would
+        # hold the task with no card and no quota accounting)
+        for bad in ("", "bad name", "-lead", "a/b", "x" * 65, 123,
+                    "wörker"):
+            with self.subTest(worker=bad):
+                q = TaskQueue(); t = q.add("A", "p")
+                apply_message(q, claim_msg(t.id, bad))
+                self.assertEqual(t.status, TaskStatus.PENDING)
+                self.assertEqual(t.claimed_by, "")
+                self.assertEqual(q.workers(), [])
+                want = ("worker_required" if not bad
+                        else "invalid_worker_name")
+                rejected = [e for e in q.events(task_id=t.id)
+                            if e["type"] == "task_claim_rejected"]
+                self.assertEqual(rejected[-1]["detail"]["reason"], want)
+                # queue-level direct claim refuses it the same way
+                _t, holds, reason = q.claim_task(t.id, bad)
+                self.assertFalse(holds)
+                self.assertEqual(reason, want)
+                self.assertIsNone(q.claim_next(bad))
+        # at quota the reason stays invalid_worker_name, never
+        # misreported as worker_quota; a valid new name at quota
+        # still gets worker_quota
+        q = TaskQueue()
+        for i in range(MAX_WORKERS):
+            q.register_worker(f"w{i}")
+        t = q.add("A", "p")
+        apply_message(q, claim_msg(t.id, "bad name"))
+        apply_message(q, claim_msg(t.id, "ghost"))
+        reasons = [e["detail"]["reason"] for e in q.events(task_id=t.id)
+                   if e["type"] == "task_claim_rejected"]
+        self.assertEqual(reasons,
+                         ["invalid_worker_name", "worker_quota"])
+        self.assertEqual(t.status, TaskStatus.PENDING)
+        # but the legitimate current claimant (claimed_by + claim_id)
+        # keeps heartbeat/result even with no card and a full
+        # registry -- continuation is never quota-blocked
+        t.status = TaskStatus.RUNNING; t.claimed_by = "ghost"
+        t.claim_id = "claim-1"; t.heartbeat_at = 0
+        apply_message(q, heartbeat_msg(t.id, "ghost",
+                                       claim_id="claim-1"))
+        self.assertGreater(t.heartbeat_at, 0)
+        apply_message(q, result_msg(t.id, "ghost", True, result="ok",
+                                    idempotency_key="ghost-1",
+                                    claim_id="claim-1"))
+        self.assertEqual(t.status, TaskStatus.DONE)
+        self.assertIsNone(q.get_worker("ghost"))
+        # web direct claim with an invalid name: refused, and the
+        # claim nonce is never handed out for it -- not even when a
+        # legacy task is already running under that invalid name
+        q3 = TaskQueue(); t3 = q3.add("A", "p")
+        t3.status = TaskStatus.RUNNING; t3.claimed_by = "bad name"
+        t3.claim_id = "claim-secret"
+        srv, base = self._srv(q3, token=self.SHARED,
+                              owner_token=self.OWNER)
+        try:
+            code, out = self._req(base, "/api/message",
+                {"type": "claim", "task_id": t3.id,
+                 "worker": "bad name"}, self.SHARED)
+            self.assertEqual(code, 200)
+            self.assertNotIn("claim_id", out)
+            t4 = q3.add("B", "p")
+            code, out = self._req(base, "/api/message",
+                {"type": "claim", "task_id": t4.id,
+                 "worker": "bad name"}, self.SHARED)
+            self.assertEqual((code, out["status"]), (200, "pending"))
+            self.assertNotIn("claim_id", out)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_created_by_migration_atomic_with_backfill(self):
+        import os, sqlite3
+        from coordinator import SQLiteStore
+        path = self._legacy_db(idem="legacy-k")  # no created_by column
+        try:
+            # fail the backfill UPDATE: the ALTER must roll back with
+            # it, leaving the pre-migration shape for the next open
+            db = sqlite3.connect(path)
+            db.execute("CREATE TRIGGER fail_backfill BEFORE UPDATE "
+                       "ON tasks BEGIN SELECT RAISE(ABORT, "
+                       "'backfill boom'); END")
+            db.commit(); db.close()
+            with self.assertRaises(sqlite3.Error):
+                SQLiteStore(path)
+            db = sqlite3.connect(path)
+            cols = [r[1] for r in db.execute(
+                "PRAGMA table_info(tasks)")]
+            self.assertNotIn("created_by", cols)
+            self.assertNotIn("role", cols)  # whole migration rolled back
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM tasks").fetchone()[0], 1)
+            db.execute("DROP TRIGGER fail_backfill")
+            db.commit(); db.close()
+            # retry migrates and stamps the legacy row "owner", while
+            # an explicitly empty creator stays empty (existing
+            # round-trip test covers the reload; here same DB)
+            store = SQLiteStore(path)
+            q = store.load()
+            self.assertEqual(q.get("old1").created_by, "owner")
+            new = q.add("New", "p", idempotency_key="new-k",
+                        created_by="")
+            store.save(q); store.close()
+            q2 = SQLiteStore(path).load()
+            self.assertEqual(q2.get("old1").created_by, "owner")
+            self.assertEqual(q2.get(new.id).created_by, "")
+        finally:
+            os.unlink(path)
+
+    def _legacy_result_db(self):
+        # Pre-scoping SQLite state: result committed, bare global
+        # processed key, terminal task still naming its executor,
+        # notification never delivered (notified=0), no created_by,
+        # processed_keys without seq.
+        import sqlite3, tempfile, time as _t
+        path = tempfile.mktemp(suffix=".db")
+        db = sqlite3.connect(path)
+        db.execute("""CREATE TABLE tasks(id TEXT PRIMARY KEY, title TEXT,
+            prompt TEXT, status TEXT, result TEXT, error TEXT,
+            retries INTEGER, created_at REAL, finished_at REAL,
+            depends_on TEXT, context TEXT, claimed_by TEXT,
+            heartbeat_at REAL, priority INTEGER DEFAULT 0,
+            idempotency_key TEXT DEFAULT '', artifacts TEXT DEFAULT '[]',
+            required_capabilities TEXT DEFAULT '[]',
+            role TEXT DEFAULT 'general', expected_output TEXT DEFAULT '',
+            acceptance TEXT DEFAULT '', budget TEXT DEFAULT '{}',
+            task_ledger TEXT DEFAULT '{}',
+            progress_ledger TEXT DEFAULT '{}',
+            stall_count INTEGER DEFAULT 0, input_request TEXT,
+            updated_at REAL DEFAULT 0, claim_id TEXT DEFAULT '',
+            notified INTEGER DEFAULT 0)""")
+        now = _t.time()
+        cols = ("id,title,prompt,status,result,error,retries,created_at,"
+                "finished_at,depends_on,context,claimed_by,heartbeat_at,"
+                "priority,idempotency_key,artifacts,"
+                "required_capabilities,role,expected_output,acceptance,"
+                "budget,task_ledger,progress_ledger,stall_count,"
+                "input_request,updated_at,claim_id,notified")
+        for row in (("old-done", "done", "stored-result", "", "w1",
+                     "claim-old"),
+                    ("old-failed", "failed", "", "stored-error", "w3",
+                     "claim-old-3")):
+            tid, status, result, error, worker, cid = row
+            db.execute(
+                f"INSERT INTO tasks({cols}) VALUES "
+                f"({','.join('?' * 28)})",
+                (tid, "Old", "p", status, result, error, 0, now, now,
+                 "[]", "", worker, now, 0, "", "[]", "[]", "general",
+                 "", "", "{}", "{}", "{}", 0, None, now, cid, 0))
+        db.execute("CREATE TABLE processed_keys(key TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO processed_keys VALUES ('res-legacy')")
+        db.execute("INSERT INTO processed_keys VALUES ('res-failed')")
+        db.commit(); db.close()
+        return path
+
+    def test_legacy_bare_result_key_recovers_notification(self):
+        import os
+        from coordinator import SQLiteStore, claim_msg, apply_message
+        from coordinator.protocol import apply_message_detailed
+        path = self._legacy_result_db()
+        notified = []
+        class Notifier:
+            def task_finished(self, t):
+                notified.append((t.id, t.status.value, t.result))
+        try:
+            store = SQLiteStore(path)
+            q = store.load()
+            self.assertTrue(q.was_processed("res-legacy"))  # bare record
+            self.assertFalse(q.get("old-done").notified)
+            srv, base = self._srv(q, store=store, token=self.SHARED,
+                                  owner_token=self.OWNER,
+                                  notifier=Notifier())
+            try:
+                def replay(worker, key, task_id="old-done", **extra):
+                    return self._req(base, "/api/message",
+                        {"type": "result", "task_id": task_id,
+                         "worker": worker, "ok": True,
+                         "result": "replayed-result",
+                         "idempotency_key": key, **extra}, self.SHARED)
+                # wrong worker: bare key is not a global dedup and
+                # does not waive claim_id; record stays unmigrated
+                code, _ = replay("mallory", "res-legacy")
+                self.assertEqual(code, 409)
+                code, _ = replay("mallory", "res-legacy",
+                                 claim_id="claim-old")
+                self.assertEqual(code, 409)
+                # right executor, unknown key: nothing to verify
+                code, _ = replay("w1", "res-unknown")
+                self.assertEqual(code, 409)
+                self.assertEqual(notified, [])
+                self.assertTrue(q.was_processed("res-legacy"))
+                # same bare key on another worker's running task is a
+                # new result, not swallowed by the global record
+                other = q.add("Other", "p")
+                apply_message(q, claim_msg(other.id, "w2"))
+                code, out = replay("w2", "res-legacy",
+                                   task_id=other.id,
+                                   claim_id=other.claim_id)
+                self.assertEqual(code, 200)
+                self.assertFalse(out["deduplicated"])
+                self.assertEqual(other.status, TaskStatus.DONE)
+                self.assertTrue(q.was_processed("res-legacy"))
+                self.assertEqual(notified, [(other.id, "done",
+                                             "replayed-result")])
+                # verified replay (terminal task + its executor +
+                # bare record), no claim_id: dedup, stored result
+                # kept, undelivered notification recovered once,
+                # record migrated to scoped form
+                code, out = replay("w1", "res-legacy")
+                self.assertEqual(code, 200)
+                self.assertTrue(out["deduplicated"])
+                self.assertEqual(out["status"], "done")
+                self.assertEqual(q.get("old-done").result,
+                                 "stored-result")
+                self.assertEqual(notified[-1],
+                                 ("old-done", "done", "stored-result"))
+                self.assertFalse(q.was_processed("res-legacy"))
+                self.assertTrue(q.was_processed(
+                    "old-done\0w1\0res-legacy"))
+                # second replay: scoped dedup, no second notification
+                code, out = replay("w1", "res-legacy")
+                self.assertEqual(code, 200)
+                self.assertTrue(out["deduplicated"])
+                self.assertEqual(
+                    [n for n in notified if n[0] == "old-done"],
+                    [("old-done", "done", "stored-result")])
+            finally:
+                srv.shutdown(); srv.server_close()
+            # protocol-level twin: failed terminal task migrates too
+            _t, dedup = apply_message_detailed(q, {
+                "type": "result", "task_id": "old-failed",
+                "worker": "w3", "ok": False, "error": "again",
+                "idempotency_key": "res-failed"})
+            self.assertTrue(dedup)
+            self.assertFalse(q.was_processed("res-failed"))
+            self.assertTrue(q.was_processed(
+                "old-failed\0w3\0res-failed"))
+            # migration + notified flag persist across restart
+            store.save(q); store.close()
+            q2 = SQLiteStore(path).load()
+            self.assertTrue(q2.was_processed("old-done\0w1\0res-legacy"))
+            self.assertFalse(q2.was_processed("res-legacy"))
+            self.assertTrue(q2.get("old-done").notified)
+        finally:
+            os.unlink(path)

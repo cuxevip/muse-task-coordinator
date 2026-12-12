@@ -1321,7 +1321,7 @@ test("direct claim honours a lower requested max_concurrency", async () => {
   assert.equal(await direct2(ids2[1], 2), "running");
 });
 
-test("legacy per-key result record migrates and resends terminal notification", async () => {
+test("legacy result key migrates only on same-record task+worker+key evidence", async () => {
   const doneTask = () => ({ id: "old1", title: "old", prompt: "p",
     status: "done", result: "done", error: "", retries: 0, created_at: 1000,
     finished_at: 2000, depends_on: [], context: "", claimed_by: "w",
@@ -1332,7 +1332,11 @@ test("legacy per-key result record migrates and resends terminal notification", 
   const origFetch = globalThis.fetch;
   globalThis.fetch = async () => { sent++; return new Response("ok"); };
   try {
-    // pre-upgrade record: unscoped key, but it names the task
+    // Pre-upgrade record names key+task but NOT the executor. Even
+    // though claimed_by and the replayed payload both match "w",
+    // those are separate facts: the key may be another worker's
+    // earlier attempt, so it must not migrate to "w", deduplicate
+    // the replay, or resend the terminal notification.
     const store = new Map([["tasks", [doneTask()]],
       ["processed:old-k", { key: "old-k", task_id: "old1", ts: 1500 }]]);
     const h = new CoordinatorHub(makeState(store),
@@ -1341,30 +1345,47 @@ test("legacy per-key result record migrates and resends terminal notification", 
     const replay = (worker) => post(h, "/api/message", { type: "result",
       task_id: "old1", worker, ok: true, result: "done",
       idempotency_key: "old-k" });
-    // wrong executor: no dedup, no migration, no notification
-    assert.equal((await replay("other")).status, 409);
+    assert.equal((await replay("w")).status, 409);
     assert.equal(sent, 0);
     assert.equal([...store.values()].some(v => v?.migrated_from), false);
-    // verified executor: deduplicated, key migrated to the scoped
-    // record, and the never-delivered terminal notification is sent
-    const ok = await replay("w");
+    assert.deepEqual(store.get("processed:old-k"),
+      { key: "old-k", task_id: "old1", ts: 1500 });  // left as-is
+
+    // A record binding task+worker+key in the same evidence does
+    // migrate: deduplicated replay, scoped record, notify once.
+    const store2 = new Map([["tasks", [doneTask()]],
+      ["processed:old-k",
+       { key: "old-k", task_id: "old1", worker: "w", ts: 1500 }]]);
+    const h2 = new CoordinatorHub(makeState(store2),
+      { ALLOW_NO_AUTH: "1", NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    h2.store = store2;
+    const replay2 = (worker) => post(h2, "/api/message", { type: "result",
+      task_id: "old1", worker, ok: true, result: "done",
+      idempotency_key: "old-k" });
+    // wrong executor: no dedup, no migration, no notification
+    assert.equal((await replay2("other")).status, 409);
+    assert.equal(sent, 0);
+    assert.equal([...store2.values()].some(v => v?.migrated_from), false);
+    const ok = await replay2("w");
     assert.equal(ok.status, 200);
     const okJson = await ok.json();
     assert.equal(okJson.deduplicated, true);
     assert.equal(okJson.status, "done");
     assert.equal(sent, 1);
-    assert.equal([...store.values()]
+    assert.equal([...store2.values()]
       .some(v => v?.migrated_from === "legacy_record"), true);
     // second replay hits the scoped record: still exactly one send
-    assert.equal((await (await replay("w")).json()).deduplicated, true);
+    assert.equal((await (await replay2("w")).json()).deduplicated, true);
     assert.equal(sent, 1);
-    // a legacy record naming a DIFFERENT task never deduplicates here
-    const store2 = new Map([["tasks", [doneTask()]],
-      ["processed:old-k", { key: "old-k", task_id: "someone-else", ts: 1500 }]]);
-    const h2 = new CoordinatorHub(makeState(store2),
+    // a legacy record naming a DIFFERENT task never deduplicates here,
+    // even with the worker bound in the same record
+    const store3 = new Map([["tasks", [doneTask()]],
+      ["processed:old-k",
+       { key: "old-k", task_id: "someone-else", worker: "w", ts: 1500 }]]);
+    const h3 = new CoordinatorHub(makeState(store3),
       { ALLOW_NO_AUTH: "1", NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
-    h2.store = store2;
-    assert.equal((await post(h2, "/api/message", { type: "result",
+    h3.store = store3;
+    assert.equal((await post(h3, "/api/message", { type: "result",
       task_id: "old1", worker: "w", ok: true, result: "done",
       idempotency_key: "old-k" })).status, 409);
     assert.equal(sent, 1);
@@ -1373,7 +1394,7 @@ test("legacy per-key result record migrates and resends terminal notification", 
   }
 });
 
-test("legacy unattributed key array recovers only with verified terminal payload", async () => {
+test("legacy unattributed key array never migrates; current claim applies normally", async () => {
   const doneTask = () => ({ id: "old1", title: "old", prompt: "p",
     status: "done", result: "done", error: "", retries: 0, created_at: 1000,
     finished_at: 2000, depends_on: [], context: "", claimed_by: "w",
@@ -1384,28 +1405,19 @@ test("legacy unattributed key array recovers only with verified terminal payload
   const origFetch = globalThis.fetch;
   globalThis.fetch = async () => { sent++; return new Response("ok"); };
   try {
+    // The bare array binds neither task nor executor: matching
+    // claimed_by + payload is separate evidence and cannot prove
+    // the key was this worker's, so no dedup/migration/notify.
     const store = new Map([["tasks", [doneTask()]],
       ["processed_keys", ["arr-k"]]]);
     const h = new CoordinatorHub(makeState(store),
       { ALLOW_NO_AUTH: "1", NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
     h.store = store;
-    const replay = (worker, result) => post(h, "/api/message",
-      { type: "result", task_id: "old1", worker, ok: true, result,
-        idempotency_key: "arr-k" });
-    // unattributed key alone proves nothing: wrong executor or a
-    // payload that does not match the stored outcome is refused
-    assert.equal((await replay("other", "done")).status, 409);
-    assert.equal((await replay("w", "different")).status, 409);
+    assert.equal((await post(h, "/api/message", { type: "result",
+      task_id: "old1", worker: "w", ok: true, result: "done",
+      idempotency_key: "arr-k" })).status, 409);
     assert.equal(sent, 0);
-    // verified task+executor+payload: recover, migrate, notify once
-    const ok = await replay("w", "done");
-    assert.equal(ok.status, 200);
-    assert.equal((await ok.json()).deduplicated, true);
-    assert.equal(sent, 1);
-    assert.equal([...store.values()]
-      .some(v => v?.migrated_from === "legacy_array"), true);
-    assert.equal((await (await replay("w", "done")).json()).deduplicated, true);
-    assert.equal(sent, 1);
+    assert.equal([...store.values()].some(v => v?.migrated_from), false);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -1421,6 +1433,50 @@ test("legacy unattributed key array recovers only with verified terminal payload
     idempotency_key: "arr-k" })).json();
   assert.equal(applied.deduplicated, false);
   assert.equal(applied.status, "done");
+});
+
+test("unverifiable legacy key does not swallow current claim or migrate A to B", async () => {
+  // Worker A submitted the keyed attempt pre-upgrade; worker B later
+  // attempted the same task (task_retry event names B) and now holds
+  // the current claim. Combining A's key+task record with B's result
+  // event / claim must not deduplicate B's result or migrate the
+  // key to B: B's submission takes the normal result path.
+  for (const legacyEntry of [
+      { key: "old-k", task_id: "old1", ts: 1500 },              // no executor
+      { key: "old-k", task_id: "old1", worker: "a", ts: 1500 }, // bound to A
+  ]) {
+    const store = new Map([
+      ["tasks", [{ id: "old1", title: "old", prompt: "p", status: "running",
+        result: "", error: "", retries: 1, created_at: 1000, finished_at: 0,
+        depends_on: [], context: "", claimed_by: "b",
+        heartbeat_at: Date.now() / 1000, priority: 0, idempotency_key: "",
+        artifacts: [], required_capabilities: [], claim_id: "claim-b",
+        notified: false, created_by: "owner" }]],
+      ["processed:old-k", legacyEntry],
+      ["events", [{ seq: 1, ts: 1600, type: "task_retry", task_id: "old1",
+                    worker: "b", detail: {} }]],
+    ]);
+    const h = new CoordinatorHub(makeState(store), { ALLOW_NO_AUTH: "1" });
+    h.store = store;
+    const res = await post(h, "/api/message", { type: "result",
+      task_id: "old1", worker: "b", claim_id: "claim-b", ok: true,
+      result: "b-result", idempotency_key: "old-k" });
+    assert.equal(res.status, 200);
+    const out = await res.json();
+    assert.equal(out.deduplicated, false);  // applied, not replayed
+    assert.equal(out.status, "done");
+    const list = await (await get(h, "/api/tasks")).json();
+    assert.equal(list.tasks[0].result, "b-result");
+    // B's own scoped record was written by the normal path, with no
+    // migration marker, and A's legacy record is untouched
+    assert.equal([...store.values()].some(v => v?.migrated_from), false);
+    assert.deepEqual(store.get("processed:old-k"), legacyEntry);
+    // replaying B's now-scoped key deduplicates as B's own record
+    const replay = await (await post(h, "/api/message", { type: "result",
+      task_id: "old1", worker: "b", ok: true, result: "b-result",
+      idempotency_key: "old-k" })).json();
+    assert.equal(replay.deduplicated, true);
+  }
 });
 
 test("artifact unique-reference cap 100 on create and result merge", async () => {
@@ -1471,4 +1527,129 @@ test("artifact unique-reference cap 100 on create and result merge", async () =>
   assert.equal((await okResult.json()).status, "done");
   const done = await (await get(h2, "/api/tasks")).json();
   assert.equal(done.tasks[0].artifacts.length, 100);
+});
+
+test("artifact name/url length limits shared by create and result merge", async () => {
+  const url4096 = "https://example.com/" + "x".repeat(4096 - 20);
+  assert.equal(url4096.length, 4096);
+  const h = hub();
+  // boundary values pass on create
+  const ok = await post(h, "/api/tasks", { title: "A", prompt: "p",
+    artifacts: [{ name: "n".repeat(500), url: url4096 }],
+    idempotency_key: "len-1" });
+  assert.equal(ok.status, 201);
+  assert.equal((await ok.json()).task.artifacts[0].name.length, 500);
+  // name 501 / url 4097 / bare string over the name limit: 400,
+  // no task stored, idempotency key not consumed
+  for (const artifacts of [
+      [{ name: "n".repeat(501), url: "https://example.com/a" }],
+      [{ name: "a", url: url4096 + "x" }],
+      ["x".repeat(501)]]) {
+    const bad = await post(h, "/api/tasks", { title: "B", prompt: "p",
+      artifacts, idempotency_key: "len-2" });
+    assert.equal(bad.status, 400);
+    assert.match((await bad.json()).error, /artifact name\/url too long/);
+  }
+  assert.equal((await (await get(h, "/api/tasks")).json()).tasks.length, 1);
+  const fixed = await post(h, "/api/tasks", { title: "B", prompt: "p",
+    artifacts: [{ name: "b", url: "https://example.com/b" }],
+    idempotency_key: "len-2" });
+  assert.equal(fixed.status, 201);
+  assert.equal((await fixed.json()).deduplicated, false);
+
+  // result merge enforces the same limits: 422, task still running,
+  // key reusable for the corrected submission
+  const h2 = hub();
+  const b = await (await post(h2, "/api/tasks", { title: "B", prompt: "p" })).json();
+  await post(h2, "/api/claim", { worker: "w" });
+  for (const artifacts of [
+      [{ name: "n".repeat(501), url: "https://example.com/a" }],
+      [{ name: "a", url: url4096 + "x" }]]) {
+    const bad = await post(h2, "/api/message", { type: "result",
+      task_id: b.task.id, worker: "w", ok: true, result: "done",
+      artifacts, idempotency_key: "len-res" });
+    assert.equal(bad.status, 422);
+    assert.match((await bad.json()).error, /artifact name\/url too long/);
+    const mid = await (await get(h2, "/api/tasks")).json();
+    assert.equal(mid.tasks[0].status, "running");
+    assert.deepEqual(mid.tasks[0].artifacts, []);
+  }
+  const done = await post(h2, "/api/message", { type: "result",
+    task_id: b.task.id, worker: "w", ok: true, result: "done",
+    artifacts: [{ name: "n".repeat(500), url: url4096 }],
+    idempotency_key: "len-res" });
+  assert.equal(done.status, 200);
+  assert.equal((await done.json()).deduplicated, false);
+
+  // legacy stored over-long artifacts recover by clipping, never block
+  const store = new Map([["tasks", [{ id: "old1", title: "old", prompt: "p",
+    status: "pending", result: "", error: "", retries: 0, created_at: 1000,
+    depends_on: [], context: "", claimed_by: "", heartbeat_at: 0,
+    priority: 0, idempotency_key: "",
+    artifacts: [{ name: "n".repeat(600), url: "u".repeat(5000) }],
+    required_capabilities: [], created_by: "owner" }]]]);
+  const h3 = new CoordinatorHub(makeState(store), { ALLOW_NO_AUTH: "1" });
+  h3.store = store;
+  const list = await (await get(h3, "/api/tasks")).json();
+  assert.equal(list.tasks[0].artifacts[0].name.length, 500);
+  assert.equal(list.tasks[0].artifacts[0].url.length, 4096);
+});
+
+test("input_request normalized before scan and storage", async () => {
+  const TOKEN = "shared-token-0123456789abcdef0123";
+  const h = hub({ COORDINATOR_TOKEN: TOKEN });
+  const auth = { authorization: `Bearer ${TOKEN}` };
+  await post(h, "/api/workers", { worker: "w", max_concurrency: 32 }, auth);
+  const claimed = async (title) => {
+    const a = await (await post(h, "/api/tasks",
+      { title, prompt: "p" }, auth)).json();
+    await post(h, "/api/claim", { worker: "w" }, auth);
+    return a.task.id;
+  };
+  const stored = async (id) => (await (await get(h, "/api/tasks", auth)).json())
+    .tasks.find(t => t.id === id);
+  const ask = (id, extra) => post(h, "/api/message",
+    { type: "input_required", task_id: id, worker: "w", ...extra }, auth);
+
+  // legacy top-level question: stored normalized
+  let id = await claimed("legacy-clean");
+  assert.equal((await ask(id, { question: "which region?" })).status, 200);
+  assert.deepEqual((await stored(id)).input_request,
+    { question: "which region?" });
+  // legacy top-level question carrying the hub token: refused,
+  // task still running, nothing stored
+  id = await claimed("legacy-token");
+  assert.equal((await ask(id, { question: `token is ${TOKEN}` })).status, 422);
+  assert.equal((await stored(id)).status, "running");
+  assert.equal((await stored(id)).input_request, null);
+  // bare-string input_request: clean stored as {question}, token refused
+  id = await claimed("string-clean");
+  assert.equal((await ask(id, { input_request: "which region?" })).status, 200);
+  assert.deepEqual((await stored(id)).input_request,
+    { question: "which region?" });
+  id = await claimed("string-token");
+  assert.equal((await ask(id,
+    { input_request: `see ${TOKEN}` })).status, 422);
+  assert.equal((await stored(id)).status, "running");
+  // dict input_request wins over the top-level question; the
+  // discarded question is neither stored nor scanned
+  id = await claimed("dict-wins");
+  assert.equal((await ask(id, {
+    input_request: { question: "which region?" },
+    question: `see ${TOKEN}` })).status, 200);
+  assert.deepEqual((await stored(id)).input_request,
+    { question: "which region?" });
+  // non-dict input_request is discarded for the top-level question;
+  // the discarded value is neither stored nor scanned
+  id = await claimed("discarded-list");
+  assert.equal((await ask(id, {
+    input_request: [TOKEN], question: "which region?" })).status, 200);
+  assert.deepEqual((await stored(id)).input_request,
+    { question: "which region?" });
+  // neither field: normalized to an empty question
+  id = await claimed("empty");
+  assert.equal((await ask(id, {})).status, 200);
+  assert.deepEqual((await stored(id)).input_request, { question: "" });
+  // the hub token never reached storage or the event trace
+  assert.equal(JSON.stringify([...h.store.values()]).includes(TOKEN), false);
 });

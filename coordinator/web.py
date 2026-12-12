@@ -49,7 +49,7 @@ from urllib.parse import urlparse, parse_qs
 from . import __version__
 from .protocol import (task_envelope, apply_message_outcome,
                        ResultRejected, InvalidTransition, contains_secret,
-                       normalize_input_request)
+                       normalize_input_request, is_legacy_result_replay)
 from .identity import parse_worker_tokens, check_token_strength, valid_worker_name
 
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
@@ -439,12 +439,24 @@ async function exportMarkdown() {{
                         and not body.get("claim_id") and not (
                             body.get("type") == "result"
                             and body.get("idempotency_key")
-                            and queue.was_processed(
+                            and (queue.was_processed(
                                 f"{body.get('task_id','')}\0{body.get('worker','')}"
-                                f"\0{body['idempotency_key']}")):
+                                f"\0{body['idempotency_key']}")
+                                or is_legacy_result_replay(
+                                    queue, body.get("task_id"),
+                                    body.get("worker"),
+                                    str(body["idempotency_key"])))):
                     # Worker names are visible to every token holder;
                     # without the per-claim nonce anyone could forge a
-                    # result for another worker's running task.
+                    # result for another worker's running task. The
+                    # only claim_id-less replays allowed are dedups:
+                    # the scoped record, or a pre-upgrade bare record
+                    # verified against this terminal task and its
+                    # executor (protocol migrates it to scoped form
+                    # under the lock; a bare global key alone, a wrong
+                    # worker, or a non-terminal task never qualifies),
+                    # so a result committed before the upgrade can
+                    # still recover its undelivered notification.
                     return self._send(409, '{"error":"claim_id required"}')
                 try: outcome = apply_message_outcome(queue, body)
                 except ResultRejected as e:  # acceptance/size/secret guard
@@ -478,6 +490,7 @@ async function exportMarkdown() {{
                        "status": snap.status.value if snap else None}
                 if body.get("type") == "claim" and snap is not None and \
                         snap.status.value == "running" and \
+                        valid_worker_name(body.get("worker")) and \
                         snap.claimed_by == body.get("worker"):
                     out["claim_id"] = snap.claim_id  # only to the claimer
                 self._send(200 if t else 404, json.dumps(out))

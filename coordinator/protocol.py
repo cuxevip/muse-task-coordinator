@@ -17,6 +17,7 @@ payloads that look like credentials/private keys are rejected. A rejected
 result raises ResultRejected and leaves the task running for resubmission.
 """
 import copy, json, re, time
+from .identity import valid_worker_name
 from .queue import (Task, TaskStatus, MAX_RETRIES, MAX_WORKERS,
                     merge_artifacts, default_progress_ledger)
 
@@ -248,6 +249,44 @@ def _claim_id_matches(t, msg):
     presented = str(msg.get("claim_id") or "")
     return bool(presented) and presented == getattr(t, "claim_id", "")
 
+def _scoped_result_key(task_id, worker, raw_key):
+    return f"{task_id}\0{worker}\0{raw_key}" if raw_key else ""
+
+def _legacy_result_verified(queue, t, worker, raw_key):
+    """True only for a pre-scoping result record that can be tied to
+    this exact task and executor.
+
+    Before scoped keys, processed_keys held the bare idempotency key
+    (global). That record alone must never dedup a result -- reusing
+    the key on another task or as another worker is a new result.
+    It is verifiable as THIS task's committed result only when the
+    task is terminal (done/failed, so the result was applied and
+    claimed_by still names the executor), the presenter is that
+    executor, and the bare key is still in the processed set. A key
+    containing the scope separator is scoped-format, never legacy:
+    treating another task's scoped record as a bare key would steal
+    its dedup entry.
+    """
+    return bool(raw_key) and isinstance(raw_key, str) \
+        and len(raw_key) <= 256 and "\0" not in raw_key \
+        and isinstance(worker, str) and bool(worker) \
+        and t is not None \
+        and t.status in (TaskStatus.DONE, TaskStatus.FAILED) \
+        and t.claimed_by == worker \
+        and queue.was_processed(raw_key)
+
+def is_legacy_result_replay(queue, task_id, worker, raw_key):
+    """Web pre-check twin of the protocol's legacy migration: may a
+    claim_id-less result replay proceed to apply_message, where the
+    bare pre-upgrade record is migrated to its scoped form under the
+    queue lock and the un-notified terminal state is recovered?
+    Anything unverifiable stays subject to the claim_id requirement.
+    """
+    if not isinstance(task_id, str) or not task_id:
+        return False
+    return _legacy_result_verified(queue, queue.get(task_id),
+                                   worker, raw_key)
+
 def normalize_input_request(msg):
     """The input_request dict a message will actually store.
 
@@ -291,6 +330,23 @@ def _apply_message_locked(queue, msg):
     # the same MAX_WORKERS quota as explicit registration.
     touched = queue.touch_worker(msg.get("worker",""))
     typ = msg.get("type"); worker = msg.get("worker", "")
+    if typ == "claim" and not valid_worker_name(worker):
+        # A direct claim must not mint a claim under a name that
+        # registration would refuse (touch_worker created no card for
+        # it, so it would also slip past the registry quota below
+        # whenever the registry is not yet full). Rejected before the
+        # quota check so the reason stays invalid_worker_name even at
+        # quota -- never misreported as worker_quota. Continuation
+        # messages are not gated here: the current claimant's
+        # heartbeat/result are authorised by claimed_by + claim_id,
+        # so a legitimate claim already in flight is never stranded
+        # by the registry being full or the card being absent.
+        queue.record_event(
+            "task_claim_rejected", t.id,
+            worker=worker if isinstance(worker, str) else "",
+            detail={"reason": "worker_required" if not worker
+                    else "invalid_worker_name"})
+        return t, False
     if typ == "claim" and not touched \
             and len(queue._workers) >= MAX_WORKERS \
             and not (t.status == TaskStatus.RUNNING
@@ -362,10 +418,24 @@ def _apply_message_locked(queue, msg):
         # Scoped to (task, worker): reusing a key on another task or as
         # another worker can neither swallow a legitimate result nor
         # replay someone else's.
-        key = f"{t.id}\0{worker}\0{raw_key}" if raw_key else ""
+        key = _scoped_result_key(t.id, worker, raw_key)
         if key and queue.was_processed(key):
             queue.record_event("message_deduplicated", t.id, worker=worker,
                                detail={"deduplicated": True})
+            return t, True
+        if _legacy_result_verified(queue, t, worker, raw_key):
+            # Result committed before the scoped-key upgrade (bare key
+            # in SQLite) whose terminal notification may never have
+            # been delivered: migrate the record to its scoped form
+            # (same eviction slot) and treat the replay as the dedup
+            # it is, so the caller can recover the notification from
+            # the terminal snapshot. Unverifiable bare keys fall
+            # through to the claim check below and are never accepted
+            # as a global dedup.
+            queue.migrate_processed_key(raw_key, key)
+            queue.record_event("message_deduplicated", t.id, worker=worker,
+                               detail={"deduplicated": True,
+                                       "legacy_key_migrated": True})
             return t, True
         _require_claim(t, worker, typ, msg)
         reason = validate_result(t, msg)

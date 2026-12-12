@@ -37,7 +37,7 @@ retries/fails explicitly instead of looping forever on the same
 rejected output after lease expiry. Heartbeat/result echo the claim_id
 from the envelope, so a stale attempt cannot move a re-claimed task.
 """
-import argparse, json, os, signal, subprocess, sys, threading, time, urllib.parse, urllib.request, urllib.error, uuid
+import argparse, collections, json, os, signal, subprocess, sys, threading, time, urllib.parse, urllib.request, urllib.error, uuid
 
 _SECRET_ENV = ("COORDINATOR_TOKEN", "COORDINATOR_OWNER_TOKEN",
                "COORDINATOR_WORKER_TOKENS", "BARK_KEY",
@@ -55,11 +55,13 @@ _TERMINATE_GRACE = 1.0
 # Same semantics as coordinator/procutil.run_capped (kept in sync;
 # this client is standalone): stdout beyond the cap is drained,
 # discarded, and raised as failure instead of returned truncated;
-# reader-thread errors (e.g. UnicodeDecodeError) re-raise here;
-# stdin is written from a thread under the same timeout deadline;
-# and on timeout / I/O error / overflow / unfinished I/O threads
-# the leftover process group is terminated and threads/pipes are
-# reclaimed within bounded waits before the exception is raised.
+# stderr retains only its bounded tail; reader-thread errors (e.g.
+# UnicodeDecodeError) re-raise here; stdin is written from a thread
+# under the same timeout deadline; thread-start failure reclaims the
+# spawned command; and on timeout / I/O error / overflow / unfinished
+# I/O threads the leftover process group is terminated and
+# threads/pipes are reclaimed within bounded waits before the
+# exception is raised (Ctrl+C during cleanup still SIGKILLs first).
 
 def _spawn(command, env):
     # Own session/process group (POSIX) so a failure path can terminate
@@ -134,46 +136,76 @@ def _signal_tree(p, force):
 def _run_capped(command, input_text, timeout=3600, cap=256 * 1024):
     """shell command, stdin=input_text -> (returncode, stdout, stderr).
 
-    stdout/stderr are each read up to cap characters; beyond that the
-    stream is drained and discarded (the hub rejects >50KB results
-    anyway) so the child never blocks on a full pipe. Raises
-    subprocess.TimeoutExpired like subprocess.run.
+    stdout is read up to cap characters; stderr retains only its last
+    cap characters (the tail, where the actual error usually is).
+    Beyond that each stream is drained and discarded (the hub rejects
+    >50KB results anyway) so the child never blocks on a full pipe.
+    Raises subprocess.TimeoutExpired like subprocess.run.
 
     Failure is never reported as success:
     - stdout beyond ``cap`` is recorded while draining; after the
       stream is drained and cleaned up, RuntimeError is raised instead
       of returning the truncated text as a successful result (exactly
       ``cap`` characters is fine; stderr is diagnostic only, so its
-      truncation alone does not fail the run);
+      truncation alone does not fail the run, and short stderr is
+      returned unchanged);
     - a reader-thread error (e.g. UnicodeDecodeError on non-UTF-8
       output) is re-raised in the calling thread;
     - stdin is written from a thread under the same timeout deadline,
       so a child that never reads stdin cannot block the caller past
       ``timeout`` (it is killed and TimeoutExpired raised);
+    - if creating/starting an I/O thread fails after the command has
+      spawned, the already-started command is terminated and reclaimed
+      before the exception propagates (only threads that actually
+      started are ever joined);
     - on timeout, I/O error, stdout overflow, interrupt, or
       reader/writer threads still alive after the join grace (a
-      grandchild holds a pipe open), the leftover process group is terminated (SIGTERM, then
-      SIGKILL after a bounded grace) and threads/pipes are reclaimed
-      within a bounded wait before the exception is raised, so no
-      background process is left holding the pipes. A grandchild that
-      escaped into its own session cannot be reached by the group
-      signal; the wait stays bounded and the failure is still raised.
+      grandchild holds a pipe open), the leftover process group is
+      terminated (SIGTERM, then SIGKILL after a bounded grace) and
+      threads/pipes are reclaimed within a bounded wait before the
+      exception is raised, so no background process is left holding
+      the pipes. Ctrl+C during the terminate grace does not skip the
+      SIGKILL: cleanup force-terminates and reclaims (bounded) first,
+      then the interrupt propagates. A grandchild that escaped into
+      its own session cannot be reached by the group signal; the wait
+      stays bounded and the failure is still raised.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
     env = {k: v for k, v in os.environ.items()
            if k not in _SECRET_ENV}
     p = _spawn(command, env)
-    out, err, errors, overflow = [], [], [], []
+    out, err, errors, overflow = [], collections.deque(), [], []
 
     def drain(stream, sink, is_stdout=False):
         total = 0
+        kept = 0  # stderr tail length currently held in sink
         try:
             while True:
                 chunk = stream.read(65536)
                 if not chunk:
                     break
-                if total < cap:
-                    sink.append(chunk[:cap - total])
+                if is_stdout:
+                    if total < cap:
+                        sink.append(chunk[:cap - total])
+                elif cap > 0:
+                    # Keep only the bounded tail: append, then drop
+                    # from the front until at most cap chars remain.
+                    if len(chunk) >= cap:
+                        sink.clear()
+                        sink.append(chunk[-cap:])
+                        kept = cap
+                    else:
+                        sink.append(chunk)
+                        kept += len(chunk)
+                        while kept > cap:
+                            excess = kept - cap
+                            first = sink[0]
+                            if len(first) <= excess:
+                                sink.popleft()
+                                kept -= len(first)
+                            else:
+                                sink[0] = first[excess:]
+                                kept = cap
                 total += len(chunk)
                 if is_stdout and total > cap and not overflow:
                     overflow.append(total)
@@ -193,24 +225,24 @@ def _run_capped(command, input_text, timeout=3600, cap=256 * 1024):
             except Exception:
                 pass
 
-    threads = [threading.Thread(target=drain, args=(p.stdout, out, True),
-                                daemon=True),
-               threading.Thread(target=drain, args=(p.stderr, err),
-                                daemon=True),
-               threading.Thread(target=feed, daemon=True)]
-    for t in threads:
-        t.start()
+    threads = []
+
+    def started_threads():
+        # ident is set only once a thread actually started; joining a
+        # thread whose start() failed raises RuntimeError, so cleanup
+        # must only ever wait on these.
+        return [t for t in threads if t.ident is not None]
 
     def join_threads(wait):
         join_deadline = time.monotonic() + wait
-        for t in threads:
+        for t in started_threads():
             t.join(timeout=max(0.0, join_deadline - time.monotonic()))
-        return not any(t.is_alive() for t in threads)
+        return not any(t.is_alive() for t in started_threads())
 
     def close_streams():
         # Only once no thread is using them: closing a pipe under a
         # blocked reader/writer can block or race fd reuse.
-        if any(t.is_alive() for t in threads):
+        if any(t.is_alive() for t in started_threads()):
             return
         for stream in (p.stdin, p.stdout, p.stderr):
             try:
@@ -222,52 +254,125 @@ def _run_capped(command, input_text, timeout=3600, cap=256 * 1024):
         # Threads done, shell reaped, and no group member left.
         settle_deadline = time.monotonic() + wait
         while True:
-            if not any(t.is_alive() for t in threads) \
+            if not any(t.is_alive() for t in started_threads()) \
                     and p.poll() is not None and not _group_alive(p):
                 return True
             remaining = settle_deadline - time.monotonic()
             if remaining <= 0:
                 return False
-            alive = [t for t in threads if t.is_alive()]
+            alive = [t for t in started_threads() if t.is_alive()]
             if alive:
                 alive[0].join(timeout=min(0.02, remaining))
             else:
                 time.sleep(min(0.02, remaining))
 
+    # Started and completed are separate: a cleanup interrupted before
+    # it finished must be resumed (force-kill), not treated as done.
+    cleanup_started = []
     cleanup_done = []
+
+    def force_and_reclaim():
+        """SIGKILL the group and reclaim threads/pipes, bounded.
+
+        Interrupts are deferred (returned to the caller to propagate
+        after cleanup) rather than allowed to skip the SIGKILL or the
+        reclaim; ordinary exceptions are swallowed so the original
+        failure stands. Returns the first interrupt seen, or None.
+        """
+        pending = None
+        # Signal, retrying if an interrupt lands before it does.
+        signal_deadline = time.monotonic() + _TERMINATE_GRACE
+        while True:
+            try:
+                _signal_tree(p, force=True)
+                break
+            except BaseException as e:
+                if isinstance(e, Exception):
+                    break
+                pending = pending or e
+                if time.monotonic() >= signal_deadline:
+                    break
+        # Reclaim threads/pipes bounded by the join grace. The group
+        # itself may linger as a zombie under an init that does not
+        # reap, so only wait briefly for it once the threads are done.
+        join_deadline = time.monotonic() + _THREAD_JOIN_TIMEOUT
+        while any(t.is_alive() for t in started_threads()) \
+                or p.poll() is None:
+            remaining = join_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            alive = [t for t in started_threads() if t.is_alive()]
+            try:
+                if alive:
+                    alive[0].join(timeout=min(0.02, remaining))
+                else:
+                    time.sleep(min(0.02, remaining))
+            except BaseException as e:
+                if not isinstance(e, Exception):
+                    pending = pending or e
+                # Keep reclaiming; join_deadline still bounds the wait.
+        settle_deadline = time.monotonic() + min(0.2,
+                                                 _THREAD_JOIN_TIMEOUT)
+        while True:
+            remaining = settle_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                wait_settled(remaining)
+                break
+            except BaseException as e:
+                if isinstance(e, Exception):
+                    break
+                pending = pending or e
+        return pending
 
     def cleanup_failure():
         # Terminate leftover processes and reclaim threads/pipes within
-        # bounded waits; never raises, so the original failure stands.
+        # bounded waits. Ordinary failures are swallowed so the
+        # original failure stands; an interrupt during cleanup still
+        # force-terminates and reclaims first, then propagates.
         if cleanup_done:
             return
+        resumed = bool(cleanup_started)
+        if not resumed:
+            cleanup_started.append(True)
+        pending = None
+        if resumed:
+            # A previous cleanup was interrupted before completing:
+            # do not redo the grace or return early; force-kill now.
+            pending = force_and_reclaim()
+        else:
+            try:
+                _signal_tree(p, force=False)
+                settled = wait_settled(_TERMINATE_GRACE)
+            except BaseException as e:
+                if not isinstance(e, Exception):
+                    pending = e
+                settled = False
+            if not settled:
+                force_pending = force_and_reclaim()
+                pending = pending or force_pending
         cleanup_done.append(True)
         try:
-            _signal_tree(p, force=False)
-            if not wait_settled(_TERMINATE_GRACE):
-                _signal_tree(p, force=True)
-                # Reclaim threads/pipes bounded by the join grace. The
-                # group itself may linger as a zombie under an init
-                # that does not reap, so only wait briefly for it once
-                # the threads are done.
-                join_deadline = time.monotonic() + _THREAD_JOIN_TIMEOUT
-                while any(t.is_alive() for t in threads) \
-                        or p.poll() is None:
-                    remaining = join_deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    alive = [t for t in threads if t.is_alive()]
-                    if alive:
-                        alive[0].join(timeout=min(0.02, remaining))
-                    else:
-                        time.sleep(min(0.02, remaining))
-                wait_settled(min(0.2, _THREAD_JOIN_TIMEOUT))
-        except Exception:
-            pass
-        finally:
             close_streams()
+        except BaseException as e:
+            if not isinstance(e, Exception):
+                pending = pending or e
+        if pending is not None:
+            raise pending
 
     try:
+        # Thread creation/start is inside the cleanup protection: if
+        # it fails, the spawned command is terminated and reclaimed
+        # before the exception propagates. Append before start() so a
+        # thread that did start is always visible to cleanup; one that
+        # did not has ident None and is never joined.
+        for target, args in ((drain, (p.stdout, out, True)),
+                             (drain, (p.stderr, err)),
+                             (feed, ())):
+            t = threading.Thread(target=target, args=args, daemon=True)
+            threads.append(t)
+            t.start()
         rc, timeout_error = None, None
         while True:
             remaining = None if deadline is None \
@@ -291,7 +396,8 @@ def _run_capped(command, input_text, timeout=3600, cap=256 * 1024):
                 raise timeout_error
             raise errors[0]
         join_threads(_THREAD_JOIN_TIMEOUT)
-        if errors or overflow or any(t.is_alive() for t in threads):
+        if errors or overflow or any(t.is_alive()
+                                      for t in started_threads()):
             cleanup_failure()
             if errors:
                 raise errors[0]

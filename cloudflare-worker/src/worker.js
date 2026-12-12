@@ -10,6 +10,7 @@ const EVENT_LIMIT = 10000;
 const EVENT_DETAIL_MAX_BYTES = 4096;  // 单条事件 detail 上限，超限只留摘要
 const MAX_TASKS = 10000, MAX_WORKERS = 256;
 const MAX_ARTIFACTS = 100;  // unique artifact references per task (after dedup)
+const MAX_ARTIFACT_NAME = 500, MAX_ARTIFACT_URL = 4096;
 const PRIORITY_MIN = -1000, PRIORITY_MAX = 1000;
 const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -31,7 +32,13 @@ const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const displayText = (v) => typeof v === "string" ? v : v == null ? "" : JSON.stringify(v);
 
 // Artifact references: strings or {name,url|ref|path} -> [{name,url,kind?}], deduped.
-function normalizeArtifacts(list) {
+// Shared field-length validation for create and result-merge: a new
+// reference with name > 500 or url > 4096 is rejected (throws) before
+// anything is stored or any idempotency key is consumed. recover=true
+// is only for legacy stored rows predating the limits: over-long
+// fields are clipped instead of blocking every later read/merge
+// (Python store parity).
+function normalizeArtifacts(list, recover = false) {
   const out = [], seen = new Set();
   if (!Array.isArray(list)) return out;
   for (const item of list) {
@@ -43,6 +50,11 @@ function normalizeArtifacts(list) {
     } else continue;
     if (!name && !url) continue;
     name = name || url;
+    if (name.length > MAX_ARTIFACT_NAME || url.length > MAX_ARTIFACT_URL) {
+      if (!recover) throw new Error("artifact name/url too long");
+      name = name.slice(0, MAX_ARTIFACT_NAME);
+      url = url.slice(0, MAX_ARTIFACT_URL);
+    }
     const key = name + "\0" + url;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -51,6 +63,19 @@ function normalizeArtifacts(list) {
   return out;
 }
 const mergeArtifacts = (a, b) => normalizeArtifacts([...(a || []), ...(b || [])]);
+// The input_request object a message will actually store, normalized
+// BEFORE any credential scan: a dict input_request wins as-is, a bare
+// string becomes {question}, anything else (missing/non-dict) falls
+// back to the legacy top-level question. The exact-token precheck,
+// the full pattern scan, storage and the event trace must all use
+// this one object -- scanning the raw fields both misses the legacy
+// question and false-positives on discarded values (Python parity).
+function normalizeInputRequest(body) {
+  const req = body?.input_request;
+  if (isObj(req)) return req;
+  if (typeof req === "string") return { question: req };
+  return { question: String(body?.question || "") };
+}
 // Capability / tool labels: list or comma string -> deduped list.
 function normalizeCaps(caps) {
   if (typeof caps === "string") caps = caps.split(",");
@@ -104,10 +129,11 @@ function normalizeTask(t) {
   t.created_at = t.created_at || now();
   t.updated_at = t.updated_at || t.created_at;
   t.depends_on = repairDependsOn(t.depends_on);
-  // Legacy rows written before the artifact cap existed recover by
-  // dedup + truncation to the cap (Python store parity), never by
-  // blocking every later result merge on an over-cap stored list.
-  t.artifacts = normalizeArtifacts(t.artifacts).slice(0, MAX_ARTIFACTS);
+  // Legacy rows written before the artifact limits existed recover by
+  // clipping over-long name/url, dedup + truncation to the cap
+  // (Python store parity), never by blocking every later result
+  // merge on an over-limit stored list.
+  t.artifacts = normalizeArtifacts(t.artifacts, true).slice(0, MAX_ARTIFACTS);
   t.required_capabilities = t.required_capabilities || [];
   t.claim_id = t.claim_id || "";
   // Legacy tasks predate created_by: an ABSENT field (stored back as
@@ -274,8 +300,13 @@ function validateResult(t, body) {
   // result leaves the task running and the key reusable. Duplicates
   // (same name+url, whether already stored or repeated in this
   // submission) do not consume slots: dedup happens inside
-  // mergeArtifacts, before the count.
-  if (mergeArtifacts(t.artifacts, body.artifacts ?? []).length > MAX_ARTIFACTS)
+  // mergeArtifacts, before the count. The same merge enforces the
+  // shared name/url length limits on the incoming references
+  // (stored ones were already clipped by normalizeTask recovery).
+  let mergedArtifacts;
+  try { mergedArtifacts = mergeArtifacts(t.artifacts, body.artifacts ?? []); }
+  catch (e) { return e.message; }
+  if (mergedArtifacts.length > MAX_ARTIFACTS)
     return "artifacts capped at 100 references";
   if (body.ok && t.acceptance && body.acceptance_passed !== true)
     return "acceptance criteria require acceptance_passed=true";
@@ -546,58 +577,33 @@ export class CoordinatorHub {
   async saveTasksAndEvents(tasks, events, extra = {}) {
     return this.persist(events, { tasks, ...extra });
   }
-  // Legacy processed-keys array: pre-split records are bare unscoped
-  // keys with no task/worker attribution. They are NEVER honored as a
-  // global dedup set (one worker's old key must not swallow another
-  // task's result); see legacyResultRecovery for the only recovery
-  // path that may still use them. New keys are written as scoped
-  // processed:<key> records (see processedEntryKey).
-  async loadLegacyProcessed() {
-    return (await this.state.storage.get("processed_keys")) || [];
-  }
-  // Pre-upgrade result replay recovery. Old submissions stored their
+  // Pre-upgrade result-key migration. Old submissions stored their
   // idempotency key unscoped, in one of two shapes:
-  //   processed:<raw> = {key: raw, task_id, ts}  (task attribution)
+  //   processed:<raw> = {key: raw, task_id, ts}  (no executor)
   //   processed_keys = [raw, ...]                (no attribution)
-  // A replay may deduplicate -- and re-trigger the terminal
-  // notification via notifyOnce -- only when BOTH the task and the
-  // executor attribution verify against stored state:
-  //   * executor: the replaying worker is the terminal task's
-  //     claimed_by, or the worker on the latest result event
-  //     (task_done/task_failed/task_retry) for this task;
-  //   * task: the per-key record names this task, OR (array shape,
-  //     which names nothing) the task is terminal and the replayed
-  //     payload matches the stored outcome exactly.
-  // Anything else returns null and the replay falls through to the
-  // normal claim check (409 for a terminal task), so an unattributed
-  // old key can neither replay someone else's result nor block a
-  // fresh submission that reuses the key on a running task. On a
-  // verified recovery the caller migrates the key to the scoped
-  // (task, worker, raw) record in the same commit as the dedup event.
-  async legacyResultRecovery(t, body, rawKey, events) {
+  // Migration to the scoped (task, worker, raw) record -- and with
+  // it dedup of the replay and any terminal-notification resend --
+  // requires ONE piece of stored evidence binding task, executor
+  // and key together: the per-key record itself must name all
+  // three. Separate facts must never be combined: a record naming
+  // the task plus claimed_by / the latest result event naming the
+  // replaying worker does not prove the key was that worker's
+  // (worker A may have submitted the keyed attempt, worker B a
+  // later one), and migrating on that basis would hand A's key to
+  // B and swallow B's current-claim result as a "replay". The bare
+  // array binds nothing at all. Anything unverifiable returns null
+  // and falls through to the normal result path: a current claim
+  // applies its result and writes its own scoped record, a terminal
+  // replay gets the usual 409, and the legacy record is left as-is.
+  async legacyResultRecovery(t, body, rawKey) {
     const worker = body.worker || "";
     if (!worker || !rawKey) return null;
-    const resultEvents = events.filter(e => e.task_id === t.id &&
-      ["task_done", "task_failed", "task_retry"].includes(e.type));
-    const lastResult = resultEvents[resultEvents.length - 1];
-    const executorVerified =
-      ((t.status === "done" || t.status === "failed") &&
-        t.claimed_by === worker) ||
-      (!!lastResult && lastResult.worker === worker);
-    if (!executorVerified) return null;
     const legacyEntry =
       await this.state.storage.get(processedEntryKey(rawKey));
-    if (legacyEntry?.key === rawKey && legacyEntry.task_id === t.id)
+    if (legacyEntry?.key === rawKey && legacyEntry.task_id === t.id &&
+        legacyEntry.worker === worker)
       return "legacy_record";
-    if (t.status !== "done" && t.status !== "failed") return null;
-    const legacyKeys = await this.loadLegacyProcessed();
-    if (!Array.isArray(legacyKeys) || !legacyKeys.includes(rawKey))
-      return null;
-    const payloadMatches = t.status === "done"
-      ? !!body.ok &&
-        JSON.stringify(body.result ?? "") === JSON.stringify(t.result ?? "")
-      : !body.ok && (body.error || "worker failed") === (t.error || "");
-    return payloadMatches ? "legacy_array" : null;
+    return null;
   }
   // Append to the trace; caller persists via saveEvents/saveTasksAndEvents.
   record(events, type, taskId = "", worker = "", detail = {}) {
@@ -994,7 +1000,9 @@ export class CoordinatorHub {
       // The cap counts unique references after dedup.
       if (body.artifacts != null && !Array.isArray(body.artifacts))
         return json({ error: "artifacts must be an array" }, 400);
-      const artifacts = normalizeArtifacts(body.artifacts);
+      let artifacts;
+      try { artifacts = normalizeArtifacts(body.artifacts); }
+      catch (e) { return json({ error: e.message }, 400); }
       if (artifacts.length > MAX_ARTIFACTS)
         return json({ error: "artifacts capped at 100 references" }, 400);
       const key = String(body.idempotency_key || "");
@@ -1152,9 +1160,16 @@ export class CoordinatorHub {
                     progress_ledger: t.progress_ledger });
     }
     if (url.pathname === "/api/message") {
+      // Normalize input_request first; the precheck below, the full
+      // scan in the input_required branch, storage and the event
+      // trace all use this same object.
+      const inputRequest = body.type === "input_required"
+        ? normalizeInputRequest(body) : null;
       if (["result", "input_required"].includes(body.type) &&
-          containsSecret({ result: body.result, error: body.error,
-            artifacts: body.artifacts, input_request: body.input_request },
+          containsSecret(body.type === "input_required"
+              ? { input_request: inputRequest }
+              : { result: body.result, error: body.error,
+                  artifacts: body.artifacts },
             hubSecrets, false))  // exact hub token; patterns traced below
         return json({ error: "result appears to contain a credential; " +
           "redact it before submission" }, 422);
@@ -1205,8 +1220,7 @@ export class CoordinatorHub {
         // owner, so a leaked credential in it must be refused BEFORE
         // any state change, leaving the task running under this claim
         // for a clean resubmission (Python protocol parity).
-        if (containsSecret({ input_request: body.input_request,
-              question: body.question }, hubSecrets)) {
+        if (containsSecret({ input_request: inputRequest }, hubSecrets)) {
           this.record(events, "input_required_rejected", t.id, body.worker || "",
                       { reason: "input_request appears to contain a credential" });
           await this.saveEvents(events);
@@ -1214,13 +1228,12 @@ export class CoordinatorHub {
             "credential; redact it before submission" }, 422);
         }
         t.status = "input_required";
-        t.input_request = body.input_request ?? {};
+        t.input_request = inputRequest;
         t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
         // lease released while waiting
         t.updated_at = now();
         this.record(events, "input_required", t.id, body.worker || "",
-                    isObj(t.input_request) ? t.input_request
-                                           : { input_request: t.input_request });
+                    inputRequest);
       } else if (body.type === "claim") {
         // Same rules as /api/claim and the Python hub: worker required,
         // capabilities fall back to the registered card when the field
@@ -1292,7 +1305,7 @@ export class CoordinatorHub {
         const processedEntry = key
           ? await this.state.storage.get(entryKey) : null;
         const legacyRecovery = key && processedEntry?.key !== key
-          ? await this.legacyResultRecovery(t, body, rawKey, events)
+          ? await this.legacyResultRecovery(t, body, rawKey)
           : null;
         if (key && (processedEntry?.key === key || legacyRecovery)) {
           // Already-accepted result: idempotent replay stays a no-op even
@@ -1358,7 +1371,7 @@ export class CoordinatorHub {
                      this._pendingWorkers = workers; }
           }
           if (key) extraEntries[entryKey] =
-            { key, task_id: t.id, ts: now() };
+            { key, task_id: t.id, worker: body.worker || "", ts: now() };
         }
       } else return json({ error: "unknown message type" }, 400);
       await this.saveTasksAndEvents(tasks, events, extraEntries);
