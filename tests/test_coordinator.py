@@ -123,3 +123,40 @@ class TestHubDeployment(unittest.TestCase):
         self.assertEqual(q.all()[0].result, "got:A")
         self.assertFalse(run_once(base, "", "muse-2", "true"))  # queue empty
         srv.shutdown()
+
+class TestV040(unittest.TestCase):
+    def test_priority_order(self):
+        q=TaskQueue(); q.add("low","p",priority=1); q.add("high","p",priority=9); q.add("mid","p",priority=5)
+        self.assertEqual([t.title for t in q.ready()],["high","mid","low"])
+    def test_heartbeat_requeue(self):
+        import time as _t
+        from coordinator import claim_msg, apply_message
+        q=TaskQueue(); a=q.add("A","p"); apply_message(q, claim_msg(a.id,"w1"))
+        a.heartbeat_at=_t.time()-1000
+        self.assertEqual(q.reap_stale(300),[a.id]); self.assertEqual(a.status,TaskStatus.PENDING)
+        self.assertEqual(q.reap_stale(300),[])
+    def test_worker_registry_and_notify(self):
+        from coordinator import Notifier
+        q=TaskQueue(); q.register_worker("muse-2",["code"])
+        self.assertTrue(q.workers()[0]["online"]); self.assertEqual(q.workers()[0]["capabilities"],["code"])
+        sent=[]
+        n=Notifier(webhook_url="https://example.com/hook", sender=lambda u,p,h=None: sent.append((u,p)))
+        t=q.add("A","p"); Dispatcher(q,lambda x:"ok",notifier=n).run_all()
+        self.assertEqual(sent[0][1]["event"],"task_done")
+    def test_web_workers_priority_reap(self):
+        import json, threading, urllib.request
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        q=TaskQueue(); q.add("low","p",priority=1); q.add("high","p",priority=9)
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q))
+        threading.Thread(target=srv.serve_forever,daemon=True).start()
+        base=f"http://127.0.0.1:{srv.server_address[1]}"
+        def post(path,obj):
+            req=urllib.request.Request(base+path,data=json.dumps(obj).encode(),headers={"Content-Type":"application/json"})
+            with urllib.request.urlopen(req) as r: return r.status,json.loads(r.read() or b"{}")
+        self.assertEqual(post("/api/workers",{"worker":"muse-2","capabilities":["code"]})[0],201)
+        code,env=post("/api/claim",{"worker":"muse-2"})
+        self.assertEqual(env["task"]["title"],"high")
+        with urllib.request.urlopen(base+"/api/workers") as r:
+            self.assertEqual(json.loads(r.read())["workers"][0]["name"],"muse-2")
+        srv.shutdown()

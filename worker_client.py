@@ -6,12 +6,12 @@ run a command with the task envelope on stdin, post the result back.
       --worker muse-2 --command 'my-agent-runner' [--once]
 Command stdout becomes the result; non-zero exit posts a failure (retry).
 """
-import argparse, json, subprocess, sys, time, urllib.request, urllib.error
+import argparse, json, subprocess, sys, threading, time, urllib.request, urllib.error
 
 def call(hub, token, path, obj):
     req = urllib.request.Request(hub.rstrip("/") + path,
         data=json.dumps(obj).encode(),
-        headers={"Content-Type": "application/json", "User-Agent": "muse-task-coordinator/0.3",
+        headers={"Content-Type": "application/json", "User-Agent": "muse-task-coordinator/0.4",
                  **({"Authorization": f"Bearer {token}"} if token else {})})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
@@ -25,12 +25,18 @@ def run_once(hub, token, worker, command):
     if code == 204 or not env:
         return False
     tid = env["task"]["id"]
+    stop = threading.Event()
+    def beat():
+        while not stop.wait(60):
+            call(hub, token, "/api/message", {"type":"heartbeat","task_id":tid,"worker":worker})
+    threading.Thread(target=beat, daemon=True).start()
     try:
         p = subprocess.run(command, shell=True, input=json.dumps(env),
                            capture_output=True, text=True, timeout=3600)
         ok, result, error = p.returncode == 0, p.stdout.strip(), p.stderr.strip()[-500:]
     except Exception as e:  # timeout / spawn failure -> retry via hub
         ok, result, error = False, "", str(e)
+    stop.set()
     call(hub, token, "/api/message", {"type": "result", "task_id": tid,
          "worker": worker, "ok": ok, "result": result, "error": error})
     return True
@@ -42,6 +48,7 @@ def main():
     ap.add_argument("--command", required=True)
     ap.add_argument("--once", action="store_true"); ap.add_argument("--interval", type=float, default=5)
     a = ap.parse_args()
+    call(a.hub, a.token, "/api/workers", {"worker": a.worker})
     while True:
         worked = run_once(a.hub, a.token, a.worker, a.command)
         if a.once:

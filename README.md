@@ -1,6 +1,6 @@
 # Muse 任务协调器 Muse Task Coordinator
 
-当前版本 v0.3.0 · [English](README.en.md)
+当前版本 v0.4.0 · [完整方案](DESIGN.md) · [English](README.en.md)
 
 多 Muse 任务自动化分发与共同协作：任务队列 + 并行子代理 + 协作协议 + Web 看板。
 
@@ -33,10 +33,18 @@ python3 app.py
 python3 -m unittest discover -s tests
 ```
 
+## v0.4.0 共同创作
+- 优先级：建任务带 `priority`，大的先领
+- 协作者注册：`POST/GET /api/workers`，看板显示在线与完成数
+- heartbeat 重派：300 秒无心跳自动回队列；worker_client 执行中每 60 秒发心跳
+- 通知：`BARK_KEY` / `TELEGRAM_BOT_TOKEN`+`TELEGRAM_CHAT_ID` / `NOTIFY_WEBHOOK_URL`
+- 完整方案见 [DESIGN.md](DESIGN.md)
+
 ## 路线图
 - [x] Muse 子代理 worker 适配器
 - [x] 任务持久化（SQLite）与断点续跑
 - [x] Web 面板：队列看板、协作 API
 - [x] Cloudflare Worker / VPS 协作中枢部署
-- [ ] Bark/Telegram 完成通知
-- [ ] 任务优先级与超时回收（heartbeat 过期重派）
+- [x] Bark/Telegram/Webhook 完成通知
+- [x] 任务优先级、heartbeat 过期重派、协作者注册与在线状态
+- [ ] 能力匹配领取、结果附件、多中枢联邦

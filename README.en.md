@@ -1,6 +1,6 @@
 # Muse Task Coordinator
 
-Current version v0.3.0 · [中文](README.md)
+Current version v0.4.0 · [Design](DESIGN.en.md) · [中文](README.md)
 
 Automated multi-Muse task dispatch and collaboration: queue + parallel sub-agents + protocol + web board.
 
@@ -30,3 +30,6 @@ curl -X POST localhost:9529/api/message -d '{"type":"result","task_id":"<id>","w
 python3 app.py
 python3 -m unittest discover -s tests
 ```
+
+## v0.4.0 collaboration
+Priority claiming, collaborator registry with online status, heartbeat requeue (300s), Bark/Telegram/webhook completion notifications. See [DESIGN.en.md](DESIGN.en.md).

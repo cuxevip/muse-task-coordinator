@@ -4,4 +4,9 @@ WORKER_MODE = "echo"        # echo=本地演示 | api=调用模型 API | subagen
 API_BASE_URL = "https://api.example.com/v1"
 API_KEY = "YOUR_API_KEY_HERE"
 MODEL = "your-model-name"
+BARK_KEY = ""
+TELEGRAM_BOT_TOKEN = ""
+TELEGRAM_CHAT_ID = ""
+NOTIFY_WEBHOOK_URL = ""
+HEARTBEAT_TIMEOUT_SEC = 300
 # ===== 配置区结束 =====

@@ -37,3 +37,17 @@ test("auth and retry", async () => {
   const list = await (await h.fetch(new Request("https://hub/api/tasks", { headers: auth }))).json();
   assert.equal(list.counts.failed, 1);
 });
+
+test("priority, registry, heartbeat requeue", async () => {
+  const h = hub({ HEARTBEAT_TIMEOUT_SEC: "0" });
+  await post(h, "/api/tasks", { title: "low", prompt: "p", priority: 1 });
+  const high = await (await post(h, "/api/tasks", { title: "high", prompt: "p", priority: 9 })).json();
+  assert.equal((await post(h, "/api/workers", { worker: "muse-2", capabilities: ["code"] })).status, 201);
+  const claim = await (await post(h, "/api/claim", { worker: "muse-2" })).json();
+  assert.equal(claim.task.id, high.task.id);
+  const workers = await (await h.fetch(new Request("https://hub/api/workers"))).json();
+  assert.equal(workers.workers[0].name, "muse-2"); assert.equal(workers.workers[0].online, true);
+  await new Promise(r => setTimeout(r, 1100));
+  const list = await (await h.fetch(new Request("https://hub/api/tasks"))).json();
+  assert.equal(list.counts.pending, 2); assert.equal(list.counts.running, 0);
+});
