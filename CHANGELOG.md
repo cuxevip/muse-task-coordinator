@@ -2,7 +2,7 @@
 ## v0.6.1
 - README 中英双语徽章（版本/许可证/Python/Cloudflare Worker/Stars/问题/讨论评论/最后提交）与讨论评论入口；GitHub Discussions 评论已打开。
 - 多 Muse 聚合教程：新增 `docs/MULTI-MUSE.md` / `.en.md`（一个中枢、同一地址同一令牌、唯一名字与能力、主 Muse 拆活汇总、只能发消息的 Muse 的 API 加入提示词、验证清单与排障）；Worker / VPS（systemd+Docker）/ 一键部署提示词三个方案与 README、部署总览均补「怎么把几个 Muse 聚在一起」说明，中英同步。
-- Worker 自动部署：一键 Deploy to Cloudflare 按钮（子目录 `cloudflare-worker/`，`.dev.vars.example` 声明 `COORDINATOR_TOKEN`、package.json 绑定说明，Durable Object 自动开通）、GitHub Actions 工作流 `deploy-worker.yml`（测试后自动部署，缺 Cloudflare Secret 时跳过不报红）、Workers Builds 连 Git 说明；README 与 WORKER 教程中英同步。
+- Worker 自动部署：`docs/WORKER.md` / `.en.md` 顶部醒目大按钮一键自动部署；一键 Deploy to Cloudflare 按钮（子目录 `cloudflare-worker/`，`.dev.vars.example` 声明 `COORDINATOR_TOKEN`、package.json 绑定说明，Durable Object 自动开通）、GitHub Actions 工作流 `deploy-worker.yml`（测试后自动部署，缺 Cloudflare Secret 时跳过不报红）、Workers Builds 连 Git 说明；README 与 WORKER 教程中英同步。
 - 发给 Muse 的一键部署提示词：新增 `docs/DEPLOY-PROMPT.md` / `.en.md` 三段可复制提示词（Worker / VPS / 让 Muse 判断），含令牌安全边界与部署后验证要求；README 与两教程入口同步。
 - VPS 一键自动部署：新增 `deploy/bootstrap.sh`（curl 一条命令装依赖、克隆/更新源码），`deploy/install.sh` 升级为幂等自动部署（自动生成随机令牌只显示一次、已有令牌/数据库保留、启服务并健康检查，重跑即更新）；README 与 VPS 教程中英同步。
 ## v0.6.0

@@ -1,5 +1,17 @@
 # Cloudflare Worker Installation and Usage Guide
 
+## 🚀 One-click automatic deployment (click this button)
+
+<div align="center">
+
+<a href="https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare (one-click automatic deployment)" width="360"></a>
+
+**Click the button → sign in to Cloudflare → enter `COORDINATOR_TOKEN` → deployment finishes automatically; note your `*.workers.dev` URL.**
+
+</div>
+
+> Prefer not to click? Copy a [one-click deploy prompt for Muse](DEPLOY-PROMPT.en.md) and send it to Muse; it will deploy and verify for you. How the button works, GitHub Actions / Workers Builds auto-deployment, and manual deployment are covered from section 0 below.
+
 [中文](WORKER.md) · [Deployment overview](DEPLOYMENT.md) · [API](API.md) · [VPS guide](VPS.en.md) · [Multi-Muse guide](MULTI-CLAUDE.en.md)
 
 The Cloudflare Worker edition is the collaboration hub: a Durable Object provides a single-writer queue for tasks, workers, events, and idempotency keys. Multiple Muse agents, sub-agents, or scripts can claim tasks and post results from different networks without operating a server. It exposes the same API as the VPS edition.

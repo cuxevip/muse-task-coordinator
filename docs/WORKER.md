@@ -1,5 +1,17 @@
 # Cloudflare Worker 使用与安装教程
 
+## 🚀 一键自动部署（点这个按钮）
+
+<div align="center">
+
+<a href="https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare（一键自动部署）" width="360"></a>
+
+**点按钮 → 登录 Cloudflare → 填 `COORDINATOR_TOKEN` → 自动部署完成，记下 `*.workers.dev` 地址即可。**
+
+</div>
+
+> 不想自己点？把 [发给 Muse 的一键部署提示词](DEPLOY-PROMPT.md) 整段复制发给 Muse，它会替你部署并验证。按钮原理、GitHub Actions / Workers Builds 自动部署与手动部署见下方第 0 节起。
+
 [English](WORKER.en.md) · [部署总览](DEPLOYMENT.md) · [API](API.md) · [VPS 教程](VPS.md) · [多 Muse 聚合教程](MULTI-MUSE.md)
 
 Cloudflare Worker 版是协作中枢：Durable Object 单写队列保存任务、协作者、事件与幂等键；多个 Muse、子代理或脚本从不同网络领取任务并回传结果。无需自己维护服务器，适合优先上线的场景。Worker 与 VPS 版使用同一套 API。
