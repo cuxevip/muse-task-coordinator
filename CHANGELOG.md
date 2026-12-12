@@ -1,5 +1,6 @@
 # 更新日志
 ## v0.7.0
+- 编排模式层 `coordinator/patterns.py`（向同类项目借机制不搬运行时，见 `docs/PATTERNS.md`）：Sequential/Parallel 屏障/Loop maker-checker（ADK/MAF）、architect/editor（Aider）、Saga 补偿与错误分类（Restate/Temporal）、per-key 并发公平与 Retry-After 退避（Hatchet）、ManagedAgent 卡与按触发词注入知识片段（smolagents/OpenHands）；纯函数产出任务 spec，`enqueue()` 解析符号依赖且 run_id 幂等，不改协议/存储/鉴权。
 - 独立身份权限（审计 P0/P1 收尾，Python 与 Worker 双端同步）：新增 `COORDINATOR_WORKER_TOKENS`（JSON：每个 worker 一把自己的令牌，可带服务端分配的能力上限与 `max_concurrency`）；令牌绑定 worker 名，冒名注册/领取/回传 403，自报能力钳制到分配上限，配置独立身份后旧共享令牌立即失效，撤销单个 worker 只删其一条、其余不轮换。弱/占位/重复令牌（含与主人令牌相同）双端拒绝启动/500 fail-closed；Worker 的 `ALLOW_NO_AUTH` 只认 localhost 主机名。
 - 强制 claim 下沉协议层：`apply_message` 直调同样要求 `claim_id` 与当前领取一致（作用域幂等重放除外）；幂等键作用域化——建任务按创建者、结果按（任务，执行者），猜键/跨任务复用不再窃取信封或吞掉合法结果；上游结果信封标 `upstream_trusted:false`。
 - 防护补齐：POST 必须 `application/json` 且 Origin 同 Host（CSRF/DNS rebinding）；按主体限流 429；任务/协作者配额；标题/优先级等类型校验与优先级钳制 [-1000,1000]；任务 id 改完整 UUID 防碰撞覆盖；worker 名白名单（`__proto__` 等拒绝）；Python 事件 detail 限 4KiB；心跳 progress 白名单（completion/next_action）不能改写任意账本；维护超时校验 [0,86400]；密钥扫描扩面（赋值式 password/api_key、Telegram/JWT）并覆盖建任务/账本/输入请求与中枢自身令牌；Markdown 导出转义且产物只链 http(s)；worker_client/CommandAdapter 子进程剥离中枢凭据环境变量、输出限长读取。破坏性：回传不带 `claim_id` 一律拒绝；短于 32 字符的令牌拒绝；POST 非 JSON 拒绝。
