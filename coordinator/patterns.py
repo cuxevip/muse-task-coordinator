@@ -109,10 +109,12 @@ def maker_checker(maker, checker, *, max_iterations=3, prefix="loop"):
     guardrail its ``acceptance_passed=false`` verdict would be refused
     and the checker would stay RUNNING, so the fix-up round could
     never start. Non-final checkers therefore get no ``acceptance``
-    (any supplied one is dropped for those rounds) and are told to
-    report their verdict -- pass or itemised defects -- with
-    ``ok=true`` either way. The final checker keeps the guardrail
-    (supplied or default), so only an attested pass completes it.
+    guardrail: a supplied acceptance is removed as a guardrail for
+    those rounds but preserved verbatim in the checker's context as
+    the review criteria, so the criteria are not lost with the
+    guardrail. They are told to report their verdict -- pass or
+    itemised defects -- with ``ok=true`` either way. The final
+    checker keeps the guardrail (supplied or default), so only an attested pass completes it.
 
     Because an early pass also completes with ``ok=true``, it releases
     the tail just like a rejection does: the orchestrator must cancel
@@ -150,13 +152,19 @@ def maker_checker(maker, checker, *, max_iterations=3, prefix="loop"):
             # No acceptance guardrail on non-final rounds (see docstring):
             # a rejection must complete with ok=true to release the next
             # maker, not bounce off the guardrail and stick in RUNNING.
-            c.pop("acceptance", None)
+            # Preserve the supplied criteria in context before removing
+            # the guardrail, or the checker would be told to verify
+            # criteria it can no longer see.
+            criteria = c.pop("acceptance", None)
             verdict = ("本轮不是末轮，不设 acceptance 护栏：逐条核对验收"
                        "标准后，无论通过还是发现缺陷，都以 ok=true 回传"
                        "裁决（通过须写明已通过，缺陷须逐条列明），以解除"
                        "下一轮 maker 的依赖；不要用 ok=false 或 "
                        "acceptance_passed=false 表示否决。若裁决为通过，"
                        "编排者须及时取消尾部轮次。")
+            if criteria is not None and str(criteria).strip():
+                verdict += ("\n原审查标准（acceptance，本轮仅作审查依据、"
+                            f"不作护栏）：{criteria}")
         else:
             if not str(c.get("acceptance") or "").strip():
                 c["acceptance"] = ("逐条核对验收标准；通过才回 "

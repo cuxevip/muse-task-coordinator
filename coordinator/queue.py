@@ -126,6 +126,30 @@ def recover_capabilities(caps):
     never raises on the request limits."""
     return _normalize_capabilities(caps, recover=True)
 
+def recover_capability_labels(caps):
+    """Legacy gate labels -> exact deduped labels, with no cap/clip.
+
+    Required capabilities (and a recovered worker card's capabilities)
+    are an authorization gate, not a new request: truncating the list
+    or clipping a label would silently weaken/change what a claim must
+    hold. Preserve every stored label so an over-cap legacy task stays
+    gated on all of them; new requests still go through
+    normalize_capabilities and its 64-label / 128-char limits.
+    """
+    if isinstance(caps, str): caps=caps.split(",")
+    if not isinstance(caps, (list, tuple, set)): return []
+    out=[]; seen=set()
+    for c in caps:
+        c=str(c).strip()
+        if c and c not in seen: seen.add(c); out.append(c)
+    return out
+
+def _stored_capability_set(caps):
+    """Capability set of an already-stored card: exact labels, so a
+    recovered over-cap card can still satisfy a recovered over-cap
+    requirement. Explicit caller-supplied caps stay request-capped."""
+    return set(recover_capability_labels(caps))
+
 def normalize_depends_on(depends_on):
     """Validate depends_on -> deduped list of task-id strings.
 
@@ -387,7 +411,7 @@ class TaskQueue:
                 return t,False,"worker_required"
             if capabilities is None:
                 card=self._workers.get(worker) or {}
-                caps=set(normalize_capabilities(card.get("capabilities")))
+                caps=_stored_capability_set(card.get("capabilities"))
             else:
                 caps=set(normalize_capabilities(capabilities))
             required=set(getattr(t,"required_capabilities",[]) or [])
@@ -429,7 +453,7 @@ class TaskQueue:
             if not worker: return None
             if capabilities is None:
                 card=self._workers.get(worker) or {}
-                caps=set(normalize_capabilities(card.get("capabilities")))
+                caps=_stored_capability_set(card.get("capabilities"))
             else:
                 caps=set(normalize_capabilities(capabilities))
             if self._active_count_locked(worker)>=self._max_concurrency_locked(worker):
@@ -451,7 +475,10 @@ class TaskQueue:
                     "workers":[copy.deepcopy(self._worker_dict_locked(w,now))
                                for w in self._workers.values()],
                     "events":copy.deepcopy(self._events),
-                    "processed":set(self._processed)}
+                    # Insertion order is the eviction order: persistence
+                    # must restore exactly this retained window, oldest
+                    # first, or a restart would evict the wrong keys.
+                    "processed":list(self._processed)}
 
     # ---- terminal notification (at-least-once, no duplicates) ----
     def claim_notification(self, tid):
@@ -528,14 +555,33 @@ class TaskQueue:
         with self._lock:
             w=self._workers.get(name)
             return self._worker_dict_locked(w) if w else None
-    def touch_worker(self, name):
-        if not valid_worker_name(name): return
+    def touch_worker(self, name, create=True):
+        """Refresh a worker card's last_seen; create it only if allowed.
+
+        The message path auto-creates a bare card for a first-seen
+        worker, but that must obey the same MAX_WORKERS quota as
+        register_worker -- otherwise any sender could grow the registry
+        without bound by inventing names. create=False (e.g. a message
+        naming a nonexistent task) never creates a card; an existing
+        card's heartbeat still updates either way. At quota a new name
+        simply gets no card; the caller decides what that means (the
+        protocol refuses a fresh claim but never blocks a claimed
+        task's result/heartbeat over a full registry). Returns True
+        when a card exists after the touch.
+        """
+        if not valid_worker_name(name): return False
         with self._lock:
-            w=self._workers.setdefault(name,{"name":name,"registered_at":time.time(),
-                "capabilities":[],"tools":[],"model_tier":"unknown",
-                "cost_level":"unknown","max_concurrency":1,"meta":{},
-                "tasks_done":0,"tasks_failed":0})
+            w=self._workers.get(name)
+            if w is None:
+                if not create or len(self._workers) >= MAX_WORKERS:
+                    return False
+                w={"name":name,"registered_at":time.time(),
+                   "capabilities":[],"tools":[],"model_tier":"unknown",
+                   "cost_level":"unknown","max_concurrency":1,"meta":{},
+                   "tasks_done":0,"tasks_failed":0}
+                self._workers[name]=w
             w["last_seen"]=time.time()
+            return True
     def workers(self, online_sec=WORKER_ONLINE_SEC):
         now=time.time()
         with self._lock:

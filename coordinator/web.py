@@ -48,7 +48,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from . import __version__
 from .protocol import (task_envelope, apply_message_outcome,
-                       ResultRejected, InvalidTransition, contains_secret)
+                       ResultRejected, InvalidTransition, contains_secret,
+                       normalize_input_request)
 from .identity import parse_worker_tokens, check_token_strength, valid_worker_name
 
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
@@ -413,14 +414,24 @@ async function exportMarkdown() {{
                                            ensure_ascii=False))
             elif path == "/api/message":
                 if body.get("type") in ("result", "input_required"):
-                    # exact hub-token check here; pattern scan stays in
-                    # the protocol layer so rejections are event-traced.
-                    # Over-deep nesting is refused here too (422), not
-                    # waved through unscanned.
+                    # Exact hub-token check on what will actually be
+                    # stored; pattern scan stays in the protocol layer
+                    # so rejections are event-traced. Over-deep nesting
+                    # is refused here too (422), not waved through
+                    # unscanned. For input_required that is the
+                    # normalized input_request -- including the legacy
+                    # top-level "question" format, which the raw-field
+                    # scan missed (a hub token there was stored and
+                    # broadcast); discarded raw values are not scanned,
+                    # so a clean legacy question still passes.
+                    if body.get("type") == "input_required":
+                        stored = {"input_request":
+                                  normalize_input_request(body)}
+                    else:
+                        stored = {k: body.get(k) for k in
+                                  ("result", "error", "artifacts")}
                     rejection = secret_rejection(
-                        {k: body.get(k) for k in
-                         ("result", "error", "artifacts", "input_request")},
-                        "result", patterns=False)
+                        stored, "result", patterns=False)
                     if rejection:
                         return self._send(422,
                                           json.dumps({"error": rejection}))

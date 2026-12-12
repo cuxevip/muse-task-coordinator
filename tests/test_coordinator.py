@@ -239,9 +239,13 @@ class TestV050(unittest.TestCase):
         q2=SQLiteStore(path).load()
         t=q2.get(a.id)
         self.assertEqual(t.artifacts,[{"name":"out","url":"https://example.com/o"}])
-        # pre-identity rows (created_by="") migrate to the owner scope
+        # explicitly empty creator round-trips as "" (only a DB whose
+        # created_by column was missing migrates rows to "owner")
+        self.assertEqual(t.created_by,"")
         self.assertEqual(q2.add("A","p",idempotency_key="k1",
-                                created_by="owner").id,a.id)  # dedup after restart
+                                created_by="").id,a.id)  # dedup after restart
+        self.assertNotEqual(q2.add("A","p",idempotency_key="k1",
+                                   created_by="owner").id,a.id)
         self.assertTrue(q2.was_processed(f"{a.id}\0w\0res-1"))  # scoped key
         self.assertEqual([e["type"] for e in q2.events(task_id=a.id)],
                          ["task_created","task_claimed","task_done","task_deduplicated"])
@@ -1254,16 +1258,15 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
         srv,base=self._srv(q)
         marker="BIG-OUTPUT-"
         cmd=f"python3 -c \"print('{marker}'*200000)\""  # ~2.2 MB stdout
-        with self.assertRaises(ResultSubmissionError) as cm:
-            run_once(base,"","muse-2",cmd)
-        # output is capped while reading (256KB), so the hub's 50KB
-        # result guard (422) fires instead of a 413 body rejection;
-        # either way a sanitized failure is posted, marker never leaks
-        self.assertIn("422",str(cm.exception))
-        self.assertNotIn(marker,str(cm.exception))
+        # stdout beyond the 256KB cap is drained/discarded and raised
+        # as failure in the client (never returned truncated as
+        # success), so run_once posts a sanitized failure -- cap
+        # reason only, marker never leaks -- and the hub accepts it.
+        self.assertTrue(run_once(base,"","muse-2",cmd))
         t=q.all()[0]
         self.assertEqual((t.status,t.retries),(TaskStatus.PENDING,1))
-        self.assertIn("422",t.error); self.assertNotIn(marker,t.error)
+        self.assertIn("exceeded the output cap",t.error)
+        self.assertNotIn(marker,t.error); self.assertNotIn(marker,t.result)
         srv.shutdown()
 
     def test_worker_client_compensation_rejection_is_reported(self):
@@ -1562,7 +1565,10 @@ class TestCodeRabbitPR4(unittest.TestCase):
     """PR #4 (Python hub): deep-nesting credential scan refusal, empty
     identity map vs unconfigured, direct-claim identity concurrency,
     legacy created_by migration, artifact dedup-before-cap + legacy
-    recovery, create-scan coverage of every envelope field."""
+    recovery, create-scan coverage of every envelope field.
+    Round 2: dispatcher merge-before-store, touch_worker quota,
+    required-capability preservation, created_by empty round-trip,
+    ordered processed-key window, stored-input hub-token scan."""
     OWNER = "owner-token-0123456789abcdef01234"
     SHARED = "shared-token-0123456789abcdef0123"
     W2 = "worker2-token-0123456789abcdef012"
@@ -1776,9 +1782,11 @@ class TestCodeRabbitPR4(unittest.TestCase):
         with self.assertRaises(ValueError):  # 101 unique: still capped
             merge_artifacts(existing, new + [
                 {"name": "x", "url": "https://example.com/x"}])
-        # legacy rows predating the caps load truncated, not crashed:
-        # 101 artifacts (first name over-long), 65 capability labels
-        # (first over-long), worker card with 65 caps + 65 tools
+        # legacy rows predating the caps load, not crashed: 101
+        # artifacts (first name over-long) truncate, but the 65
+        # required-capability labels (first over-long) and the worker
+        # card's 65 capabilities are gate labels and are preserved
+        # exactly; only descriptive tools truncate
         arts = [{"name": "n" * 600, "url": "https://example.com/0"}] + [
             {"name": f"a{i}", "url": f"https://example.com/{i}"}
             for i in range(1, 101)]
@@ -1796,15 +1804,13 @@ class TestCodeRabbitPR4(unittest.TestCase):
             t = q.get("old1")
             self.assertEqual(len(t.artifacts), 100)
             self.assertEqual(len(t.artifacts[0]["name"]), 500)
-            self.assertEqual(len(t.required_capabilities), 64)
-            self.assertEqual(len(t.required_capabilities[0]), 128)
+            self.assertEqual(t.required_capabilities, caps)
             card = q.get_worker("w1")
-            self.assertEqual(len(card["capabilities"]), 64)
+            self.assertEqual(card["capabilities"], caps)
             self.assertEqual(len(card["tools"]), 64)
             fields = {e["detail"]["field"] for e in q.events()
                       if e["type"] == "legacy_limits_repaired"}
-            self.assertEqual(fields, {"artifacts", "required_capabilities",
-                                      "worker_capabilities", "worker_tools"})
+            self.assertEqual(fields, {"artifacts", "worker_tools"})
             # recovered task still merges duplicate artifacts fine
             self.assertEqual(
                 len(merge_artifacts(t.artifacts, [t.artifacts[0]])), 100)
@@ -1839,5 +1845,301 @@ class TestCodeRabbitPR4(unittest.TestCase):
                  "expected_output": "report", "acceptance": "tests pass",
                  "required_capabilities": ["research"]}, self.OWNER)
             self.assertEqual(code, 201)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_dispatcher_merge_failure_stores_no_rejected_result(self):
+        # Merged artifacts are computed before result/status are
+        # written: a merge rejection (101st unique artifact) is a
+        # bounded failure and the rejected result is never stored.
+        q = TaskQueue(); t = q.add("A", "p")
+        t.result = "previous"
+        t.artifacts = [{"name": f"a{i}", "url": f"https://example.com/{i}"}
+                       for i in range(100)]
+        calls = []
+        def worker(task):
+            calls.append(task.id)
+            return {"result": "rejected-result",
+                    "artifacts": [{"name": "new",
+                                   "url": "https://example.com/new"}]}
+        counts = Dispatcher(q, worker).run_all()
+        self.assertEqual(counts["failed"], 1)
+        self.assertEqual(len(calls), 3)  # initial + MAX_RETRIES retries
+        self.assertEqual(t.status, TaskStatus.FAILED)
+        self.assertEqual(t.result, "previous")  # rejected result not stored
+        self.assertEqual(len(t.artifacts), 100)
+        self.assertNotIn("new", [a["name"] for a in t.artifacts])
+        self.assertIn("capped at 100", t.error)
+
+    def test_touch_worker_quota_and_missing_task(self):
+        from coordinator import claim_msg, heartbeat_msg, apply_message
+        from coordinator.queue import MAX_WORKERS
+        q = TaskQueue()
+        for i in range(MAX_WORKERS):
+            q.register_worker(f"w{i}")
+        self.assertEqual(len(q.workers()), MAX_WORKERS)
+        # existing worker heartbeat still updates, even for a
+        # nonexistent task; no card is created or lost
+        q._workers["w0"]["last_seen"] = 0
+        self.assertIsNone(apply_message(
+            q, heartbeat_msg("missing-task", "w0")))
+        self.assertGreater(q.get_worker("w0")["last_seen"], 0)
+        self.assertEqual(len(q.workers()), MAX_WORKERS)
+        # nonexistent task never mints a card for a new name
+        self.assertIsNone(apply_message(
+            q, heartbeat_msg("missing-task", "ghost")))
+        self.assertIsNone(q.get_worker("ghost"))
+        self.assertEqual(len(q.workers()), MAX_WORKERS)
+        # at quota a new name on a real task gets no card and its
+        # direct claim is refused (no quota bypass vs /api/claim)
+        t = q.add("A", "p")
+        apply_message(q, claim_msg(t.id, "ghost"))
+        self.assertIsNone(q.get_worker("ghost"))
+        self.assertEqual(len(q.workers()), MAX_WORKERS)
+        self.assertEqual(t.status, TaskStatus.PENDING)
+        rejected = [e for e in q.events(task_id=t.id)
+                    if e["type"] == "task_claim_rejected"]
+        self.assertEqual(rejected[-1]["detail"]["reason"],
+                         "worker_quota")
+        # but continuation from an already-claiming worker whose card
+        # is absent is not blocked by the full registry
+        t.status = TaskStatus.RUNNING; t.claimed_by = "ghost"
+        t.claim_id = "claim-1"; t.heartbeat_at = 0
+        apply_message(q, heartbeat_msg(t.id, "ghost",
+                                       claim_id="claim-1"))
+        self.assertGreater(t.heartbeat_at, 0)
+        self.assertIsNone(q.get_worker("ghost"))
+        # under quota: missing task still creates nothing, a real
+        # task auto-creates the bare card as before
+        q2 = TaskQueue(); t2 = q2.add("A", "p")
+        self.assertIsNone(apply_message(
+            q2, heartbeat_msg("missing-task", "new-1")))
+        self.assertIsNone(q2.get_worker("new-1"))
+        apply_message(q2, claim_msg(t2.id, "new-1"))
+        self.assertIsNotNone(q2.get_worker("new-1"))
+        # direct touch obeys the same quota / create=False contract
+        self.assertFalse(q.touch_worker("another-ghost"))
+        self.assertTrue(q.touch_worker("w1"))
+        self.assertFalse(q2.touch_worker("new-2", create=False))
+        self.assertIsNone(q2.get_worker("new-2"))
+
+    def test_legacy_required_capabilities_preserved_and_gated(self):
+        import json, os
+        from coordinator import SQLiteStore
+        caps = [f"cap{i}" for i in range(65)]
+        # full legacy card: all 65 labels preserved, claim succeeds
+        path = self._legacy_db(caps=json.dumps(caps))
+        try:
+            store = SQLiteStore(path)
+            store._db.execute("INSERT INTO workers VALUES (?,?)", ("w1",
+                json.dumps({"name": "w1", "capabilities": caps,
+                            "max_concurrency": 1})))
+            store._db.commit()
+            q = store.load(); store.close()
+            self.assertEqual(q.get("old1").required_capabilities, caps)
+            claimed = q.claim_next("w1")
+            self.assertIsNotNone(claimed)
+            self.assertEqual(claimed.id, "old1")
+            # new requests keep the 64-label cap on every path
+            with self.assertRaises(ValueError):
+                q.add("X", "p", required_capabilities=caps)
+            with self.assertRaises(ValueError):
+                q.register_worker("w2", caps)
+            with self.assertRaises(ValueError):
+                q.claim_task("old1", "w2", capabilities=caps)
+        finally:
+            os.unlink(path)
+        # worker missing the 65th label cannot claim: the dropped
+        # label is not silently waived by recovery
+        path = self._legacy_db(caps=json.dumps(caps))
+        try:
+            q = SQLiteStore(path).load()
+            q.register_worker("w-short", caps[:64], max_concurrency=1)
+            self.assertIsNone(q.claim_next("w-short"))
+            _t, holds, reason = q.claim_task("old1", "w-short")
+            self.assertFalse(holds)
+            self.assertEqual(reason, "capabilities")
+            self.assertEqual(q.get("old1").status, TaskStatus.PENDING)
+        finally:
+            os.unlink(path)
+
+    def test_created_by_missing_column_vs_explicit_empty(self):
+        import os
+        from coordinator import SQLiteStore
+        path = self._legacy_db(idem="legacy-k")  # no created_by column
+        try:
+            store = SQLiteStore(path)
+            q = store.load()
+            self.assertEqual(q.get("old1").created_by, "owner")
+            # a new task with an explicitly empty creator in the same
+            # (now migrated) DB must stay empty across save/load,
+            # while the migrated legacy row stays "owner"
+            new = q.add("New", "p", idempotency_key="new-k",
+                        created_by="")
+            store.save(q); store.close()
+            q2 = SQLiteStore(path).load()
+            self.assertEqual(q2.get("old1").created_by, "owner")
+            self.assertEqual(q2.get(new.id).created_by, "")
+            self.assertEqual(q2.add("New", "p",
+                                    idempotency_key="new-k",
+                                    created_by="").id, new.id)
+            self.assertNotEqual(q2.add("New", "p",
+                                       idempotency_key="new-k",
+                                       created_by="owner").id, new.id)
+            self.assertEqual(q2.add("Old", "p",
+                                    idempotency_key="legacy-k",
+                                    created_by="owner").id, "old1")
+        finally:
+            os.unlink(path)
+
+    def test_processed_keys_ordered_window_survives_restart(self):
+        import os, tempfile
+        import coordinator.queue as queue_mod
+        import coordinator.store as store_mod
+        from coordinator import SQLiteStore
+        path = tempfile.mktemp(suffix=".db")
+        old_q = queue_mod.MAX_PROCESSED_KEYS
+        old_s = store_mod.MAX_PROCESSED_KEYS
+        queue_mod.MAX_PROCESSED_KEYS = 3
+        store_mod.MAX_PROCESSED_KEYS = 3
+        try:
+            store = SQLiteStore(path); q = TaskQueue()
+            for k in ("k1", "k2", "k3"):
+                self.assertTrue(q.mark_processed(k))
+            store.save(q)
+            self.assertTrue(q.mark_processed("k4"))  # evicts k1
+            store.save(q)  # same transaction deletes k1 from the DB
+            rows = store._db.execute(
+                "SELECT key, seq FROM processed_keys ORDER BY seq"
+            ).fetchall()
+            self.assertEqual(rows, [("k2", 0), ("k3", 1), ("k4", 2)])
+            store.close()
+            q2 = SQLiteStore(path).load()
+            self.assertEqual(list(q2._processed), ["k2", "k3", "k4"])
+            self.assertFalse(q2.was_processed("k1"))  # not resurrected
+            # restored order drives the next eviction: k2 goes first
+            self.assertTrue(q2.mark_processed("k5"))
+            store2 = SQLiteStore(path); store2.save(q2); store2.close()
+            q3 = SQLiteStore(path).load()
+            self.assertEqual(list(q3._processed), ["k3", "k4", "k5"])
+            self.assertFalse(q3.was_processed("k1"))
+            self.assertFalse(q3.was_processed("k2"))
+            # the eviction cleanup is in the save transaction: a
+            # failure mid-save rolls the delete back with everything
+            import sqlite3
+            q3._processed[object()] = True  # unbindable key
+            store3 = SQLiteStore(path)
+            with self.assertRaises(sqlite3.Error):
+                store3.save(q3)
+            store3.close()
+            q4 = SQLiteStore(path).load()
+            self.assertEqual(list(q4._processed), ["k3", "k4", "k5"])
+        finally:
+            queue_mod.MAX_PROCESSED_KEYS = old_q
+            store_mod.MAX_PROCESSED_KEYS = old_s
+            os.unlink(path)
+
+    def test_processed_keys_legacy_table_order_migrates(self):
+        import os, sqlite3, tempfile
+        from coordinator import SQLiteStore
+        path = tempfile.mktemp(suffix=".db")
+        db = sqlite3.connect(path)  # legacy: no seq column
+        db.execute("CREATE TABLE processed_keys(key TEXT PRIMARY KEY)")
+        for k in ("b-key", "a-key", "c-key"):  # insertion order != sorted
+            db.execute("INSERT INTO processed_keys VALUES (?)", (k,))
+        db.commit(); db.close()
+        try:
+            store = SQLiteStore(path)
+            q = store.load()
+            self.assertEqual(list(q._processed),
+                             ["b-key", "a-key", "c-key"])
+            store.save(q); store.close()
+            q2 = SQLiteStore(path).load()
+            self.assertEqual(list(q2._processed),
+                             ["b-key", "a-key", "c-key"])
+        finally:
+            os.unlink(path)
+
+    def test_web_input_question_hub_token_scan(self):
+        from coordinator import claim_msg, apply_message
+        q = TaskQueue()
+        q.register_worker("w", max_concurrency=32)
+        srv, base = self._srv(q, token=self.SHARED,
+                              owner_token=self.OWNER)
+        def claimed_task(title):
+            t = q.add(title, "p")
+            apply_message(q, claim_msg(t.id, "w"))
+            return t
+        try:
+            # legacy top-level question carrying a hub token: 422,
+            # nothing stored, task still running under the worker
+            t = claimed_task("legacy-token")
+            code, _ = self._req(base, "/api/message",
+                {"type": "input_required", "task_id": t.id,
+                 "worker": "w", "claim_id": t.claim_id,
+                 "question": f"token is {self.OWNER}"}, self.SHARED)
+            self.assertEqual(code, 422)
+            self.assertEqual(t.status, TaskStatus.RUNNING)
+            self.assertIsNone(t.input_request)
+            # clean legacy top-level question still passes and is
+            # stored normalized
+            t = claimed_task("legacy-clean")
+            code, out = self._req(base, "/api/message",
+                {"type": "input_required", "task_id": t.id,
+                 "worker": "w", "claim_id": t.claim_id,
+                 "question": "which region?"}, self.SHARED)
+            self.assertEqual((code, out["status"]),
+                             (200, "input_required"))
+            self.assertEqual(t.input_request,
+                             {"question": "which region?"})
+            # bare-string input_request: clean passes, token refused
+            t = claimed_task("string-clean")
+            code, _ = self._req(base, "/api/message",
+                {"type": "input_required", "task_id": t.id,
+                 "worker": "w", "claim_id": t.claim_id,
+                 "input_request": "which region?"}, self.SHARED)
+            self.assertEqual(code, 200)
+            self.assertEqual(t.input_request,
+                             {"question": "which region?"})
+            t = claimed_task("string-token")
+            code, _ = self._req(base, "/api/message",
+                {"type": "input_required", "task_id": t.id,
+                 "worker": "w", "claim_id": t.claim_id,
+                 "input_request": f"see {self.OWNER}"}, self.SHARED)
+            self.assertEqual(code, 422)
+            self.assertEqual(t.status, TaskStatus.RUNNING)
+            self.assertIsNone(t.input_request)
+            # dict input_request with a nested hub token: refused
+            t = claimed_task("dict-token")
+            code, _ = self._req(base, "/api/message",
+                {"type": "input_required", "task_id": t.id,
+                 "worker": "w", "claim_id": t.claim_id,
+                 "input_request": {"question": "q?",
+                                   "detail": {"x": self.OWNER}}},
+                self.SHARED)
+            self.assertEqual(code, 422)
+            self.assertIsNone(t.input_request)
+            # discarded raw values are not stored, hence not scanned:
+            # a non-dict input_request falls back to the clean
+            # top-level question; a dict input_request wins over a
+            # top-level question that is never stored
+            t = claimed_task("discarded-list")
+            code, _ = self._req(base, "/api/message",
+                {"type": "input_required", "task_id": t.id,
+                 "worker": "w", "claim_id": t.claim_id,
+                 "input_request": [self.OWNER],
+                 "question": "which region?"}, self.SHARED)
+            self.assertEqual(code, 200)
+            self.assertEqual(t.input_request,
+                             {"question": "which region?"})
+            t = claimed_task("dict-wins")
+            code, _ = self._req(base, "/api/message",
+                {"type": "input_required", "task_id": t.id,
+                 "worker": "w", "claim_id": t.claim_id,
+                 "input_request": {"question": "which region?"},
+                 "question": f"see {self.OWNER}"}, self.SHARED)
+            self.assertEqual(code, 200)
+            self.assertEqual(t.input_request,
+                             {"question": "which region?"})
         finally:
             srv.shutdown(); srv.server_close()

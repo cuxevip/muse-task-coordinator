@@ -1182,3 +1182,293 @@ test("task creation credential scan covers every envelope field", async () => {
   const list = await (await get(h, "/api/tasks")).json();
   assert.equal(list.tasks.length, 1);
 });
+
+test("shared-mode legacy task migrates on shared replay, owner replay retained", async () => {
+  const SHARED = "shared-token-0123456789abcdef0123";
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const W2 = "worker2-token-0123456789abcdef012";
+  const shared = { authorization: `Bearer ${SHARED}` };
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const legacyTask = (extra = {}) => ({ id: "old1", title: "old", prompt: "p",
+    status: "pending", result: "", error: "", retries: 0, created_at: 1000,
+    finished_at: 0, depends_on: [], context: "", claimed_by: "",
+    heartbeat_at: 0, priority: 0, idempotency_key: "legacy-k",
+    artifacts: [], required_capabilities: [], ...extra });
+  // still in shared-token mode after the upgrade: the empty-created_by
+  // legacy task migrates to the shared scope on replay, no duplicate
+  const store = new Map([["tasks", [legacyTask()]]]);
+  const h = new CoordinatorHub(makeState(store), { COORDINATOR_TOKEN: SHARED });
+  h.store = store;
+  const replay = await post(h, "/api/tasks",
+    { title: "old again", prompt: "p", idempotency_key: "legacy-k" }, shared);
+  assert.equal(replay.status, 200);
+  const replayed = await replay.json();
+  assert.equal(replayed.deduplicated, true);
+  assert.equal(replayed.task.id, "old1");
+  assert.equal(store.get("tasks").length, 1);
+  assert.equal(store.get("tasks")[0].created_by, "shared");
+  // then upgrading the same deployment to owner+identity mode: the
+  // owner replay still hits the migrated task instead of duplicating
+  const h2 = new CoordinatorHub(makeState(store),
+    { COORDINATOR_OWNER_TOKEN: OWNER,
+      COORDINATOR_WORKER_TOKENS: JSON.stringify({ "muse-2": W2 }) });
+  h2.store = store;
+  const ownerReplay = await post(h2, "/api/tasks",
+    { title: "old again", prompt: "p", idempotency_key: "legacy-k" }, owner);
+  assert.equal(ownerReplay.status, 200);
+  assert.equal((await ownerReplay.json()).task.id, "old1");
+  assert.equal(store.get("tasks").length, 1);
+  assert.equal(store.get("tasks")[0].created_by, "owner");
+  // an explicitly shared-created task likewise migrates on owner replay
+  const store2 = new Map([["tasks", [legacyTask({ created_by: "shared" })]]]);
+  const h3 = new CoordinatorHub(makeState(store2),
+    { COORDINATOR_OWNER_TOKEN: OWNER });
+  h3.store = store2;
+  const r3 = await post(h3, "/api/tasks",
+    { title: "old again", prompt: "p", idempotency_key: "legacy-k" }, owner);
+  assert.equal(r3.status, 200);
+  assert.equal((await r3.json()).deduplicated, true);
+  assert.equal(store2.get("tasks")[0].created_by, "owner");
+  // an EXPLICITLY empty creator is not the legacy marker (Python
+  // store distinction): it round-trips as "" and never migrates, so
+  // neither operator replay deduplicates against it
+  for (const [env, auth] of [[{ COORDINATOR_TOKEN: SHARED }, shared],
+                             [{ COORDINATOR_OWNER_TOKEN: OWNER }, owner]]) {
+    const storeE = new Map([["tasks", [legacyTask({ created_by: "" })]]]);
+    const hE = new CoordinatorHub(makeState(storeE), env);
+    hE.store = storeE;
+    const rE = await post(hE, "/api/tasks",
+      { title: "mine", prompt: "p", idempotency_key: "legacy-k" }, auth);
+    assert.equal(rE.status, 201);
+    assert.equal((await rE.json()).deduplicated, false);
+    assert.equal(storeE.get("tasks")[0].created_by, "");
+  }
+  // but a worker-scoped creator is never an operator fallback: the
+  // owner reusing that key gets its own task, not the worker's envelope
+  const store3 = new Map([["tasks", [legacyTask({ created_by: "muse-2" })]]]);
+  const h4 = new CoordinatorHub(makeState(store3),
+    { COORDINATOR_OWNER_TOKEN: OWNER });
+  h4.store = store3;
+  const r4 = await post(h4, "/api/tasks",
+    { title: "mine", prompt: "p", idempotency_key: "legacy-k" }, owner);
+  assert.equal(r4.status, 201);
+  const created = await r4.json();
+  assert.equal(created.deduplicated, false);
+  assert.notEqual(created.task.id, "old1");
+});
+
+test("input_required credential patterns rejected before state change", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  const secret = "ghp_" + "A".repeat(20);  // fake credential pattern
+  for (const input_request of [
+      { question: "use " + secret },
+      { detail: { note: "api_key=" + "x".repeat(16) } },
+      "Bearer " + "B".repeat(20)]) {
+    const res = await post(h, "/api/message", { type: "input_required",
+      task_id: a.task.id, worker: "w", input_request });
+    assert.equal(res.status, 422, JSON.stringify(input_request).slice(0, 40));
+    const list = await (await get(h, "/api/tasks")).json();
+    assert.equal(list.tasks[0].status, "running");  // no state change
+    assert.equal(list.tasks[0].claimed_by, "w");    // lease intact
+  }
+  // the credential never reached storage or the event trace
+  assert.equal(JSON.stringify([...h.store.values()]).includes(secret), false);
+  // a clean input request still goes through under the same claim
+  const ok = await (await post(h, "/api/message", { type: "input_required",
+    task_id: a.task.id, worker: "w",
+    input_request: { question: "which region?" } })).json();
+  assert.equal(ok.status, "input_required");
+  const list = await (await get(h, "/api/tasks")).json();
+  assert.equal(list.counts.input_required, 1);
+});
+
+test("direct claim honours a lower requested max_concurrency", async () => {
+  const h = hub();
+  await post(h, "/api/workers", { worker: "w", max_concurrency: 4 });
+  const ids = [];
+  for (const title of ["A", "B", "C", "D", "E"])
+    ids.push((await (await post(h, "/api/tasks",
+      { title, prompt: "p" })).json()).task.id);
+  const direct = async (id, mc) => (await (await post(h, "/api/message",
+    { type: "claim", task_id: id, worker: "w", max_concurrency: mc })).json()).status;
+  assert.equal(await direct(ids[0], 4), "running");
+  // request cap 1 wins over card 4 while one lease is active
+  assert.equal(await direct(ids[1], 1), "pending");
+  assert.equal(await direct(ids[1], 2), "running");
+  assert.equal(await direct(ids[2], 2), "pending");  // active 2 >= request 2
+  assert.equal(await direct(ids[2], 32), "running"); // higher request, card allows
+  assert.equal(await direct(ids[3], 32), "running"); // 4th lease = card cap
+  assert.equal(await direct(ids[4], 32), "pending"); // request never raises card
+  // identity mode: min(card, identity, request) -- request 1 wins
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const W2 = "worker2-token-0123456789abcdef012";
+  const h2 = hub({ COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({
+      "muse-2": { token: W2, max_concurrency: 4 } }) });
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const w2 = { authorization: `Bearer ${W2}` };
+  await post(h2, "/api/workers", { worker: "muse-2", max_concurrency: 4 }, owner);
+  const ids2 = [];
+  for (const title of ["A", "B"])
+    ids2.push((await (await post(h2, "/api/tasks",
+      { title, prompt: "p" }, owner)).json()).task.id);
+  const direct2 = async (id, mc) => (await (await post(h2, "/api/message",
+    { type: "claim", task_id: id, max_concurrency: mc }, w2)).json()).status;
+  assert.equal(await direct2(ids2[0], 4), "running");
+  assert.equal(await direct2(ids2[1], 1), "pending");
+  assert.equal(await direct2(ids2[1], 2), "running");
+});
+
+test("legacy per-key result record migrates and resends terminal notification", async () => {
+  const doneTask = () => ({ id: "old1", title: "old", prompt: "p",
+    status: "done", result: "done", error: "", retries: 0, created_at: 1000,
+    finished_at: 2000, depends_on: [], context: "", claimed_by: "w",
+    heartbeat_at: 0, priority: 0, idempotency_key: "", artifacts: [],
+    required_capabilities: [], claim_id: "", notified: false,
+    created_by: "owner" });
+  let sent = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => { sent++; return new Response("ok"); };
+  try {
+    // pre-upgrade record: unscoped key, but it names the task
+    const store = new Map([["tasks", [doneTask()]],
+      ["processed:old-k", { key: "old-k", task_id: "old1", ts: 1500 }]]);
+    const h = new CoordinatorHub(makeState(store),
+      { ALLOW_NO_AUTH: "1", NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    h.store = store;
+    const replay = (worker) => post(h, "/api/message", { type: "result",
+      task_id: "old1", worker, ok: true, result: "done",
+      idempotency_key: "old-k" });
+    // wrong executor: no dedup, no migration, no notification
+    assert.equal((await replay("other")).status, 409);
+    assert.equal(sent, 0);
+    assert.equal([...store.values()].some(v => v?.migrated_from), false);
+    // verified executor: deduplicated, key migrated to the scoped
+    // record, and the never-delivered terminal notification is sent
+    const ok = await replay("w");
+    assert.equal(ok.status, 200);
+    const okJson = await ok.json();
+    assert.equal(okJson.deduplicated, true);
+    assert.equal(okJson.status, "done");
+    assert.equal(sent, 1);
+    assert.equal([...store.values()]
+      .some(v => v?.migrated_from === "legacy_record"), true);
+    // second replay hits the scoped record: still exactly one send
+    assert.equal((await (await replay("w")).json()).deduplicated, true);
+    assert.equal(sent, 1);
+    // a legacy record naming a DIFFERENT task never deduplicates here
+    const store2 = new Map([["tasks", [doneTask()]],
+      ["processed:old-k", { key: "old-k", task_id: "someone-else", ts: 1500 }]]);
+    const h2 = new CoordinatorHub(makeState(store2),
+      { ALLOW_NO_AUTH: "1", NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    h2.store = store2;
+    assert.equal((await post(h2, "/api/message", { type: "result",
+      task_id: "old1", worker: "w", ok: true, result: "done",
+      idempotency_key: "old-k" })).status, 409);
+    assert.equal(sent, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("legacy unattributed key array recovers only with verified terminal payload", async () => {
+  const doneTask = () => ({ id: "old1", title: "old", prompt: "p",
+    status: "done", result: "done", error: "", retries: 0, created_at: 1000,
+    finished_at: 2000, depends_on: [], context: "", claimed_by: "w",
+    heartbeat_at: 0, priority: 0, idempotency_key: "", artifacts: [],
+    required_capabilities: [], claim_id: "", notified: false,
+    created_by: "owner" });
+  let sent = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => { sent++; return new Response("ok"); };
+  try {
+    const store = new Map([["tasks", [doneTask()]],
+      ["processed_keys", ["arr-k"]]]);
+    const h = new CoordinatorHub(makeState(store),
+      { ALLOW_NO_AUTH: "1", NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    h.store = store;
+    const replay = (worker, result) => post(h, "/api/message",
+      { type: "result", task_id: "old1", worker, ok: true, result,
+        idempotency_key: "arr-k" });
+    // unattributed key alone proves nothing: wrong executor or a
+    // payload that does not match the stored outcome is refused
+    assert.equal((await replay("other", "done")).status, 409);
+    assert.equal((await replay("w", "different")).status, 409);
+    assert.equal(sent, 0);
+    // verified task+executor+payload: recover, migrate, notify once
+    const ok = await replay("w", "done");
+    assert.equal(ok.status, 200);
+    assert.equal((await ok.json()).deduplicated, true);
+    assert.equal(sent, 1);
+    assert.equal([...store.values()]
+      .some(v => v?.migrated_from === "legacy_array"), true);
+    assert.equal((await (await replay("w", "done")).json()).deduplicated, true);
+    assert.equal(sent, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  // the unattributed array is not a global dedup set: reusing the key
+  // on a fresh running task applies the result instead of swallowing it
+  const store2 = new Map([["processed_keys", ["arr-k"]]]);
+  const h2 = new CoordinatorHub(makeState(store2), { ALLOW_NO_AUTH: "1" });
+  h2.store = store2;
+  const a = await (await post(h2, "/api/tasks", { title: "A", prompt: "p" })).json();
+  await post(h2, "/api/claim", { worker: "w" });
+  const applied = await (await post(h2, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "fresh",
+    idempotency_key: "arr-k" })).json();
+  assert.equal(applied.deduplicated, false);
+  assert.equal(applied.status, "done");
+});
+
+test("artifact unique-reference cap 100 on create and result merge", async () => {
+  const arts = (n, start = 0) => Array.from({ length: n }, (_, i) =>
+    ({ name: `a${start + i}`, url: `https://example.com/${start + i}` }));
+  // create: 101 unique rejected before storage/key consumption,
+  // 100 unique (plus duplicates, which take no slots) passes
+  const h = hub();
+  const bad = await post(h, "/api/tasks", { title: "A", prompt: "p",
+    artifacts: arts(101), idempotency_key: "art-1" });
+  assert.equal(bad.status, 400);
+  assert.match((await bad.json()).error, /capped at 100/);
+  assert.equal((await (await get(h, "/api/tasks")).json()).tasks.length, 0);
+  const ok = await post(h, "/api/tasks", { title: "A", prompt: "p",
+    artifacts: [...arts(100), ...arts(50)], idempotency_key: "art-1" });
+  assert.equal(ok.status, 201);
+  const created = await ok.json();
+  assert.equal(created.deduplicated, false);
+  assert.equal(created.task.artifacts.length, 100);
+  // validation runs before dedup: an over-cap replay is refused, a
+  // clean replay with the same key still deduplicates
+  assert.equal((await post(h, "/api/tasks", { title: "A", prompt: "p",
+    artifacts: arts(101), idempotency_key: "art-1" })).status, 400);
+  const replay = await post(h, "/api/tasks", { title: "A", prompt: "p",
+    artifacts: arts(100), idempotency_key: "art-1" });
+  assert.equal(replay.status, 200);
+  assert.equal((await replay.json()).deduplicated, true);
+  // result merge: 60 stored + 41 new unique = 101 rejected with the
+  // task still running and the key unconsumed; 40 new + duplicates
+  // of stored/new references = exactly 100 passes under the same key
+  const h2 = hub();
+  const b = await (await post(h2, "/api/tasks", { title: "B", prompt: "p",
+    artifacts: arts(60) })).json();
+  await post(h2, "/api/claim", { worker: "w" });
+  const badResult = await post(h2, "/api/message", { type: "result",
+    task_id: b.task.id, worker: "w", ok: true, result: "done",
+    artifacts: arts(41, 60), idempotency_key: "res-1" });
+  assert.equal(badResult.status, 422);
+  assert.match((await badResult.json()).error, /capped at 100/);
+  const mid = await (await get(h2, "/api/tasks")).json();
+  assert.equal(mid.tasks[0].status, "running");
+  assert.equal(mid.tasks[0].artifacts.length, 60);
+  const okResult = await post(h2, "/api/message", { type: "result",
+    task_id: b.task.id, worker: "w", ok: true, result: "done",
+    artifacts: [...arts(40, 60), ...arts(10), ...arts(10, 60)],
+    idempotency_key: "res-1" });
+  assert.equal(okResult.status, 200);
+  assert.equal((await okResult.json()).status, "done");
+  const done = await (await get(h2, "/api/tasks")).json();
+  assert.equal(done.tasks[0].artifacts.length, 100);
+});

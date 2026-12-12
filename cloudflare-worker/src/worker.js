@@ -9,6 +9,7 @@ const BODY_MAX_BYTES = 1024 * 1024;  // 请求正文上限 1MiB，读取时按�
 const EVENT_LIMIT = 10000;
 const EVENT_DETAIL_MAX_BYTES = 4096;  // 单条事件 detail 上限，超限只留摘要
 const MAX_TASKS = 10000, MAX_WORKERS = 256;
+const MAX_ARTIFACTS = 100;  // unique artifact references per task (after dedup)
 const PRIORITY_MIN = -1000, PRIORITY_MAX = 1000;
 const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -103,14 +104,24 @@ function normalizeTask(t) {
   t.created_at = t.created_at || now();
   t.updated_at = t.updated_at || t.created_at;
   t.depends_on = repairDependsOn(t.depends_on);
-  t.artifacts = t.artifacts || [];
+  // Legacy rows written before the artifact cap existed recover by
+  // dedup + truncation to the cap (Python store parity), never by
+  // blocking every later result merge on an over-cap stored list.
+  t.artifacts = normalizeArtifacts(t.artifacts).slice(0, MAX_ARTIFACTS);
   t.required_capabilities = t.required_capabilities || [];
   t.claim_id = t.claim_id || "";
-  // Legacy tasks predate created_by: they were created under the owner
-  // scope, so migrate them there. The owner's idempotent replay still
-  // deduplicates against the original task, while no other principal
-  // gets an unscoped fallback onto the legacy key.
-  t.created_by = t.created_by || "owner";
+  // Legacy tasks predate created_by: an ABSENT field (stored back as
+  // null once normalized) is the legacy marker, distinct from an
+  // explicitly empty creator, which round-trips as "" and never
+  // migrates -- the same distinction the Python store makes between
+  // a missing created_by column and an explicit empty value. Only
+  // the create path migrates the marker, and only to the operator
+  // scope authorized to create in the current deployment mode
+  // (shared while still in shared-token mode, owner in owner mode)
+  // when that principal replays the idempotency key. No other
+  // principal gets an unscoped fallback onto the legacy key.
+  t.created_by = !("created_by" in t) || t.created_by == null ? null
+    : typeof t.created_by === "string" ? t.created_by : "";
   t.notified = !!t.notified;
   return t;
 }
@@ -258,6 +269,14 @@ function containsSecret(value, extraSecrets = [], patterns = true) {
 function validateResult(t, body) {
   if (body.artifacts != null && !Array.isArray(body.artifacts))
     return "artifacts must be an array";
+  // Unique-reference cap on the MERGED list, checked here -- before
+  // any state change or idempotency-key commit -- so a rejected
+  // result leaves the task running and the key reusable. Duplicates
+  // (same name+url, whether already stored or repeated in this
+  // submission) do not consume slots: dedup happens inside
+  // mergeArtifacts, before the count.
+  if (mergeArtifacts(t.artifacts, body.artifacts ?? []).length > MAX_ARTIFACTS)
+    return "artifacts capped at 100 references";
   if (body.ok && t.acceptance && body.acceptance_passed !== true)
     return "acceptance criteria require acceptance_passed=true";
   const payload = { result: body.result ?? null,
@@ -527,10 +546,58 @@ export class CoordinatorHub {
   async saveTasksAndEvents(tasks, events, extra = {}) {
     return this.persist(events, { tasks, ...extra });
   }
-  // Legacy processed-keys array: read-only fallback for pre-split records;
-  // new keys are written as processed:<key> records (see processedEntryKey).
+  // Legacy processed-keys array: pre-split records are bare unscoped
+  // keys with no task/worker attribution. They are NEVER honored as a
+  // global dedup set (one worker's old key must not swallow another
+  // task's result); see legacyResultRecovery for the only recovery
+  // path that may still use them. New keys are written as scoped
+  // processed:<key> records (see processedEntryKey).
   async loadLegacyProcessed() {
     return (await this.state.storage.get("processed_keys")) || [];
+  }
+  // Pre-upgrade result replay recovery. Old submissions stored their
+  // idempotency key unscoped, in one of two shapes:
+  //   processed:<raw> = {key: raw, task_id, ts}  (task attribution)
+  //   processed_keys = [raw, ...]                (no attribution)
+  // A replay may deduplicate -- and re-trigger the terminal
+  // notification via notifyOnce -- only when BOTH the task and the
+  // executor attribution verify against stored state:
+  //   * executor: the replaying worker is the terminal task's
+  //     claimed_by, or the worker on the latest result event
+  //     (task_done/task_failed/task_retry) for this task;
+  //   * task: the per-key record names this task, OR (array shape,
+  //     which names nothing) the task is terminal and the replayed
+  //     payload matches the stored outcome exactly.
+  // Anything else returns null and the replay falls through to the
+  // normal claim check (409 for a terminal task), so an unattributed
+  // old key can neither replay someone else's result nor block a
+  // fresh submission that reuses the key on a running task. On a
+  // verified recovery the caller migrates the key to the scoped
+  // (task, worker, raw) record in the same commit as the dedup event.
+  async legacyResultRecovery(t, body, rawKey, events) {
+    const worker = body.worker || "";
+    if (!worker || !rawKey) return null;
+    const resultEvents = events.filter(e => e.task_id === t.id &&
+      ["task_done", "task_failed", "task_retry"].includes(e.type));
+    const lastResult = resultEvents[resultEvents.length - 1];
+    const executorVerified =
+      ((t.status === "done" || t.status === "failed") &&
+        t.claimed_by === worker) ||
+      (!!lastResult && lastResult.worker === worker);
+    if (!executorVerified) return null;
+    const legacyEntry =
+      await this.state.storage.get(processedEntryKey(rawKey));
+    if (legacyEntry?.key === rawKey && legacyEntry.task_id === t.id)
+      return "legacy_record";
+    if (t.status !== "done" && t.status !== "failed") return null;
+    const legacyKeys = await this.loadLegacyProcessed();
+    if (!Array.isArray(legacyKeys) || !legacyKeys.includes(rawKey))
+      return null;
+    const payloadMatches = t.status === "done"
+      ? !!body.ok &&
+        JSON.stringify(body.result ?? "") === JSON.stringify(t.result ?? "")
+      : !body.ok && (body.error || "worker failed") === (t.error || "");
+    return payloadMatches ? "legacy_array" : null;
   }
   // Append to the trace; caller persists via saveEvents/saveTasksAndEvents.
   record(events, type, taskId = "", worker = "", detail = {}) {
@@ -921,20 +988,48 @@ export class CoordinatorHub {
           hubSecrets))
         return json({ error: "task appears to contain a credential; " +
           "redact it before submission" }, 422);
+      // Artifact cap before dedup/storage (Python parity): a rejected
+      // create stores no task and does not consume the idempotency
+      // key, so a corrected retry with the same key still creates it.
+      // The cap counts unique references after dedup.
+      if (body.artifacts != null && !Array.isArray(body.artifacts))
+        return json({ error: "artifacts must be an array" }, 400);
+      const artifacts = normalizeArtifacts(body.artifacts);
+      if (artifacts.length > MAX_ARTIFACTS)
+        return json({ error: "artifacts capped at 100 references" }, 400);
       const key = String(body.idempotency_key || "");
       if (key.length > 256)
         return json({ error: "idempotency_key too long" }, 400);
       const creator = principal.name || principal.role;
       // Scoped to creator: guessing another creator's key neither
-      // returns their envelope nor pre-claims the key. Legacy tasks
-      // without created_by were migrated to the owner scope by
-      // normalizeTask, so only the owner deduplicates against them.
-      const existing = key && tasks.find(t =>
+      // returns their envelope nor pre-claims the key. The one
+      // controlled exception is the operator scope across an auth-mode
+      // upgrade: a legacy task with the absent-created_by marker (or
+      // one explicitly created under the other operator credential,
+      // shared <-> owner) migrates to the currently authorized
+      // operator principal when it replays the key -- shared replay
+      // still hits the original task while the deployment remains in
+      // shared-token mode, and owner replay keeps hitting it after
+      // upgrading to owner/identity mode. Workers and anon never get
+      // this fallback: their keys stay strictly scoped.
+      const operatorScope = creator === "owner" || creator === "shared";
+      let existing = key && tasks.find(t =>
         t.idempotency_key === key && t.created_by === creator);
+      let migratedCreator = false;
+      if (!existing && key && operatorScope) {
+        existing = tasks.find(t => t.idempotency_key === key &&
+          (t.created_by === null || t.created_by === "owner" ||
+           t.created_by === "shared"));
+        migratedCreator = !!existing;
+      }
       if (!existing && tasks.length >= MAX_TASKS)
         return json({ error: "task quota exceeded" }, 429);
       if (existing) {
-        this.record(events, "task_deduplicated", existing.id, "", { deduplicated: true });
+        if (migratedCreator) existing.created_by = creator;
+        this.record(events, "task_deduplicated", existing.id, "",
+          migratedCreator
+            ? { deduplicated: true, migrated_creator: creator }
+            : { deduplicated: true });
         // Persist tasks too so the legacy created_by migration (and any
         // other backfilled fields) lands with the dedup event.
         await this.saveTasksAndEvents(tasks, events);
@@ -958,7 +1053,7 @@ export class CoordinatorHub {
         task_ledger: mergeLedger(defaultTaskLedger(), body.task_ledger),
         progress_ledger: mergeLedger(defaultProgressLedger(), body.progress_ledger),
         stall_count: 0, input_request: null, approved_at: null,
-        idempotency_key: key, artifacts: normalizeArtifacts(body.artifacts),
+        idempotency_key: key, artifacts,
         required_capabilities: normalizeCaps(
           body.required_capabilities ?? body.caps) };
       tasks.push(t);
@@ -1104,6 +1199,20 @@ export class CoordinatorHub {
           return json({ error: "task is not running under this worker",
                         status: t.status }, 409);
         }
+        // Full credential scan (patterns + exact hub tokens + depth),
+        // not just the exact-token check at the top of /api/message:
+        // input_request is stored, event-traced and shown to the
+        // owner, so a leaked credential in it must be refused BEFORE
+        // any state change, leaving the task running under this claim
+        // for a clean resubmission (Python protocol parity).
+        if (containsSecret({ input_request: body.input_request,
+              question: body.question }, hubSecrets)) {
+          this.record(events, "input_required_rejected", t.id, body.worker || "",
+                      { reason: "input_request appears to contain a credential" });
+          await this.saveEvents(events);
+          return json({ error: "input_request appears to contain a " +
+            "credential; redact it before submission" }, 422);
+        }
         t.status = "input_required";
         t.input_request = body.input_request ?? {};
         t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
@@ -1134,12 +1243,17 @@ export class CoordinatorHub {
           // (register updateCard=false), so the identityGate-clamped
           // body.max_concurrency never lands on it and a stale or
           // owner-registered card could exceed the identity cap.
-          // Enforce min(card, identity cap) here, as /api/claim does
-          // via the card write.
+          // Enforce min(card, identity cap, requested cap) here, as
+          // /api/claim does via the card write: a caller asking for a
+          // LOWER concurrency in this request (e.g. one slot for a
+          // heavy task) must be honoured, and a higher request never
+          // raises the ceiling. register() above already validated a
+          // present max_concurrency as an integer in [1, 32].
           const identityCap = cfg.identities[w.name]?.max_concurrency;
-          const effectiveMaxConcurrency = identityCap != null
-            ? Math.min(w.max_concurrency, identityCap)
-            : w.max_concurrency;
+          const requestedCap = body.max_concurrency != null
+            ? parseMaxConcurrency(body.max_concurrency) : Infinity;
+          const effectiveMaxConcurrency = Math.min(w.max_concurrency,
+            identityCap ?? Infinity, requestedCap);
           const byId = new Map(tasks.map(x => [x.id, x]));
           const depsDone = repairDependsOn(t.depends_on)
             .every(d => byId.get(d)?.status === "done");
@@ -1171,17 +1285,32 @@ export class CoordinatorHub {
           return json({ error: "idempotency_key too long" }, 400);
         // Scoped to (task, worker): cross-task/cross-worker key reuse
         // can neither swallow a result nor replay someone else's.
-        // Legacy unscoped processed_keys are no longer honored.
+        // Legacy unscoped keys are honored only through the verified
+        // recovery path below, never as a global dedup set.
         const key = rawKey ? `${t.id}\0${body.worker || ""}\0${rawKey}` : "";
         const entryKey = key ? processedEntryKey(key) : "";
         const processedEntry = key
           ? await this.state.storage.get(entryKey) : null;
-        if (key && processedEntry?.key === key) {
+        const legacyRecovery = key && processedEntry?.key !== key
+          ? await this.legacyResultRecovery(t, body, rawKey, events)
+          : null;
+        if (key && (processedEntry?.key === key || legacyRecovery)) {
           // Already-accepted result: idempotent replay stays a no-op even
           // though the task is no longer running under this worker.
+          // A verified legacy replay also migrates its key to the
+          // scoped record in this same commit, and the notifyOnce
+          // after the commit re-sends a terminal notification that
+          // never landed before the upgrade (exactly once: the
+          // notified:<id> record still gates delivery).
           deduplicated = true;
+          if (legacyRecovery)
+            extraEntries[entryKey] = { key, task_id: t.id,
+              worker: body.worker || "", ts: now(),
+              migrated_from: legacyRecovery };
           this.record(events, "message_deduplicated", t.id, body.worker || "",
-                      { deduplicated: true });
+                      legacyRecovery
+                        ? { deduplicated: true, migrated_from: legacyRecovery }
+                        : { deduplicated: true });
         } else if (!isCurrentClaim) {
           // Late result (canceled / requeued / another worker's claim):
           // reject without consuming the idempotency key or touching the

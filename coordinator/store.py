@@ -7,7 +7,8 @@ Older databases gain the new columns automatically on open.
 """
 import json, os, sqlite3, threading, time
 from .queue import (Task, TaskQueue, TaskStatus, recover_artifacts,
-                    recover_capabilities, repair_depends_on,
+                    recover_capabilities, recover_capability_labels,
+                    repair_depends_on, MAX_PROCESSED_KEYS,
                     default_task_ledger, default_progress_ledger)
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
@@ -25,7 +26,8 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
 WORKERS_SCHEMA = """CREATE TABLE IF NOT EXISTS workers(name TEXT PRIMARY KEY, data TEXT)"""
 EVENTS_SCHEMA = """CREATE TABLE IF NOT EXISTS events(
  seq INTEGER PRIMARY KEY, ts REAL, type TEXT, task_id TEXT, worker TEXT, detail TEXT)"""
-PROCESSED_SCHEMA = """CREATE TABLE IF NOT EXISTS processed_keys(key TEXT PRIMARY KEY)"""
+PROCESSED_SCHEMA = """CREATE TABLE IF NOT EXISTS processed_keys(
+ key TEXT PRIMARY KEY, seq INTEGER)"""
 COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
         "depends_on,context,claimed_by,heartbeat_at,priority,idempotency_key,artifacts,"
         "required_capabilities,role,expected_output,acceptance,budget,task_ledger,"
@@ -68,9 +70,31 @@ class SQLiteStore:
         self._db.execute(SCHEMA); self._db.execute(WORKERS_SCHEMA)
         self._db.execute(EVENTS_SCHEMA); self._db.execute(PROCESSED_SCHEMA)
         cols=[r[1] for r in self._db.execute("PRAGMA table_info(tasks)")]
+        # Distinguish "column did not exist" (pre-identity rows: the
+        # only principal who could create tasks was the owner, so
+        # their idempotency scope migrates to "owner") from a row in
+        # a current-schema DB whose creator is explicitly empty
+        # (must round-trip as "", never silently become "owner").
+        # The migration is stamped into the rows here, at the moment
+        # the column is added -- afterwards the two cases would be
+        # indistinguishable, both reading back as ''.
+        created_by_missing = "created_by" not in cols
         for col, ddl in NEW_COLS:
             if col not in cols:
                 self._db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+        if created_by_missing:
+            self._db.execute(
+                "UPDATE tasks SET created_by='owner' "
+                "WHERE created_by IS NULL OR created_by=''")
+        # Processed-key order is the eviction order; legacy tables
+        # have no seq column, so backfill it from insertion rowid.
+        pcols=[r[1] for r in self._db.execute(
+            "PRAGMA table_info(processed_keys)")]
+        if "seq" not in pcols:
+            self._db.execute(
+                "ALTER TABLE processed_keys ADD COLUMN seq INTEGER")
+        self._db.execute(
+            "UPDATE processed_keys SET seq=rowid WHERE seq IS NULL")
         self._db.commit()
     def save(self, queue):
         """Persist one consistent queue snapshot.
@@ -117,8 +141,20 @@ class SQLiteStore:
                          json.dumps(e["detail"], ensure_ascii=False)))
                 if all_evs:
                     self._db.execute("DELETE FROM events WHERE seq < ?", (all_evs[0]["seq"],))
+                # Exact ordered sync of the retained dedup window, in
+                # the same transaction as the task transitions: keys
+                # evicted from memory are deleted here too (an
+                # insert-only sync resurrected them on restart, and
+                # unordered storage lost which keys evict next).
+                retained=[]; seen=set()
                 for k in snap["processed"]:
-                    self._db.execute("INSERT OR IGNORE INTO processed_keys VALUES (?)", (k,))
+                    if k not in seen: seen.add(k); retained.append(k)
+                retained=retained[-MAX_PROCESSED_KEYS:] \
+                    if MAX_PROCESSED_KEYS > 0 else []
+                self._db.execute("DELETE FROM processed_keys")
+                self._db.executemany(
+                    "INSERT INTO processed_keys(key, seq) VALUES (?,?)",
+                    [(k, i) for i, k in enumerate(retained)])
                 self._db.commit()
             except Exception:
                 self._db.rollback()
@@ -130,7 +166,8 @@ class SQLiteStore:
             rows = self._db.execute(f"SELECT {COLS} FROM tasks ORDER BY created_at").fetchall()
             ev_rows = self._db.execute(
                 "SELECT seq,ts,type,task_id,worker,detail FROM events ORDER BY seq").fetchall()
-            key_rows = self._db.execute("SELECT key FROM processed_keys").fetchall()
+            key_rows = self._db.execute(
+                "SELECT key FROM processed_keys ORDER BY seq, rowid").fetchall()
             worker_rows = self._db.execute("SELECT name,data FROM workers").fetchall()
         repairs = []
         truncations = []  # (task_id, worker, detail) legacy-limit repairs
@@ -141,30 +178,27 @@ class SQLiteStore:
             deps, dropped = _safe_depends_on(r[9])
             if dropped: repairs.append((r[0], deps, dropped))
             # Recovery, not a new request: rows written before the
-            # 100-artifact / 64-capability request caps existed must
-            # load (truncated to the cap, excess counted) instead of
-            # crashing startup on limits they predated.
+            # 100-artifact request cap existed must load (truncated
+            # to the cap, excess counted) instead of crashing startup
+            # on limits they predated. Required capabilities are the
+            # exception: they are a claim gate, so every label is
+            # preserved exactly -- truncating/clipping them would let
+            # a worker lacking the dropped label claim the task. New
+            # requests keep the 64-label cap (queue.normalize_*).
             artifacts, art_dropped = recover_artifacts(
                 json.loads(r[15] or "[]"))
             if art_dropped:
                 truncations.append((r[0], "", {
                     "field": "artifacts", "kept": len(artifacts),
                     "dropped": art_dropped}))
-            req_caps, cap_dropped = recover_capabilities(
+            req_caps = recover_capability_labels(
                 json.loads(r[16] or "[]"))
-            if cap_dropped:
-                truncations.append((r[0], "", {
-                    "field": "required_capabilities",
-                    "kept": len(req_caps), "dropped": cap_dropped}))
-            # Pre-identity rows have no created_by: migrate their
-            # idempotency scope to the owner (the only principal who
-            # could create tasks then), so the owner replaying the
-            # same key after upgrade gets the original task back.
-            # Deliberately NOT an unscoped fallback for every
-            # principal: another creator reusing the key still gets
-            # its own task.
-            created_by = ((r[28] or "").strip() if len(r) > 28 else "") \
-                or "owner"
+            # created_by round-trips exactly as stored: pre-identity
+            # rows were stamped "owner" when the column was added
+            # (see __init__), and an explicitly empty creator in a
+            # current-schema DB stays empty -- no owner fallback here.
+            created_by = r[28] if len(r) > 28 and \
+                isinstance(r[28], str) else ""
             t = Task(title=r[1], prompt=r[2], id=r[0], status=status, result=r[4] or "",
                      error=r[5] or "", retries=r[6] or 0, created_at=r[7] or time.time(),
                      finished_at=r[8] or 0.0, depends_on=deps,
@@ -196,15 +230,13 @@ class SQLiteStore:
                 w.pop("online", None); w.pop("active_count", None)  # recomputed
                 mc=w.get("max_concurrency",1)
                 w["max_concurrency"]=mc if type(mc) is int and 1<=mc<=32 else 1
-                # Same legacy recovery as tasks: a pre-cap card with
-                # >64 labels truncates instead of vanishing silently.
-                w["capabilities"], cap_dropped = recover_capabilities(
+                # A recovered card's capabilities are the other side
+                # of the claim gate: preserve them exactly too, so a
+                # legacy worker holding all 65 labels can still claim
+                # the legacy task requiring them. Tools are purely
+                # descriptive and keep the truncating recovery.
+                w["capabilities"] = recover_capability_labels(
                     w.get("capabilities"))
-                if cap_dropped:
-                    truncations.append(("", name, {
-                        "field": "worker_capabilities",
-                        "kept": len(w["capabilities"]),
-                        "dropped": cap_dropped}))
                 if w.get("tools") is not None:
                     w["tools"], tool_dropped = recover_capabilities(
                         w.get("tools"))
@@ -218,7 +250,16 @@ class SQLiteStore:
         q._events=[{"seq":r[0],"ts":r[1],"type":r[2],"task_id":r[3] or "",
                     "worker":r[4] or "","detail":json.loads(r[5] or "{}")} for r in ev_rows]
         q._event_seq=q._events[-1]["seq"] if q._events else 0
-        q._processed={r[0]: True for r in key_rows}
+        # Restore the retained window oldest-first (eviction order);
+        # a legacy DB holding more than the window (insert-only sync
+        # never deleted evicted keys) keeps only the newest window,
+        # and the next save deletes the rest in its transaction.
+        keys=[r[0] for r in key_rows]
+        if MAX_PROCESSED_KEYS > 0:
+            keys=keys[-MAX_PROCESSED_KEYS:]
+        else:
+            keys=[]
+        q._processed={k: True for k in keys}
         for tid, deps, dropped in repairs:
             q.record_event("depends_on_repaired", tid,
                            detail={"kept": deps, "dropped": dropped})

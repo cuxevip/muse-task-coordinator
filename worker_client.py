@@ -20,8 +20,12 @@ Plain-stdout commands therefore cannot silently complete a task that
 carries acceptance criteria (the hub 422s and a sanitized failure is
 posted instead).
 The command runs with hub/notify credentials stripped from its
-environment and stdout/stderr capped while reading. Command stdout
-becomes the result; stdout JSON {"result":..,"artifacts":
+environment and stdout/stderr capped while reading; stdout beyond
+the cap is drained and discarded and posted as a failure, never
+returned truncated as success, and leftover background processes
+in the command's process group are terminated on timeout / I/O
+failure before the failure is reported.
+Command stdout becomes the result; stdout JSON {"result":..,"artifacts":
 [{"name":..,"url":..}]} attaches artifact references. Non-zero exit posts
 a failure (retry). Each result carries a fresh idempotency_key.
 Command success is not submission success: if the hub rejects the result
@@ -33,7 +37,7 @@ retries/fails explicitly instead of looping forever on the same
 rejected output after lease expiry. Heartbeat/result echo the claim_id
 from the envelope, so a stale attempt cannot move a re-claimed task.
 """
-import argparse, json, os, subprocess, sys, threading, time, urllib.parse, urllib.request, urllib.error, uuid
+import argparse, json, os, signal, subprocess, sys, threading, time, urllib.parse, urllib.request, urllib.error, uuid
 
 _SECRET_ENV = ("COORDINATOR_TOKEN", "COORDINATOR_OWNER_TOKEN",
                "COORDINATOR_WORKER_TOKENS", "BARK_KEY",
@@ -45,34 +49,137 @@ _SECRET_ENV = ("COORDINATOR_TOKEN", "COORDINATOR_OWNER_TOKEN",
 # thread still alive after this means a grandchild inherited the pipe,
 # so the output/input state is unknown and must fail, not succeed.
 _THREAD_JOIN_TIMEOUT = 5.0
+# Grace for a terminated process group to exit before SIGKILL.
+_TERMINATE_GRACE = 1.0
+
+# Same semantics as coordinator/procutil.run_capped (kept in sync;
+# this client is standalone): stdout beyond the cap is drained,
+# discarded, and raised as failure instead of returned truncated;
+# reader-thread errors (e.g. UnicodeDecodeError) re-raise here;
+# stdin is written from a thread under the same timeout deadline;
+# and on timeout / I/O error / overflow / unfinished I/O threads
+# the leftover process group is terminated and threads/pipes are
+# reclaimed within bounded waits before the exception is raised.
+
+def _spawn(command, env):
+    # Own session/process group (POSIX) so a failure path can terminate
+    # background grandchildren that inherited the pipes even after the
+    # shell itself has exited: the group id is the shell's pid and
+    # outlives it while members remain. Windows gets a new process
+    # group; tree termination there is best-effort (see _signal_tree).
+    kwargs = {}
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    elif os.name == "nt":
+        kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    return subprocess.Popen(command, shell=True, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="strict",
+                            env=env, **kwargs)
+
+
+def _group_alive(p):
+    if os.name != "posix":
+        return p.poll() is None
+    try:
+        os.killpg(p.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _signal_tree(p, force):
+    """Terminate the command's process tree/group; True if signalled.
+
+    POSIX signals the whole group, which also reaches background
+    grandchildren holding the pipes after the shell exited (unless a
+    grandchild escaped into its own session, which no group signal can
+    reach). Windows has no killpg: ``taskkill /T`` walks the tree
+    while the shell is still alive, with terminate/kill of the shell
+    as fallback; once the shell has exited its tree is no longer
+    identifiable there, so that case is best-effort only.
+    """
+    if os.name == "posix":
+        try:
+            os.killpg(p.pid, signal.SIGKILL if force else signal.SIGTERM)
+        except OSError:
+            return False
+        return True
+    if os.name == "nt" and p.poll() is None:
+        args = ["taskkill", "/PID", str(p.pid), "/T"]
+        if force:
+            args.append("/F")
+        try:
+            done = subprocess.run(args, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL,
+                                  timeout=_TERMINATE_GRACE, check=False)
+            if done.returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # fall through to terminating the shell itself
+    if p.poll() is None:
+        try:
+            p.kill() if force else p.terminate()
+        except OSError:
+            return False
+        return True
+    return False
+
 
 def _run_capped(command, input_text, timeout=3600, cap=256 * 1024):
-    # The command reads worker-produced context: it must not inherit
-    # hub credentials, and runaway output must not OOM this client.
-    # Same semantics as coordinator/procutil.run_capped (kept in sync;
-    # this client is standalone): reader-thread errors (e.g.
-    # UnicodeDecodeError) re-raise here instead of returning success,
-    # stdin is written from a thread under the same timeout deadline
-    # so a child that never reads stdin cannot block past ``timeout``,
-    # and I/O threads still alive after the join grace raise
-    # RuntimeError instead of returning incomplete output as success.
-    env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
+    """shell command, stdin=input_text -> (returncode, stdout, stderr).
+
+    stdout/stderr are each read up to cap characters; beyond that the
+    stream is drained and discarded (the hub rejects >50KB results
+    anyway) so the child never blocks on a full pipe. Raises
+    subprocess.TimeoutExpired like subprocess.run.
+
+    Failure is never reported as success:
+    - stdout beyond ``cap`` is recorded while draining; after the
+      stream is drained and cleaned up, RuntimeError is raised instead
+      of returning the truncated text as a successful result (exactly
+      ``cap`` characters is fine; stderr is diagnostic only, so its
+      truncation alone does not fail the run);
+    - a reader-thread error (e.g. UnicodeDecodeError on non-UTF-8
+      output) is re-raised in the calling thread;
+    - stdin is written from a thread under the same timeout deadline,
+      so a child that never reads stdin cannot block the caller past
+      ``timeout`` (it is killed and TimeoutExpired raised);
+    - on timeout, I/O error, stdout overflow, interrupt, or
+      reader/writer threads still alive after the join grace (a
+      grandchild holds a pipe open), the leftover process group is terminated (SIGTERM, then
+      SIGKILL after a bounded grace) and threads/pipes are reclaimed
+      within a bounded wait before the exception is raised, so no
+      background process is left holding the pipes. A grandchild that
+      escaped into its own session cannot be reached by the group
+      signal; the wait stays bounded and the failure is still raised.
+    """
     deadline = None if timeout is None else time.monotonic() + timeout
-    p = subprocess.Popen(command, shell=True, stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         text=True, encoding="utf-8", errors="strict",
-                         env=env)
-    out, err, errors = [], [], []
-    def drain(stream, sink):
+    env = {k: v for k, v in os.environ.items()
+           if k not in _SECRET_ENV}
+    p = _spawn(command, env)
+    out, err, errors, overflow = [], [], [], []
+
+    def drain(stream, sink, is_stdout=False):
         total = 0
         try:
             while True:
                 chunk = stream.read(65536)
-                if not chunk: break
-                if total < cap: sink.append(chunk[:cap - total])
+                if not chunk:
+                    break
+                if total < cap:
+                    sink.append(chunk[:cap - total])
                 total += len(chunk)
+                if is_stdout and total > cap and not overflow:
+                    overflow.append(total)
         except Exception as e:  # surfaced in the calling thread below
             errors.append(e)
+
     def feed():
         try:
             p.stdin.write(input_text)
@@ -81,35 +188,128 @@ def _run_capped(command, input_text, timeout=3600, cap=256 * 1024):
         except Exception as e:
             errors.append(e)
         finally:
-            try: p.stdin.close()
-            except Exception: pass
-    threads = [threading.Thread(target=drain, args=(p.stdout, out), daemon=True),
-               threading.Thread(target=drain, args=(p.stderr, err), daemon=True),
+            try:
+                p.stdin.close()
+            except Exception:
+                pass
+
+    threads = [threading.Thread(target=drain, args=(p.stdout, out, True),
+                                daemon=True),
+               threading.Thread(target=drain, args=(p.stderr, err),
+                                daemon=True),
                threading.Thread(target=feed, daemon=True)]
-    for t in threads: t.start()
-    try:
-        remaining = None if deadline is None \
-            else max(0.0, deadline - time.monotonic())
-        rc = p.wait(timeout=remaining)
-    except subprocess.TimeoutExpired:
-        p.kill(); p.wait(); raise
-    join_deadline = time.monotonic() + _THREAD_JOIN_TIMEOUT
     for t in threads:
-        t.join(timeout=max(0.0, join_deadline - time.monotonic()))
-    if not any(t.is_alive() for t in threads):
+        t.start()
+
+    def join_threads(wait):
+        join_deadline = time.monotonic() + wait
+        for t in threads:
+            t.join(timeout=max(0.0, join_deadline - time.monotonic()))
+        return not any(t.is_alive() for t in threads)
+
+    def close_streams():
+        # Only once no thread is using them: closing a pipe under a
+        # blocked reader/writer can block or race fd reuse.
+        if any(t.is_alive() for t in threads):
+            return
         for stream in (p.stdin, p.stdout, p.stderr):
             try:
                 stream.close()
             except Exception:
                 pass
-    if errors:
-        raise errors[0]
-    if any(t.is_alive() for t in threads):
-        raise RuntimeError(
-            "command I/O threads did not finish after the process "
-            "exited (a child process may hold stdin/stdout/stderr "
-            "open); refusing to return incomplete output as success")
-    return rc, "".join(out), "".join(err)
+
+    def wait_settled(wait):
+        # Threads done, shell reaped, and no group member left.
+        settle_deadline = time.monotonic() + wait
+        while True:
+            if not any(t.is_alive() for t in threads) \
+                    and p.poll() is not None and not _group_alive(p):
+                return True
+            remaining = settle_deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            alive = [t for t in threads if t.is_alive()]
+            if alive:
+                alive[0].join(timeout=min(0.02, remaining))
+            else:
+                time.sleep(min(0.02, remaining))
+
+    cleanup_done = []
+
+    def cleanup_failure():
+        # Terminate leftover processes and reclaim threads/pipes within
+        # bounded waits; never raises, so the original failure stands.
+        if cleanup_done:
+            return
+        cleanup_done.append(True)
+        try:
+            _signal_tree(p, force=False)
+            if not wait_settled(_TERMINATE_GRACE):
+                _signal_tree(p, force=True)
+                # Reclaim threads/pipes bounded by the join grace. The
+                # group itself may linger as a zombie under an init
+                # that does not reap, so only wait briefly for it once
+                # the threads are done.
+                join_deadline = time.monotonic() + _THREAD_JOIN_TIMEOUT
+                while any(t.is_alive() for t in threads) \
+                        or p.poll() is None:
+                    remaining = join_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    alive = [t for t in threads if t.is_alive()]
+                    if alive:
+                        alive[0].join(timeout=min(0.02, remaining))
+                    else:
+                        time.sleep(min(0.02, remaining))
+                wait_settled(min(0.2, _THREAD_JOIN_TIMEOUT))
+        except Exception:
+            pass
+        finally:
+            close_streams()
+
+    try:
+        rc, timeout_error = None, None
+        while True:
+            remaining = None if deadline is None \
+                else max(0.0, deadline - time.monotonic())
+            try:
+                # Short slices so a reader/writer error surfaces (and the
+                # tree is terminated) instead of waiting out the timeout
+                # with a dead reader and a pipe that will fill up.
+                rc = p.wait(timeout=0.05 if remaining is None
+                            else min(remaining, 0.05))
+                break
+            except subprocess.TimeoutExpired:
+                if errors:
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    timeout_error = subprocess.TimeoutExpired(command, timeout)
+                    break
+        if timeout_error is not None or errors:
+            cleanup_failure()
+            if timeout_error is not None:
+                raise timeout_error
+            raise errors[0]
+        join_threads(_THREAD_JOIN_TIMEOUT)
+        if errors or overflow or any(t.is_alive() for t in threads):
+            cleanup_failure()
+            if errors:
+                raise errors[0]
+            if overflow:
+                raise RuntimeError(
+                    f"command stdout exceeded the output cap ({cap}); "
+                    "truncated output was drained and discarded, refusing "
+                    "to return it as success")
+            raise RuntimeError(
+                "command I/O threads did not finish after the process "
+                "exited (a child process may hold stdin/stdout/stderr "
+                "open); leftover process group terminated, refusing to "
+                "return incomplete output as success")
+        close_streams()
+        return rc, "".join(out), "".join(err)
+    except BaseException:
+        cleanup_failure()
+        raise
 
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 def check_hub_url(hub, allow_http=False):

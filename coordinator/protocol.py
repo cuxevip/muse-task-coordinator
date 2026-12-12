@@ -17,8 +17,8 @@ payloads that look like credentials/private keys are rejected. A rejected
 result raises ResultRejected and leaves the task running for resubmission.
 """
 import copy, json, re, time
-from .queue import (Task, TaskStatus, MAX_RETRIES, merge_artifacts,
-                    default_progress_ledger)
+from .queue import (Task, TaskStatus, MAX_RETRIES, MAX_WORKERS,
+                    merge_artifacts, default_progress_ledger)
 
 PROTOCOL_VERSION = 1
 MAX_RESULT_BYTES = 50000  # 50 KB; larger output travels as artifact reference
@@ -248,6 +248,23 @@ def _claim_id_matches(t, msg):
     presented = str(msg.get("claim_id") or "")
     return bool(presented) and presented == getattr(t, "claim_id", "")
 
+def normalize_input_request(msg):
+    """The input_request dict a message will actually store.
+
+    Current format: {"input_request": {...}} or a bare string
+    question. Legacy format: a top-level {"question": ...} with no
+    (or a non-dict) input_request. Anything else in input_request is
+    discarded in favour of the top-level question. Callers that scan
+    before applying (the web hub's exact hub-token check) must scan
+    this normalized value -- scanning the raw fields both misses the
+    legacy question and false-positives on discarded values.
+    """
+    req = msg.get("input_request")
+    if isinstance(req, str): return {"question": req}
+    if not isinstance(req, dict):
+        return {"question": str(msg.get("question") or "")}
+    return req
+
 def _require_claim(t, worker, typ, msg=None):
     if t.status != TaskStatus.RUNNING or t.claimed_by != worker \
             or (msg is not None and not _claim_id_matches(t, msg)):
@@ -263,10 +280,28 @@ def _apply_message_locked(queue, msg):
                               cost_level=msg.get("cost_level"),
                               max_concurrency=msg.get("max_concurrency"))
         return None, False
-    queue.touch_worker(msg.get("worker",""))
     t = queue.get(msg.get("task_id", ""))
-    if t is None: return None, False
+    if t is None:
+        # No task, no new card: a message naming a nonexistent task
+        # must not mint registry entries (quota exhaustion by invented
+        # worker names). An existing worker's heartbeat still updates.
+        queue.touch_worker(msg.get("worker",""), create=False)
+        return None, False
+    # First-seen worker on a real task gets a bare card, bounded by
+    # the same MAX_WORKERS quota as explicit registration.
+    touched = queue.touch_worker(msg.get("worker",""))
     typ = msg.get("type"); worker = msg.get("worker", "")
+    if typ == "claim" and not touched \
+            and len(queue._workers) >= MAX_WORKERS \
+            and not (t.status == TaskStatus.RUNNING
+                     and t.claimed_by == worker):
+        # No card could be created at quota: a direct claim must not
+        # bypass the registry quota the /api/claim route enforces via
+        # register_worker. Continuation messages (heartbeat/result/
+        # input) from an already-claiming worker are not blocked.
+        queue.record_event("task_claim_rejected", t.id, worker=worker,
+                           detail={"reason": "worker_quota"})
+        return t, False
     if typ == "claim":
         # No capabilities field -> fall back to the registered card;
         # an explicit field (even []) overrides it. Capability and
@@ -307,10 +342,7 @@ def _apply_message_locked(queue, msg):
             t.progress_ledger = merged
     elif typ == "input_required":
         _require_claim(t, worker, typ, msg)
-        req = msg.get("input_request")
-        if isinstance(req, str): req = {"question": req}
-        elif not isinstance(req, dict):
-            req = {"question": str(msg.get("question") or "")}
+        req = normalize_input_request(msg)
         try:
             secret = contains_secret(req)
         except ValueError:

@@ -68,14 +68,25 @@ class Dispatcher:
                 if reason:
                     self._commit_failure_locked(task, reason)
                 else:
-                    task.result=msg["result"]; task.error=""
-                    if msg["artifacts"]:
-                        task.artifacts=merge_artifacts(
-                            getattr(task,"artifacts",[]), msg["artifacts"])
-                    task.status=TaskStatus.DONE
-                    task.finished_at=task.updated_at=time.time()
-                    self.queue.record_event("task_done", task.id, worker="dispatcher",
-                        detail={"artifacts":len(getattr(task,"artifacts",[]) or [])})
+                    # Compute the merged artifacts BEFORE writing
+                    # result/status: a merge rejection (over the
+                    # 100-reference cap, over-long name/url) is a
+                    # bounded failure, and the rejected result must
+                    # never be stored on the task first.
+                    try:
+                        merged=merge_artifacts(
+                            getattr(task,"artifacts",[]), msg["artifacts"]) \
+                            if msg["artifacts"] else \
+                            getattr(task,"artifacts",[])
+                    except ValueError as e:
+                        self._commit_failure_locked(task, str(e))
+                    else:
+                        task.result=msg["result"]; task.error=""
+                        task.artifacts=merged
+                        task.status=TaskStatus.DONE
+                        task.finished_at=task.updated_at=time.time()
+                        self.queue.record_event("task_done", task.id, worker="dispatcher",
+                            detail={"artifacts":len(getattr(task,"artifacts",[]) or [])})
                 committed_terminal=task.status in (TaskStatus.DONE, TaskStatus.FAILED)
         except Exception as e:
             # Exception text is stored as the task error and shown on the

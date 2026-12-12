@@ -1,5 +1,10 @@
+import os
+import shlex
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import types
 import unittest
@@ -51,15 +56,25 @@ class PatternsTest(unittest.TestCase):
             maker_checker(step("m"), step("c"), max_iterations=99)
 
     def test_maker_checker_acceptance_only_on_final_round(self):
-        # A supplied acceptance is dropped on non-final rounds (it would
-        # reintroduce the stuck-RUNNING rejection) and kept on the final.
+        # A supplied acceptance is dropped as a guardrail on non-final
+        # rounds (it would reintroduce the stuck-RUNNING rejection) and
+        # kept on the final -- but the criteria themselves are preserved
+        # verbatim in the non-final checkers' context, or they would be
+        # told to verify criteria they can no longer see.
+        criteria = "tests pass\ncoverage >= 90%"
         specs = maker_checker(step("make"),
-                              step("check", acceptance="tests pass"),
+                              step("check", acceptance=criteria),
                               max_iterations=3)
         checkers = [s for s in specs if "-checker-" in s["name"]]
         self.assertNotIn("acceptance", checkers[0])
         self.assertNotIn("acceptance", checkers[1])
-        self.assertEqual(checkers[2]["acceptance"], "tests pass")
+        for checker in checkers[:2]:
+            self.assertIn("原审查标准", checker["context"])
+            self.assertIn(criteria, checker["context"])
+        self.assertEqual(checkers[2]["acceptance"], criteria)
+        # No supplied criteria: nothing to preserve, no empty label.
+        plain = maker_checker(step("make"), step("check"), max_iterations=2)
+        self.assertNotIn("原审查标准", plain[1]["context"])
         # Single round: that checker is final, so it is guarded.
         solo = maker_checker(step("make"), step("check"), max_iterations=1)
         self.assertIn("acceptance", solo[1])
@@ -247,12 +262,119 @@ class RunCappedTest(unittest.TestCase):
     IMPLS = (("procutil", procutil, procutil.run_capped),
              ("worker_client", worker_client, worker_client._run_capped))
 
+    @staticmethod
+    def _pid_alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        # A zombie is dead even if init has not reaped it yet.
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                state = f.read().rsplit(") ", 1)[-1].split()[0]
+            return state != "Z"
+        except OSError:
+            return not os.path.isdir("/proc")
+
+    def _assert_pid_dead(self, pid, timeout=3):
+        deadline = time.monotonic() + timeout
+        while self._pid_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(self._pid_alive(pid),
+                         f"background process {pid} was left running")
+
+    @staticmethod
+    def _background_cmd(pidfile, parent_tail, *, ignore_term=False,
+                        redirect_grandchild=False):
+        # Parent spawns a grandchild that records its pid then sleeps
+        # 30s (far beyond any test bound, so only group termination
+        # can end it), waits for the pid file so the pid is known even
+        # if cleanup kills the grandchild immediately, then runs
+        # parent_tail. The grandchild inherits the pipes unless
+        # redirect_grandchild sends its stdio to DEVNULL.
+        grandchild = (
+            "import os,signal,time;"
+            + ("signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+               if ignore_term else "")
+            + f"f=open({pidfile!r},'w');f.write(str(os.getpid()));"
+              "f.close();time.sleep(30)")
+        popen_kw = (",stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,"
+                    "stderr=subprocess.DEVNULL" if redirect_grandchild
+                    else "")
+        parent = (
+            "import os,subprocess,sys,time;"
+            f"subprocess.Popen([sys.executable,'-c',{grandchild!r}]"
+            f"{popen_kw});"
+            "deadline=time.time()+5\n"
+            f"while not os.path.exists({pidfile!r}) "
+            "and time.time()<deadline: time.sleep(0.01)\n"
+            + parent_tail)
+        return f"{sys.executable} -c {shlex.quote(parent)}"
+
+    def _assert_background_killed(self, mod, fn, make_cmd, exc, *,
+                                  timeout=30, cap=None, input_text=""):
+        """Run a command whose background grandchild must be terminated
+        before ``exc`` propagates; returns (elapsed, exception). The
+        grandchild is force-killed in ``finally`` if cleanup failed,
+        so a failing test never leaves a sleeper behind."""
+        with tempfile.TemporaryDirectory() as td:
+            pidfile = os.path.join(td, "pid")
+            original = mod._THREAD_JOIN_TIMEOUT
+            mod._THREAD_JOIN_TIMEOUT = 0.3
+            try:
+                kwargs = {} if cap is None else {"cap": cap}
+                start = time.monotonic()
+                with self.assertRaises(exc) as caught:
+                    fn(make_cmd(pidfile), input_text, timeout=timeout,
+                       **kwargs)
+                elapsed = time.monotonic() - start
+                with open(pidfile) as f:
+                    pid = int(f.read())
+                self._assert_pid_dead(pid)
+                return elapsed, caught.exception
+            finally:
+                mod._THREAD_JOIN_TIMEOUT = original
+                try:
+                    with open(pidfile) as f:
+                        os.kill(int(f.read()),
+                                getattr(signal, "SIGKILL", signal.SIGTERM))
+                except (OSError, ValueError):
+                    pass
+
     def test_normal_roundtrip(self):
         cmd = (f"{sys.executable} -c \"import sys;"
                "sys.stdout.write(sys.stdin.read())\"")
         for name, _mod, fn in self.IMPLS:
             with self.subTest(impl=name):
                 self.assertEqual(fn(cmd, "hello"), (0, "hello", ""))
+
+    def test_stdout_over_cap_raises_after_draining(self):
+        # Truncated stdout must not come back as success: the excess is
+        # drained (200k >> pipe buffer, so not draining would deadlock
+        # the child) and discarded, then RuntimeError is raised.
+        # Exactly cap characters is fine, cap+1 is not; stderr is
+        # diagnostic only, so its truncation alone does not fail.
+        for name, _mod, fn in self.IMPLS:
+            with self.subTest(impl=name):
+                exact = (f"{sys.executable} -c \"import sys;"
+                         "sys.stdout.write('x'*1024)\"")
+                self.assertEqual(fn(exact, "", cap=1024),
+                                 (0, "x" * 1024, ""))
+                over = (f"{sys.executable} -c \"import sys;"
+                        "sys.stdout.write('x'*200000)\"")
+                start = time.monotonic()
+                with self.assertRaises(RuntimeError) as caught:
+                    fn(over, "", cap=1024)
+                self.assertIn("exceeded the output cap",
+                              str(caught.exception))
+                self.assertLess(time.monotonic() - start, 10)
+                err_over = (f"{sys.executable} -c \"import sys;"
+                            "sys.stderr.write('e'*5000);print('ok')\"")
+                rc, out, err = fn(err_over, "", cap=1024)
+                self.assertEqual((rc, out), (0, "ok\n"))
+                self.assertEqual(err, "e" * 1024)
 
     def test_reader_decode_error_propagates(self):
         # Non-UTF-8 output used to die in the reader thread and return
@@ -285,25 +407,129 @@ class RunCappedTest(unittest.TestCase):
                                  (0, "", ""))
                 self.assertLess(time.monotonic() - start, 5)
 
-    def test_unfinished_reader_threads_report_failure(self):
+    @unittest.skipUnless(os.name == "posix",
+                         "process-group termination is POSIX")
+    def test_unfinished_reader_threads_kill_background(self):
         # Grandchild inherits stdout/stderr and holds them open after
-        # the child exits: join grace expires -> failure, not the
-        # incomplete "hi" as success.
-        cmd = (f"{sys.executable} -c \"import subprocess,sys;"
-               "subprocess.Popen([sys.executable,'-c',"
-               "'import time;time.sleep(3)']);"
-               "print('hi',flush=True)\"")
+        # the child exits: join grace expires -> the leftover process
+        # group is terminated and threads/pipes reclaimed before the
+        # failure is raised, not the incomplete "hi" as success and
+        # not a sleeper left holding the pipes.
         for name, mod, fn in self.IMPLS:
             with self.subTest(impl=name):
-                original = mod._THREAD_JOIN_TIMEOUT
-                mod._THREAD_JOIN_TIMEOUT = 0.3
+                elapsed, _exc = self._assert_background_killed(
+                    mod, fn,
+                    lambda pidfile: self._background_cmd(
+                        pidfile, "print('hi',flush=True)"),
+                    RuntimeError)
+                self.assertLess(elapsed, 3)
+
+    @unittest.skipUnless(os.name == "posix",
+                         "process-group termination is POSIX")
+    def test_unfinished_stdin_writer_kills_background(self):
+        # Grandchild inherits stdin's read end and never reads: the
+        # writer thread blocks on the large input after the child
+        # exits; cleanup must kill the grandchild (unblocking the
+        # writer with a broken pipe) before raising.
+        for name, mod, fn in self.IMPLS:
+            with self.subTest(impl=name):
+                elapsed, _exc = self._assert_background_killed(
+                    mod, fn,
+                    lambda pidfile: self._background_cmd(
+                        pidfile, "print('hi',flush=True)"),
+                    RuntimeError, input_text="x" * 500000)
+                self.assertLess(elapsed, 5)
+
+    @unittest.skipUnless(os.name == "posix",
+                         "process-group termination is POSIX")
+    def test_background_ignoring_sigterm_is_sigkilled(self):
+        # SIGTERM alone must not be the end of cleanup: after the
+        # bounded grace the group gets SIGKILL, still well inside the
+        # grandchild's 30s sleep.
+        for name, mod, fn in self.IMPLS:
+            with self.subTest(impl=name):
+                elapsed, _exc = self._assert_background_killed(
+                    mod, fn,
+                    lambda pidfile: self._background_cmd(
+                        pidfile, "print('hi',flush=True)",
+                        ignore_term=True),
+                    RuntimeError)
+                self.assertLess(elapsed, 5)
+
+    @unittest.skipUnless(os.name == "posix",
+                         "process-group termination is POSIX")
+    def test_timeout_kills_background_grandchild(self):
+        # Timeout kills the whole group, not just the shell: the
+        # background grandchild holding the pipes dies too.
+        for name, mod, fn in self.IMPLS:
+            with self.subTest(impl=name):
+                elapsed, _exc = self._assert_background_killed(
+                    mod, fn,
+                    lambda pidfile: self._background_cmd(
+                        pidfile, "time.sleep(30)"),
+                    subprocess.TimeoutExpired, timeout=1)
+                self.assertLess(elapsed, 5)
+
+    @unittest.skipUnless(os.name == "posix",
+                         "process-group termination is POSIX")
+    def test_interrupt_kills_background_grandchild(self):
+        # The command runs in its own session, so terminal SIGINT no
+        # longer reaches it directly: KeyboardInterrupt must terminate
+        # the group (shell + background grandchild) before propagating.
+        for name, mod, fn in self.IMPLS:
+            with self.subTest(impl=name):
+                timer = threading.Timer(
+                    1.0, lambda: os.kill(os.getpid(), signal.SIGINT))
+                timer.start()
                 try:
-                    start = time.monotonic()
-                    with self.assertRaises(RuntimeError):
-                        fn(cmd, "", timeout=30)
-                    self.assertLess(time.monotonic() - start, 3)
+                    elapsed, _exc = self._assert_background_killed(
+                        mod, fn,
+                        lambda pidfile: self._background_cmd(
+                            pidfile, "time.sleep(30)"),
+                        KeyboardInterrupt)
                 finally:
-                    mod._THREAD_JOIN_TIMEOUT = original
+                    timer.cancel()
+                self.assertLess(elapsed, 5)
+
+    @unittest.skipUnless(os.name == "posix",
+                         "process-group termination is POSIX")
+    def test_decode_error_kills_background_grandchild(self):
+        # Reader-thread failure with a grandchild still holding
+        # stderr: group terminated and I/O reclaimed before the
+        # UnicodeDecodeError propagates.
+        for name, mod, fn in self.IMPLS:
+            with self.subTest(impl=name):
+                elapsed, _exc = self._assert_background_killed(
+                    mod, fn,
+                    lambda pidfile: self._background_cmd(
+                        pidfile,
+                        "sys.stdout.buffer.write(b'\\xff\\xfe');"
+                        "sys.stdout.buffer.flush()"),
+                    UnicodeDecodeError)
+                self.assertLess(elapsed, 5)
+
+    @unittest.skipUnless(os.name == "posix",
+                         "process-group termination is POSIX")
+    def test_stdout_overflow_kills_background_grandchild(self):
+        # Overflow recorded, then the grandchild holds stdout open so
+        # draining cannot reach EOF: cleanup terminates the group,
+        # draining finishes, and the overflow (not a generic
+        # unfinished-I/O error) is raised. Also covers a grandchild
+        # that closed the pipes: I/O finishes, but the overflow
+        # failure path still terminates the leftover group.
+        for name, mod, fn in self.IMPLS:
+            for redirect in (False, True):
+                with self.subTest(impl=name, redirect=redirect):
+                    elapsed, exc = self._assert_background_killed(
+                        mod, fn,
+                        lambda pidfile, r=redirect: self._background_cmd(
+                            pidfile,
+                            "sys.stdout.write('x'*5000);"
+                            "sys.stdout.flush()",
+                            redirect_grandchild=r),
+                        RuntimeError, cap=1024)
+                    self.assertIn("exceeded the output cap", str(exc))
+                    self.assertLess(elapsed, 5)
 
 
 if __name__ == "__main__":
