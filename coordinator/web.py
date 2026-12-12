@@ -27,7 +27,14 @@ POST /api/maintenance/archive   owner-only: archive terminal tasks out of
                     notification-pending tasks are never archived,
                     idempotency records stay live, creation works again
 POST /api/maintenance/unarchive owner-only: restore archived tasks
-                    ({"task_ids":[..]}), quota- and dependency-bound
+                    ({"task_ids":[..]}), quota- and dependency-bound;
+                    an archived cycle restores whole in one batch
+POST /api/maintenance/retry-notifications owner-only: resend
+                    undelivered terminal notifications ({} = all
+                    pending oldest first, {"task_ids":[..]} and/or
+                    {"limit":n} to scope it) without any client
+                    replay; only the notification is retried, the
+                    terminal state never changes
 
 Auth (v0.7 independent identities): COORDINATOR_WORKER_TOKENS maps each
 worker name to its own token (see coordinator/identity.py); that token
@@ -372,7 +379,11 @@ async function exportMarkdown() {{
                         body.get("meta", body.get("metadata")),
                         tools=body.get("tools"), model_tier=body.get("model_tier"),
                         cost_level=body.get("cost_level"),
-                        max_concurrency=body.get("max_concurrency"))
+                        max_concurrency=body.get("max_concurrency"),
+                        weekly_free_quota_percent=body.get(
+                            "weekly_free_quota_percent"),
+                        weekly_free_quota_resets_at=body.get(
+                            "weekly_free_quota_resets_at"))
                 except (ValueError, TypeError) as e:
                     return self._send(400, json.dumps({"error": str(e)}))
                 persist(); self._send(201, json.dumps(w, ensure_ascii=False))
@@ -457,7 +468,11 @@ async function exportMarkdown() {{
                         worker, caps, tools=body.get("tools"),
                         model_tier=body.get("model_tier"),
                         cost_level=body.get("cost_level"),
-                        max_concurrency=None)
+                        max_concurrency=None,
+                        weekly_free_quota_percent=body.get(
+                            "weekly_free_quota_percent"),
+                        weekly_free_quota_resets_at=body.get(
+                            "weekly_free_quota_resets_at"))
                 except (ValueError, TypeError) as e:
                     return self._send(400, json.dumps({"error": str(e)}))
                 # Capacity check + selection + claim are one atomic
@@ -597,6 +612,90 @@ async function exportMarkdown() {{
                 detected = queue.detect_stalls(timeout)
                 persist()
                 self._send(200, json.dumps({"ok": True, "detected": detected}))
+            elif path == "/api/maintenance/retry-notifications":
+                # Owner-only notification resend: a failed terminal
+                # notification used to recover only when the
+                # executor replayed its result, so a client that
+                # never came back stranded the task un-notified
+                # (and unarchivable) forever. The owner can now
+                # trigger the resend directly -- {} retries every
+                # pending notification oldest first, task_ids /
+                # limit scope it. Only the notification is
+                # retried: status/result/error/finished_at never
+                # change, delivery is claimed per task so a
+                # concurrent replay still sends exactly once, and
+                # a channel failure leaves the task pending for
+                # the next retry instead of recording delivery.
+                if not self._owner_authorized(principal):
+                    return self._send(403, '{"error":"owner token required"}')
+                try:
+                    selection = queue.pending_notifications(
+                        task_ids=body.get("task_ids"),
+                        limit=body.get("limit"))
+                except (ValueError, TypeError) as e:
+                    return self._send(400, json.dumps({"error": str(e)}))
+                delivered=[]; settled=[]; failed=[]
+                skipped=dict(selection["skipped"])
+                for tid in selection["task_ids"]:
+                    snap = queue.claim_notification(tid)
+                    if snap is None:
+                        # Lost the race with a concurrent delivery
+                        # (or it settled since selection): never
+                        # double-send.
+                        task = queue.get(tid)
+                        skipped[tid] = "already_notified" if task \
+                            and getattr(task, "notified", False) \
+                            else "in_progress"
+                        continue
+                    channels = getattr(notifier, "configured_channels",
+                                       None)
+                    if not notifier or (channels is not None
+                                        and not list(channels)):
+                        # No channel configured: nothing to send,
+                        # settle so archiving unblocks -- reported
+                        # as settled, never as delivered.
+                        queue.complete_notification(tid)
+                        settled.append(tid); outcome="settled"
+                    else:
+                        try:
+                            sent = deliver_task_finished(notifier, snap)
+                        except Exception:
+                            sent = False
+                        if sent:
+                            queue.complete_notification(tid)
+                            delivered.append(tid); outcome="delivered"
+                        else:
+                            queue.fail_notification(tid)
+                            failed.append(tid); outcome="failed"
+                    queue.record_event(
+                        "notification_retry", tid,
+                        worker=snap.claimed_by,
+                        detail={"outcome": outcome,
+                                "trigger": "owner_maintenance"})
+                attempted = set(delivered) | set(settled) | set(failed)
+                retried = [tid for tid in selection["task_ids"]
+                           if tid in attempted]
+                result = {"ok": True, "retried": retried,
+                          "delivered": delivered, "settled": settled,
+                          "failed": failed, "skipped": skipped,
+                          "pending_count":
+                              queue.notification_pending_count()}
+                if retried:
+                    try:
+                        persist()
+                    except Exception:
+                        # The sends already happened and cannot be
+                        # rolled back; say so instead of reporting
+                        # a clean success the disk does not have.
+                        # After a restart the still-pending flags
+                        # resend (at-least-once).
+                        result["ok"] = False
+                        result["error"] = (
+                            "persistence failed; delivered "
+                            "notifications may be resent after restart")
+                        return self._send(
+                            500, json.dumps(result, ensure_ascii=False))
+                self._send(200, json.dumps(result, ensure_ascii=False))
             elif path in ("/api/maintenance/archive",
                           "/api/maintenance/unarchive"):
                 # Owner-only maintenance: archiving retires terminal

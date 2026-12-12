@@ -163,17 +163,27 @@ def decode(raw):
         raise ValueError("invalid protocol message")
     return msg
 
-def claim_msg(task_id, worker, max_concurrency=None):
+def claim_msg(task_id, worker, max_concurrency=None,
+              weekly_free_quota_percent=None,
+              weekly_free_quota_resets_at=None):
     msg = {"protocol": PROTOCOL_VERSION, "type": "claim",
            "task_id": task_id, "worker": worker, "ts": time.time()}
     if max_concurrency is not None: msg["max_concurrency"] = max_concurrency
+    if weekly_free_quota_percent is not None:
+        msg["weekly_free_quota_percent"] = weekly_free_quota_percent
+    if weekly_free_quota_resets_at is not None:
+        msg["weekly_free_quota_resets_at"] = weekly_free_quota_resets_at
     return msg
 def register_msg(worker, capabilities=None, tools=None, model_tier=None,
-                 cost_level=None, max_concurrency=None):
+                 cost_level=None, max_concurrency=None,
+                 weekly_free_quota_percent=None,
+                 weekly_free_quota_resets_at=None):
     msg = {"protocol": PROTOCOL_VERSION, "type": "register", "worker": worker,
            "capabilities": list(capabilities or []), "ts": time.time()}
     for k, v in (("tools", tools), ("model_tier", model_tier),
-                 ("cost_level", cost_level), ("max_concurrency", max_concurrency)):
+                 ("cost_level", cost_level), ("max_concurrency", max_concurrency),
+                 ("weekly_free_quota_percent", weekly_free_quota_percent),
+                 ("weekly_free_quota_resets_at", weekly_free_quota_resets_at)):
         if v is not None: msg[k] = v
     return msg
 def heartbeat_msg(task_id, worker, progress=None, claim_id=""):
@@ -380,7 +390,11 @@ def _apply_message_locked(queue, msg):
         queue.register_worker(msg.get("worker","anon"), msg.get("capabilities"),
                               tools=msg.get("tools"), model_tier=msg.get("model_tier"),
                               cost_level=msg.get("cost_level"),
-                              max_concurrency=msg.get("max_concurrency"))
+                              max_concurrency=msg.get("max_concurrency"),
+                              weekly_free_quota_percent=msg.get(
+                                  "weekly_free_quota_percent"),
+                              weekly_free_quota_resets_at=msg.get(
+                                  "weekly_free_quota_resets_at"))
         return None, False
     t = queue.get(msg.get("task_id", ""))
     if t is None:
@@ -436,7 +450,10 @@ def _apply_message_locked(queue, msg):
         # hint: the web hub stamps the identity ceiling here, and a
         # lower caller value must be honoured too.
         t, _holds, _reason = queue.claim_task(
-            t.id, worker, caps, max_concurrency=msg.get("max_concurrency"))
+            t.id, worker, caps, max_concurrency=msg.get("max_concurrency"),
+            weekly_free_quota_percent=msg.get("weekly_free_quota_percent"),
+            weekly_free_quota_resets_at=msg.get(
+                "weekly_free_quota_resets_at"))
     elif typ == "heartbeat":
         # Liveness ping: only the claiming worker of a running task may
         # refresh it; a late/stale ping is a harmless no-op. Any accepted

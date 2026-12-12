@@ -9,6 +9,10 @@ MAX_TASKS = 10000            # stored-task quota; creation past it -> 429
 MAX_WORKERS = 256            # registered-worker quota
 MAX_PROCESSED_KEYS = 50000   # result idempotency keys kept (oldest evicted)
 PRIORITY_MIN, PRIORITY_MAX = -1000, 1000  # clamp: no priority starvation
+QUOTA_HIGH_PERCENT = 50       # weekly free quota >= this = high tier
+QUOTA_YIELD_FRESH_SEC = 900   # high-quota worker seen this recently gets first claim
+QUOTA_REPORT_MAX_AGE_SEC = 7 * 86400  # older/reset-passed report = unknown, ask again
+QUOTA_URGENT_PRIORITY = 900   # owner-marked urgent tasks bypass quota yielding
 # ===== 配置区结束 =====
 import copy, json, math, threading, time, uuid
 from .identity import valid_worker_name
@@ -30,6 +34,45 @@ def normalize_ledger(ledger, default):
     if ledger is None: return default()
     if not isinstance(ledger, dict): raise ValueError("ledger must be an object")
     return {**default(), **ledger}
+def validate_weekly_quota(percent=None, resets_at=None):
+    """Validate a worker's self-reported weekly free quota.
+
+    percent is remaining free quota 0-100 (None = not reported / keep
+    the registered value); resets_at is epoch seconds. Strict types:
+    bool/str/NaN/inf are caller errors, never silently coerced -- a
+    coerced 0 would starve a worker, a coerced 100 would let an
+    exhausted account burn paid quota first.
+    """
+    if percent is not None:
+        if isinstance(percent, bool) or not isinstance(percent, (int, float)) \
+                or not math.isfinite(percent) or not 0 <= percent <= 100:
+            raise ValueError("weekly_free_quota_percent must be a number 0-100")
+    if resets_at is not None:
+        if isinstance(resets_at, bool) or not isinstance(resets_at, (int, float)) \
+                or not math.isfinite(resets_at) or resets_at < 0:
+            raise ValueError("weekly_free_quota_resets_at must be epoch seconds")
+    return percent, resets_at
+
+def quota_tier(worker, now=None):
+    """high (>=50% weekly free left) / low (>0) / exhausted (0) /
+    unknown (never reported, report older than a week, or reset time
+    already passed -- the lead must ask that worker again)."""
+    now = time.time() if now is None else now
+    pct = (worker or {}).get("weekly_free_quota_percent")
+    if isinstance(pct, bool) or not isinstance(pct, (int, float)) \
+            or not math.isfinite(pct) or not 0 <= pct <= 100:
+        return "unknown"
+    reported = (worker or {}).get("quota_reported_at") or 0
+    if not reported or now - reported > QUOTA_REPORT_MAX_AGE_SEC:
+        return "unknown"
+    resets = (worker or {}).get("weekly_free_quota_resets_at")
+    if isinstance(resets, (int, float)) and not isinstance(resets, bool) \
+            and resets and resets <= now:
+        return "unknown"
+    if pct >= QUOTA_HIGH_PERCENT: return "high"
+    if pct > 0: return "low"
+    return "exhausted"
+
 def normalize_budget(budget):
     if budget is None: return {}
     if not isinstance(budget, dict): raise ValueError("budget must be an object")
@@ -285,6 +328,50 @@ class Task:
     # (delivery confirmed) clears it. A fresh claim also clears it:
     # that attempt's notification is a new one.
     notification_recovery_pending: bool = False
+
+def _scc_units(order, edges):
+    """Strongly connected components of `order` under `edges`.
+
+    A dependency cycle is one atomic unit for archive/unarchive:
+    its members can only move together, so both operations group
+    candidates into these units first (a self-loop is a unit of
+    one). Members keep `order` position; units are sorted by their
+    earliest member, which is the candidate priority both
+    operations schedule by. Iterative Kosaraju: candidate sets can
+    hold MAX_TASKS ids, past any recursion limit.
+    """
+    nodes=list(order); node_set=set(nodes)
+    fwd={n:[m for m in edges.get(n, ()) if m in node_set] for n in nodes}
+    rev={n:[] for n in nodes}
+    for n, targets in fwd.items():
+        for m in targets: rev[m].append(n)
+    visited=set(); finish=[]
+    for root in nodes:
+        if root in visited: continue
+        stack=[(root, iter(fwd[root]))]; visited.add(root)
+        while stack:
+            node, targets=stack[-1]
+            advanced=False
+            for nxt in targets:
+                if nxt not in visited:
+                    visited.add(nxt)
+                    stack.append((nxt, iter(fwd[nxt])))
+                    advanced=True; break
+            if not advanced:
+                finish.append(node); stack.pop()
+    index={n:i for i, n in enumerate(nodes)}
+    assigned=set(); units=[]
+    for root in reversed(finish):
+        if root in assigned: continue
+        unit=[]; stack=[root]; assigned.add(root)
+        while stack:
+            node=stack.pop(); unit.append(node)
+            for nxt in rev[node]:
+                if nxt not in assigned:
+                    assigned.add(nxt); stack.append(nxt)
+        units.append(sorted(unit, key=index.__getitem__))
+    units.sort(key=lambda unit: index[unit[0]])
+    return units
 
 class TaskQueue:
     """Thread-safe task queue with dependency gating, event trace, dedup."""
@@ -563,7 +650,9 @@ class TaskQueue:
             t.progress_ledger={**default_progress_ledger(),
                                **t.progress_ledger,"stalled":False}
         self.record_event("task_claimed",t.id,worker=worker)
-    def claim_task(self, tid, worker, capabilities=None, max_concurrency=None):
+    def claim_task(self, tid, worker, capabilities=None, max_concurrency=None,
+                   weekly_free_quota_percent=None,
+                   weekly_free_quota_resets_at=None):
         """Atomically claim one task by id (direct claim message).
 
         capabilities=None means "use the registered capability card";
@@ -582,6 +671,8 @@ class TaskQueue:
                 type(max_concurrency) is not int
                 or not 1 <= max_concurrency <= 32):
             raise ValueError("max_concurrency must be between 1 and 32")
+        validate_weekly_quota(weekly_free_quota_percent,
+                              weekly_free_quota_resets_at)
         with self._lock:
             t=self._tasks.get(tid)
             if t is None:
@@ -635,9 +726,18 @@ class TaskQueue:
                 self.record_event("task_claim_rejected",t.id,worker=worker,
                                   detail={"reason":"max_concurrency"})
                 return t,False,"max_concurrency"
+            self._update_quota_locked(worker, weekly_free_quota_percent,
+                                      weekly_free_quota_resets_at)
+            reason=self._quota_yield_reason_locked(worker, t)
+            if reason:
+                self.record_event("task_claim_rejected",t.id,worker=worker,
+                                  detail={"reason":reason})
+                return t,False,reason
             self._claim_locked(t,worker)
             return t,True,None
-    def claim_next(self, worker, capabilities=None, max_concurrency=None):
+    def claim_next(self, worker, capabilities=None, max_concurrency=None,
+                   weekly_free_quota_percent=None,
+                   weekly_free_quota_resets_at=None):
         """Atomically claim the next ready task for a worker, or None.
 
         Capacity check, task selection and the status change happen in
@@ -656,6 +756,8 @@ class TaskQueue:
                 type(max_concurrency) is not int
                 or not 1 <= max_concurrency <= 32):
             raise ValueError("max_concurrency must be between 1 and 32")
+        validate_weekly_quota(weekly_free_quota_percent,
+                              weekly_free_quota_resets_at)
         with self._lock:
             if not valid_worker_name(worker): return None
             if capabilities is None:
@@ -668,10 +770,16 @@ class TaskQueue:
                 limit=min(limit, max_concurrency)
             if self._active_count_locked(worker)>=limit:
                 return None
-            ready=self._ready_locked(caps)
-            if not ready: return None
-            t=ready[0]; self._claim_locked(t,worker)
-            return t
+            self._update_quota_locked(worker, weekly_free_quota_percent,
+                                      weekly_free_quota_resets_at)
+            # Quota-first dispatch: skip tasks a fresh high-quota
+            # collaborator can take (they poll within minutes), but
+            # still claim tasks only this worker is eligible for.
+            for t in self._ready_locked(caps):
+                if not self._quota_yield_reason_locked(worker, t):
+                    self._claim_locked(t,worker)
+                    return t
+            return None
     def snapshot(self):
         """One consistent deep copy of tasks/workers/events/processed keys.
 
@@ -734,6 +842,9 @@ class TaskQueue:
         a key) re-triggers delivery instead of the failure being
         recorded as delivered. Only complete_notification settles
         it. Worker parity: a failed send writes no notified record.
+        Recovery no longer depends on that replay alone: the
+        owner maintenance retry (pending_notifications + the web
+        retry-notifications route) resends without the client.
         """
         with self._lock:
             t=self._tasks.get(tid)
@@ -742,10 +853,117 @@ class TaskQueue:
                     and not getattr(t, "notified", False):
                 t.notification_recovery_pending=True
             self._notification_claims.discard(tid)
+    def notification_pending_count(self):
+        """Active done/failed tasks whose notification is undelivered."""
+        with self._lock:
+            return sum(1 for t in self._tasks.values()
+                       if t.status in (TaskStatus.DONE, TaskStatus.FAILED)
+                       and not getattr(t, "notified", False))
+    def pending_notifications(self, task_ids=None, limit=None):
+        """Undelivered terminal notifications, for owner retry.
 
+        task_ids=None selects every active done/failed task with
+        `notified` clear, oldest finished first; an explicit list
+        keeps input order and reports a skip reason per ineligible
+        id (not_found / archived / not_terminal /
+        notification_not_required for canceled / already_notified
+        / in_progress / limit). At most `limit` candidates are
+        returned either way. Selection only: the caller claims
+        each candidate with claim_notification before sending, so
+        a concurrent delivery still wins exactly once, and no
+        task state changes here.
+        """
+        if limit is None:
+            limit=min(1000, MAX_TASKS)
+        if type(limit) is not int or not 1<=limit<=MAX_TASKS:
+            raise ValueError(f"limit must be between 1 and {MAX_TASKS}")
+        explicit=task_ids is not None
+        if explicit:
+            if not isinstance(task_ids,(list,tuple)) \
+                    or len(task_ids)>MAX_TASKS \
+                    or any(not isinstance(t,str) or not t for t in task_ids):
+                raise ValueError("task_ids must be a list of task ids")
+            task_ids=list(dict.fromkeys(task_ids))
+        with self._lock:
+            if explicit:
+                order=list(task_ids)
+            else:
+                order=[t.id for t in sorted(
+                    (t for t in self._tasks.values()
+                     if t.status in (TaskStatus.DONE, TaskStatus.FAILED)
+                     and not getattr(t, "notified", False)),
+                    key=lambda t:(t.finished_at or t.created_at,t.id))]
+            candidates=[]; skipped={}
+            for tid in order:
+                t=self._tasks.get(tid)
+                if t is None:
+                    reason="archived" if tid in self._archived \
+                        else "not_found"
+                elif t.status==TaskStatus.CANCELED:
+                    reason="notification_not_required"
+                elif t.status not in (TaskStatus.DONE, TaskStatus.FAILED):
+                    reason="not_terminal"
+                elif getattr(t, "notified", False):
+                    reason="already_notified"
+                elif tid in self._notification_claims:
+                    reason="in_progress"
+                elif len(candidates)>=limit:
+                    reason="limit"
+                else:
+                    candidates.append(tid); continue
+                if explicit:
+                    skipped[tid]=reason
+                elif reason=="limit":
+                    break  # bulk excess is simply left pending
+            return {"task_ids":candidates, "skipped":skipped,
+                    "pending_count":self.notification_pending_count()}
+
+    # ---- weekly free-quota dispatch ----
+    def _update_quota_locked(self, worker, percent, resets_at):
+        if percent is None and resets_at is None: return
+        w=self._workers.get(worker)
+        if w is None: return
+        now=time.time()
+        if percent is not None:
+            w["weekly_free_quota_percent"]=percent
+            w["quota_reported_at"]=now
+        if resets_at is not None:
+            w["weekly_free_quota_resets_at"]=resets_at
+        w["last_seen"]=now
+    def _quota_yield_reason_locked(self, worker, task):
+        """None = may claim; else why this worker must yield.
+
+        Spend collaborators' weekly free quota first: an exhausted
+        worker claims nothing (non-urgent); a low/unknown worker
+        yields a task to a high-quota (>=50% free left) worker who
+        was seen within QUOTA_YIELD_FRESH_SEC, has a free slot, and
+        holds the task's required capabilities. High-quota workers
+        never yield; urgent tasks (priority>=900, owner-marked)
+        bypass yielding so work never stalls waiting for quota.
+        """
+        if (getattr(task, "priority", 0) or 0) >= QUOTA_URGENT_PRIORITY:
+            return None
+        now=time.time()
+        tier=quota_tier(self._workers.get(worker) or {}, now)
+        if tier == "exhausted": return "quota_exhausted"
+        if tier == "high": return None
+        required=set(getattr(task, "required_capabilities", []) or [])
+        for name, other in self._workers.items():
+            if name == worker: continue
+            if quota_tier(other, now) != "high": continue
+            if now - (other.get("last_seen") or 0) > QUOTA_YIELD_FRESH_SEC:
+                continue
+            if self._active_count_locked(name) >= \
+                    self._max_concurrency_locked(name):
+                continue
+            if required <= _stored_capability_set(other.get("capabilities")):
+                return "quota_priority"
+        return None
     # ---- collaborator registry ----
     def register_worker(self, name, capabilities=None, meta=None, tools=None,
-                        model_tier=None, cost_level=None, max_concurrency=None):
+                        model_tier=None, cost_level=None, max_concurrency=None,
+                        weekly_free_quota_percent=None,
+                        weekly_free_quota_resets_at=None):
         """Register/refresh a worker capability card.
 
         Card fields left as None keep their registered values; defaults are
@@ -757,6 +975,8 @@ class TaskQueue:
             # Strict int: 1.5 / true / "2" are caller errors, not 1.
             if type(max_concurrency) is not int or not 1<=max_concurrency<=32:
                 raise ValueError("max_concurrency must be between 1 and 32")
+        validate_weekly_quota(weekly_free_quota_percent,
+                              weekly_free_quota_resets_at)
         now=time.time()
         with self._lock:
             is_new=name not in self._workers
@@ -770,6 +990,11 @@ class TaskQueue:
             if model_tier is not None: w["model_tier"]=str(model_tier)
             if cost_level is not None: w["cost_level"]=str(cost_level)
             if max_concurrency is not None: w["max_concurrency"]=max_concurrency
+            if weekly_free_quota_percent is not None:
+                w["weekly_free_quota_percent"]=weekly_free_quota_percent
+                w["quota_reported_at"]=now
+            if weekly_free_quota_resets_at is not None:
+                w["weekly_free_quota_resets_at"]=weekly_free_quota_resets_at
             w.setdefault("capabilities",[]); w.setdefault("tools",[])
             w.setdefault("model_tier","unknown"); w.setdefault("cost_level","unknown")
             w.setdefault("max_concurrency",1)
@@ -784,6 +1009,10 @@ class TaskQueue:
         out.setdefault("capabilities",[]); out.setdefault("tools",[])
         out.setdefault("model_tier","unknown"); out.setdefault("cost_level","unknown")
         out.setdefault("max_concurrency",1); out.setdefault("meta",{})
+        out.setdefault("weekly_free_quota_percent",None)
+        out.setdefault("weekly_free_quota_resets_at",None)
+        out.setdefault("quota_reported_at",None)
+        out["quota_tier"]=quota_tier(out, now)
         out["active_count"]=sum(1 for t in self._tasks.values()
                                 if t.status==TaskStatus.RUNNING and t.claimed_by==w["name"])
         out["online"]=now-w.get("last_seen",0)<=WORKER_ONLINE_SEC
@@ -815,11 +1044,18 @@ class TaskQueue:
                 w={"name":name,"registered_at":time.time(),
                    "capabilities":[],"tools":[],"model_tier":"unknown",
                    "cost_level":"unknown","max_concurrency":1,"meta":{},
+                   "weekly_free_quota_percent":None,
+                   "weekly_free_quota_resets_at":None,
+                   "quota_reported_at":None,
                    "tasks_done":0,"tasks_failed":0}
                 self._workers[name]=w
             w["last_seen"]=time.time()
             return True
     def workers(self, online_sec=WORKER_ONLINE_SEC):
+        """Worker cards in dispatch order: high weekly-free-quota
+        first, then low, unknown (ask them), exhausted last; within
+        a tier more quota first. The lead reads this order to assign
+        work to whoever still has free quota."""
         now=time.time()
         with self._lock:
             out=[]
@@ -827,6 +1063,11 @@ class TaskQueue:
                 d=self._worker_dict_locked(w, now)
                 d["online"]=now-w.get("last_seen",0)<=online_sec
                 out.append(d)
+            rank={"high":0,"low":1,"unknown":2,"exhausted":3}
+            out.sort(key=lambda d: (rank[d["quota_tier"]],
+                                    -(d["weekly_free_quota_percent"] or 0),
+                                    not d["online"], d["name"]))
+            for i, d in enumerate(out): d["dispatch_rank"]=i+1
             return out
     # ---- owner / maintenance operations ----
     def archive_terminal(self, limit=None, task_ids=None):
@@ -850,6 +1091,19 @@ class TaskQueue:
         unarchive_tasks restores them. Returns
         {"archived":[ids], "skipped":{id:reason}}; in bulk mode
         (no task_ids) ineligible tasks are simply passed over.
+
+        A terminal dependency cycle is ONE atomic unit under
+        `limit`: candidates are grouped into strongly connected
+        units (see _scc_units) and scheduled in candidate order,
+        where archiving a unit also requires archiving every
+        eligible dependent that must precede it (its closure).
+        A unit whose closure does not fit the remaining limit is
+        skipped WHOLE -- never truncated, which would strand the
+        remaining members depending on an archived task -- and
+        later, smaller units may still archive. A unit depended
+        on by an active task outside the eligible candidates
+        (pending, notification-pending, or not in an explicit
+        batch) stays put however large the limit.
         """
         if limit is None:
             limit=min(1000, MAX_TASKS)
@@ -870,71 +1124,118 @@ class TaskQueue:
                     (t for t in self._tasks.values()
                      if t.status in TERMINAL_STATUSES),
                     key=lambda t:(t.finished_at or t.created_at,t.id))]
-            def depended_ids():
-                return {d for x in self._tasks.values()
-                        for d in (x.depends_on or [])}
-            def reason(tid, depended):
+            def base_reason(tid):
                 t=self._tasks.get(tid)
                 if t is None:
                     return "already_archived" if tid in self._archived \
                         else "not_found"
                 if t.status not in TERMINAL_STATUSES:
                     return "not_terminal"
-                if tid in depended:
-                    return "depended_on"
                 if t.status in (TaskStatus.DONE,TaskStatus.FAILED) and (
                         not getattr(t,"notified",False)
                         or getattr(t,"notification_recovery_pending",False)
                         or tid in self._notification_claims):
                     return "notification_pending"
                 return None
-            archived=[]
-            def move(tid):
-                t=self._tasks.pop(tid); self._archived[tid]=t
-                archived.append(tid); remaining.remove(tid)
-                self.record_event("task_archived",tid,
-                                  detail={"status":t.status.value})
-            # Passes: archiving a terminal dependent frees its
-            # parent in the same call, while a parent still
-            # depended on by a remaining active task stays put.
-            while remaining and len(archived)<limit:
-                progress=False
-                depended=depended_ids()
-                for tid in list(remaining):
-                    if len(archived)>=limit: break
-                    if reason(tid, depended) is not None: continue
-                    move(tid); progress=True
-                if progress or len(archived)>=limit: continue
-                # No pass progress: a terminal dependency cycle
-                # (dispatcher cycle-failures depend on each other)
-                # would deadlock the passes forever. Archive a
-                # closed set instead: candidates otherwise eligible
-                # whose every active dependent is also in the set,
-                # pruned until closed. A candidate depended on by
-                # anything outside the set (pending task, explicit
-                # non-candidate, notification-pending terminal)
-                # prunes itself and, transitively, its parents.
-                dependents={}
-                for x in self._tasks.values():
-                    for dep in (x.depends_on or []):
-                        dependents.setdefault(dep, set()).add(x.id)
-                closed={tid for tid in remaining
-                        if reason(tid, set()) is None}
-                changed=True
-                while changed:
-                    changed=False
-                    for tid in list(closed):
-                        if not dependents.get(tid, set()) <= closed:
-                            closed.discard(tid); changed=True
-                if not closed: break
-                for tid in list(remaining):
-                    if len(archived)>=limit: break
-                    if tid in closed: move(tid)
+            eligible=[tid for tid in remaining if base_reason(tid) is None]
+            eligible_set=set(eligible)
+            dependents={}
+            for x in self._tasks.values():
+                for dep in (x.depends_on or []):
+                    dependents.setdefault(dep, set()).add(x.id)
+            units=_scc_units(eligible, {
+                tid:[d for d in (self._tasks[tid].depends_on or [])
+                     if d in eligible_set] for tid in eligible})
+            unit_of={tid:ui for ui, unit in enumerate(units)
+                     for tid in unit}
+            # Direct prerequisites of a unit: eligible dependent
+            # units that must archive before it. A dependent that
+            # is active but not an eligible candidate blocks the
+            # unit outright -- it cannot be archived away first.
+            prereq_units=[]; blocked=[]
+            for ui, unit in enumerate(units):
+                members=set(unit); pre=set(); is_blocked=False
+                for tid in unit:
+                    for dependent in dependents.get(tid, ()):
+                        if dependent in members: continue
+                        if dependent in eligible_set:
+                            pre.add(unit_of[dependent])
+                        else:
+                            is_blocked=True
+                prereq_units.append(pre); blocked.append(is_blocked)
+            archived=[]; archived_units=set(); limit_skipped=set()
+            slots=limit
+            def closure(ui):
+                """(kind, unit_set, size): everything that must
+                archive for unit ui, itself included. kind is
+                "blocked" (an ineligible dependent stands in the
+                way), "limit" (closure exceeds the remaining
+                limit; search stops early), or "ok"."""
+                seen=set(); stack=[ui]; size=0
+                while stack:
+                    u=stack.pop()
+                    if u in seen or u in archived_units: continue
+                    if blocked[u]: return "blocked", seen, size
+                    seen.add(u); size+=len(units[u])
+                    if size>slots: return "limit", seen, size
+                    stack.extend(prereq_units[u]-seen)
+                return "ok", seen, size
+            # Units are already in candidate priority order; a
+            # unit selected here takes its whole closure with it,
+            # so a later independent task can never steal the
+            # quota an earlier cycle needed to move whole.
+            for ui in range(len(units)):
+                if ui in archived_units: continue
+                kind, members, size=closure(ui)
+                if kind=="blocked": continue
+                if kind=="limit":
+                    limit_skipped.add(ui); continue
+                # Archive the closure dependent-first (a unit
+                # before the units it depends on), priority order
+                # breaking ties; the cycle itself moves whole.
+                indegree={u:0 for u in members}
+                before={u:[] for u in members}
+                for u in members:
+                    for pre in prereq_units[u] & members:
+                        before[pre].append(u); indegree[u]+=1
+                ready=sorted(u for u in members if not indegree[u])
+                while ready:
+                    u=ready.pop(0)
+                    for tid in units[u]:
+                        t=self._tasks.pop(tid); self._archived[tid]=t
+                        archived.append(tid)
+                        self.record_event("task_archived",tid,
+                                          detail={"status":t.status.value})
+                    archived_units.add(u)
+                    for nxt in before[u]:
+                        indegree[nxt]-=1
+                        if not indegree[nxt]:
+                            ready.append(nxt); ready.sort()
+                slots-=size
             skipped={}
             if explicit:
-                depended=depended_ids()
+                archived_set=set(archived)
                 for tid in remaining:
-                    skipped[tid]=reason(tid, depended) or "limit"
+                    if tid in archived_set: continue
+                    reason=base_reason(tid)
+                    if reason is None:
+                        ui=unit_of[tid]
+                        # A limit-skipped unit reports "limit" --
+                        # its members depend on each other, which
+                        # must not mask the real cause -- unless an
+                        # ineligible active dependent also stands
+                        # in the way, which is depended_on.
+                        outside=[d for d in dependents.get(tid, ())
+                                 if d in self._tasks
+                                 and d not in eligible_set]
+                        if ui in limit_skipped and not outside:
+                            reason="limit"
+                        elif any(d in self._tasks
+                                 for d in dependents.get(tid, ())):
+                            reason="depended_on"
+                        else:
+                            reason="limit"
+                    skipped[tid]=reason
             # Counts captured in this same critical section as the
             # move, so a response built from them can never mix a
             # pre-move active count with a post-restore archived
@@ -961,6 +1262,17 @@ class TaskQueue:
         task_ids [A, B, C] where B depends on A, both hubs restore
         A and C (round 1) and skip B for quota, never A then the
         newly-unblocked B ahead of C.
+
+        An archived dependency cycle is ONE atomic unit in that
+        order: when the complete cycle is in the batch it
+        restores together (its depth comes from dependencies
+        outside the cycle), and quota that cannot take the whole
+        cycle skips it whole with reason "quota" while smaller
+        later units may still restore. An archived dependency
+        outside the batch -- including the missing half of a
+        cycle -- still blocks the whole unit with
+        "dependency_archived", as does a dependency unit skipped
+        for quota.
         """
         if not isinstance(task_ids,(list,tuple)) \
                 or len(task_ids)>MAX_TASKS \
@@ -968,30 +1280,69 @@ class TaskQueue:
             raise ValueError("task_ids must be a list of task ids")
         task_ids=list(dict.fromkeys(task_ids))
         with self._lock:
-            restored=[]; remaining=list(task_ids)
-            # One round per pass: eligibility is judged against the
-            # archived set as the round STARTS, so a dependency
-            # restored this round unblocks its dependents only in
-            # the next round (the depth rule above), while input
-            # order is preserved within the round.
-            while remaining and len(self._tasks)<MAX_TASKS:
-                eligible=[tid for tid in remaining
-                          if tid in self._archived
-                          and not any(d in self._archived
-                                      for d in (self._archived[tid]
-                                                .depends_on or []))]
-                if not eligible: break
-                for tid in eligible:
-                    if len(self._tasks)>=MAX_TASKS: break
+            batch=[tid for tid in task_ids if tid in self._archived]
+            batch_set=set(batch)
+            units=_scc_units(batch, {
+                tid:[d for d in (self._archived[tid].depends_on or [])
+                     if d in batch_set] for tid in batch})
+            unit_of={tid:ui for ui, unit in enumerate(units)
+                     for tid in unit}
+            dep_units=[]; external_blocked=[]
+            for ui, unit in enumerate(units):
+                deps=set(); is_blocked=False
+                for tid in unit:
+                    for dep in (self._archived[tid].depends_on or []):
+                        if dep in batch_set:
+                            if unit_of[dep]!=ui: deps.add(unit_of[dep])
+                        elif dep in self._archived:
+                            is_blocked=True
+                dep_units.append(deps); external_blocked.append(is_blocked)
+            # Depth (round) per unit over the condensation DAG,
+            # Kahn order; None when an archived dependency outside
+            # the batch blocks the unit or anything it rests on.
+            depth=[None]*len(units)
+            waiting=[set(deps) for deps in dep_units]
+            dependents_of=[[] for _ in units]
+            for ui, deps in enumerate(dep_units):
+                for dep in deps: dependents_of[dep].append(ui)
+            ready=[ui for ui in range(len(units)) if not waiting[ui]]
+            while ready:
+                ui=ready.pop(0)
+                if not external_blocked[ui] and all(
+                        depth[dep] is not None for dep in dep_units[ui]):
+                    depth[ui]=1+max(
+                        (depth[dep] for dep in dep_units[ui]), default=0)
+                for nxt in dependents_of[ui]:
+                    waiting[nxt].discard(ui)
+                    if not waiting[nxt]: ready.append(nxt)
+            order=sorted(range(len(units)),
+                         key=lambda ui:(depth[ui] is None,
+                                        depth[ui] or 0, ui))
+            restored=[]; restored_units=set(); quota_skipped=set()
+            slots=MAX_TASKS-len(self._tasks)
+            for ui in order:
+                if depth[ui] is None: continue
+                if not dep_units[ui]<=restored_units:
+                    continue  # dependency unit quota-skipped
+                if len(units[ui])>slots:
+                    quota_skipped.add(ui); continue
+                for tid in units[ui]:
                     t=self._archived.pop(tid); self._tasks[tid]=t
-                    restored.append(tid); remaining.remove(tid)
+                    restored.append(tid)
                     self.record_event("task_unarchived",tid,
                                       detail={"status":t.status.value})
+                restored_units.add(ui); slots-=len(units[ui])
             skipped={}
-            for tid in remaining:
+            restored_set=set(restored)
+            for tid in task_ids:
+                if tid in restored_set: continue
                 if tid not in self._archived:
                     skipped[tid]="not_archived" if tid in self._tasks \
                         else "not_found"
+                elif unit_of[tid] in quota_skipped:
+                    # Members depend on each other; that must not
+                    # mask the quota cause as dependency_archived.
+                    skipped[tid]="quota"
                 elif any(d in self._archived
                          for d in (self._archived[tid].depends_on or [])):
                     skipped[tid]="dependency_archived"

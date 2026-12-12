@@ -7,10 +7,11 @@ import { CoordinatorHub } from "../src/worker.js";
 // put() accepts an entries object, list/delete work by prefix/key list.
 // store.failPutWhen(entries) may be set to make matching puts throw.
 // Like the real SQLite-backed Durable Object, one key+value pair may
-// not exceed 2 MB: put() measures the JSON UTF-8 byte size of every
+// not exceed 8 MiB: put() measures the JSON UTF-8 byte size of every
 // single value (plus its key) and throws past the limit, so a commit
-// that would store an over-limit active set fails here too.
-const DO_KEY_VALUE_MAX_BYTES = 2000000;
+// that would store an over-limit active set fails here too. The
+// worker budgets the active set 64 KiB under this cap.
+const DO_KEY_VALUE_MAX_BYTES = 8 * 1024 * 1024;
 const storedPairBytes = (key, value) => new TextEncoder()
   .encode(key + JSON.stringify(value)).length;
 function makeState(store) {
@@ -26,7 +27,7 @@ function makeState(store) {
       for (const [key, value] of Object.entries(entries))
         if (storedPairBytes(key, value) > DO_KEY_VALUE_MAX_BYTES)
           throw new RangeError(
-            `key+value for ${key} exceeds the 2 MB Durable Object limit`);
+            `key+value for ${key} exceeds the 8 MiB Durable Object limit`);
       if (store.failPutWhen && store.failPutWhen(entries))
         throw new Error("injected storage failure");
       for (const [key, value] of Object.entries(entries))
@@ -2680,10 +2681,14 @@ test("cascade-failed dependents archive as notification-settled", async () => {
   } finally {
     globalThis.fetch = origFetch;
   }
-  // legacy cascade failure (no marker field; dependency_failed
-  // event is the evidence) archives too, while a directly failed
-  // task with an undelivered notification -- and a cascade task
-  // with an explicit recovery pending -- stay retained
+  // legacy cascade failure (no marker field, and NO
+  // dependency_failed event -- retention already expired it)
+  // recovers the marker from verifiable stored fields alone and
+  // archives, while genuinely undelivered notifications stay
+  // retained: a direct failure, an executor failure whose error
+  // merely mimics cascade wording (claimed_by still recorded),
+  // an unverifiable dependency error (names no real dependency),
+  // and a cascade task with an explicit recovery pending
   const base = { title: "t", prompt: "p", result: "", error: "",
     retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
     context: "", claimed_by: "", heartbeat_at: 0, priority: 0,
@@ -2691,10 +2696,17 @@ test("cascade-failed dependents archive as notification-settled", async () => {
     created_by: "anon", notified: false, status: "failed" };
   const store = new Map([
     ["tasks", [
-      { ...base, id: "legacy", error: "dependency x failed" },
+      { ...base, id: "legacy", depends_on: ["x"],
+        error: "dependency x failed" },
+      { ...base, id: "legacy-cycle", depends_on: ["legacy"],
+        error: "dependency cycle" },
       { ...base, id: "direct", error: "boom" },
+      { ...base, id: "executor", depends_on: ["x"],
+        claimed_by: "w", error: "dependency x failed" },
+      { ...base, id: "unverifiable", depends_on: ["y"],
+        error: "dependency x failed" },
       { ...base, id: "pending", cascade_failed: true,
-        notification_recovery_pending: true,
+        depends_on: ["x"], notification_recovery_pending: true,
         error: "dependency x failed" },
       // delivered (notified record) but the stored snapshot still
       // carries the recovery flag: settled wins, it archives
@@ -2702,18 +2714,27 @@ test("cascade-failed dependents archive as notification-settled", async () => {
         notification_recovery_pending: true, error: "boom" },
     ]],
     ["notified:settled", { task_id: "settled", ts: 2000 }],
-    ["events", [{ seq: 1, ts: 2000, type: "dependency_failed",
-      task_id: "legacy", worker: "", detail: { dependency: "x" } }]],
   ]);
   const h2 = new CoordinatorHub(makeState(store),
     { ALLOW_NO_AUTH: "1",
       NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
   h2.store = store;
   const arch2 = await (await post(h2, "/api/maintenance/archive",
-    { task_ids: ["legacy", "direct", "pending", "settled"] })).json();
-  assert.deepEqual(arch2.archived, ["legacy", "settled"]);
+    { task_ids: ["legacy", "legacy-cycle", "direct", "executor",
+                 "unverifiable", "pending", "settled"] })).json();
+  assert.deepEqual(arch2.archived,
+    ["legacy-cycle", "legacy", "settled"]);
   assert.deepEqual(arch2.skipped, { direct: "notification_pending",
+    executor: "notification_pending",
+    unverifiable: "notification_pending",
     pending: "notification_pending" });
+  // the recovered marker persisted into the archived body, so no
+  // later load re-derives (or loses) it
+  assert.equal(store.get("archived:legacy").cascade_failed, true);
+  assert.equal(store.get("archived:legacy-cycle").cascade_failed, true);
+  assert.equal(
+    store.get("tasks").find(t => t.id === "executor").cascade_failed,
+    false);
 });
 
 test("unarchive order matches Python rounds: A, B depends on A, C", async () => {
@@ -2729,13 +2750,13 @@ test("unarchive order matches Python rounds: A, B depends on A, C", async () => 
     created_by: "anon", notified: true, status: "done" };
   const store = new Map([
     ["tasks", [{ ...base, id: "active", status: "pending",
-      finished_at: 0, context: "x".repeat(700000) }]],
+      finished_at: 0, context: "x".repeat(2800000) }]],
     ["archived:a", { ...base, id: "a",
-      context: "x".repeat(600000) }],
+      context: "x".repeat(2400000) }],
     ["archived:b", { ...base, id: "b", depends_on: ["a"],
-      context: "x".repeat(600000) }],
+      context: "x".repeat(2400000) }],
     ["archived:c", { ...base, id: "c",
-      context: "x".repeat(600000) }],
+      context: "x".repeat(2400000) }],
     ["archived_count", 3],
   ]);
   const h = new CoordinatorHub(makeState(store),
@@ -2758,10 +2779,11 @@ test("unarchive never commits an over-limit active set", async () => {
     created_by: "anon", notified: true, status: "done" };
   const store = new Map([
     ["tasks", [{ ...base, id: "active", status: "pending",
-      finished_at: 0, context: "x".repeat(1800000) }]],
-    // big alone would push the single "tasks" value past 2 MB
+      finished_at: 0, context: "x".repeat(7200000) }]],
+    // big alone would push the single "tasks" value past the
+    // 8 MiB Durable Object single-value budget (with margin)
     ["archived:big", { ...base, id: "big",
-      context: "x".repeat(300000) }],
+      context: "x".repeat(1200000) }],
     ["archived:small", { ...base, id: "small", context: "" }],
     ["archived:child", { ...base, id: "child",
       depends_on: ["big"], context: "" }],
@@ -2827,4 +2849,457 @@ test("creating a dependent of an archived parent is refused", async () => {
   const missing = await post(h, "/api/tasks",
     { title: "orphan", prompt: "p", depends_on: ["missing"] });
   assert.equal(missing.status, 201);
+});
+
+test("terminal ring archives atomically; limit skips the whole ring", async () => {
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
+    context: "", claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "anon", notified: true, status: "done" };
+  const seed = (extra = []) => new Map([["tasks", [
+    { ...base, id: "r1", depends_on: ["r2"] },
+    { ...base, id: "r2", depends_on: ["r1"] },
+    { ...base, id: "solo" },
+    ...extra,
+  ]]]);
+  const hubOf = (store) => {
+    const h = new CoordinatorHub(makeState(store),
+      { ALLOW_NO_AUTH: "1" });
+    h.store = store;
+    return h;
+  };
+
+  // limit 1 cannot take the 2-ring: the whole ring is skipped
+  // (never one member), the later independent task still archives
+  let store = seed();
+  let h = hubOf(store);
+  let res = await (await post(h, "/api/maintenance/archive",
+    { task_ids: ["r1", "r2", "solo"], limit: 1 })).json();
+  assert.deepEqual(res.archived, ["solo"]);
+  assert.deepEqual(res.skipped, { r1: "limit", r2: "limit" });
+  assert.deepEqual(store.get("tasks").map(t => t.id), ["r1", "r2"]);
+  assert.equal(store.has("archived:r1"), false);
+  // limit 2 takes the ring whole, in candidate order, with
+  // metadata beside each body
+  res = await (await post(h, "/api/maintenance/archive",
+    { task_ids: ["r1", "r2"], limit: 2 })).json();
+  assert.deepEqual(res.archived, ["r1", "r2"]);
+  assert.deepEqual(store.get("archived-meta:r1").depends_on, ["r2"]);
+  assert.equal(store.get("archived-meta:r1").status, "done");
+  assert.ok(store.get("archived-meta:r1").bytes > 0);
+  // and the ring restores atomically in one batch, deleting body
+  // and metadata together
+  res = await (await post(h, "/api/maintenance/unarchive",
+    { task_ids: ["r2", "r1"] })).json();
+  assert.deepEqual(res.restored, ["r2", "r1"]);
+  assert.equal(store.has("archived:r1"), false);
+  assert.equal(store.has("archived-meta:r1"), false);
+  assert.deepEqual(store.get("tasks").map(t => t.id), ["r2", "r1"]);
+
+  // a ring gating a parent: limit 2 archives the ring only,
+  // limit 3 archives ring then parent; limit 1 archives nothing
+  // (the ring does not fit and the parent is still depended on)
+  const ringParent = () => new Map([["tasks", [
+    { ...base, id: "parent" },
+    { ...base, id: "r1", depends_on: ["r2", "parent"] },
+    { ...base, id: "r2", depends_on: ["r1"] },
+  ]]]);
+  store = ringParent(); h = hubOf(store);
+  res = await (await post(h, "/api/maintenance/archive",
+    { task_ids: ["parent", "r1", "r2"], limit: 1 })).json();
+  assert.deepEqual(res.archived, []);
+  assert.deepEqual(res.skipped, { parent: "limit",
+    r1: "limit", r2: "limit" });
+  res = await (await post(h, "/api/maintenance/archive",
+    { task_ids: ["parent", "r1", "r2"], limit: 2 })).json();
+  assert.deepEqual(res.archived, ["r1", "r2"]);
+  assert.deepEqual(res.skipped, { parent: "limit" });
+  res = await (await post(h, "/api/maintenance/archive",
+    { task_ids: ["parent"] })).json();
+  assert.deepEqual(res.archived, ["parent"]);
+
+  // one notification-pending ring member blocks the whole ring
+  store = seed();
+  store.get("tasks")[0].notified = false;
+  h = hubOf(store);
+  res = await (await post(h, "/api/maintenance/archive",
+    { task_ids: ["r1", "r2"] })).json();
+  assert.deepEqual(res.archived, []);
+  assert.deepEqual(res.skipped, { r1: "notification_pending",
+    r2: "depended_on" });
+
+  // a self-dependency is a unit of one: archives and restores
+  store = new Map([["tasks", [
+    { ...base, id: "self", depends_on: ["self"] }]]]);
+  h = hubOf(store);
+  res = await (await post(h, "/api/maintenance/archive",
+    { task_ids: ["self"] })).json();
+  assert.deepEqual(res.archived, ["self"]);
+  res = await (await post(h, "/api/maintenance/unarchive",
+    { task_ids: ["self"] })).json();
+  assert.deepEqual(res.restored, ["self"]);
+});
+
+test("unarchive budgets from metadata, loads only selected bodies", async () => {
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
+    claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "anon", notified: true, status: "done" };
+  const bodyOf = (id, context, depends_on = []) =>
+    ({ ...base, id, context, depends_on });
+  const metaOf = (body) => ({ task_id: body.id, status: body.status,
+    depends_on: body.depends_on,
+    bytes: new TextEncoder().encode(JSON.stringify(body)).length });
+  // active ~7.9MB: ring (2 x 300KB) cannot fit whole under
+  // the 8 MiB-minus-margin budget, solo (10KB) can;
+  // child depends on an archived task outside the batch whose
+  // metadata alone proves it (no outside body is even seeded)
+  const ring1 = bodyOf("r1", "x".repeat(300000), ["r2"]);
+  const ring2 = bodyOf("r2", "x".repeat(300000), ["r1"]);
+  const solo = bodyOf("solo", "x".repeat(10000));
+  const child = bodyOf("child", "", ["outside"]);
+  const store = new Map([
+    ["tasks", [{ ...base, id: "active", status: "pending",
+      finished_at: 0, context: "x".repeat(7900000) }]],
+    ["archived:r1", ring1], ["archived-meta:r1", metaOf(ring1)],
+    ["archived:r2", ring2], ["archived-meta:r2", metaOf(ring2)],
+    ["archived:solo", solo], ["archived-meta:solo", metaOf(solo)],
+    ["archived:child", child], ["archived-meta:child", metaOf(child)],
+    ["archived-meta:outside", { task_id: "outside", status: "done",
+      depends_on: [], bytes: 100 }],
+    ["archived_count", 5],
+  ]);
+  const h = new CoordinatorHub(makeState(store),
+    { ALLOW_NO_AUTH: "1" });
+  h.store = store;
+  const gets = [];
+  const origGet = h.state.storage.get;
+  h.state.storage.get = async (k) => { gets.push(k); return origGet(k); };
+  const res = await (await post(h, "/api/maintenance/unarchive",
+    { task_ids: ["r1", "r2", "solo", "child"] })).json();
+  // ring skipped whole on bytes, child gated on the outside
+  // archive, solo restored -- all decided from metadata
+  assert.deepEqual(res.restored, ["solo"]);
+  assert.deepEqual(res.skipped, { r1: "storage_limit",
+    r2: "storage_limit", child: "dependency_archived" });
+  // every metadata read precedes every body read, and bodies of
+  // unselected tasks (ring, child, outside) are never loaded
+  const bodyGets = gets.filter(k =>
+    typeof k === "string" && k.startsWith("archived:"));
+  assert.deepEqual(bodyGets, ["archived:solo"]);
+  const metaGets = gets.filter(k =>
+    typeof k === "string" && k.startsWith("archived-meta:"));
+  assert.ok(gets.indexOf("archived:solo") >
+    Math.max(...metaGets.map(k => gets.lastIndexOf(k))));
+
+  // stale metadata (body no longer matches what was budgeted)
+  // aborts the batch whole with 409: nothing restored, archived
+  // body and metadata untouched
+  const stale = bodyOf("stale", "", ["other"]);
+  const store2 = new Map([
+    ["archived:stale", stale],
+    ["archived-meta:stale", { task_id: "stale", status: "done",
+      depends_on: [], bytes: 100 }],
+    ["archived_count", 1],
+  ]);
+  const h2 = new CoordinatorHub(makeState(store2),
+    { ALLOW_NO_AUTH: "1" });
+  h2.store = store2;
+  const refused = await post(h2, "/api/maintenance/unarchive",
+    { task_ids: ["stale"] });
+  assert.equal(refused.status, 409);
+  assert.equal(store2.has("archived:stale"), true);
+  assert.equal(store2.has("archived-meta:stale"), true);
+  assert.equal((store2.get("tasks") || []).length, 0);
+  assert.equal(store2.get("archived_count"), 1);
+
+  // a commit failure mid-transaction likewise restores nothing:
+  // archived body/metadata/counter survive for a clean retry
+  const okBody = bodyOf("ok", "");
+  const store3 = new Map([
+    ["archived:ok", okBody], ["archived-meta:ok", metaOf(okBody)],
+    ["archived_count", 1],
+  ]);
+  store3.failPutWhen = (entries) => "tasks" in entries;
+  const h3 = new CoordinatorHub(makeState(store3),
+    { ALLOW_NO_AUTH: "1" });
+  h3.store = store3;
+  await assert.rejects(post(h3, "/api/maintenance/unarchive",
+    { task_ids: ["ok"] }));
+  assert.equal(store3.has("archived:ok"), true);
+  assert.equal(store3.has("archived-meta:ok"), true);
+  assert.equal(store3.get("archived_count"), 1);
+  store3.failPutWhen = null;
+  const retry = await (await post(h3, "/api/maintenance/unarchive",
+    { task_ids: ["ok"] })).json();
+  assert.deepEqual(retry.restored, ["ok"]);
+  assert.equal(store3.has("archived-meta:ok"), false);
+});
+
+test("unarchive budget is the 8 MiB single-value cap with margin", async () => {
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
+    claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "anon", notified: true, status: "done" };
+  // 3MB active + 3MB archived = 6MB: past the old 2MB assumption,
+  // comfortably inside the SQLite 8 MiB single-value budget
+  const store = new Map([
+    ["tasks", [{ ...base, id: "active", status: "pending",
+      finished_at: 0, context: "x".repeat(3000000) }]],
+    ["archived:big", { ...base, id: "big",
+      context: "x".repeat(3000000) }],
+    ["archived_count", 1],
+  ]);
+  const h = new CoordinatorHub(makeState(store),
+    { ALLOW_NO_AUTH: "1" });
+  h.store = store;
+  const res = await (await post(h, "/api/maintenance/unarchive",
+    { task_ids: ["big"] })).json();
+  assert.deepEqual(res.restored, ["big"]);
+  assert.ok(storedPairBytes("tasks", store.get("tasks")) <=
+    DO_KEY_VALUE_MAX_BYTES);
+  assert.ok(storedPairBytes("tasks", store.get("tasks")) > 2000000);
+});
+
+test("webhook redirect is not delivery; owner retry resends alone", async () => {
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const W2 = "worker2-token-0123456789abcdef012";
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const w2 = { authorization: `Bearer ${W2}` };
+  const h = hub({ COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({ "muse-2": W2 }),
+    NOTIFY_WEBHOOK_URL: "https://notify.example/hook",
+    MAX_RETRIES: "0" });
+  const calls = [];
+  let mode = "redirect";
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    if (mode === "redirect")
+      return new Response("", { status: 302,
+        headers: { location: "https://elsewhere.example/hook" } });
+    if (mode === "busy") return new Response("busy", { status: 503 });
+    return new Response("ok");
+  };
+  try {
+    const a = await (await post(h, "/api/tasks",
+      { title: "A", prompt: "p" }, owner)).json();
+    await post(h, "/api/claim", {}, w2);
+    const msg = { type: "result", task_id: a.task.id, ok: true,
+      result: "done", idempotency_key: "redir-1" };
+    assert.equal((await post(h, "/api/message", msg, w2)).status, 200);
+    // exactly one POST, redirect manual, never followed to the
+    // Location target; 302 is not delivery
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://notify.example/hook");
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.redirect, "manual");
+    assert.equal(h.store.has("notified:" + a.task.id), false);
+    assert.equal(
+      h.store.has("notification-recovery:" + a.task.id), true);
+    let arch = await (await post(h, "/api/maintenance/archive",
+      { task_ids: [a.task.id] }, owner)).json();
+    assert.deepEqual(arch.skipped,
+      { [a.task.id]: "notification_pending" });
+
+    // retry maintenance is owner-only; a worker cannot trigger it
+    assert.equal((await post(h,
+      "/api/maintenance/retry-notifications", {}, w2)).status, 403);
+    assert.equal(calls.length, 1);
+    // owner retry while the webhook still fails: reported failed,
+    // task state/result/retries untouched (never re-executed)
+    mode = "busy";
+    let retry = await (await post(h,
+      "/api/maintenance/retry-notifications",
+      { task_ids: [a.task.id] }, owner)).json();
+    assert.deepEqual(retry.delivered, []);
+    assert.deepEqual(retry.failed, [a.task.id]);
+    assert.deepEqual(retry.retried, [a.task.id]);
+    assert.equal(retry.pending_count, 1);
+    let list = await (await get(h, "/api/tasks", owner)).json();
+    assert.equal(list.tasks[0].status, "done");
+    assert.equal(list.tasks[0].result, "done");
+    assert.equal(list.tasks[0].retries, 0);
+    assert.equal(h.store.has("notified:" + a.task.id), false);
+    // webhook recovers: bulk owner retry delivers, records, and
+    // only then does the task become archivable
+    mode = "ok";
+    retry = await (await post(h,
+      "/api/maintenance/retry-notifications", {}, owner)).json();
+    assert.deepEqual(retry.delivered, [a.task.id]);
+    assert.deepEqual(retry.failed, []);
+    assert.equal(retry.pending_count, 0);
+    assert.equal(h.store.has("notified:" + a.task.id), true);
+    assert.equal(
+      h.store.has("notification-recovery:" + a.task.id), false);
+    const attempts = calls.length;
+    retry = await (await post(h,
+      "/api/maintenance/retry-notifications",
+      { task_ids: [a.task.id, "missing"] }, owner)).json();
+    assert.deepEqual(retry.delivered, []);
+    assert.deepEqual(retry.skipped,
+      { [a.task.id]: "already_notified", missing: "not_found" });
+    assert.equal(calls.length, attempts);  // no duplicate send
+    arch = await (await post(h, "/api/maintenance/archive",
+      { task_ids: [a.task.id] }, owner)).json();
+    assert.deepEqual(arch.archived, [a.task.id]);
+    // archived / non-terminal skip reasons, validation parity
+    const b = await (await post(h, "/api/tasks",
+      { title: "B", prompt: "p" }, owner)).json();
+    retry = await (await post(h,
+      "/api/maintenance/retry-notifications",
+      { task_ids: [a.task.id, b.task.id] }, owner)).json();
+    assert.deepEqual(retry.skipped,
+      { [a.task.id]: "archived", [b.task.id]: "not_terminal" });
+    for (const bad of [{ limit: 0 }, { limit: 1.5 },
+        { task_ids: "x" }])
+      assert.equal((await post(h,
+        "/api/maintenance/retry-notifications", bad, owner)).status,
+        400, JSON.stringify(bad));
+    const evs = await (await get(h,
+      "/api/events?type=notification_retry", owner)).json();
+    assert.deepEqual(evs.events.map(e => e.detail.outcome),
+      ["failed", "delivered"]);
+    assert.ok(evs.events.every(
+      e => e.detail.trigger === "owner_maintenance"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("bulk notification retry: oldest first, limit, cascade settled", async () => {
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, depends_on: [], context: "",
+    claimed_by: "w", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "anon", notified: false };
+  const store = new Map([["tasks", [
+    { ...base, id: "newer", status: "done", finished_at: 3000 },
+    { ...base, id: "older", status: "failed", finished_at: 2000,
+      error: "boom" },
+    // cascade-settled: owes no notification, bulk retry skips it
+    { ...base, id: "cascade", status: "failed", finished_at: 1500,
+      claimed_by: "", cascade_failed: true,
+      error: "dependency x failed", depends_on: ["x"] },
+    { ...base, id: "canceled", status: "canceled",
+      finished_at: 1200, claimed_by: "" },
+  ]]]);
+  const h = new CoordinatorHub(makeState(store),
+    { ALLOW_NO_AUTH: "1",
+      NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  h.store = store;
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    sent.push(JSON.parse(init.body).task_id);
+    return new Response("ok");
+  };
+  try {
+    // limit 1 attempts only the oldest pending notification
+    let retry = await (await post(h,
+      "/api/maintenance/retry-notifications", { limit: 1 })).json();
+    assert.deepEqual(retry.delivered, ["older"]);
+    assert.equal(retry.pending_count, 1);
+    retry = await (await post(h,
+      "/api/maintenance/retry-notifications", {})).json();
+    assert.deepEqual(retry.delivered, ["newer"]);
+    assert.equal(retry.pending_count, 0);
+    assert.deepEqual(sent, ["older", "newer"]);
+    // explicit cascade/canceled report why nothing is owed
+    retry = await (await post(h,
+      "/api/maintenance/retry-notifications",
+      { task_ids: ["cascade", "canceled"] })).json();
+    assert.deepEqual(retry.skipped,
+      { cascade: "notification_not_required",
+        canceled: "notification_not_required" });
+    assert.deepEqual(sent, ["older", "newer"]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("bulk ring archive, quota-bound ring restore, no-channel retry", async () => {
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
+    context: "", claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "anon", notified: true, status: "done" };
+  // bulk mode: ring and solo are both round 1, candidate order
+  // (oldest, id tiebreak) puts the ring first, whole
+  let store = new Map([["tasks", [
+    { ...base, id: "r1", depends_on: ["r2"] },
+    { ...base, id: "r2", depends_on: ["r1"] },
+    { ...base, id: "solo" },
+  ]]]);
+  let h = new CoordinatorHub(makeState(store), { ALLOW_NO_AUTH: "1" });
+  h.store = store;
+  let res = await (await post(h, "/api/maintenance/archive",
+    { limit: 2 })).json();
+  assert.deepEqual(res.archived, ["r1", "r2"]);
+  res = await (await post(h, "/api/maintenance/archive", {})).json();
+  assert.deepEqual(res.archived, ["solo"]);
+
+  // quota: one active slot left, ring of two skipped whole as
+  // quota, later independent archived task takes the slot
+  store = new Map([
+    ["tasks", Array.from({ length: 9999 }, (_, i) =>
+      ({ ...base, id: `active-${i}`, status: "pending",
+        finished_at: 0 }))],
+    ["archived:r1", { ...base, id: "r1", depends_on: ["r2"] }],
+    ["archived:r2", { ...base, id: "r2", depends_on: ["r1"] }],
+    ["archived:solo", { ...base, id: "solo" }],
+    ["archived_count", 3],
+  ]);
+  h = new CoordinatorHub(makeState(store), { ALLOW_NO_AUTH: "1" });
+  h.store = store;
+  res = await (await post(h, "/api/maintenance/unarchive",
+    { task_ids: ["r1", "r2", "solo"] })).json();
+  assert.deepEqual(res.restored, ["solo"]);
+  assert.deepEqual(res.skipped, { r1: "quota", r2: "quota" });
+  assert.equal(store.has("archived:r1"), true);
+  assert.equal(store.has("archived:r2"), true);
+
+  // no webhook configured: owner retry settles the pending
+  // notification (nothing to deliver), task archivable after
+  store = new Map([["tasks", [
+    { ...base, id: "quiet", notified: false }]]]);
+  h = new CoordinatorHub(makeState(store), { ALLOW_NO_AUTH: "1" });
+  h.store = store;
+  res = await (await post(h,
+    "/api/maintenance/retry-notifications", {})).json();
+  assert.deepEqual(res.delivered, []);
+  assert.deepEqual(res.settled, ["quiet"]);
+  assert.equal(res.pending_count, 0);
+  assert.equal(store.has("notified:quiet"), true);
+  res = await (await post(h, "/api/maintenance/archive",
+    { task_ids: ["quiet"] })).json();
+  assert.deepEqual(res.archived, ["quiet"]);
+});
+
+test("archive closure scheduling matches Python candidate order", async () => {
+  const base = { title: "t", prompt: "p", result: "", error: "",
+    retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
+    context: "", claimed_by: "", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "anon", notified: true, status: "done" };
+  // parent first in candidate order: its closure (ring that must
+  // precede it + itself = 3) takes the whole limit, so the ring
+  // archives whole and solo -- not the ring -- is limit-skipped;
+  // a round-based schedule would archive solo+ring instead
+  const store = new Map([["tasks", [
+    { ...base, id: "parent" },
+    { ...base, id: "solo" },
+    { ...base, id: "r1", depends_on: ["r2", "parent"] },
+    { ...base, id: "r2", depends_on: ["r1"] },
+  ]]]);
+  const h = new CoordinatorHub(makeState(store),
+    { ALLOW_NO_AUTH: "1" });
+  h.store = store;
+  const res = await (await post(h, "/api/maintenance/archive",
+    { task_ids: ["parent", "solo", "r1", "r2"], limit: 3 })).json();
+  assert.deepEqual(res.archived, ["r1", "r2", "parent"]);
+  assert.deepEqual(res.skipped, { solo: "limit" });
 });

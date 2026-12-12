@@ -1598,7 +1598,13 @@ class TestCodeRabbitPR4(unittest.TestCase):
     settles), unarchive quota order by dependency round, cascade
     failures archivable, create depending on archived refused,
     store heartbeat does not rewrite the archive / no giant NOT IN,
-    web archive persist-failure rollback + same-snapshot counts."""
+    web archive persist-failure rollback + same-snapshot counts.
+    Round 7: terminal-cycle archive is a limit-atomic unit (a cycle
+    that does not fit is skipped whole, never truncated), archived
+    cycles restore atomically when the complete cycle is in one
+    batch (archived dependencies outside the batch still block),
+    owner maintenance retry-notifications resends undelivered
+    terminal notifications without client replay or state change."""
     OWNER = "owner-token-0123456789abcdef01234"
     SHARED = "shared-token-0123456789abcdef0123"
     W2 = "worker2-token-0123456789abcdef012"
@@ -3956,3 +3962,394 @@ class TestCodeRabbitPR4(unittest.TestCase):
         finally:
             if os.path.exists(path):
                 os.unlink(path)
+
+    @staticmethod
+    def _terminal_cycle(q, names=("A", "B")):
+        tasks = [q.add(names[0], "p")]
+        for name in names[1:]:
+            tasks.append(q.add(name, "p", depends_on=[tasks[-1].id]))
+        tasks[0].depends_on = [tasks[-1].id]
+        for task in tasks:
+            task.status = TaskStatus.FAILED
+            task.error = "dependency cycle"
+            task.notified = True
+        return tasks
+
+    def test_archive_cycle_limit_atomic_unit(self):
+        # a cycle that does not fit the limit is skipped WHOLE:
+        # truncating it would strand the remaining member(s)
+        # depending on an archived task
+        q = TaskQueue()
+        a, b = self._terminal_cycle(q)
+        out = q.archive_terminal(limit=1, task_ids=[a.id, b.id])
+        self.assertEqual(out["archived"], [])
+        self.assertEqual(out["skipped"],
+                         {a.id: "limit", b.id: "limit"})
+        self.assertEqual({t.id for t in q.all()}, {a.id, b.id})
+        self.assertEqual(q.archived(), [])
+        out = q.archive_terminal(limit=2, task_ids=[a.id, b.id])
+        self.assertEqual(out["archived"], [a.id, b.id])
+        self.assertEqual(out["skipped"], {})
+
+        # the cycle is one unit in candidate order: a later
+        # independent task must not steal the quota the earlier
+        # cycle needs (explicit order and bulk oldest-first)
+        q = TaskQueue()
+        a, b = self._terminal_cycle(q)
+        d = q.add("D", "p"); d.status = TaskStatus.DONE
+        d.notified = True
+        out = q.archive_terminal(limit=2, task_ids=[a.id, b.id, d.id])
+        self.assertEqual(out["archived"], [a.id, b.id])
+        self.assertEqual(out["skipped"], {d.id: "limit"})
+        q = TaskQueue()
+        a, b = self._terminal_cycle(q)
+        d = q.add("D", "p"); d.status = TaskStatus.DONE
+        d.notified = True
+        a.finished_at, b.finished_at, d.finished_at = 100.0, 101.0, 200.0
+        out = q.archive_terminal(limit=2)
+        self.assertEqual(out["archived"], [a.id, b.id])
+        self.assertIsNone(q.get_archived(d.id))
+
+        # two cycles: the oversized first cycle is skipped whole
+        # and the smaller later cycle still archives
+        q = TaskQueue()
+        big = self._terminal_cycle(q, ("A", "B", "C"))
+        small = self._terminal_cycle(q, ("X", "Y"))
+        out = q.archive_terminal(
+            limit=2, task_ids=[t.id for t in big + small])
+        self.assertEqual(out["archived"], [t.id for t in small])
+        self.assertEqual(out["skipped"],
+                         {t.id: "limit" for t in big})
+
+        # a downstream dependent must archive before the cycle,
+        # so cycle+dependent is the closure that must fit; when
+        # it does not, the dependent alone may still archive and
+        # the cycle stays whole
+        q = TaskQueue()
+        a, b = self._terminal_cycle(q)
+        c = q.add("C", "p", depends_on=[a.id])
+        c.status = TaskStatus.DONE; c.notified = True
+        out = q.archive_terminal(limit=2, task_ids=[a.id, b.id, c.id])
+        self.assertEqual(out["archived"], [c.id])
+        self.assertEqual(out["skipped"],
+                         {a.id: "limit", b.id: "limit"})
+        out = q.archive_terminal(limit=1, task_ids=[a.id, b.id])
+        self.assertEqual(out["archived"], [])
+        out = q.archive_terminal(limit=2, task_ids=[a.id, b.id])
+        self.assertEqual(out["archived"], [a.id, b.id])
+
+        # an active dependent outside the cycle still blocks it
+        # however large the limit, and a self-loop is a unit of 1
+        q = TaskQueue()
+        a, b = self._terminal_cycle(q)
+        q.add("Pending", "p", depends_on=[a.id])
+        out = q.archive_terminal(limit=10, task_ids=[a.id, b.id])
+        self.assertEqual(out["archived"], [])
+        self.assertEqual(out["skipped"],
+                         {a.id: "depended_on", b.id: "depended_on"})
+        q = TaskQueue()
+        s = q.add("S", "p"); s.depends_on = [s.id]
+        s.status = TaskStatus.FAILED; s.notified = True
+        out = q.archive_terminal(limit=1, task_ids=[s.id])
+        self.assertEqual(out["archived"], [s.id])
+
+        # a parent of a cycle archives only with/after the whole
+        # cycle: limit 2 takes the cycle, limit 3 takes all three
+        def parent_cycle():
+            q = TaskQueue()
+            p = q.add("P", "p")
+            a = q.add("A", "p", depends_on=[p.id])
+            b = q.add("B", "p", depends_on=[a.id])
+            a.depends_on = [p.id, b.id]
+            for task in (p, a, b):
+                task.status = TaskStatus.FAILED; task.notified = True
+            return q, p, a, b
+        q, p, a, b = parent_cycle()
+        out = q.archive_terminal(limit=2, task_ids=[p.id, a.id, b.id])
+        self.assertEqual(out["archived"], [a.id, b.id])
+        self.assertEqual(out["skipped"], {p.id: "limit"})
+        q, p, a, b = parent_cycle()
+        out = q.archive_terminal(limit=3, task_ids=[p.id, a.id, b.id])
+        self.assertEqual(out["archived"], [a.id, b.id, p.id])
+
+    def test_unarchive_cycle_atomic_same_batch(self):
+        import coordinator.queue as queue_mod
+        # the complete cycle in one batch restores atomically;
+        # half a cycle stays blocked by its archived partner
+        q = TaskQueue()
+        a, b = self._terminal_cycle(q)
+        q.archive_terminal(task_ids=[a.id, b.id])
+        out = q.unarchive_tasks([a.id])
+        self.assertEqual(out["restored"], [])
+        self.assertEqual(out["skipped"], {a.id: "dependency_archived"})
+        out = q.unarchive_tasks([b.id, a.id])
+        self.assertEqual(out["restored"], [b.id, a.id])
+        self.assertEqual(out["skipped"], {})
+
+        # an archived dependency OUTSIDE the batch still blocks
+        # the whole cycle; including it restores it first (round 1)
+        # and the cycle after it (round 2)
+        q = TaskQueue()
+        x = q.add("X", "p")
+        a = q.add("A", "p", depends_on=[x.id])
+        b = q.add("B", "p", depends_on=[a.id])
+        a.depends_on = [x.id, b.id]
+        for task in (x, a, b):
+            task.status = TaskStatus.FAILED; task.notified = True
+        q.archive_terminal(task_ids=[x.id, a.id, b.id])
+        self.assertEqual(len(q.archived()), 3)
+        out = q.unarchive_tasks([a.id, b.id])
+        self.assertEqual(out["restored"], [])
+        self.assertEqual(out["skipped"],
+                         {a.id: "dependency_archived",
+                          b.id: "dependency_archived"})
+        out = q.unarchive_tasks([a.id, b.id, x.id])
+        self.assertEqual(out["restored"], [x.id, a.id, b.id])
+        self.assertEqual(out["skipped"], {})
+
+        # quota is atomic for the cycle too: one free slot skips
+        # the whole 2-cycle (reason quota, not dependency_archived)
+        # and restores the independent task instead; a dependent
+        # of the skipped cycle stays dependency_archived
+        q = TaskQueue()
+        a, b = self._terminal_cycle(q)
+        c = q.add("C", "p"); c.status = TaskStatus.DONE
+        c.notified = True
+        d = q.add("D", "p", depends_on=[a.id])
+        d.status = TaskStatus.DONE; d.notified = True
+        q.archive_terminal()
+        self.assertEqual(len(q.archived()), 4)
+        for name in ("F1", "F2", "F3"):
+            q.add(name, "p")
+        old_max = queue_mod.MAX_TASKS
+        queue_mod.MAX_TASKS = 4  # exactly one free slot
+        try:
+            out = q.unarchive_tasks([d.id, a.id, b.id, c.id])
+        finally:
+            queue_mod.MAX_TASKS = old_max
+        self.assertEqual(out["restored"], [c.id])
+        self.assertEqual(out["skipped"],
+                         {a.id: "quota", b.id: "quota",
+                          d.id: "dependency_archived"})
+        # two slots take the cycle as one unit, dependent quota-
+        # skipped in the next round
+        q = TaskQueue()
+        a, b = self._terminal_cycle(q)
+        d = q.add("D", "p", depends_on=[a.id])
+        d.status = TaskStatus.DONE; d.notified = True
+        q.archive_terminal()
+        q.add("Filler", "p")
+        queue_mod.MAX_TASKS = 3  # exactly two free slots
+        try:
+            out = q.unarchive_tasks([d.id, a.id, b.id])
+        finally:
+            queue_mod.MAX_TASKS = old_max
+        self.assertEqual(out["restored"], [a.id, b.id])
+        self.assertEqual(out["skipped"], {d.id: "quota"})
+
+        # self-loop restores as a unit of one
+        q = TaskQueue()
+        s = q.add("S", "p"); s.depends_on = [s.id]
+        s.status = TaskStatus.FAILED; s.notified = True
+        q.archive_terminal(task_ids=[s.id])
+        out = q.unarchive_tasks([s.id])
+        self.assertEqual(out["restored"], [s.id])
+
+    def test_owner_retry_notifications_without_client_replay(self):
+        import os, tempfile
+        from coordinator import Notifier, SQLiteStore
+        state = {"fail": True, "attempts": 0}
+        def sender(url, payload, headers=None):
+            state["attempts"] += 1
+            if state["fail"]:
+                raise OSError("503")
+        q = TaskQueue()
+        done = q.add("Done", "p"); done.status = TaskStatus.DONE
+        done.result = "ok"; done.claimed_by = "w"
+        done.finished_at = 100.0
+        failed = q.add("Failed", "p"); failed.status = TaskStatus.FAILED
+        failed.error = "boom"; failed.claimed_by = "w"
+        failed.finished_at = 200.0
+        settled = q.add("Settled", "p")
+        settled.status = TaskStatus.DONE; settled.notified = True
+        pending = q.add("Pending", "p")
+        canceled = q.add("Canceled", "p")
+        canceled.status = TaskStatus.CANCELED
+        before = {t.id: (t.status, t.result, t.error, t.finished_at,
+                         t.retries, t.claimed_by)
+                  for t in (done, failed)}
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path)
+        srv, base = self._srv(
+            q, store=store, owner_token=self.OWNER,
+            worker_tokens={"muse-2": self.W2},
+            notifier=Notifier(webhook_url="https://example.com/hook",
+                              sender=sender))
+        try:
+            # owner-only: a worker token cannot trigger resends
+            code, _ = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.W2)
+            self.assertEqual(code, 403)
+            self.assertEqual(state["attempts"], 0)
+            # explicit retry while the channel is down: only the
+            # undelivered terminal tasks are attempted, failures
+            # stay pending, terminal state is untouched
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {"task_ids": [done.id, failed.id, settled.id,
+                              pending.id, canceled.id, "missing"]},
+                self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertEqual(out["delivered"], [])
+            self.assertEqual(out["failed"], [done.id, failed.id])
+            self.assertEqual(out["retried"], [done.id, failed.id])
+            self.assertEqual(out["skipped"],
+                             {settled.id: "already_notified",
+                              pending.id: "not_terminal",
+                              canceled.id: "notification_not_required",
+                              "missing": "not_found"})
+            self.assertEqual(out["pending_count"], 2)
+            self.assertFalse(done.notified)
+            self.assertTrue(done.notification_recovery_pending)
+            # channel recovers: bulk retry (no task_ids, no client
+            # replay, no claim_id/key) delivers oldest first
+            state["fail"] = False
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertEqual(out["delivered"], [done.id, failed.id])
+            self.assertEqual(out["failed"], [])
+            self.assertEqual(out["pending_count"], 0)
+            self.assertTrue(done.notified and failed.notified)
+            self.assertFalse(done.notification_recovery_pending)
+            for task in (done, failed):
+                self.assertEqual(
+                    (task.status, task.result, task.error,
+                     task.finished_at, task.retries, task.claimed_by),
+                    before[task.id])  # retry changed no terminal state
+            # delivered notifications are never resent, bulk or explicit
+            attempts = state["attempts"]
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual((out["delivered"], out["failed"]), ([], []))
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {"task_ids": [done.id]}, self.OWNER)
+            self.assertEqual(out["skipped"],
+                             {done.id: "already_notified"})
+            self.assertEqual(state["attempts"], attempts)
+            # now archivable, and the delivered flag persisted
+            code, out = self._req(base, "/api/maintenance/archive",
+                                  {"task_ids": [done.id, failed.id]},
+                                  self.OWNER)
+            self.assertEqual(set(out["archived"]), {done.id, failed.id})
+            q2 = store.load()
+            self.assertTrue(q2.get(done.id).notified)
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {"task_ids": [done.id]}, self.OWNER)
+            self.assertEqual(out["skipped"], {done.id: "archived"})
+            # bad payloads are 400 and attempt nothing
+            for bad in ({"task_ids": "x"}, {"task_ids": [123]},
+                        {"limit": 0}, {"limit": "2"}):
+                code, _ = self._req(
+                    base, "/api/maintenance/retry-notifications",
+                    bad, self.OWNER)
+                self.assertEqual(code, 400, bad)
+            self.assertEqual(state["attempts"], attempts)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+            if os.path.exists(path):
+                os.unlink(path)
+
+        # limit caps a bulk retry oldest-first; an in-flight
+        # notification is skipped, not double-sent
+        sent = []
+        q = TaskQueue()
+        first = q.add("First", "p"); first.status = TaskStatus.DONE
+        first.finished_at = 100.0
+        second = q.add("Second", "p"); second.status = TaskStatus.DONE
+        second.finished_at = 200.0
+        srv, base = self._srv(
+            q, owner_token=self.OWNER,
+            notifier=Notifier(
+                webhook_url="https://example.com/hook",
+                sender=lambda url, payload, headers=None:
+                    sent.append(payload["task_id"])))
+        try:
+            snap = q.claim_notification(second.id)
+            self.assertIsNotNone(snap)
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {"task_ids": [second.id]}, self.OWNER)
+            self.assertEqual(out["skipped"], {second.id: "in_progress"})
+            self.assertEqual(sent, [])
+            q.release_notification(second.id)
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {"limit": 1}, self.OWNER)
+            self.assertEqual(out["delivered"], [first.id])
+            self.assertEqual(out["pending_count"], 1)
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual(out["delivered"], [second.id])
+            self.assertEqual(sent, [first.id, second.id])
+        finally:
+            srv.shutdown(); srv.server_close()
+
+        # no channel configured: retry settles (nothing sent, not
+        # reported as delivered) so archiving unblocks
+        q = TaskQueue()
+        task = q.add("T", "p"); task.status = TaskStatus.DONE
+        srv, base = self._srv(q, owner_token=self.OWNER)
+        try:
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertEqual(out["settled"], [task.id])
+            self.assertEqual(out["delivered"], [])
+            self.assertTrue(task.notified)
+            code, out = self._req(base, "/api/maintenance/archive",
+                                  {"task_ids": [task.id]}, self.OWNER)
+            self.assertEqual(out["archived"], [task.id])
+        finally:
+            srv.shutdown(); srv.server_close()
+
+        # persistence failure after a real send: the send cannot
+        # be rolled back, so the response is 500 with the outcome
+        # (never a clean success the disk does not have); the
+        # in-memory flag still prevents a same-process resend
+        class FailingStore:
+            def save(self, queue):
+                raise OSError("disk full")
+        sent = []
+        q = TaskQueue()
+        task = q.add("T", "p"); task.status = TaskStatus.DONE
+        srv, base = self._srv(
+            q, store=FailingStore(), owner_token=self.OWNER,
+            notifier=Notifier(
+                webhook_url="https://example.com/hook",
+                sender=lambda url, payload, headers=None:
+                    sent.append(payload["task_id"])))
+        try:
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {}, self.OWNER)
+            self.assertEqual(code, 500)
+            self.assertFalse(out["ok"])
+            self.assertEqual(out["delivered"], [task.id])
+            self.assertIn("persistence failed", out["error"])
+            self.assertEqual(sent, [task.id])
+            code, out = self._req(
+                base, "/api/maintenance/retry-notifications",
+                {"task_ids": [task.id]}, self.OWNER)
+            self.assertEqual(out["skipped"],
+                             {task.id: "already_notified"})
+            self.assertEqual(sent, [task.id])  # no same-process resend
+        finally:
+            srv.shutdown(); srv.server_close()

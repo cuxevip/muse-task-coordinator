@@ -13,6 +13,12 @@ redirects are refused so the token never leaks to another host.
 all held are claimed. The capability card (--tools, --model-tier,
 --cost-level, --max-concurrency 1-32) is registered with the hub, which
 stops handing out tasks while max_concurrency tasks are running.
+--weekly-free-quota-percent 0-100 reports this account's remaining
+weekly free quota (ask the worker / check its usage page; update it as
+it burns down): the hub dispatches to high-quota (>=50%) collaborators
+first, low/unknown workers yield tasks a fresh high-quota worker can
+take, and an exhausted (0%) worker claims nothing non-urgent, so free
+quota is spent before anyone's paid quota.
 Exit code 0 alone does NOT attest acceptance: acceptance_passed is sent
 only when the command's JSON output declares it, or the operator passes
 --attest-acceptance asserting the command itself verifies the criteria.
@@ -557,24 +563,44 @@ def _hub_reason(code, body):
         return f"hub rejected result (HTTP {code}): {body['error']}"
     return f"hub rejected result (HTTP {code})"
 
+def _quota_percent(value):
+    n = float(value)
+    if not 0 <= n <= 100:
+        raise argparse.ArgumentTypeError(
+            "weekly-free-quota-percent must be 0-100")
+    return n
+
 def _concurrency(value):
     n = int(value)
     if not 1 <= n <= 32:
         raise argparse.ArgumentTypeError("max-concurrency must be between 1 and 32")
     return n
 
+def _quota_fields(percent, resets_at):
+    fields = {}
+    if percent is not None:
+        fields["weekly_free_quota_percent"] = percent
+    if resets_at is not None:
+        fields["weekly_free_quota_resets_at"] = resets_at
+    return fields
+
 def register_worker(hub, token, worker, capabilities=None, tools=None,
                     model_tier="unknown", cost_level="unknown", max_concurrency=1,
-                    allow_http=False):
+                    allow_http=False, weekly_free_quota_percent=None,
+                    weekly_free_quota_resets_at=None):
     """Register the worker capability card; returns (status, body)."""
     return call(hub, token, "/api/workers",
                 {"worker": worker, "capabilities": list(capabilities or []),
                  "tools": list(tools or []), "model_tier": model_tier,
-                 "cost_level": cost_level, "max_concurrency": max_concurrency},
+                 "cost_level": cost_level, "max_concurrency": max_concurrency,
+                 **_quota_fields(weekly_free_quota_percent,
+                                 weekly_free_quota_resets_at)},
                 allow_http=allow_http)
 
 def run_once(hub, token, worker, command, capabilities=None,
-             attest_acceptance=False, allow_http=False):
+             attest_acceptance=False, allow_http=False,
+             weekly_free_quota_percent=None,
+             weekly_free_quota_resets_at=None):
     """Claim and run one task.
 
     True: result accepted by the hub. False: no task available.
@@ -582,7 +608,9 @@ def run_once(hub, token, worker, command, capabilities=None,
     HubError if the claim itself fails -- neither is reported as success.
     """
     code, env = call(hub, token, "/api/claim",
-                     {"worker": worker, "capabilities": list(capabilities or [])},
+                     {"worker": worker, "capabilities": list(capabilities or []),
+                      **_quota_fields(weekly_free_quota_percent,
+                                      weekly_free_quota_resets_at)},
                      allow_http=allow_http)
     if code == 204:
         return False
@@ -674,6 +702,12 @@ def main():
                     help="capability card: cost level label, e.g. free/low")
     ap.add_argument("--max-concurrency", type=_concurrency, default=1,
                     help="capability card: max simultaneous tasks, 1-32")
+    ap.add_argument("--weekly-free-quota-percent", type=_quota_percent,
+                    default=None,
+                    help="remaining weekly free quota 0-100; hub sends "
+                         "work to high-quota collaborators first")
+    ap.add_argument("--weekly-free-quota-resets-at", type=float, default=None,
+                    help="epoch seconds when the weekly free quota resets")
     ap.add_argument("--command", required=True)
     ap.add_argument("--attest-acceptance", action="store_true",
                     help="operator asserts the command verifies acceptance "
@@ -690,7 +724,9 @@ def main():
     try:
         code, body = register_worker(a.hub, a.token, a.worker, caps, tools=tools,
                         model_tier=a.model_tier, cost_level=a.cost_level,
-                        max_concurrency=a.max_concurrency, allow_http=a.allow_http)
+                        max_concurrency=a.max_concurrency, allow_http=a.allow_http,
+                        weekly_free_quota_percent=a.weekly_free_quota_percent,
+                        weekly_free_quota_resets_at=a.weekly_free_quota_resets_at)
     except Exception as e:
         print(f"worker registration failed: {e}", file=sys.stderr)
         return 1
@@ -701,7 +737,9 @@ def main():
     while True:
         try:
             worked = run_once(a.hub, a.token, a.worker, a.command, caps,
-                              attest_acceptance=a.attest_acceptance, allow_http=a.allow_http)
+                              attest_acceptance=a.attest_acceptance, allow_http=a.allow_http,
+                              weekly_free_quota_percent=a.weekly_free_quota_percent,
+                              weekly_free_quota_resets_at=a.weekly_free_quota_resets_at)
         except HubError as e:
             # Rejected result / failed claim: say why (hub reason only,
             # no raw output), exit non-zero for --once, keep polling

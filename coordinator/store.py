@@ -428,6 +428,15 @@ class SQLiteStore:
             try:
                 w=json.loads(data)
                 w.pop("online", None); w.pop("active_count", None)  # recomputed
+                w.pop("quota_tier", None); w.pop("dispatch_rank", None)
+                for _f, _hi in (("weekly_free_quota_percent", 100),
+                                ("weekly_free_quota_resets_at", None),
+                                ("quota_reported_at", None)):
+                    _v = w.get(_f)
+                    if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                            or _v != _v or _v in (float("inf"), float("-inf")) \
+                            or _v < 0 or (_hi is not None and _v > _hi):
+                        w[_f] = None
                 mc=w.get("max_concurrency",1)
                 w["max_concurrency"]=mc if type(mc) is int and 1<=mc<=32 else 1
                 # A recovered card's capabilities are the other side

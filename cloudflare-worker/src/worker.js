@@ -9,17 +9,25 @@ const BODY_MAX_BYTES = 1024 * 1024;  // 请求正文上限 1MiB，读取时按�
 const EVENT_LIMIT = 10000;
 const EVENT_DETAIL_MAX_BYTES = 4096;  // 单条事件 detail 上限，超限只留摘要
 const MAX_TASKS = 10000, MAX_WORKERS = 256;
-// SQLite-backed Durable Objects cap one key+value pair at 2 MB. The
-// active task list is a single "tasks" value, so unarchive must
+// SQLite-backed Durable Objects cap one key+value pair at 8 MiB.
+// The active task list is a single "tasks" value, so unarchive must
 // budget the serialized active set against this before committing
 // (JSON UTF-8 bytes are the storable-size estimate; the key counts).
-const DO_KEY_VALUE_MAX_BYTES = 2000000;
-const ACTIVE_TASKS_MAX_BYTES = DO_KEY_VALUE_MAX_BYTES - "tasks".length;
+// The budget keeps a 64 KiB margin under the hard cap for SQLite row
+// overhead and estimate drift (e.g. a meta record's byte count taken
+// before a created_by migration rewrote the archived body).
+const DO_KEY_VALUE_MAX_BYTES = 8 * 1024 * 1024;
+const ACTIVE_TASKS_MAX_BYTES =
+  DO_KEY_VALUE_MAX_BYTES - 64 * 1024 - "tasks".length;
 const serializedBytes = (v) =>
   new TextEncoder().encode(JSON.stringify(v)).length;
 const MAX_ARTIFACTS = 100;  // unique artifact references per task (after dedup)
 const MAX_ARTIFACT_NAME = 500, MAX_ARTIFACT_URL = 4096;
 const PRIORITY_MIN = -1000, PRIORITY_MAX = 1000;
+const QUOTA_HIGH_PERCENT = 50;      // weekly free quota >= this = high tier
+const QUOTA_YIELD_FRESH_SEC = 900;  // high-quota worker seen this recently claims first
+const QUOTA_REPORT_MAX_AGE_SEC = 7 * 86400;  // older/reset-passed = unknown, ask again
+const QUOTA_URGENT_PRIORITY = 900;  // owner-marked urgent bypasses quota yielding
 const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
@@ -182,6 +190,18 @@ function repairDependsOn(v) {
   return [...new Set(v.filter(d => typeof d === "string" && d.trim())
                       .map(d => d.trim()))];
 }
+// Legacy cascade-failure evidence from stored fields only (see
+// normalizeTask): the error must name a dependency the task really
+// has, and no executor may remain recorded.
+function legacyCascadeFailed(t) {
+  if (t.status !== "failed" || t.claimed_by || t.claim_id) return false;
+  const deps = repairDependsOn(t.depends_on);
+  if (!deps.length || typeof t.error !== "string") return false;
+  if (t.error === "dependency failed" || t.error === "dependency cycle")
+    return true;
+  return deps.some(d => t.error === `dependency ${d} failed` ||
+                        t.error === `dependency ${d} canceled`);
+}
 const defaultTaskLedger = () => ({ known_facts: [], unknowns: [], assumptions: [], plan: [] });
 const defaultProgressLedger = () => ({ completion: 0, stalled: false, next_action: "" });
 const mergeLedger = (base, patch) => ({ ...base, ...(isObj(patch) ? patch : {}) });
@@ -226,18 +246,101 @@ function normalizeTask(t) {
   t.notified = !!t.notified;
   t.notification_recovery_pending = !!t.notification_recovery_pending;
   // Cascade-failed dependents never ran and are owed no terminal
-  // notification; cascade() settles them as notified. This
-  // marker (or, for legacy rows predating it, the
-  // dependency_failed event) lets archive tell them from a
-  // directly failed task whose notification is undelivered.
-  t.cascade_failed = !!t.cascade_failed;
+  // notification; cascade() settles them as notified. Legacy rows
+  // predating the marker recover it from verifiable stored fields
+  // alone -- never from the dependency_failed trace event, which
+  // retention pruning may have expired long before archive runs:
+  // failed, no executor left (claimed_by/claim_id cleared by the
+  // cascade; an executor result failure keeps its worker), and an
+  // error naming a dependency actually in depends_on (or the
+  // dispatcher's bare "dependency failed"/"dependency cycle" with
+  // dependencies present). Anything else -- an executor still
+  // recorded, an error naming no real dependency -- stays a
+  // directly failed task whose undelivered notification is
+  // retained (and owner-retryable), never settled by inference.
+  // The recovered marker is written back on the next save, so the
+  // derivation runs once and then persists as a stored field.
+  t.cascade_failed = !!t.cascade_failed || legacyCascadeFailed(t);
   return t;
+}
+function validQuotaValue(v, hi) {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 &&
+    (hi == null || v <= hi) ? v : null;
+}
+function quotaTier(w) {
+  // high (>=50% weekly free left) / low (>0) / exhausted (0) /
+  // unknown (never reported, stale, or reset passed: ask again).
+  const pct = validQuotaValue(w?.weekly_free_quota_percent, 100);
+  if (pct == null) return "unknown";
+  if (!w.quota_reported_at ||
+      now() - w.quota_reported_at > QUOTA_REPORT_MAX_AGE_SEC)
+    return "unknown";
+  const resets = validQuotaValue(w.weekly_free_quota_resets_at, null);
+  if (resets && resets <= now()) return "unknown";
+  return pct >= QUOTA_HIGH_PERCENT ? "high" : pct > 0 ? "low" : "exhausted";
+}
+function parseWeeklyQuota(card) {
+  // Strict types (Python parity): "80"/true/NaN are 400s, never coerced.
+  const out = {};
+  if (card.weekly_free_quota_percent != null) {
+    const v = validQuotaValue(card.weekly_free_quota_percent, 100);
+    if (v == null) {
+      const e = new Error("weekly_free_quota_percent must be a number 0-100");
+      e.status = 400; throw e;
+    }
+    out.weekly_free_quota_percent = v;
+  }
+  if (card.weekly_free_quota_resets_at != null) {
+    const v = validQuotaValue(card.weekly_free_quota_resets_at, null);
+    if (v == null) {
+      const e = new Error("weekly_free_quota_resets_at must be epoch seconds");
+      e.status = 400; throw e;
+    }
+    out.weekly_free_quota_resets_at = v;
+  }
+  return out;
+}
+// Quota-first dispatch (Python parity): exhausted claims nothing
+// non-urgent; low/unknown yields to a fresh high-quota worker with a
+// free slot who holds the required capabilities; urgent bypasses.
+function quotaYieldReason(worker, task, workers, tasks) {
+  if ((task.priority || 0) >= QUOTA_URGENT_PRIORITY) return null;
+  const tier = quotaTier(workers[worker] || {});
+  if (tier === "exhausted") return "quota_exhausted";
+  if (tier === "high") return null;
+  const required = task.required_capabilities || [];
+  for (const [name, other] of Object.entries(workers)) {
+    if (name === worker || quotaTier(other) !== "high") continue;
+    if (now() - (other.last_seen || 0) > QUOTA_YIELD_FRESH_SEC) continue;
+    const cap = Math.max(1, Math.min(32,
+      Math.floor(Number(other.max_concurrency)) || 1));
+    if (activeCount(tasks, name) >= cap) continue;
+    if (required.every(c => (other.capabilities || []).includes(c)))
+      return "quota_priority";
+  }
+  return null;
+}
+function dispatchOrder(workers, tasks) {
+  const rank = { high: 0, low: 1, unknown: 2, exhausted: 3 };
+  return Object.values(workers).map(w => workerDict(w, tasks))
+    .sort((a, b) => rank[a.quota_tier] - rank[b.quota_tier] ||
+      (b.weekly_free_quota_percent || 0) -
+        (a.weekly_free_quota_percent || 0) ||
+      Number(b.online) - Number(a.online) ||
+      a.name.localeCompare(b.name))
+    .map((w, i) => ({ ...w, dispatch_rank: i + 1 }));
 }
 function normalizeWorker(w) {
   w.capabilities = w.capabilities || [];
   w.tools = w.tools || [];
   w.model_tier = w.model_tier || "unknown";
   w.cost_level = w.cost_level || "unknown";
+  w.weekly_free_quota_percent =
+    validQuotaValue(w.weekly_free_quota_percent, 100);
+  w.weekly_free_quota_resets_at =
+    validQuotaValue(w.weekly_free_quota_resets_at, null);
+  w.quota_reported_at = validQuotaValue(w.quota_reported_at, null);
+  delete w.quota_tier; delete w.dispatch_rank;  // derived, never stored
   // Legacy stored values: floor so a stored 1.5 can never admit a 2nd lease.
   w.max_concurrency = Math.max(1, Math.min(32,
     Math.floor(Number(w.max_concurrency)) || 1));
@@ -251,7 +354,8 @@ const activeCount = (tasks, name) =>
   tasks.filter(t => t.status === "running" && t.claimed_by === name).length;
 function workerDict(w, tasks) {
   normalizeWorker(w);
-  return { ...w, active_count: activeCount(tasks, w.name),
+  return { ...w, quota_tier: quotaTier(w),
+    active_count: activeCount(tasks, w.name),
     completed_count: w.tasks_done, failed_count: w.tasks_failed,
     online: now() - w.last_seen <= 120 };
 }
@@ -330,6 +434,75 @@ const TERMINAL_STATUSES = new Set(["done", "failed", "canceled"]);
 // created_by in the value -- distinct from an explicitly empty
 // creator, which never migrates.
 const archivedTaskKey = (id) => "archived:" + id;
+// Lightweight per-task archive metadata (archived-meta:<id>), written
+// in the same commit as the archived body and deleted in the same
+// commit that restores it: unarchive orders and budgets a whole
+// batch from these records alone and loads only the selected bodies,
+// so a 10000-id restore never holds every archived body in memory.
+// `bytes` is the serialized size of the normalized task, the unit
+// the active-set byte budget charges for restoring it.
+const archivedMetaKey = (id) => "archived-meta:" + id;
+const archivedMetaOf = (t) => ({ task_id: t.id, status: t.status,
+  depends_on: repairDependsOn(t.depends_on),
+  bytes: serializedBytes(t) });
+const validArchivedMeta = (m, id) => isObj(m) && m.task_id === id &&
+  typeof m.status === "string" && Array.isArray(m.depends_on) &&
+  Number.isFinite(m.bytes) && m.bytes >= 0;
+// Strongly connected units (dependency rings) among `ids`, edges
+// id -> [ids it depends on] restricted to the set. A ring archives
+// and restores atomically -- its members depend on each other, so
+// no member can move alone -- while singletons (including a
+// self-dependency) are units of one. Iterative Kosaraju: a
+// 10000-task chain must not recurse. Units carry their members in
+// input order and the earliest member's input index for ordering.
+function dependencyUnits(ids, depsOf) {
+  const inSet = new Set(ids);
+  const edges = new Map(ids.map(id => [id,
+    depsOf(id).filter(d => inSet.has(d) && d !== id)]));
+  const reverse = new Map(ids.map(id => [id, []]));
+  for (const [id, deps] of edges)
+    for (const d of deps) reverse.get(d).push(id);
+  const seen = new Set(), finishOrder = [];
+  for (const start of ids) {
+    if (seen.has(start)) continue;
+    const stack = [[start, 0]];
+    seen.add(start);
+    while (stack.length) {
+      const [id, next] = stack[stack.length - 1];
+      const deps = edges.get(id);
+      if (next < deps.length) {
+        stack[stack.length - 1][1]++;
+        if (!seen.has(deps[next])) {
+          seen.add(deps[next]);
+          stack.push([deps[next], 0]);
+        }
+      } else {
+        finishOrder.push(id);
+        stack.pop();
+      }
+    }
+  }
+  const inputIndex = new Map(ids.map((id, i) => [id, i]));
+  const assigned = new Set(), units = [];
+  for (let i = finishOrder.length - 1; i >= 0; i--) {
+    const start = finishOrder[i];
+    if (assigned.has(start)) continue;
+    const members = [], stack = [start];
+    assigned.add(start);
+    while (stack.length) {
+      const id = stack.pop();
+      members.push(id);
+      for (const dependent of reverse.get(id))
+        if (!assigned.has(dependent)) {
+          assigned.add(dependent);
+          stack.push(dependent);
+        }
+    }
+    members.sort((a, b) => inputIndex.get(a) - inputIndex.get(b));
+    units.push({ ids: members, index: inputIndex.get(members[0]) });
+  }
+  return units;
+}
 function createIdempotencyEntryKey(scope, key) {
   const bytes = new TextEncoder().encode(scope + "\0" + key);
   return "create-idempotency:hash:" +
@@ -632,7 +805,13 @@ export class CoordinatorHub {
   // atomically or not at all. Legacy migration and retention pruning run
   // afterwards, best-effort: their failure leaves work for the next persist
   // (load dedupes by seq) instead of failing an already-committed request.
-  async persist(events, entries = {}, deletes = []) {
+  // `verify(txn)` runs INSIDE the commit transaction before any
+  // write: a caller whose selection was made from earlier reads
+  // (unarchive budgeting from archive metadata) re-checks those
+  // records there, so a concurrent move either lands entirely
+  // before (verify sees it and aborts, nothing written) or after
+  // this commit -- never interleaved into a half-applied batch.
+  async persist(events, entries = {}, deletes = [], verify = null) {
     const kept = events.slice(-EVENT_LIMIT);
     const out = { ...entries };
     if (this._pendingWorkers) out.workers = this._pendingWorkers;
@@ -642,7 +821,7 @@ export class CoordinatorHub {
         out[this.eventKey(ev.seq)] = ev;
     const outKeys = Object.keys(out);
     if ((outKeys.length > 128 || deletes.length > 128 ||
-         (deletes.length && outKeys.length)) &&
+         (deletes.length && outKeys.length) || verify) &&
         typeof this.state.storage.transaction === "function") {
       // One put()/delete() takes at most 128 pairs/keys; a big
       // cascade or archive batch can record more than that in one
@@ -650,6 +829,7 @@ export class CoordinatorHub {
       // plus deletes, e.g. unarchive removing archived records) is
       // still all-or-nothing.
       await this.state.storage.transaction(async txn => {
+        if (verify) await verify(txn);
         for (let i = 0; i < outKeys.length; i += 100)
           await txn.put(Object.fromEntries(
             outKeys.slice(i, i + 100).map(k => [k, out[k]])));
@@ -657,6 +837,7 @@ export class CoordinatorHub {
           await txn.delete(deletes.slice(i, i + 100));
       });
     } else {
+      if (verify) await verify(this.state.storage);
       if (outKeys.length) await this.state.storage.put(out);
       if (deletes.length) await this.state.storage.delete(deletes);
     }
@@ -698,8 +879,9 @@ export class CoordinatorHub {
     } catch { /* retried on the next persist; the main commit already landed */ }
   }
   async saveEvents(events) { return this.persist(events); }
-  async saveTasksAndEvents(tasks, events, extra = {}, deletes = []) {
-    return this.persist(events, { tasks, ...extra }, deletes);
+  async saveTasksAndEvents(tasks, events, extra = {}, deletes = [],
+                           verify = null) {
+    return this.persist(events, { tasks, ...extra }, deletes, verify);
   }
   // Pre-upgrade result-key migration. Old submissions stored their
   // idempotency key unscoped, in one of two shapes:
@@ -818,13 +1000,16 @@ export class CoordinatorHub {
   // and requiring the marker would retain them forever; an
   // explicit recovery-pending marker or an in-flight
   // notification still blocks them. Archived tasks are preserved
-  // whole in archived:<id> records; creation idempotency
-  // tombstones, result processed-key
-  // records and notified:<id> records are all left in place, so
-  // replays keep deduplicating after archiving, and unarchive
-  // restores them. The remaining task list, archived records,
-  // tombstones, counter and trace events commit in one persist
-  // (chunked transaction past 128 entries).
+  // whole in archived:<id> records with a lightweight
+  // archived-meta:<id> record beside each (unarchive budgets from
+  // metadata, loading only selected bodies); a terminal dependency
+  // ring archives atomically as one unit, skipped whole when the
+  // limit cannot take it. Creation idempotency tombstones, result
+  // processed-key records and notified:<id> records are all left
+  // in place, so replays keep deduplicating after archiving, and
+  // unarchive restores them. The remaining task list, archived
+  // records, metadata, tombstones, counter and trace events commit
+  // in one persist (chunked transaction past 128 entries).
   async archiveTerminalTasks(tasks, events, limit, taskIds) {
     const explicit = taskIds != null;
     let notifiedIds = new Set();
@@ -842,22 +1027,16 @@ export class CoordinatorHub {
              (b.finished_at || b.created_at)) ||
             (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
           .map(t => t.id);
-    const candidateSet = new Set(candidateIds);
-    const candidateIndex = new Map(candidateIds.map((id, i) => [id, i]));
-    // Legacy cascade failures predate the cascade_failed marker;
-    // their dependency_failed trace event is the evidence. A
-    // directly failed task has no such event, so an undelivered
-    // notification still retains it.
-    const cascadeFailedIds = new Set(events
-      .filter(ev => ev.type === "dependency_failed")
-      .map(ev => ev.task_id));
     const baseReason = (tid) => {
       const t = byId.get(tid);
       if (!t) return "missing";
       if (!TERMINAL_STATUSES.has(t.status)) return "not_terminal";
       if (t.status === "done" || t.status === "failed") {
-        const cascadeFailed = t.status === "failed" &&
-          (t.cascade_failed || cascadeFailedIds.has(tid));
+        // cascade_failed is the stored marker; normalizeTask has
+        // already recovered it for legacy rows from verifiable
+        // stored fields, so no trace-event evidence is consulted
+        // here (events expire under retention pruning).
+        const cascadeFailed = t.status === "failed" && t.cascade_failed;
         // Settled = notified flag or the notified:<id> delivery
         // record. A recovery-pending flag left in the stored
         // snapshot from before delivery does not unsettle it
@@ -872,70 +1051,140 @@ export class CoordinatorHub {
       }
       return null;
     };
-    // Pass semantics without O(n^2) rescans (Python archive_terminal
-    // passes): a candidate archives in the pass after its last
-    // candidate dependent, so its round is 1 + max(dependent
-    // rounds); archive order is (round, candidate order), cut at
-    // `limit`. A candidate blocked by a non-candidate active
-    // dependent, a blocked candidate dependent, or a dependency
-    // cycle never becomes eligible in this call.
-    const unresolvedDependents = new Map(candidateIds.map(id => [id, 0]));
-    const externallyBlocked = new Set();
+    // Unit semantics (Python archive_terminal parity): eligible
+    // candidates group into strongly connected units -- a terminal
+    // dependency ring archives atomically or not at all, since
+    // every member is depended on by another member. Units are
+    // scheduled in candidate order, and archiving a unit also
+    // requires archiving every eligible dependent unit that must
+    // precede it (its closure), charged against the same `limit`:
+    // a unit whose closure does not fit the remaining limit is
+    // skipped whole -- never truncated, which would strand the
+    // remaining members depending on an archived task -- while a
+    // later, smaller unit may still archive. A unit depended on
+    // by an active task outside the eligible candidates (pending,
+    // notification-pending, or not in an explicit batch) stays
+    // put however large the limit. Selected closures archive
+    // dependent-first, candidate order breaking ties.
+    const eligibleIds = candidateIds.filter(
+      id => byId.has(id) && baseReason(id) === null);
+    const eligibleSet = new Set(eligibleIds);
+    const dependentsOf = new Map();  // id -> [active dependent ids]
     for (const t of tasks)
       for (const dep of repairDependsOn(t.depends_on)) {
-        if (!candidateSet.has(dep)) continue;
-        if (candidateSet.has(t.id))
-          unresolvedDependents.set(dep,
-            unresolvedDependents.get(dep) + 1);
-        else
-          externallyBlocked.add(dep);
+        if (!dependentsOf.has(dep)) dependentsOf.set(dep, []);
+        dependentsOf.get(dep).push(t.id);
       }
-    const round = new Map();
-    const maxDependentRound = new Map(candidateIds.map(id => [id, 0]));
-    const queue = candidateIds.filter(id =>
-      baseReason(id) === null && !externallyBlocked.has(id) &&
-      unresolvedDependents.get(id) === 0);
-    for (const id of queue) round.set(id, 1);
-    for (let head = 0; head < queue.length; head++) {
-      const tid = queue[head];
-      for (const dep of repairDependsOn(byId.get(tid).depends_on)) {
-        if (!candidateSet.has(dep)) continue;
-        maxDependentRound.set(dep, Math.max(
-          maxDependentRound.get(dep), round.get(tid)));
-        unresolvedDependents.set(dep,
-          unresolvedDependents.get(dep) - 1);
-        if (unresolvedDependents.get(dep) === 0 &&
-            baseReason(dep) === null && !externallyBlocked.has(dep)) {
-          round.set(dep, maxDependentRound.get(dep) + 1);
-          queue.push(dep);
+    const units = dependencyUnits(eligibleIds,
+      id => repairDependsOn(byId.get(id).depends_on)
+        .filter(d => eligibleSet.has(d)))
+      .sort((a, b) => a.index - b.index);
+    const unitOf = new Map();
+    units.forEach((unit, i) => {
+      for (const id of unit.ids) unitOf.set(id, i);
+    });
+    units.forEach((unit, i) => {
+      unit.prereqs = new Set();  // eligible dependent units first
+      unit.blocked = false;
+      const members = new Set(unit.ids);
+      for (const id of unit.ids)
+        for (const dependent of dependentsOf.get(id) || []) {
+          if (members.has(dependent)) continue;
+          if (eligibleSet.has(dependent))
+            unit.prereqs.add(unitOf.get(dependent));
+          else
+            unit.blocked = true;
+        }
+    });
+    const archivedUnitOrder = [];
+    const archivedUnits = new Set();
+    const limitSkippedUnits = new Set();
+    let slots = limit;
+    // Everything that must archive for unit i, itself included:
+    // "blocked" when an ineligible dependent stands in the way,
+    // "limit" when the closure exceeds the remaining limit
+    // (search stops early), else "ok" with the unit set and size.
+    const closureOf = (i) => {
+      const seen = new Set(), stack = [i];
+      let size = 0;
+      while (stack.length) {
+        const u = stack.pop();
+        if (seen.has(u) || archivedUnits.has(u)) continue;
+        if (units[u].blocked) return { kind: "blocked" };
+        seen.add(u);
+        size += units[u].ids.length;
+        if (size > slots) return { kind: "limit" };
+        for (const pre of units[u].prereqs)
+          if (!seen.has(pre)) stack.push(pre);
+      }
+      return { kind: "ok", members: seen, size };
+    };
+    for (let i = 0; i < units.length; i++) {
+      if (archivedUnits.has(i)) continue;
+      const { kind, members, size } = closureOf(i);
+      if (kind === "blocked") continue;
+      if (kind === "limit") {
+        limitSkippedUnits.add(i);
+        continue;
+      }
+      // Archive the closure dependent-first (a unit before the
+      // units it depends on), candidate order breaking ties; the
+      // ring itself moves whole.
+      const indegree = new Map([...members].map(u => [u, 0]));
+      const before = new Map([...members].map(u => [u, []]));
+      for (const u of members)
+        for (const pre of units[u].prereqs)
+          if (members.has(pre)) {
+            before.get(pre).push(u);
+            indegree.set(u, indegree.get(u) + 1);
+          }
+      const ready = [...members]
+        .filter(u => indegree.get(u) === 0).sort((a, b) => a - b);
+      while (ready.length) {
+        const u = ready.shift();
+        archivedUnitOrder.push(u);
+        archivedUnits.add(u);
+        for (const nxt of before.get(u)) {
+          indegree.set(nxt, indegree.get(nxt) - 1);
+          if (indegree.get(nxt) === 0) {
+            ready.push(nxt);
+            ready.sort((a, b) => a - b);
+          }
         }
       }
+      slots -= size;
     }
-    const archived = [...round.keys()]
-      .sort((a, b) => round.get(a) - round.get(b) ||
-        candidateIndex.get(a) - candidateIndex.get(b))
-      .slice(0, limit)
+    const archived = archivedUnitOrder
+      .flatMap(i => units[i].ids)
       .map(id => byId.get(id));
     const archivedIds = new Set(archived.map(t => t.id));
     const remaining = tasks.filter(t => !archivedIds.has(t.id));
     const skipped = Object.create(null);
     if (explicit) {
-      const depended = new Set(remaining.flatMap(
-        t => repairDependsOn(t.depends_on)));
+      const remainingIds = new Set(remaining.map(t => t.id));
       for (const tid of candidateIds) {
         if (archivedIds.has(tid)) continue;
-        const t = byId.get(tid);
-        if (!t)
-          skipped[tid] = await this.state.storage.get(archivedTaskKey(tid))
+        let reason = baseReason(tid);
+        if (reason === "missing")
+          reason = await this.state.storage.get(archivedMetaKey(tid)) ||
+              await this.state.storage.get(archivedTaskKey(tid))
             ? "already_archived" : "not_found";
-        else if (!TERMINAL_STATUSES.has(t.status))
-          skipped[tid] = "not_terminal";
-        else if (depended.has(tid))
-          skipped[tid] = "depended_on";
-        else if (baseReason(tid) === "notification_pending")
-          skipped[tid] = "notification_pending";
-        else
-          skipped[tid] = "limit";
+        else if (reason === null) {
+          // A limit-skipped unit reports "limit" -- its members
+          // depend on each other, which must not mask the real
+          // cause -- unless an ineligible active dependent also
+          // stands in the way, which is depended_on.
+          const outside = (dependentsOf.get(tid) || [])
+            .some(d => remainingIds.has(d) && !eligibleSet.has(d));
+          if (limitSkippedUnits.has(unitOf.get(tid)) && !outside)
+            reason = "limit";
+          else if ((dependentsOf.get(tid) || [])
+              .some(d => remainingIds.has(d)))
+            reason = "depended_on";
+          else
+            reason = "limit";
+        }
+        skipped[tid] = reason;
       }
     }
     const retainedTerminal = remaining.filter(t =>
@@ -950,11 +1199,16 @@ export class CoordinatorHub {
       this.record(events, "task_archived", t.id, "",
                   { status: t.status });
       // A pre-existing archived record for this id (duplicate active
-      // copy) is the original: keep it, do not double-count.
-      if (!await this.state.storage.get(archivedTaskKey(t.id))) {
+      // copy) is the original: keep it, do not double-count. The
+      // metadata record always describes the body that stays
+      // archived, and commits in the same persist as the body.
+      const existing = await this.state.storage.get(archivedTaskKey(t.id));
+      if (!existing) {
         entries[archivedTaskKey(t.id)] = t;
         totalArchived += 1;
       }
+      entries[archivedMetaKey(t.id)] =
+        archivedMetaOf(normalizeTask(existing || t));
       const key = t.idempotency_key || "";
       if (!key) continue;
       const scope = t.created_by ?? "";
@@ -981,30 +1235,61 @@ export class CoordinatorHub {
   // bound by both the active-task quota and the storable byte
   // size of the single active-set value, with per-id skip
   // reasons. Creation idempotency tombstones stay in place
-  // either way; the archived record is
+  // either way; the archived body and its metadata record are
   // deleted in the same commit that restores the task.
+  //
+  // Memory bound: ordering and budgeting read only the lightweight
+  // archived-meta:<id> records; archived bodies are loaded
+  // afterwards, sequentially, for the selected tasks only, and
+  // their total is bounded by the active-set byte budget. A legacy
+  // archived body predating metadata is scanned one at a time to
+  // derive its metadata in memory (never the whole batch at once,
+  // and the derived record is not persisted -- the next archive of
+  // that task writes a real one). Selection is re-verified inside
+  // the commit transaction (metadata/counter unchanged), so a
+  // concurrent move aborts this batch whole instead of interleaving
+  // into a partial restore.
   async unarchiveTasks(tasks, events, taskIds) {
     const activeIds = new Set(tasks.map(t => t.id));
-    const archivedById = new Map();
+    // Phase 1: metadata only. metaById: id -> {meta, persisted}.
+    const metaById = new Map();
     for (const tid of taskIds) {
       if (activeIds.has(tid)) continue;  // already active: not_archived
-      const t = await this.state.storage.get(archivedTaskKey(tid));
-      if (t && t.id === tid) {
-        normalizeTask(t);
-        archivedById.set(tid, t);
+      const meta = await this.state.storage.get(archivedMetaKey(tid));
+      if (validArchivedMeta(meta, tid)) {
+        meta.depends_on = repairDependsOn(meta.depends_on);
+        metaById.set(tid, { meta, persisted: true });
+        continue;
       }
+      // Legacy body without metadata: derive it, then drop the body.
+      let body = await this.state.storage.get(archivedTaskKey(tid));
+      if (body && body.id === tid)
+        metaById.set(tid,
+          { meta: archivedMetaOf(normalizeTask(body)), persisted: false });
+      body = null;
     }
     // Which dependencies are currently archived outside the batch
     // (an active dependency never blocks, a missing one does not
-    // either -- Python parity).
+    // either -- Python parity). Metadata answers this without
+    // loading the outside body; only a legacy record falls back to
+    // a one-at-a-time body existence check.
     const archivedOutside = new Set();
-    for (const t of archivedById.values())
-      for (const dep of repairDependsOn(t.depends_on))
-        if (!activeIds.has(dep) && !archivedById.has(dep) &&
-            !archivedOutside.has(dep) &&
-            await this.state.storage.get(archivedTaskKey(dep)))
+    const checkedOutside = new Set();
+    for (const { meta } of metaById.values())
+      for (const dep of meta.depends_on) {
+        if (activeIds.has(dep) || metaById.has(dep) ||
+            checkedOutside.has(dep))
+          continue;
+        checkedOutside.add(dep);
+        const depMeta = await this.state.storage.get(archivedMetaKey(dep));
+        if (validArchivedMeta(depMeta, dep)) {
           archivedOutside.add(dep);
-    const inputIndex = new Map(taskIds.map((id, i) => [id, i]));
+          continue;
+        }
+        let depBody = await this.state.storage.get(archivedTaskKey(dep));
+        if (depBody && depBody.id === dep) archivedOutside.add(dep);
+        depBody = null;
+      }
     // Restore order is the shared two-hub rule (Python
     // unarchive_tasks parity): rounds by dependency depth within
     // the batch -- a task is eligible in the round after its last
@@ -1012,110 +1297,174 @@ export class CoordinatorHub {
     // input order within a round, cut at the quota/byte budget.
     // So with two slots and task_ids [A, B, C] where B depends on
     // A, both hubs restore A and C (round 1) and skip B, never A
-    // then the newly-unblocked B ahead of C. Rounds are computed
-    // in topological order without O(n^2) rescans; candidates
-    // blocked by an archived dependency outside the batch, or in
-    // a cycle, never queue.
-    const unresolvedDeps = new Map();
-    const dependents = new Map();
-    for (const [tid, t] of archivedById) {
-      const deps = repairDependsOn(t.depends_on)
-        .filter(d => archivedById.has(d));
-      unresolvedDeps.set(tid, deps.length);
-      for (const dep of deps) {
-        if (!dependents.has(dep)) dependents.set(dep, []);
-        dependents.get(dep).push(tid);
-      }
-    }
-    const blockedOutside = (t) => repairDependsOn(t.depends_on)
-      .some(d => archivedOutside.has(d));
-    const round = new Map(
-      [...archivedById.keys()].map(id => [id, 1]));
-    const queue = [...archivedById.keys()].filter(id =>
-      unresolvedDeps.get(id) === 0 &&
-      !blockedOutside(archivedById.get(id)));
-    const queued = new Set(queue);
-    for (let head = 0; head < queue.length; head++) {
-      const tid = queue[head];
-      for (const child of dependents.get(tid) || []) {
-        round.set(child, Math.max(round.get(child),
-          round.get(tid) + 1));
-        unresolvedDeps.set(child, unresolvedDeps.get(child) - 1);
-        if (unresolvedDeps.get(child) === 0 &&
-            !blockedOutside(archivedById.get(child))) {
-          queued.add(child);
-          queue.push(child);
+    // then the newly-unblocked B ahead of C. A dependency ring is
+    // one unit at one round and restores atomically in the same
+    // batch -- all members when quota and bytes take the whole
+    // ring, none when they do not (a later independent unit that
+    // fits may still restore); a ring with a dependency archived
+    // outside the batch, or whose dependency unit was skipped,
+    // is skipped whole as dependency_archived.
+    const batchIds = taskIds.filter(id => metaById.has(id));
+    const units = dependencyUnits(batchIds,
+      id => metaById.get(id).meta.depends_on);
+    const unitOf = new Map();
+    units.forEach((unit, i) => {
+      unit.dependencies = new Set();
+      unit.bytes = unit.ids.reduce(
+        (sum, id) => sum + metaById.get(id).meta.bytes, 0);
+      unit.blockedOutside = unit.ids.some(id =>
+        metaById.get(id).meta.depends_on
+          .some(d => archivedOutside.has(d)));
+      for (const id of unit.ids) unitOf.set(id, i);
+    });
+    units.forEach((unit, i) => {
+      for (const id of unit.ids)
+        for (const dep of metaById.get(id).meta.depends_on) {
+          const depUnit = unitOf.get(dep);
+          if (depUnit !== undefined && depUnit !== i)
+            unit.dependencies.add(depUnit);
         }
+    });
+    // Rounds over the condensed DAG, dependencies first.
+    const dependents = units.map(() => []);
+    units.forEach((unit, i) => {
+      for (const depUnit of unit.dependencies)
+        dependents[depUnit].push(i);
+    });
+    const pendingDeps = units.map(u => u.dependencies.size);
+    const round = units.map(() => 1);
+    const queue = units.flatMap((u, i) => pendingDeps[i] === 0 ? [i] : []);
+    for (let head = 0; head < queue.length; head++) {
+      const i = queue[head];
+      for (const child of dependents[i]) {
+        round[child] = Math.max(round[child], round[i] + 1);
+        if (--pendingDeps[child] === 0) queue.push(child);
       }
     }
-    const restoreOrder = [...queued]
-      .sort((a, b) => round.get(a) - round.get(b) ||
-        inputIndex.get(a) - inputIndex.get(b));
+    const unitOrder = units.map((_, i) => i)
+      .sort((a, b) => round[a] - round[b] ||
+        units[a].index - units[b].index);
     // Selection in restore order, bounded by BOTH the active-task
     // count quota and the storable size of the single "tasks"
-    // value: restoring must never commit an active set past the
-    // Durable Object key+value limit, so the serialized byte
-    // budget is checked here, before any write. A candidate that
-    // does not fit the byte budget is skipped with reason
-    // "storage_limit" (a later, smaller independent candidate may
-    // still fit); one whose batch dependency was not restored is
-    // "dependency_archived"; count-quota exhaustion is "quota".
+    // value, charged from metadata bytes: restoring must never
+    // commit an active set past the Durable Object key+value
+    // limit. Quota exhaustion is "quota", byte exhaustion
+    // "storage_limit", an unrestored dependency
+    // "dependency_archived" -- one reason for the whole unit.
     const capacity = Math.max(0, MAX_TASKS - tasks.length);
     let activeBytes = serializedBytes(tasks);
-    const restoredIds = [];
-    const restoredSet = new Set();
+    let restoredCount = 0;
+    const selectedUnits = new Set();
     const skipReason = new Map();
-    for (const tid of restoreOrder) {
-      const t = archivedById.get(tid);
-      const batchDeps = repairDependsOn(t.depends_on)
-        .filter(d => archivedById.has(d));
-      if (!batchDeps.every(d => restoredSet.has(d))) {
-        skipReason.set(tid, "dependency_archived");
-        continue;
+    for (const i of unitOrder) {
+      const unit = units[i];
+      let reason = null;
+      if (unit.blockedOutside ||
+          [...unit.dependencies].some(d => !selectedUnits.has(d)))
+        reason = "dependency_archived";
+      else if (restoredCount + unit.ids.length > capacity)
+        reason = "quota";
+      else {
+        // One comma per restored task joining the active array
+        // (the first restored task also needs one unless the
+        // active set is empty).
+        const commas = unit.ids.length -
+          (tasks.length + restoredCount === 0 ? 1 : 0);
+        if (activeBytes + unit.bytes + commas >
+            ACTIVE_TASKS_MAX_BYTES)
+          reason = "storage_limit";
+        else {
+          activeBytes += unit.bytes + commas;
+          restoredCount += unit.ids.length;
+          selectedUnits.add(i);
+        }
       }
-      if (restoredIds.length >= capacity) {
-        skipReason.set(tid, "quota");
-        continue;
-      }
-      const addedBytes = serializedBytes(t) +
-        (tasks.length + restoredIds.length > 0 ? 1 : 0);  // comma
-      if (activeBytes + addedBytes > ACTIVE_TASKS_MAX_BYTES) {
-        skipReason.set(tid, "storage_limit");
-        continue;
-      }
-      activeBytes += addedBytes;
-      restoredIds.push(tid);
-      restoredSet.add(tid);
+      if (reason)
+        for (const id of unit.ids) skipReason.set(id, reason);
     }
-    const restored = restoredIds.map(id => archivedById.get(id));
-    for (const t of restored)
-      this.record(events, "task_unarchived", t.id, "",
-                  { status: t.status });
-    const stillArchived = new Set([
-      ...[...archivedById.keys()].filter(id => !restoredSet.has(id)),
-      ...archivedOutside]);
+    const restoredIds = unitOrder.filter(i => selectedUnits.has(i))
+      .flatMap(i => units[i].ids);
+    const restoredSet = new Set(restoredIds);
     const skipped = Object.create(null);
     for (const tid of taskIds) {
       if (restoredSet.has(tid)) continue;
-      const t = archivedById.get(tid);
-      if (!t)
-        skipped[tid] = activeIds.has(tid) ? "not_archived" : "not_found";
-      else if (skipReason.has(tid))
-        skipped[tid] = skipReason.get(tid);
-      else if (repairDependsOn(t.depends_on)
-               .some(d => stillArchived.has(d)))
-        skipped[tid] = "dependency_archived";
-      else
-        skipped[tid] = "quota";
+      skipped[tid] = skipReason.get(tid) ||
+        (activeIds.has(tid) ? "not_archived" : "not_found");
+    }
+    const counterBefore =
+      await this.state.storage.get("archived_count");
+    let totalArchived = Number.isInteger(counterBefore) &&
+        counterBefore >= 0
+      ? counterBefore : await this.archivedTotal();
+    if (!restoredIds.length)
+      return { restored: [], skipped, active: tasks, totalArchived };
+    // Phase 2: load only the selected bodies, sequentially. Each
+    // must still match the metadata it was budgeted from; a
+    // mismatch (stale/corrupt metadata, concurrent rewrite) aborts
+    // the whole batch before any write rather than restoring a
+    // task the selection never accounted for.
+    const restored = [];
+    for (const tid of restoredIds) {
+      const body = await this.state.storage.get(archivedTaskKey(tid));
+      const { meta } = metaById.get(tid);
+      if (!body || body.id !== tid ||
+          normalizeTask(body).status !== meta.status ||
+          JSON.stringify(repairDependsOn(body.depends_on)) !==
+            JSON.stringify(meta.depends_on)) {
+        const e = new Error(
+          `archived task ${tid} changed during unarchive; retry`);
+        e.status = 409;
+        throw e;
+      }
+      restored.push(body);
     }
     const active = [...tasks, ...restored];
-    let totalArchived = await this.archivedTotal();
-    if (restored.length) {
-      totalArchived = Math.max(0, totalArchived - restored.length);
-      await this.saveTasksAndEvents(active, events,
-        { archived_count: totalArchived },
-        restored.map(t => archivedTaskKey(t.id)));
+    if (serializedBytes(active) > ACTIVE_TASKS_MAX_BYTES) {
+      // Metadata byte counts drifted past the margin: refuse the
+      // batch whole instead of committing an over-limit value.
+      const e = new Error(
+        "archived tasks changed during unarchive; retry");
+      e.status = 409;
+      throw e;
     }
+    for (const t of restored)
+      this.record(events, "task_unarchived", t.id, "",
+                  { status: t.status });
+    totalArchived = Math.max(0, totalArchived - restored.length);
+    const verify = async (txn) => {
+      if (await txn.get("archived_count") !== counterBefore) {
+        const e = new Error(
+          "archive changed during unarchive; retry");
+        e.status = 409;
+        throw e;
+      }
+      for (const tid of restoredIds) {
+        const { meta, persisted } = metaById.get(tid);
+        if (persisted) {
+          const current = await txn.get(archivedMetaKey(tid));
+          if (!validArchivedMeta(current, tid) ||
+              current.status !== meta.status ||
+              current.bytes !== meta.bytes ||
+              JSON.stringify(repairDependsOn(current.depends_on)) !==
+                JSON.stringify(meta.depends_on)) {
+            const e = new Error(
+              `archived task ${tid} changed during unarchive; retry`);
+            e.status = 409;
+            throw e;
+          }
+        } else if (!await txn.get(archivedTaskKey(tid))) {
+          const e = new Error(
+            `archived task ${tid} changed during unarchive; retry`);
+          e.status = 409;
+          throw e;
+        }
+      }
+    };
+    await this.saveTasksAndEvents(active, events,
+      { archived_count: totalArchived },
+      restoredIds.flatMap(id =>
+        [archivedTaskKey(id), archivedMetaKey(id)]),
+      verify);
     return { restored, skipped, active, totalArchived };
   }
   // Append to the trace; caller persists via saveEvents/saveTasksAndEvents.
@@ -1170,6 +1519,7 @@ export class CoordinatorHub {
     // Validate before touching storage so a rejected card changes nothing.
     const maxConcurrency = card.max_concurrency != null
       ? parseMaxConcurrency(card.max_concurrency) : undefined;
+    const quota = parseWeeklyQuota(card);
     const workers = await this.loadWorkers();
     const isNew = !workers[name];
     if (isNew && Object.keys(workers).length >= MAX_WORKERS) {
@@ -1190,6 +1540,14 @@ export class CoordinatorHub {
       if (card.meta != null) w.meta = card.meta;
       if (card.metadata != null) w.metadata = card.metadata;
     }
+    // Quota reports apply even on a direct-claim read of the card:
+    // reporting fresh quota must never need a separate register.
+    if (quota.weekly_free_quota_percent != null) {
+      w.weekly_free_quota_percent = quota.weekly_free_quota_percent;
+      w.quota_reported_at = now();
+    }
+    if (quota.weekly_free_quota_resets_at != null)
+      w.weekly_free_quota_resets_at = quota.weekly_free_quota_resets_at;
     w.last_seen = now();
     workers[name] = w;
     // Persisted by the caller's next persist(), atomically with its
@@ -1199,21 +1557,25 @@ export class CoordinatorHub {
                                      { capabilities: w.capabilities });
     return w;
   }
-  // True only when the webhook accepted the notification (2xx).
-  // A non-2xx response (e.g. 503) or a network failure is NOT
-  // delivery: the caller must leave the task un-notified so an
-  // idempotent replay can recover it and archive keeps retaining
-  // it. Notification failure never fails the result itself.
+  // True only when the original webhook POST itself is answered
+  // 2xx. Redirects are manual and never followed (Python netguard
+  // parity): a 3xx -- wherever it points, and whatever a followed
+  // GET/POST there would answer -- is NOT delivery, and the
+  // notification body is never re-sent to a redirect target. A
+  // non-2xx response (e.g. 503) or a network failure likewise
+  // leaves the task un-notified so a replay or the owner's retry
+  // maintenance can recover it and archive keeps retaining it.
+  // Notification failure never fails the result itself.
   async notify(task) {
     const url = this.env.NOTIFY_WEBHOOK_URL; if (!url) return false;
     try {
-      const res = await fetch(url, { method: "POST",
+      const res = await fetch(url, { method: "POST", redirect: "manual",
         headers: {"content-type":"application/json"},
         body: JSON.stringify({
           event: task.status === "done" ? "task_done" : "task_failed",
           task_id: task.id, title: task.title,
           body: displayText(task.result || task.error || "").slice(0,500) }) });
-      return !!res?.ok;
+      return !!res && res.status >= 200 && res.status < 300;
     } catch { return false; }
   }
   // At-least-once terminal notification without duplicates: delivery is
@@ -1238,11 +1600,16 @@ export class CoordinatorHub {
       if (typeof this.state.storage.delete === "function")
         await this.state.storage.delete(
           "notification-recovery:" + task.id);
-      return;
+      return "settled";
     }
-    if (task.notified || this._notifyClaims.has(task.id)) return;
-    if (await this.state.storage.get(key)) { task.notified = true; return; }
-    if (this._notifyClaims.has(task.id)) return;
+    if (task.notified) return "settled";
+    if (this._notifyClaims.has(task.id)) return "in_flight";
+    if (await this.state.storage.get(key)) {
+      task.notified = true;
+      task.notification_recovery_pending = false;
+      return "settled";
+    }
+    if (this._notifyClaims.has(task.id)) return "in_flight";
     this._notifyClaims.add(task.id);
     try {
       if (!await this.notify(task)) {
@@ -1256,7 +1623,7 @@ export class CoordinatorHub {
         await this.state.storage.put(
           "notification-recovery:" + task.id,
           { task_id: task.id, ts: now() });
-        return;
+        return "failed";
       }
       task.notified = true;
       task.notification_recovery_pending = false;
@@ -1264,9 +1631,109 @@ export class CoordinatorHub {
       if (typeof this.state.storage.delete === "function")
         await this.state.storage.delete(
           "notification-recovery:" + task.id);
+      return "delivered";
     } finally {
       this._notifyClaims.delete(task.id);
     }
+  }
+  // Owner retry maintenance for undelivered terminal notifications
+  // (POST /api/maintenance/retry-notifications; same interface
+  // semantics as archive/unarchive: owner-authorized, bulk oldest
+  // first or explicit task_ids, per-id skip reasons, limit bounds
+  // attempts). A failed send no longer waits for the executor to
+  // replay its result -- the owner re-sends the notification alone;
+  // the task is never re-executed, its status/result/retries are
+  // untouched, and delivery still settles only through notifyOnce
+  // (original POST 2xx, notified:<id> record). Candidates are
+  // active done/failed tasks with no delivery evidence (notified
+  // flag clear and no notified record); cascade-settled tasks owe
+  // nothing and are skipped unless an explicit recovery marker
+  // says a notification really is owed. Sends are sequential, so
+  // a bulk retry never fans out unbounded webhook traffic.
+  async retryNotifications(tasks, events, limit, taskIds) {
+    const explicit = taskIds != null;
+    let notifiedIds = new Set(), recoveryIds = new Set();
+    if (typeof this.state.storage.list === "function") {
+      notifiedIds = new Set(
+        [...(await this.state.storage.list({ prefix: "notified:" })).keys()]
+          .map(k => k.slice("notified:".length)));
+      recoveryIds = new Set(
+        [...(await this.state.storage.list(
+          { prefix: "notification-recovery:" })).keys()]
+          .map(k => k.slice("notification-recovery:".length)));
+    }
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    const skipReasonOf = (t) => {
+      if (t.status !== "done" && t.status !== "failed")
+        return TERMINAL_STATUSES.has(t.status)
+          ? "notification_not_required" : "not_terminal";
+      if (t.notified || notifiedIds.has(t.id)) return "already_notified";
+      if (t.cascade_failed && !t.notification_recovery_pending &&
+          !recoveryIds.has(t.id))
+        return "notification_not_required";
+      if (this._notifyClaims.has(t.id)) return "in_progress";
+      return null;
+    };
+    const candidateIds = explicit ? [...taskIds]
+      : tasks.filter(t => skipReasonOf(t) === null)
+          .sort((a, b) =>
+            ((a.finished_at || a.created_at) -
+             (b.finished_at || b.created_at)) ||
+            (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+          .map(t => t.id);
+    const delivered = [], settled = [], failed = [], retried = [];
+    const skipped = Object.create(null);
+    let dirty = false;
+    for (const tid of candidateIds) {
+      const t = byId.get(tid);
+      if (!t) {
+        if (explicit)
+          skipped[tid] = await this.state.storage.get(archivedMetaKey(tid)) ||
+              await this.state.storage.get(archivedTaskKey(tid))
+            ? "archived" : "not_found";
+        continue;
+      }
+      const reason = skipReasonOf(t);
+      if (reason) {
+        if (explicit) skipped[tid] = reason;
+        // Reflect a delivery record the snapshot flag lags, so the
+        // settled state persists with this call's save.
+        if (reason === "already_notified" && !t.notified) {
+          t.notified = true;
+          t.notification_recovery_pending = false;
+          dirty = true;
+        }
+        continue;
+      }
+      if (retried.length >= limit) {
+        if (explicit) skipped[tid] = "limit";
+        continue;
+      }
+      const outcome = await this.notifyOnce(t);
+      dirty = true;
+      if (outcome === "in_flight") {
+        if (explicit) skipped[tid] = "in_progress";
+        continue;
+      }
+      retried.push(tid);
+      if (outcome === "delivered") {
+        delivered.push(tid);
+        notifiedIds.add(tid);
+      } else if (outcome === "settled") {
+        // No channel configured: cleared without sending, never
+        // reported as delivered (Python interface parity).
+        settled.push(tid);
+        notifiedIds.add(tid);
+      } else {
+        failed.push(tid);
+      }
+      this.record(events, "notification_retry", tid,
+                  t.claimed_by || "",
+                  { outcome, trigger: "owner_maintenance" });
+    }
+    if (dirty) await this.saveTasksAndEvents(tasks, events);
+    const pending = tasks.filter(t => skipReasonOf(t) === null).length;
+    return { delivered, settled, failed, retried, skipped, pending };
   }
   bearerOk(req, expected) {
     const auth = req.headers.get("authorization") || "";
@@ -1440,7 +1907,7 @@ export class CoordinatorHub {
       await this.saveTasksAndEvents(tasks, events);
     if (req.method === "GET" && url.pathname === "/api/workers") {
       const workers = await this.loadWorkers();
-      return json({ workers: Object.values(workers).map(w => workerDict(w, tasks)) });
+      return json({ workers: dispatchOrder(workers, tasks) });
     }
     if (req.method === "GET" && url.pathname === "/api/templates") {
       return json(TEMPLATES);
@@ -1454,7 +1921,14 @@ export class CoordinatorHub {
         workers: { total: workers.length,
                    online: workers.filter(w => now() - w.last_seen <= 120).length,
                    with_capacity: workers.filter(
-                     w => activeCount(tasks, w.name) < w.max_concurrency).length },
+                     w => activeCount(tasks, w.name) < w.max_concurrency).length,
+                   dispatch_order: dispatchOrder(
+                     Object.fromEntries(workers.map(w => [w.name, w])), tasks)
+                     .map(w => ({ name: w.name, quota_tier: w.quota_tier,
+                       weekly_free_quota_percent: w.weekly_free_quota_percent,
+                       weekly_free_quota_resets_at:
+                         w.weekly_free_quota_resets_at,
+                       online: w.online })) },
         tasks: tasks.map(t => ({ ...taskDict(t),
           created_at: t.created_at, finished_at: t.finished_at || 0 })),
         markdown: markdown(tasks) });
@@ -1625,6 +2099,10 @@ export class CoordinatorHub {
           archivedTask.created_by = creator;
           entry.created_by = creator;
           extra[archivedTaskKey(archivedTask.id)] = archivedTask;
+          // Metadata describes the rewritten body (byte count
+          // moved with created_by) in the same commit.
+          extra[archivedMetaKey(archivedTask.id)] =
+            archivedMetaOf(archivedTask);
           extra[entryKey] = entry;
         }
         this.record(events, "task_deduplicated", archivedTask.id, "",
@@ -1722,7 +2200,9 @@ export class CoordinatorHub {
         await this.saveEvents(events);
         return new Response(null, { status: 204 });  // concurrency full
       }
-      const next = ready(tasks, caps)[0];
+      const allWorkers = this._pendingWorkers || await this.loadWorkers();
+      const next = ready(tasks, caps).find(t =>
+        !quotaYieldReason(worker, t, allWorkers, tasks));
       if (!next) { await this.saveEvents(events); return new Response(null, { status: 204 }); }
       next.status = "running"; next.claimed_by = worker;
       next.claim_id = crypto.randomUUID(); next.notified = false;
@@ -1734,17 +2214,30 @@ export class CoordinatorHub {
       return json(envelopeWithUpstream(next, tasks));
     }
     if (url.pathname === "/api/maintenance/archive" ||
-        url.pathname === "/api/maintenance/unarchive") {
-      // Owner-authorized terminal archive/unarchive: frees and
-      // restores stored-task quota (see archiveTerminalTasks /
-      // unarchiveTasks for the controlled rules; Python
-      // /api/maintenance/archive + /unarchive interface). Same
-      // authorization as the stall maintenance scan and task
-      // creation: worker identities and, when an owner token is
-      // configured, shared/anon callers are refused.
+        url.pathname === "/api/maintenance/unarchive" ||
+        url.pathname === "/api/maintenance/retry-notifications") {
+      // Owner-authorized maintenance: archive/unarchive frees and
+      // restores stored-task quota, retry-notifications re-sends
+      // undelivered terminal notifications without re-executing
+      // tasks (see archiveTerminalTasks / unarchiveTasks /
+      // retryNotifications for the controlled rules; Python
+      // /api/maintenance/* interface). Same authorization as the
+      // stall maintenance scan and task creation: worker
+      // identities and, when an owner token is configured,
+      // shared/anon callers are refused.
       if (!this.ownerAuthorized(principal))
         return json({ error: "owner token required" }, 403);
       try {
+        if (url.pathname === "/api/maintenance/retry-notifications") {
+          const limit = parseArchiveLimit(body.limit);
+          const taskIds = body.task_ids == null
+            ? null : parseTaskIds(body.task_ids);
+          const { delivered, settled, failed, retried, skipped,
+                  pending } =
+            await this.retryNotifications(tasks, events, limit, taskIds);
+          return json({ ok: true, retried, delivered, settled, failed,
+            skipped, pending_count: pending });
+        }
         if (url.pathname === "/api/maintenance/archive") {
           // limit omitted or null: Python None -> default 1000
           const limit = parseArchiveLimit(body.limit);
@@ -1987,6 +2480,11 @@ export class CoordinatorHub {
           } else if (activeCount(tasks, w.name) >= effectiveMaxConcurrency) {
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: "max_concurrency" });
+          } else if (quotaYieldReason(w.name, t,
+                       this._pendingWorkers || {}, tasks)) {
+            this.record(events, "task_claim_rejected", t.id, body.worker,
+                        { reason: quotaYieldReason(w.name, t,
+                            this._pendingWorkers || {}, tasks) });
           } else {
             t.status = "running"; t.claimed_by = w.name;
             t.claim_id = crypto.randomUUID(); t.notified = false;

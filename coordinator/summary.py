@@ -44,7 +44,18 @@ def summary_dict(queue, version=""):
     return {"version": version, "counts": queue.counts(),
             "total": len(queue.all()),
             "workers": {"total": len(workers),
-                        "online": sum(1 for w in workers if w["online"])},
+                        "online": sum(1 for w in workers if w["online"]),
+                        # Dispatch order + weekly free quota, so the
+                        # lead assigns to whoever still has free quota
+                        # and asks the "unknown" ones to report.
+                        "dispatch_order": [
+                            {"name": w["name"], "quota_tier": w["quota_tier"],
+                             "weekly_free_quota_percent":
+                                 w["weekly_free_quota_percent"],
+                             "weekly_free_quota_resets_at":
+                                 w["weekly_free_quota_resets_at"],
+                             "online": w["online"]}
+                            for w in workers]},
             "tasks": [{"id": t.id, "title": t.title, "status": t.status.value,
                        "claimed_by": t.claimed_by, "priority": t.priority,
                        "retries": t.retries, "result": t.result, "error": t.error,
