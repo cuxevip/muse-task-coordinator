@@ -9,7 +9,7 @@
 [![讨论评论](https://img.shields.io/github/discussions/jimu2000/muse-task-coordinator?label=%E8%AE%A8%E8%AE%BA%E8%AF%84%E8%AE%BA&color=purple)](https://github.com/jimu2000/muse-task-coordinator/discussions)
 [![最后提交](https://img.shields.io/github/last-commit/jimu2000/muse-task-coordinator?label=%E6%9C%80%E5%90%8E%E6%8F%90%E4%BA%A4)](https://github.com/jimu2000/muse-task-coordinator/commits/main)
 
-当前版本 v0.7.0 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md) · [多 Muse 聚合教程](docs/MULTI-MUSE.md) · [编排模式](docs/PATTERNS.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions) · 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
+当前版本 v0.7.1 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md) · [多 Muse 聚合教程](docs/MULTI-MUSE.md) · [编排模式](docs/PATTERNS.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions) · 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
 多 Muse 任务自动化分发与共同协作：任务队列 + 并行子代理 + 协作协议 + Web 看板。
 
@@ -41,7 +41,7 @@ curl -X POST localhost:9529/api/message -d '{"type":"result","task_id":"<id>","w
 
 ## 部署中枢
 - Cloudflare Worker 一键部署：[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker)（点按钮按提示填 `COORDINATOR_TOKEN` 即部署到自己的 Cloudflare 账号，Durable Object 自动开通；也可 GitHub Actions 自动部署，见 [docs/WORKER.md](docs/WORKER.md)）
-- VPS 一键自动部署：`curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh`（自动装依赖、生成令牌、启服务并健康检查；重跑即更新，见 [docs/VPS.md](docs/VPS.md)）
+- VPS 一键自动部署：`curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && less bootstrap.sh && sudo sh bootstrap.sh`（自动装依赖、生成令牌、启服务并健康检查；重跑即更新，见 [docs/VPS.md](docs/VPS.md)）
 - Cloudflare Worker 手动：`cloudflare-worker/`（wrangler deploy + secret 令牌，完整步骤见 [docs/WORKER.md](docs/WORKER.md)）
 - VPS：`sudo sh deploy/install.sh`（systemd 托管，完整步骤见 [docs/VPS.md](docs/VPS.md)）；或 Docker：`cd deploy && cp muse-coordinator.env.example .env && chmod 600 .env`（先收紧权限再改令牌，改完 `docker compose up -d --build`；标准库镜像，SQLite 命名卷）
 - 备份：`sh deploy/backup_sqlite.sh`（SQLite 在线备份，默认保留 14 天）；完整部署/备份/安全清单见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)

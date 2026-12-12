@@ -3,7 +3,9 @@
 .env
 deploy/.env
 *.env
+.env.*
 !*.env.example
+!.env.example
 .dev.vars
 cloudflare-worker/.dev.vars
 *.db
@@ -12,3 +14,12 @@ cloudflare-worker/.dev.vars
 *.db-journal
 backups/
 __pycache__/
+config.py
+*.pem
+*.key
+coordinator-worker-tokens.json
+*token*.json
+*token*.png
+*.sqlite
+*.sqlite3
+muse-coordinator-backups/

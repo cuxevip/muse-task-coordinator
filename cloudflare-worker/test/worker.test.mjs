@@ -151,7 +151,7 @@ test("health, summary, events, idempotency, artifacts", async () => {
   const health = await h.fetch(new Request("https://localhost/health"));  // no auth
   assert.equal(health.status, 200);
   const hj = await health.json();
-  assert.equal(hj.ok, true); assert.equal(hj.version, "0.7.0");
+  assert.equal(hj.ok, true); assert.equal(hj.version, "0.7.1");
   assert.equal((await h.fetch(new Request("https://localhost/api/summary"))).status, 401);
   const auth = { authorization: "Bearer s3cret-token-0123456789abcdef0123" };
   const r1 = await post(h, "/api/tasks",
@@ -320,7 +320,11 @@ test("result guardrails: acceptance, size, credentials", async () => {
     { ...msg, acceptance_passed: true })).json();
   assert.equal(okRes.deduplicated, false); assert.equal(okRes.status, "done");
   const events = await (await get(h, `/api/events?task_id=${a.task.id}`)).json();
-  assert.equal(events.events.filter(e => e.type === "result_rejected").length, 4);
+  // Identical rejections within 60s collapse into one audit event
+  // with a repeat count (rejection spam cannot evict the trace).
+  const rejected = events.events.filter(e => e.type === "result_rejected");
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0].detail.repeats, 4);
 });
 
 test("heartbeat progress, input_required, approve resume", async () => {

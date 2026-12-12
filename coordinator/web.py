@@ -252,10 +252,31 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         def _rate_limited(self, principal, create=False):
             ip = self.client_address[0] if self.client_address else ""
             who = principal[1] or principal[0]
+            # Principal bucket is the binding one: rotating egress IPs
+            # must not mint fresh allowance. IP bucket stays as aux.
+            if not rate_ok(f"principal|{who}", RATE_LIMIT_PER_MIN):
+                return True
             if not rate_ok(f"{who}|{ip}", RATE_LIMIT_PER_MIN):
+                return True
+            if create and not rate_ok(f"create|principal|{who}",
+                                       RATE_LIMIT_CREATE_PER_MIN):
                 return True
             return create and not rate_ok(f"create|{who}|{ip}",
                                            RATE_LIMIT_CREATE_PER_MIN)
+        def _unauth_rate_limited(self):
+            ip = self.client_address[0] if self.client_address else ""
+            return not rate_ok(f"unauth|{ip}", RATE_LIMIT_PER_MIN)
+        def _anon_host_ok(self, principal):
+            # DNS rebinding: anon (ALLOW_NO_AUTH) is owner-equivalent,
+            # so its Host must literally be loopback -- a rebound
+            # attacker domain fails here even though Origin==Host.
+            if principal[0] != "anon":
+                return True
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host.startswith("["):
+                name = host[1:].split("]", 1)[0]
+                return name == "::1"
+            return host.rsplit(":", 1)[0] in ("localhost", "127.0.0.1")
         def _identity_gate(self, principal, body):
             # Worker identity: body may omit worker (filled from token)
             # but never name someone else; declared caps/concurrency are
@@ -309,7 +330,13 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._send(200, json.dumps(
                     {"ok": True, "status": "ok", "version": __version__, "ts": time.time()}))
             principal = self._principal()
-            if principal is None: return self._send(401, '{"error":"unauthorized"}')
+            if principal is None:
+                if self._unauth_rate_limited():
+                    return self._send(429, '{"error":"rate limited"}',
+                                      headers={"Retry-After": "60"})
+                return self._send(401, '{"error":"unauthorized"}')
+            if not self._anon_host_ok(principal):
+                return self._send(403, '{"error":"anon mode is loopback-only (Host check)"}')
             if self._rate_limited(principal):
                 return self._send(429, '{"error":"rate limited"}',
                                   headers={"Retry-After": "60"})
@@ -376,7 +403,13 @@ async function exportMarkdown() {{
         def do_POST(self):
             path = urlparse(self.path).path
             principal = self._principal()
-            if principal is None: return self._send(401, '{"error":"unauthorized"}')
+            if principal is None:
+                if self._unauth_rate_limited():
+                    return self._send(429, '{"error":"rate limited"}',
+                                      headers={"Retry-After": "60"})
+                return self._send(401, '{"error":"unauthorized"}')
+            if not self._anon_host_ok(principal):
+                return self._send(403, '{"error":"anon mode is loopback-only (Host check)"}')
             # CSRF / DNS-rebinding: a cross-site simple request cannot set
             # application/json, and a browser Origin must match our Host.
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -404,6 +437,12 @@ async function exportMarkdown() {{
             if path != "/api/maintenance/stalls":
                 queue.reap_stale(heartbeat_timeout)
             if path == "/api/workers":
+                rejection = secret_rejection(
+                    {k: body.get(k) for k in
+                     ("capabilities", "caps", "tools", "meta", "metadata",
+                      "model_tier", "cost_level")}, "worker card")
+                if rejection:
+                    return self._send(422, json.dumps({"error": rejection}))
                 try:
                     w = queue.register_worker(
                         body.get("worker", "anon"), body.get("capabilities"),
@@ -541,6 +580,17 @@ async function exportMarkdown() {{
                 persist()
                 self._send(200, payload)
             elif path == "/api/message":
+                if body.get("type") == "heartbeat":
+                    # next_action is stored and rebroadcast in the next
+                    # claim envelope: scan like result/ledger.
+                    prog = body.get("progress")
+                    nxt = prog.get("next_action") \
+                        if isinstance(prog, dict) else None
+                    rejection = secret_rejection(
+                        {"next_action": nxt}, "heartbeat")
+                    if rejection:
+                        return self._send(
+                            422, json.dumps({"error": rejection}))
                 if body.get("type") in ("result", "input_required"):
                     # Exact hub-token check on what will actually be
                     # stored; pattern scan stays in the protocol layer
@@ -946,8 +996,10 @@ async function exportMarkdown() {{
                 if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
                 tid, action = parts[2], parts[3]
-                if action == "ledger":
-                    rejection = secret_rejection(body, "ledger")
+                if action in ("ledger", "approve"):
+                    # approve response is appended to task context and
+                    # rebroadcast to the next claimer: scan it too.
+                    rejection = secret_rejection(body, action)
                     if rejection:
                         return self._send(422,
                                           json.dumps({"error": rejection}))
@@ -976,7 +1028,40 @@ async function exportMarkdown() {{
 
 def serve(queue, host="127.0.0.1", port=9529, store=None, token="", notifier=None, allow_no_auth=False,
           owner_token="", worker_tokens=None):
-    httpd = ThreadingHTTPServer((host, port), make_handler(
+    class _BoundedServer(ThreadingHTTPServer):
+        # Slow-loris bound: ThreadingHTTPServer spawns a thread per
+        # connection with no cap; unauthenticated slow connections
+        # could exhaust threads before rate limiting ever runs.
+        daemon_threads = True
+        _global_sem = threading.BoundedSemaphore(128)
+        _per_ip = {}
+        _per_ip_lock = threading.Lock()
+        def process_request(self, request, client_address):
+            ip = client_address[0] if client_address else ""
+            if not self._global_sem.acquire(blocking=False):
+                request.close(); return
+            with self._per_ip_lock:
+                n = self._per_ip.get(ip, 0)
+                if n >= 32:
+                    self._global_sem.release(); request.close(); return
+                self._per_ip[ip] = n + 1
+            try:
+                super().process_request(request, client_address)
+            except Exception:
+                self._release(ip); raise
+        def process_request_thread(self, request, client_address):
+            ip = client_address[0] if client_address else ""
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self._release(ip)
+        def _release(self, ip):
+            with self._per_ip_lock:
+                n = self._per_ip.get(ip, 1) - 1
+                if n <= 0: self._per_ip.pop(ip, None)
+                else: self._per_ip[ip] = n
+            self._global_sem.release()
+    httpd = _BoundedServer((host, port), make_handler(
         queue, store, token, notifier=notifier, allow_no_auth=allow_no_auth,
         owner_token=owner_token, worker_tokens=worker_tokens))
     httpd.daemon_threads = True

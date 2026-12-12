@@ -30,7 +30,7 @@ python3 -m unittest discover -s tests
 在 VPS 上以 root 运行一条命令即可：自动装 git/python3、克隆源码、生成随机令牌（只显示一次，请存入密码管理器）、安装并启动 systemd 服务、做健康检查。再次运行同一条命令即更新（拉最新代码、重装、重启），已有令牌与数据库不覆盖：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh
+curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && less bootstrap.sh && sudo sh bootstrap.sh
 ```
 
 也可运行命令时用环境变量 COORDINATOR_TOKEN 预置自己的令牌（不要写进脚本或仓库）。脚本源码在 `deploy/bootstrap.sh` + `deploy/install.sh`，介意管道执行可先下载审阅再运行。部署后按下面「启动并验证」检查，并配 HTTPS 反向代理对外。
@@ -63,7 +63,7 @@ sudo chmod 600 /etc/muse-coordinator.env
 ```ini
 HOST=127.0.0.1
 PORT=9529
-DB_PATH=/opt/muse-task-coordinator/coordinator.db
+DB_PATH=/opt/muse-task-coordinator/data/coordinator.db
 COORDINATOR_TOKEN=<your-random-token>
 ```
 
@@ -196,7 +196,7 @@ MUSE_HUB_URL="$HUB" COORDINATOR_TOKEN="$TOKEN" python3 orchestrator_demo.py --wa
 使用在线备份脚本，不要在服务运行时直接复制 `.db` 主文件：
 
 ```bash
-# systemd 版（默认备份 /opt/muse-task-coordinator/coordinator.db）
+# systemd 版（默认备份 /opt/muse-task-coordinator/data/coordinator.db）
 sudo sh deploy/backup_sqlite.sh
 
 # Docker 版：在容器内在线备份，再把快照拷出
@@ -207,7 +207,7 @@ docker compose -f deploy/docker-compose.yml cp \
   coordinator:/data/backups ./muse-coordinator-backups
 ```
 
-脚本用 Python 标准库在线备份 API 生成一致性快照，默认保留 14 天（`BACKUP_KEEP_DAYS` 可调），备份目录与文件权限收紧。建议用 cron 或 systemd timer 每日备份，并同步到异机；只备在本机不算备份。
+脚本用 Python 标准库在线备份 API 生成一致性快照，默认保留 14 天（`BACKUP_KEEP_DAYS` 可调），备份目录与文件权限收紧。建议用 cron 或 systemd timer 每日备份，并同步到异机；只备在本机不算备份。备份含全部任务内容：拷出后立刻 `chmod 700 muse-coordinator-backups`，异机同步前用 `age`/`gpg` 加密，不要把明文备份留在服务可写的卷里。
 
 恢复必须停服后进行，并恢复属主与 `600` 权限、删除旧的 `-wal`/`-shm`/`-journal` 附属文件。systemd 与 Docker 的完整恢复命令见 [DEPLOYMENT.md](DEPLOYMENT.md#备份与恢复vps-sqlite)。升级前先备份，并实际演练一次恢复。
 

@@ -27,7 +27,7 @@ curl http://127.0.0.1:9529/health
 curl -H "Authorization: Bearer <token>" http://127.0.0.1:9529/api/tasks
 ```
 
-入口为 `python3 -m coordinator.server`，环境变量：`HOST`（默认 `127.0.0.1`）、`PORT`（默认 `9529`）、`DB_PATH`（默认 `coordinator.db`，systemd 版为 `/opt/muse-task-coordinator/coordinator.db`）、`COORDINATOR_TOKEN`，可选通知 `BARK_KEY` / `TELEGRAM_BOT_TOKEN`+`TELEGRAM_CHAT_ID` / `NOTIFY_WEBHOOK_URL`。对外访问用 `deploy/nginx.conf.example` 反代 + HTTPS，令牌走 Bearer，勿裸奔公网 HTTP。
+入口为 `python3 -m coordinator.server`，环境变量：`HOST`（默认 `127.0.0.1`）、`PORT`（默认 `9529`）、`DB_PATH`（默认 `coordinator.db`，systemd 版为 `/opt/muse-task-coordinator/data/coordinator.db`）、`COORDINATOR_TOKEN`，可选通知 `BARK_KEY` / `TELEGRAM_BOT_TOKEN`+`TELEGRAM_CHAT_ID` / `NOTIFY_WEBHOOK_URL`。对外访问用 `deploy/nginx.conf.example` 反代 + HTTPS，令牌走 Bearer，勿裸奔公网 HTTP。
 
 **聚合几个 Muse（systemd 方案）**：只装这一个中枢，几个 Muse 连同一个地址、共用同一把令牌、各自唯一 `--worker` 名字与 `--caps` 跑 `worker_client.py`；同机/内网可用本机/内网地址，外网 Muse 走 HTTPS 反代域名。见 [MULTI-MUSE.md](MULTI-MUSE.md)。
 
@@ -78,12 +78,12 @@ docker compose -f deploy/docker-compose.yml cp \
 ```bash
 # systemd 版
 sudo systemctl stop muse-coordinator
-sudo cp <备份文件> /opt/muse-task-coordinator/coordinator.db
-sudo rm -f /opt/muse-task-coordinator/coordinator.db-wal \
-           /opt/muse-task-coordinator/coordinator.db-shm \
-           /opt/muse-task-coordinator/coordinator.db-journal
-sudo chown coordinator:coordinator /opt/muse-task-coordinator/coordinator.db
-sudo chmod 600 /opt/muse-task-coordinator/coordinator.db
+sudo cp <备份文件> /opt/muse-task-coordinator/data/coordinator.db
+sudo rm -f /opt/muse-task-coordinator/data/coordinator.db-wal \
+           /opt/muse-task-coordinator/data/coordinator.db-shm \
+           /opt/muse-task-coordinator/data/coordinator.db-journal
+sudo chown coordinator:coordinator /opt/muse-task-coordinator/data/coordinator.db
+sudo chmod 600 /opt/muse-task-coordinator/data/coordinator.db
 sudo systemctl start muse-coordinator
 
 # Docker 版（拷入卷的文件默认属 root，须在容器内改回 coordinator 属主）
@@ -99,7 +99,7 @@ docker compose -f deploy/docker-compose.yml start coordinator
 
 重启后 `running` 任务自动回 `pending`。Worker 版数据在 Durable Object storage，备份策略取决于 Cloudflare 账号工具，本项目不内置导出。
 
-建议用 cron/systemd timer 每日跑一次备份，并把备份同步到异机；只备在本机不算备份。
+建议用 cron/systemd timer 每日跑一次备份，并把备份同步到异机；只备在本机不算备份。备份含全部任务内容：拷出后立刻 `chmod 700 muse-coordinator-backups`，异机同步前用 `age`/`gpg` 加密，不要把明文备份留在服务可写的卷里。
 
 ## 安全清单
 

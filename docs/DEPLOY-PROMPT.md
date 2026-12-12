@@ -27,7 +27,7 @@
 ```text
 帮我把 Muse Task Coordinator 协作中枢部署到我的 VPS，仓库 https://github.com/jimu2000/muse-task-coordinator ，教程 docs/VPS.md 第 2 节。
 要求：
-1. 在 VPS 上以 root 运行一键脚本：curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh
+1. 在 VPS 上以 root 运行一键脚本：curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && less bootstrap.sh && sudo sh bootstrap.sh
    它会自动装依赖、克隆源码、生成令牌、启动 systemd 服务并健康检查；重复运行即更新，已有令牌和数据库不覆盖。
 2. 脚本生成的 COORDINATOR_TOKEN 只显示一次：请提醒我立刻存入密码管理器，不要把令牌转发到其他聊天或提交仓库；配置文件 /etc/muse-coordinator.env 保持 600。
 3. 验证：systemctl status muse-coordinator 正常，curl http://127.0.0.1:9529/health 正常，带令牌 /api/tasks 返回 JSON，不带令牌返回 401。

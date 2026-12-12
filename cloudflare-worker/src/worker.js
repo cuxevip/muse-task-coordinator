@@ -147,7 +147,7 @@ const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.0";
+const VERSION = "0.7.1";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -248,14 +248,58 @@ function normalizeInputRequest(body) {
 }
 // Capability / tool labels: list or comma string -> deduped list.
 function normalizeCaps(caps) {
+  // Python parity: at most 64 labels, each <=128 chars. Unbounded
+  // caps/tools let one card approach the 1 MiB body cap and bloat
+  // the single workers value every claim rewrites.
   if (typeof caps === "string") caps = caps.split(",");
   if (!Array.isArray(caps)) caps = [];
   const out = [], seen = new Set();
   for (const c of caps || []) {
     const v = String(c).trim();
+    if (v.length > 128) {
+      const e = new Error("capability label too long"); e.status = 400;
+      throw e;
+    }
     if (v && !seen.has(v)) { seen.add(v); out.push(v); }
   }
+  if (out.length > 64) {
+    const e = new Error("capabilities capped at 64 labels");
+    e.status = 400; throw e;
+  }
   return out;
+}
+function validateCardMeta(meta) {
+  // meta/metadata: object, depth <=8, <=512 entries, <=4 KiB
+  // serialized (Python parity). Stored verbatim before, a card
+  // could carry ~1 MiB of arbitrary JSON into the workers value.
+  if (!isObj(meta)) {
+    const e = new Error("meta must be an object"); e.status = 400;
+    throw e;
+  }
+  const stack = [[meta, 1]]; let seen = 0;
+  while (stack.length) {
+    const [node, depth] = stack.pop();
+    if (depth > 8) {
+      const e = new Error("meta nested too deeply (max 8)");
+      e.status = 400; throw e;
+    }
+    if (Array.isArray(node)) {
+      seen += node.length;
+      for (const v of node) stack.push([v, depth + 1]);
+    } else if (isObj(node)) {
+      seen += Object.keys(node).length;
+      for (const v of Object.values(node)) stack.push([v, depth + 1]);
+    }
+    if (seen > 512) {
+      const e = new Error("meta has too many entries (max 512)");
+      e.status = 400; throw e;
+    }
+  }
+  if (serializedBytes(meta) > 4096) {
+    const e = new Error("meta too large (max 4096 bytes serialized)");
+    e.status = 400; throw e;
+  }
+  return meta;
 }
 // depends_on for NEW tasks: a list of non-empty task-id strings, deduped.
 // Anything else is a caller error rejected before the task or its
@@ -1052,7 +1096,9 @@ export class CoordinatorHub {
   // total is returned either way. Entries are retained for the
   // claim envelope only while the running total stays within
   // the cap (bounded by it, plus one batch); the moment it
-  // exceeds, they are dropped and only the count continues.
+  // exceeds, measurement stops -- bytes is then a lower bound
+  // (> cap), never an exact total bought by hydrating thousands
+  // of spilled results on every repeated claim attempt.
   // Callers compare against UPSTREAM_MAX_BYTES BEFORE
   // mutating/saving any lease.
   async measureUpstream(t, tasks) {
@@ -1068,10 +1114,11 @@ export class CoordinatorHub {
         const entry = { title: d.title, result: d.result,
                         artifacts: d.artifacts || [] };
         bytes += serializedBytes(d.id) + 1 + serializedBytes(entry);
-        if (entries) {
-          if (bytes <= UPSTREAM_MAX_BYTES) entries.push([d.id, entry]);
-          else entries = null;  // over cap: release, keep counting
+        if (bytes > UPSTREAM_MAX_BYTES) {
+          for (const x of batch) this.dehydratePayload(x);
+          return { bytes, entries: null };  // early stop, lower bound
         }
+        entries.push([d.id, entry]);
       }
       for (const d of batch) this.dehydratePayload(d);
     }
@@ -1079,7 +1126,7 @@ export class CoordinatorHub {
   }
   upstreamTooLarge(bytes) {
     return json({ error: "upstream_too_large: upstream results " +
-        `serialize to ${bytes} bytes, exceeding the ` +
+        `serialize to at least ${bytes} bytes, exceeding the ` +
         `${UPSTREAM_MAX_BYTES} byte (4 MiB) claim limit; the task ` +
         "stays pending and no lease was saved -- split it or " +
         "recreate it with fewer dependencies / smaller upstream " +
@@ -2200,6 +2247,23 @@ export class CoordinatorHub {
   }
   // Append to the trace; caller persists via saveEvents/saveTasksAndEvents.
   record(events, type, taskId = "", worker = "", detail = {}) {
+    // Rejection spam must not evict the audit trace: collapse an
+    // identical rejection (same type/task/worker) within 60s into
+    // the previous event with a repeat count.
+    if (type.endsWith("_rejected")) {
+      for (let i = events.length - 1; i >= 0; i--) {
+        const ev = events[i];
+        if (now() - ev.ts > 60) break;
+        if (ev.type === type && ev.task_id === (taskId || "") &&
+            ev.worker === (worker || "")) {
+          ev.detail = { ...(ev.detail || {}),
+            repeats: ((ev.detail || {}).repeats || 1) + 1 };
+          // Force persist() to rewrite this already-stored record.
+          this._persistedEventSeqs?.delete(ev.seq);
+          return events;
+        }
+      }
+    }
     const seq = (events.length ? events[events.length - 1].seq : 0) + 1;
     events.push({ seq, ts: now(), type, task_id: taskId || "", worker: worker || "",
                   detail: capEventDetail(detail) });
@@ -2220,30 +2284,40 @@ export class CoordinatorHub {
   }
   // Dependents of a failed/canceled task can never run: fail them transitively.
   async cascade(tasks, events, parentId) {
-    // input_required dependents fail too (Python parity): approving one
-    // after its parent failed/canceled must not resurrect it to a
-    // pending state the ready gate can never select.
-    for (const t of tasks)
-      if ((t.status === "pending" || t.status === "input_required") &&
-          repairDependsOn(t.depends_on).includes(parentId)) {
-        // Same payload-preservation rule as reap: hydrate this
-        // dependent's spilled payload before rewriting its error.
+    // Iterative BFS over a dependents adjacency built once:
+    // recursion + full scan per level was O(N^2) with stack depth
+    // = chain length (10000-task chain -> RangeError/CPU timeout
+    // before anything saved, repeatable DoS). input_required
+    // dependents fail too (Python parity).
+    const dependents = new Map();
+    for (const t of tasks) {
+      if (t.status !== "pending" && t.status !== "input_required")
+        continue;
+      for (const dep of repairDependsOn(t.depends_on)) {
+        if (!dependents.has(dep)) dependents.set(dep, []);
+        dependents.get(dep).push(t);
+      }
+    }
+    const queue = [parentId];
+    const seen = new Set(queue);
+    for (let head = 0; head < queue.length; head++) {
+      const pid = queue[head];
+      for (const t of dependents.get(pid) || []) {
+        if (t.status !== "pending" && t.status !== "input_required")
+          continue;
         await this.hydratePayload(t);
-        t.status = "failed"; t.error = `dependency ${parentId} failed`;
+        t.status = "failed"; t.error = `dependency ${pid} failed`;
         t.cascade_failed = true;
-        // No executor, no notification owed: settled as notified
-        // (the same state as a hub with no channel configured),
-        // so archive maintenance can retire it instead of reading
-        // it as notification-pending forever (Python parity).
         t.notified = true;
         t.notification_recovery_pending = false;
         t.finished_at = now(); t.updated_at = now();
         t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
         t.input_request = null;
         this.record(events, "dependency_failed", t.id, "",
-          { dependency: parentId, notification: "not_required" });
-        await this.cascade(tasks, events, t.id);
+          { dependency: pid, notification: "not_required" });
+        if (!seen.has(t.id)) { seen.add(t.id); queue.push(t.id); }
       }
+    }
   }
   // Capability card: only fields actually provided overwrite the stored card,
   // so a bare claim never resets a registered max_concurrency / tools / tier.
@@ -2271,11 +2345,17 @@ export class CoordinatorHub {
       const caps = card.capabilities ?? card.caps;
       if (caps != null) w.capabilities = normalizeCaps(caps);
       if (card.tools != null) w.tools = normalizeCaps(card.tools);
-      if (card.model_tier != null) w.model_tier = String(card.model_tier);
-      if (card.cost_level != null) w.cost_level = String(card.cost_level);
+      for (const f of ["model_tier", "cost_level"])
+        if (card[f] != null) {
+          if (typeof card[f] !== "string" || card[f].length > 64) {
+            const e = new Error(`${f} must be a string <= 64 chars`);
+            e.status = 400; throw e;
+          }
+          w[f] = card[f];
+        }
       if (maxConcurrency !== undefined) w.max_concurrency = maxConcurrency;
-      if (card.meta != null) w.meta = card.meta;
-      if (card.metadata != null) w.metadata = card.metadata;
+      if (card.meta != null) w.meta = validateCardMeta(card.meta);
+      if (card.metadata != null) w.metadata = validateCardMeta(card.metadata);
     }
     // Quota reports apply even on a direct-claim read of the card:
     // reporting fresh quota must never need a separate register.
@@ -2313,11 +2393,13 @@ export class CoordinatorHub {
     const url = this.env.NOTIFY_WEBHOOK_URL; if (!url) return false;
     try {
       const res = await fetch(url, { method: "POST", redirect: "manual",
+        signal: AbortSignal.timeout(5000),
         headers: {"content-type":"application/json"},
         body: JSON.stringify({
           event: task.status === "done" ? "task_done" : "task_failed",
           task_id: task.id, title: task.title,
           body: displayText(task.result || task.error || "").slice(0,500) }) });
+      try { await res?.body?.cancel(); } catch {}
       return !!res && res.status >= 200 && res.status < 300;
     } catch { return false; }
   }
@@ -2327,7 +2409,7 @@ export class CoordinatorHub {
   // the result commit and delivery leaves no record and an
   // idempotent replay re-triggers it; the in-memory claim keeps
   // concurrent copies to a single send.
-  async notifyOnce(task) {
+  async notifyOnce(task, force = false) {
     const key = "notified:" + task.id;
     if (!this.env.NOTIFY_WEBHOOK_URL) {
       // No delivery channel configured: nothing is pending, so the
@@ -2353,6 +2435,20 @@ export class CoordinatorHub {
       return "settled";
     }
     if (this._notifyClaims.has(task.id)) return "in_flight";
+    // Replay cooldown: a failing webhook must not be re-POSTed on
+    // every executor replay (amplification). Owner retry passes
+    // force=true; first attempt (no recovery record) always sends.
+    let priorAttempts = 0;
+    if (!force) {
+      const rec = await this.state.storage.get(
+        "notification-recovery:" + task.id);
+      priorAttempts = rec?.attempts || 0;
+      if (rec && priorAttempts >= 3 && Number.isFinite(rec.ts) &&
+          now() - rec.ts < 60) {
+        task.notification_recovery_pending = true;
+        return "failed";
+      }
+    }
     this._notifyClaims.add(task.id);
     try {
       if (!await this.notify(task)) {
@@ -2365,7 +2461,8 @@ export class CoordinatorHub {
         task.notification_recovery_pending = true;
         await this.state.storage.put(
           "notification-recovery:" + task.id,
-          { task_id: task.id, ts: now() });
+          { task_id: task.id, ts: now(),
+            attempts: priorAttempts + 1 });
         return "failed";
       }
       task.notified = true;
@@ -2474,7 +2571,7 @@ export class CoordinatorHub {
       // channel configured needs no payload at all.
       if (this.env.NOTIFY_WEBHOOK_URL) await this.hydratePayload(t);
       let outcome;
-      try { outcome = await this.notifyOnce(t); }
+      try { outcome = await this.notifyOnce(t, true); }  // owner retry bypasses replay cooldown
       finally { this.dehydratePayload(t); }
       if (outcome === "in_flight") {
         // Someone else is sending it right now: do not re-send,
@@ -2617,7 +2714,12 @@ export class CoordinatorHub {
           if (!v.length || nowMs - v[v.length - 1] >= 60000) this._rate.delete(k);
       return false;
     };
+    // Principal bucket binds: rotating egress IPs must not mint
+    // fresh allowance. IP bucket remains as auxiliary.
+    if (check(`principal|${who}`, RATE_LIMIT_PER_MIN)) return true;
     if (check(`${who}|${ip}`, RATE_LIMIT_PER_MIN)) return true;
+    if (create && check(`create|principal|${who}`,
+                         RATE_LIMIT_CREATE_PER_MIN)) return true;
     return create && check(`create|${who}|${ip}`, RATE_LIMIT_CREATE_PER_MIN);
   }
   identityGate(principal, cfg, body) {
@@ -2672,7 +2774,16 @@ export class CoordinatorHub {
     if (cfg.error)  // weak/duplicate/malformed tokens: fail closed
       return json({ error: "hub auth misconfigured: " + cfg.error }, 500);
     const principal = this.principal(req, cfg, url);
-    if (!principal) return json({ error: "unauthorized" }, 401);
+    if (!principal) {
+      // Unauthenticated attempts count too (bounded IP bucket):
+      // config parse + per-token compare must not be free to hammer.
+      const ip = req.headers.get("cf-connecting-ip") || "";
+      if (this.rateLimited({ role: "unauth", name: "" }, req))
+        return new Response(JSON.stringify({ error: "rate limited" }),
+          { status: 429, headers: { "content-type": "application/json",
+            "retry-after": "60", ...SEC_HEADERS } });
+      return json({ error: "unauthorized" }, 401);
+    }
     if (this.rateLimited(principal, req,
         req.method === "POST" && url.pathname === "/api/tasks"))
       return new Response(JSON.stringify({ error: "rate limited" }),
@@ -2723,9 +2834,17 @@ export class CoordinatorHub {
         typeof this.state.storage.list === "function") {
       // notified:<id> records are the delivery authority (written after
       // notify, outside the tasks snapshot); reflect them in outputs.
-      const notified = await this.state.storage.list({ prefix: "notified:" });
-      const recovery = await this.state.storage.list(
-        { prefix: "notification-recovery:" });
+      // Batched get for the loaded tasks only (<=128 keys/call):
+      // list-all grew unbounded with history on every GET.
+      const notified = new Map(), recovery = new Map();
+      for (let i = 0; i < tasks.length; i += 64) {
+        const batch = tasks.slice(i, i + 64);
+        const keys = batch.flatMap(t =>
+          ["notified:" + t.id, "notification-recovery:" + t.id]);
+        const got = await this.state.storage.get(keys);
+        for (const [k, v] of got)
+          (k.startsWith("notified:") ? notified : recovery).set(k, v);
+      }
       for (const t of tasks) {
         if (notified.has("notified:" + t.id)) {
           // Delivery record is authoritative: a recovery-pending
@@ -2874,6 +2993,12 @@ export class CoordinatorHub {
     }
     if (req.method !== "POST") return json({ error: "not found" }, 404);
     if (url.pathname === "/api/workers") {
+      // Card fields persist and echo to owner reads: scan before store.
+      if (containsSecret({ capabilities: body.capabilities ?? body.caps,
+            tools: body.tools, meta: body.meta, metadata: body.metadata,
+            model_tier: body.model_tier, cost_level: body.cost_level },
+          hubSecrets))
+        return json({ error: "worker card appears to contain a credential; redact it" }, 422);
       let registered;
       try {
         registered = await this.register(body.worker || "anon", body, events);
@@ -3240,6 +3365,10 @@ export class CoordinatorHub {
       if (!t) return json({ error: "task not found" }, 404);
       const action = actionMatch[2];
       if (action === "approve") {
+        // Response is appended to context + event detail and
+        // rebroadcast to the next claimer: scan before any change.
+        if (containsSecret(body, hubSecrets))
+          return json({ error: "approve response appears to contain a credential; redact it" }, 422);
         if (t.status !== "input_required")
           return json({ error: "task is not awaiting input" }, 409);
         t.status = "pending"; t.input_request = null; t.approved_at = now();
@@ -3293,6 +3422,12 @@ export class CoordinatorHub {
           throw e;
         }
       }
+      if (body.type === "heartbeat" &&
+          containsSecret({ next_action:
+            isObj(body.progress) ? body.progress.next_action : null },
+            hubSecrets))
+        return json({ error: "heartbeat appears to contain a credential; " +
+          "redact it before submission" }, 422);
       if (["result", "input_required"].includes(body.type) &&
           containsSecret(body.type === "input_required"
               ? { input_request: inputRequest }
@@ -3587,9 +3722,12 @@ export class CoordinatorHub {
       // input_required's question may not eat the transition
       // reserve; claim/result/heartbeat may use it (payload
       // spill keeps a maximal result committable).
-      await this.saveTasksAndEvents(tasks, events, extraEntries,
-        [], null,
-        body.type === "input_required" ? "reserve" : "budget");
+      // No-op heartbeat (stale claim): nothing changed, do not
+      // serialize+put the whole tasks value for a tiny ping.
+      if (!(body.type === "heartbeat" && !isCurrentClaim))
+        await this.saveTasksAndEvents(tasks, events, extraEntries,
+          [], null,
+          body.type === "input_required" ? "reserve" : "budget");
       // Notify after the commit; a deduplicated replay re-triggers
       // delivery only when no notified record exists yet (crash between
       // commit and notify), never a second send.

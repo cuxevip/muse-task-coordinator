@@ -4,7 +4,7 @@ import { CoordinatorHub } from "../src/worker.js";
 function hub() {
   const store = new Map();
   const storage = {
-    get: async k => structuredClone(store.get(k)),
+    get: async k => Array.isArray(k) ? new Map(k.filter(x => store.has(x)).map(x => [x, structuredClone(store.get(x))])) : structuredClone(store.get(k)),
     put: async (k, v) => { for (const [key, val] of Object.entries(
       typeof k === "object" ? k : { [k]: v })) store.set(key, structuredClone(val)); },
     delete: async k => { for (const key of [].concat(k)) store.delete(key); },

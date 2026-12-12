@@ -1319,18 +1319,54 @@ class TaskQueue:
                 raise ValueError("max_concurrency must be between 1 and 32")
         validate_weekly_quota(weekly_free_quota_percent,
                               weekly_free_quota_resets_at)
+        # Validate the whole card BEFORE mutating it: an unbounded /
+        # deeply nested meta used to be stored, then every persist()
+        # deepcopy hit RecursionError -- one worker poisoned the hub
+        # for everyone until restart. Caps/tools already cap at
+        # 64 labels x 128 chars via normalize_capabilities.
+        for field, value in (("model_tier", model_tier),
+                             ("cost_level", cost_level)):
+            if value is not None and (not isinstance(value, str)
+                                      or len(value) > 64):
+                raise ValueError(f"{field} must be a string <= 64 chars")
+        if meta is not None:
+            if not isinstance(meta, dict):
+                raise ValueError("meta must be an object")
+            stack=[(meta, 1)]; seen=0
+            while stack:
+                node, depth = stack.pop()
+                if depth > 8:
+                    raise ValueError("meta nested too deeply (max 8)")
+                if isinstance(node, dict):
+                    seen += len(node)
+                    stack.extend((v, depth+1) for v in node.values())
+                elif isinstance(node, (list, tuple)):
+                    seen += len(node)
+                    stack.extend((v, depth+1) for v in node)
+                if seen > 512:
+                    raise ValueError("meta has too many entries (max 512)")
+            try:
+                encoded=json.dumps(meta, ensure_ascii=False).encode()
+            except (TypeError, ValueError, RecursionError):
+                raise ValueError("meta must be JSON-serializable")
+            if len(encoded) > 4096:
+                raise ValueError("meta too large (max 4096 bytes serialized)")
+        # Normalize caps/tools up front too: a bad label must not
+        # half-update the stored card.
+        norm_caps = normalize_capabilities(capabilities) \
+            if capabilities is not None else None
+        norm_tools = normalize_capabilities(tools) \
+            if tools is not None else None
         now=time.time()
         with self._lock:
             is_new=name not in self._workers
             if is_new and len(self._workers) >= MAX_WORKERS:
                 raise ValueError("worker quota exceeded")
             w=self._workers.get(name, {"name":name,"registered_at":now,"tasks_done":0,"tasks_failed":0})
-            if capabilities is not None:
-                w["capabilities"]=normalize_capabilities(capabilities)
-            if tools is not None:
-                w["tools"]=normalize_capabilities(tools)
-            if model_tier is not None: w["model_tier"]=str(model_tier)
-            if cost_level is not None: w["cost_level"]=str(cost_level)
+            if norm_caps is not None: w["capabilities"]=norm_caps
+            if norm_tools is not None: w["tools"]=norm_tools
+            if model_tier is not None: w["model_tier"]=model_tier
+            if cost_level is not None: w["cost_level"]=cost_level
             if max_concurrency is not None: w["max_concurrency"]=max_concurrency
             self._apply_quota_report_locked(
                 w, weekly_free_quota_percent,
@@ -1341,7 +1377,7 @@ class TaskQueue:
             w.update(meta=dict(meta or {}) if meta is not None else w.get("meta",{}), last_seen=now)
             self._workers[name]=w; out=self._worker_dict_locked(w, now)
             if is_new: self.record_event("worker_registered", worker=name,
-                                         detail={"capabilities":normalize_capabilities(capabilities)})
+                                         detail={"capabilities":norm_caps or []})
             return out
     def _worker_dict_locked(self, w, now=None):
         now=now or time.time()

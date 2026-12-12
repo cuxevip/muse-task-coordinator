@@ -211,7 +211,7 @@ class TestV050(unittest.TestCase):
         q=TaskQueue(); a=q.add("A","p",idempotency_key="k9")
         srv,base=self._srv(q,token="s3cret-token-0123456789abcdef0123")
         with urllib.request.urlopen(base+"/health") as r:  # no auth needed
-            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.0")
+            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.1")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(base+"/api/summary")
         self.assertEqual(cm.exception.code,401)
@@ -5445,3 +5445,28 @@ class TestUpstreamEnvelopeCap(unittest.TestCase):
             self.assertEqual(len(out["task"]["depends_on"]), 8192)
         finally:
             srv.shutdown(); srv.server_close()
+
+
+class SecurityHardeningTests(unittest.TestCase):
+    def test_deep_meta_rejected_card_unchanged(self):
+        q = TaskQueue()
+        q.register_worker("w1", ["coding"], {"ok": 1})
+        deep = cur = {}
+        for _ in range(50):
+            cur["a"] = {}; cur = cur["a"]
+        with self.assertRaises(ValueError):
+            q.register_worker("w1", ["coding"], deep)
+        self.assertEqual(q.get_worker("w1")["meta"], {"ok": 1})
+        with self.assertRaises(ValueError):
+            q.register_worker("w1", ["coding"], {"x": "y" * 5000})
+        with self.assertRaises(ValueError):
+            q.register_worker("w1", ["coding"], None, model_tier="x" * 65)
+        with self.assertRaises(ValueError):
+            q.register_worker("w1", ["coding"], None, model_tier=123)
+
+    def test_artifact_markdown_injection_folded(self):
+        from coordinator.summary import _artifact_line
+        line = _artifact_line({"name": "n\n# evil",
+                               "url": "https://e.com/a\n[x](javascript:1)"})
+        self.assertNotIn("\n", line)
+        self.assertIn("%0A", line)

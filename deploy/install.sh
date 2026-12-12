@@ -16,6 +16,20 @@ DST="${MUSE_INSTALL_DIR:-/opt/muse-task-coordinator}"
 ENV_FILE="${MUSE_ENV_FILE:-/etc/muse-coordinator.env}"
 SKIP_SYSTEMD="${MUSE_SKIP_SYSTEMD:-0}"
 
+# Refuse symlinks on every path root will write/chown: data/ is writable
+# by the service user, so a planted link (data/coordinator.db ->
+# /etc/muse-coordinator.env) must never be followed by root chown/cp.
+refuse_symlink() {
+  if [ -L "$1" ]; then
+    echo "拒绝符号链接路径 $1（防服务用户植入链接让 root 改写目标），请先人工核查" >&2
+    exit 1
+  fi
+}
+refuse_symlink "$DST"
+refuse_symlink "$DST/data"
+refuse_symlink "$DST/data/coordinator.db"
+refuse_symlink "$ENV_FILE"
+
 if [ "$SKIP_SYSTEMD" != "1" ] && [ "$(id -u)" -ne 0 ]; then
   echo "请以 root 运行：sudo sh deploy/install.sh" >&2
   exit 1
@@ -53,6 +67,11 @@ rm -rf "$DST/coordinator" "$DST/worker_client.py" "$DST/app.py" "$DST/orchestrat
 cp -r coordinator "$DST"/
 cp worker_client.py app.py orchestrator_demo.py "$DST"/
 find "$DST/coordinator" -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
+# umask 077 made the copy 700/600 root: the service user could not read
+# its own code. Code is public: dirs 755, files 644 (data/ stays 700).
+find "$DST/coordinator" -type d -exec chmod 755 {} +
+find "$DST/coordinator" -type f -exec chmod 644 {} +
+chmod 644 "$DST/worker_client.py" "$DST/app.py" "$DST/orchestrator_demo.py"
 
 gen_token() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 get_env() {  # $1=key -> value (systemd EnvironmentFile strips outer quotes)
@@ -86,8 +105,12 @@ ensure_token() {
   elif [ -z "$cur" ] || is_placeholder "$cur"; then
     new="$(gen_token)"
     set_env "$1" "$new"
-    echo "已自动生成 $1（只显示这一次，请存入密码管理器）："
-    echo "  $new"
+    if [ -t 1 ]; then
+      echo "已自动生成 $1（只显示这一次，请存入密码管理器）："
+      echo "  $new"
+    else
+      echo "已自动生成 $1 并写入 $ENV_FILE（600）；非终端输出不回显令牌，请 sudo 查看并存入密码管理器"
+    fi
   elif [ "${#cur}" -lt 32 ]; then
     echo "$1 现有令牌太弱（<32 字符），请轮换为 openssl rand -hex 32 的值" >&2
     exit 1
@@ -125,12 +148,20 @@ if [ "$SKIP_SYSTEMD" = "1" ]; then
   exit 0
 fi
 
-# 代码归 root 只读，服务用户只写 data/
-chown -R root:root "$DST"
-chmod 755 "$DST"
+# 代码归 root 只读，服务用户只写 data/。不用 chown -R "$DST"：它会
+# 跟随 data/ 里服务用户可植入的符号链接改写目标属主。逐项处理且
+# 先复查链接（安装途中也可能被换）。
+refuse_symlink "$DST"; refuse_symlink "$DST/data"
+refuse_symlink "$DST/data/coordinator.db"; refuse_symlink "$ENV_FILE"
+chown root:root "$DST"; chmod 755 "$DST"
+find "$DST/coordinator" \( -type d -o -type f \) -exec chown root:root {} +
+chown root:root "$DST/worker_client.py" "$DST/app.py" "$DST/orchestrator_demo.py"
 chown coordinator:coordinator "$DST/data"
 chmod 700 "$DST/data"
-[ -f "$DST/data/coordinator.db" ] && { chown coordinator:coordinator "$DST/data/coordinator.db"; chmod 600 "$DST/data/coordinator.db"; }
+if [ -f "$DST/data/coordinator.db" ] && [ ! -L "$DST/data/coordinator.db" ]; then
+  chown coordinator:coordinator "$DST/data/coordinator.db"
+  chmod 600 "$DST/data/coordinator.db"
+fi
 sed -e "s|/opt/muse-task-coordinator|$DST|g" -e "s|/etc/muse-coordinator.env|$ENV_FILE|g" \
   deploy/muse-coordinator.service > /etc/systemd/system/muse-coordinator.service
 systemctl daemon-reload

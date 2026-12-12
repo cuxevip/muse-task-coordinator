@@ -132,6 +132,14 @@ class SQLiteStore:
         # after a successful commit: a rolled-back save leaves the
         # cache describing the DB exactly as it still is.
         self._persisted_rows = {"tasks": None, "archived_tasks": None}
+        # Incremental-save caches (same post-commit update rule):
+        # events are append-only, so only seq past the watermark is
+        # new; processed keys / worker cards rewrite only on change.
+        # Without these every heartbeat re-inserted up to 10000
+        # events and delete+reinserted up to 50000 dedup keys.
+        self._persisted_event_seq = None
+        self._persisted_processed = None
+        self._persisted_workers = {}
         # Task prompts/results are plaintext in the DB: create/tighten
         # to 0600 (and sidecars) instead of inheriting a 0644 umask.
         if path != ":memory:" and not os.path.exists(path):
@@ -295,16 +303,26 @@ class SQLiteStore:
                             f"DELETE FROM {table} WHERE id=?",
                             [(tid,) for tid in departed])
                     pending_cache[table]=hashes
+                pending_workers={}
                 for w in snap["workers"]:
-                    self._db.execute("INSERT OR REPLACE INTO workers VALUES (?,?)",
-                                     (w["name"], json.dumps(w, ensure_ascii=False)))
+                    data=json.dumps(w, ensure_ascii=False)
+                    digest=hashlib.sha256(data.encode()).hexdigest()
+                    pending_workers[w["name"]]=digest
+                    if self._persisted_workers.get(w["name"]) != digest:
+                        self._db.execute(
+                            "INSERT OR REPLACE INTO workers VALUES (?,?)",
+                            (w["name"], data))
                 all_evs = snap["events"]
+                watermark = self._persisted_event_seq
                 for e in all_evs:
+                    if watermark is not None and e["seq"] <= watermark:
+                        continue
                     self._db.execute("INSERT OR REPLACE INTO events VALUES (?,?,?,?,?,?)",
                         (e["seq"], e["ts"], e["type"], e["task_id"], e["worker"],
                          json.dumps(e["detail"], ensure_ascii=False)))
                 if all_evs:
                     self._db.execute("DELETE FROM events WHERE seq < ?", (all_evs[0]["seq"],))
+                pending_event_seq = all_evs[-1]["seq"] if all_evs else watermark
                 # Exact ordered sync of the retained dedup window, in
                 # the same transaction as the task transitions: keys
                 # evicted from memory are deleted here too (an
@@ -316,20 +334,26 @@ class SQLiteStore:
                 retained=retained[-MAX_PROCESSED_KEYS:] \
                     if MAX_PROCESSED_KEYS > 0 else []
                 attribution=snap.get("processed_attribution") or {}
-                self._db.execute("DELETE FROM processed_keys")
-                self._db.executemany(
-                    "INSERT INTO processed_keys(key, seq, task_id, worker) "
-                    "VALUES (?,?,?,?)",
-                    [(k, i,
-                      attribution.get(k, ("", ""))[0],
-                      attribution.get(k, ("", ""))[1])
-                     for i, k in enumerate(retained)])
+                proc_rows=[(k, i,
+                            attribution.get(k, ("", ""))[0],
+                            attribution.get(k, ("", ""))[1])
+                           for i, k in enumerate(retained)]
+                pending_processed=hashlib.sha256(
+                    repr(proc_rows).encode()).hexdigest()
+                if pending_processed != self._persisted_processed:
+                    self._db.execute("DELETE FROM processed_keys")
+                    self._db.executemany(
+                        "INSERT INTO processed_keys(key, seq, task_id, worker) "
+                        "VALUES (?,?,?,?)", proc_rows)
                 self._db.commit()
                 # Only now does the hash cache describe the DB; a
                 # failed save above leaves it matching the
                 # rolled-back state, so the retry rewrites exactly
                 # the rows that never landed.
                 self._persisted_rows.update(pending_cache)
+                self._persisted_event_seq = pending_event_seq
+                self._persisted_processed = pending_processed
+                self._persisted_workers = pending_workers
                 # Notification completions THIS snapshot held are
                 # now committed; forget their re-save tracking. A
                 # completion that landed after the snapshot (its

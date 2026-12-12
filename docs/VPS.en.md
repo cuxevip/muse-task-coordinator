@@ -30,7 +30,7 @@ Prefer not to run commands yourself? Copy a [one-click deploy prompt for Muse](D
 One command as root on the VPS: installs git/python3, clones the source, generates a random token (shown once; save it in your password manager), installs and starts the systemd service, and health-checks it. Rerunning the same command updates in place; the existing token and database are kept:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh
+curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && less bootstrap.sh && sudo sh bootstrap.sh
 ```
 
 
@@ -65,7 +65,7 @@ Example config (replace the placeholder with your token):
 ```ini
 HOST=127.0.0.1
 PORT=9529
-DB_PATH=/opt/muse-task-coordinator/coordinator.db
+DB_PATH=/opt/muse-task-coordinator/data/coordinator.db
 COORDINATOR_TOKEN=<your-random-token>
 ```
 
@@ -198,7 +198,7 @@ MUSE_HUB_URL="$HUB" COORDINATOR_TOKEN="$TOKEN" python3 orchestrator_demo.py --wa
 Use the online backup script; never copy the live `.db` file while the service is running:
 
 ```bash
-# systemd setup (defaults to /opt/muse-task-coordinator/coordinator.db)
+# systemd setup (defaults to /opt/muse-task-coordinator/data/coordinator.db)
 sudo sh deploy/backup_sqlite.sh
 
 # Docker setup: back up inside the container, then copy the snapshot out
@@ -209,7 +209,7 @@ docker compose -f deploy/docker-compose.yml cp \
   coordinator:/data/backups ./muse-coordinator-backups
 ```
 
-The script uses Python's stdlib online backup API for a consistent snapshot, keeps 14 days by default (`BACKUP_KEEP_DAYS` adjusts this), and tightens backup permissions. Schedule it daily with cron or a systemd timer and copy backups off-host; a backup that only exists on the same machine is not a backup.
+The script uses Python's stdlib online backup API for a consistent snapshot, keeps 14 days by default (`BACKUP_KEEP_DAYS` adjusts this), and tightens backup permissions. Schedule it daily with cron or a systemd timer and copy backups off-host; a backup that only exists on the same machine is not a backup. Backups contain all task content: `chmod 700 muse-coordinator-backups` right after copying out, encrypt with `age`/`gpg` before off-host sync, and do not leave plaintext backups in the service-writable volume.
 
 Restore only while stopped, then restore ownership and mode `600` and remove stale `-wal`/`-shm`/`-journal` sidecars. Full systemd and Docker restore commands are in [DEPLOYMENT.md](DEPLOYMENT.md). Back up before upgrades and rehearse a restore at least once.
 

@@ -1,4 +1,8 @@
 # 更新日志
+## v0.7.1
+- 安全加固审计（Python / Worker / 部署三路，无 P0，P1 全修）：worker 卡片字段限长（caps/tools 64×128、model/cost ≤64、meta 对象深度≤8/≤4KiB，双端）防深嵌套 meta 毒化 hub 与 workers 值撑爆；密钥扫描补齐 heartbeat next_action、worker 卡片、approve response（此前可随信封广播给下一领取者）；限流改主体主桶（换出口 IP 不再绕过）+ 未鉴权 IP 桶；Python anon 模式强制 Host 回环校验防 DNS rebinding，连接数全局/per-IP 上限防慢速耗尽线程；Markdown 产物名/URL 控制字符折叠/百分号编码防注入。
+- 性能型 DoS 收敛：Worker 上游信封超限早停（不再全量 hydrate 精确计数）、级联失败改迭代邻接表（长链不再递归 O(N²)）、相同拒绝事件 60 秒合并计数（刷拒绝不再挤掉审计）、notified/recovery 改按任务批量 get、无操作 heartbeat 不重写 tasks 值、webhook 5 秒超时+失败 3 次后 60 秒重放冷却；Python 持久化增量（事件只写新增、processed keys 未变跳过、worker 卡片哈希比对）。
+- 部署：install/bootstrap 拒绝符号链接路径（root 不再跟随服务可写目录里的链接改写目标属主）、代码权限修 755/644（此前 umask 077 使服务用户读不了代码）、生成令牌非终端不回显（防进代理/CI 日志）、bootstrap 源码目录属主+组/其他可写校验与 MUSE_COMMIT 完整 40 位 SHA 全等；文档取消 curl|sudo sh 改下载检查后执行；Docker compose 补 COORDINATOR_WORKER_TOKENS 透传且主人令牌必填（此前独立身份被静默丢弃）；.gitignore/.dockerignore 补令牌文件/二维码/.env.*；备份文档补 chmod 700+异机加密、恢复路径改 data/coordinator.db。测试 Python 184/184、Worker 95/95。
 ## v0.7.0
 - 编排模式层 `coordinator/patterns.py`（向同类项目借机制不搬运行时，见 `docs/PATTERNS.md`）：Sequential/Parallel 屏障/Loop maker-checker（ADK/MAF）、architect/editor（Aider）、Saga 补偿与错误分类（Restate/Temporal）、per-key 并发公平与 Retry-After 退避（Hatchet）、ManagedAgent 卡与按触发词注入知识片段（smolagents/OpenHands）；纯函数产出任务 spec，`enqueue()` 解析符号依赖且 run_id 幂等，不改协议/存储/鉴权。
 - 独立身份权限（审计 P0/P1 收尾，Python 与 Worker 双端同步）：新增 `COORDINATOR_WORKER_TOKENS`（JSON：每个 worker 一把自己的令牌，可带服务端分配的能力上限与 `max_concurrency`）；令牌绑定 worker 名，冒名注册/领取/回传 403，自报能力钳制到分配上限，配置独立身份后旧共享令牌立即失效，撤销单个 worker 只删其一条、其余不轮换。弱/占位/重复令牌（含与主人令牌相同）双端拒绝启动/500 fail-closed；Worker 的 `ALLOW_NO_AUTH` 只认 localhost 主机名。

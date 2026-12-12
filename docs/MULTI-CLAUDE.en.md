@@ -44,14 +44,14 @@ Ground rules: exactly one hub; task background goes in `context` (no shared memo
 
 **Option B: VPS self-hosted**
 
-1. On the VPS as root: `curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh` (installs deps, generates a token shown once — save it immediately, starts systemd, health-checks; rerun to update without overwriting token/data).
+1. On the VPS as root: `curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && less bootstrap.sh && sudo sh bootstrap.sh` (installs deps, generates a token shown once — save it immediately, starts systemd, health-checks; rerun to update without overwriting token/data).
 2. The hub listens on `127.0.0.1:9529` only; remote collaborators use an HTTPS reverse-proxy domain as `$HUB` per [VPS.en.md](VPS.en.md) §4. Never expose `9529` directly or send tokens over plain HTTP.
 
 **Verify (both options)**:
 
 ```bash
 export HUB='https://<your-hub-url>'
-curl "$HUB/health"          # expect {"ok":true,...,"version":"0.7.0"}
+curl "$HUB/health"          # expect {"ok":true,...,"version":"0.7.1"}
 curl -i "$HUB/api/state"    # expect 401 (no token; root returning unauthorized is also normal — the hub is an API, not a web page)
 ```
 

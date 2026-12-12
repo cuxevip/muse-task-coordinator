@@ -12,7 +12,15 @@ deploy/.env
 *.db-journal
 muse-coordinator.env
 *.env
+.env.*
 !*.env.example
+!.env.example
 *.pem
 *.key
 backups/
+coordinator-worker-tokens.json
+*token*.json
+*token*.png
+*.sqlite
+*.sqlite3
+muse-coordinator-backups/

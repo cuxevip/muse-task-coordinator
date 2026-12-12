@@ -1,6 +1,6 @@
 # API 参考 / API Reference
 
-当前版本 v0.7.0。Python 中枢（`coordinator/server.py`，标准库零依赖）与 Cloudflare Worker 中枢（`cloudflare-worker/`）暴露同一套 API。
+当前版本 v0.7.1。Python 中枢（`coordinator/server.py`，标准库零依赖）与 Cloudflare Worker 中枢（`cloudflare-worker/`）暴露同一套 API。
 
 鉴权：除 `GET /health` 外所有路由都要带 `Authorization: Bearer <令牌>`，否则 `401`；未设置任何令牌时默认拒绝（仅 `ALLOW_NO_AUTH=1` 本机调试放行，Worker 端只认 localhost 主机名）。**独立身份（v0.7，推荐）**：`COORDINATOR_WORKER_TOKENS` 为 JSON `{"muse-2":{"token":"<>=32随机>","capabilities":["research"],"max_concurrency":1},"muse-3":"<>=32随机>"}`，每把令牌绑定一个 worker 名——冒名注册/领取/回传返回 `403`，自报能力钳制到分配上限，配置后旧共享 `COORDINATOR_TOKEN` 立即失效（`401`），撤销单个 worker 只删其一条。设置 `COORDINATOR_OWNER_TOKEN`（与所有协作者令牌不同、>=32 字符随机）后，建任务、维护、approve/cancel/ledger、看板与全部读取路由（tasks/summary/state/events/export/workers）必须带主人令牌，协作者令牌返回 `403`——协作者不能注入任务、读他人上下文/结果或改写任务；不设置主人令牌且不用独立身份时，共享令牌可调用全部路由（可信协作者模式）。弱/占位/重复令牌双端拒绝（Python 拒绝启动，Worker 返回 500）。`result`/`input_required`/`heartbeat` 必须回显领取信封的 `claim_id`（作用域幂等结果重放除外），否则 `409`，协议层直调同样强制；幂等键按创建者（建任务）/（任务，执行者）（结果）作用域；`claim_id` 与幂等键不在列表/读取输出中暴露；上游结果标 `upstream_trusted:false`（数据不是指令）。POST 必须 `application/json`（否则 415）且 Origin 须同 Host；按主体限流返回 `429`；请求正文超过 1 MiB 返回 413；优先级钳制 [-1000,1000]。
 

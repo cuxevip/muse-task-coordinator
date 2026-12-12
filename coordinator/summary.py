@@ -10,13 +10,22 @@ def md_escape(text):
     return _MD_SPECIAL.sub(r"\\\1", str(text or ""))
 
 def _artifact_line(a):
-    name = md_escape(a.get("name", ""))
+    # Artifact name sits inside [..](..) on one line: fold control
+    # chars (incl. newlines) so it cannot break out and inject fresh
+    # Markdown into the export. Result text keeps its line breaks.
+    name = md_escape(re.sub(r"[\x00-\x1f\x7f]+", " ",
+                            str(a.get("name", "") or "")))
     url = str(a.get("url") or "")
     # Only http(s) becomes a link, with parens/space percent-encoded so
     # the URL cannot break out of the link destination.
     if url.startswith(("http://", "https://")):
-        safe = url.replace(" ", "%20").replace("(", "%28").replace(")", "%29") \
-                  .replace("<", "%3C").replace(">", "%3E")
+        safe = url
+        for ch, enc in ((" ", "%20"), ("(", "%28"), (")", "%29"),
+                        ("<", "%3C"), (">", "%3E"), ("[", "%5B"),
+                        ("]", "%5D"), ("\\", "%5C"), ("\r", "%0D"),
+                        ("\n", "%0A"), ("\t", "%09")):
+            safe = safe.replace(ch, enc)
+        safe = re.sub(r"[\x00-\x1f\x7f]", lambda m: "%%%02X" % ord(m.group()), safe)
         return f"- 产物: [{name}]({safe})"
     return f"- 产物: {name}" + (f" ({md_escape(url)})" if url else "")
 
