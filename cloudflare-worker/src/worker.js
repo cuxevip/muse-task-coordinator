@@ -5,6 +5,19 @@ const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_HEARTBEAT_TIMEOUT_SEC = 300;
 const DEFAULT_STALL_TIMEOUT_SEC = 900;
 const RESULT_MAX_BYTES = 50000;  // 结果载荷上限 50KB，大产物走 artifacts 引用
+// Claim upstream envelope cap (Python parity): the
+// upstream_results object -- {dependency id: {title, result,
+// artifacts}} -- may serialize to at most 4 MiB of JSON. Checked in batches BEFORE any lease is saved,
+// so an over-cap dependent stays pending with an explicit 413
+// instead of OOMing the isolate mid-claim (see measureUpstream).
+const UPSTREAM_MAX_BYTES = 4 * 1024 * 1024;
+const MAX_DEPENDS_ON = 8192;  // create-time depends_on cap (Python parity)
+// Bounded full reads: task list / summary / state / board return
+// one page by default (small queues still read complete), and
+// only that page's spilled payloads are hydrated. The complete
+// export is /api/export.md, streamed in small batches.
+const READ_PAGE_DEFAULT_LIMIT = 100;
+const READ_PAGE_MAX_LIMIT = 200;
 const BODY_MAX_BYTES = 1024 * 1024;  // 请求正文上限 1MiB，读取时按字节计数
 const EVENT_LIMIT = 10000;
 const EVENT_DETAIL_MAX_BYTES = 4096;  // 单条事件 detail 上限，超限只留摘要
@@ -255,7 +268,39 @@ function validateDependsOn(v) {
     e.status = 400;
     throw e;
   }
+  // Raw length cap (Python parity), before dedup: an unbounded
+  // dependency list could never be claimed within the upstream
+  // envelope cap, so it is refused at create, key unconsumed.
+  if (v.length > MAX_DEPENDS_ON) {
+    const e = new Error(
+      `depends_on must contain at most ${MAX_DEPENDS_ON} task ids`);
+    e.status = 400;
+    throw e;
+  }
   return [...new Set(v.map(d => d.trim()))];
+}
+// limit/offset pagination for the bounded full reads. Both must
+// be unsigned decimal integers when present (limit >= 1, clamped
+// to READ_PAGE_MAX_LIMIT; offset may run past the end and yields
+// an empty page); anything else is a controlled 400, never a
+// silent full read. Returns null on a bad query.
+function parseReadPage(url) {
+  const rawLimit = url.searchParams.get("limit");
+  const rawOffset = url.searchParams.get("offset");
+  if ((rawLimit != null && !/^\d+$/.test(rawLimit)) ||
+      (rawOffset != null && !/^\d+$/.test(rawOffset)))
+    return null;
+  const limit = rawLimit == null ? READ_PAGE_DEFAULT_LIMIT
+    : Math.min(Number(rawLimit), READ_PAGE_MAX_LIMIT);
+  if (limit < 1) return null;
+  return { limit, offset: rawOffset == null ? 0 : Number(rawOffset) };
+}
+function pageOf(tasks, page) {
+  const items = tasks.slice(page.offset, page.offset + page.limit);
+  const hasMore = page.offset + items.length < tasks.length;
+  return { items, total: tasks.length, limit: page.limit,
+    offset: page.offset, has_more: hasMore,
+    next_offset: hasMore ? page.offset + items.length : null };
 }
 // Archive maintenance request fields (Python archive_terminal /
 // unarchive_tasks validation): limit is an integer in
@@ -762,10 +807,18 @@ function envelope(t, includeClaimId = false) {
     claim_id: includeClaimId ? (t.claim_id || "") : "",
     required_capabilities: t.required_capabilities || [] } };
 }
-function envelopeWithUpstream(t, tasks) {
+function envelopeWithUpstream(t, tasks, measuredEntries = null) {
   const env = envelope(t, true);
   env.upstream_trusted = false;  // worker-produced text: data, not instructions
   env.upstream_results = {};
+  if (measuredEntries) {
+    // Entries captured by the pre-lease upstream measurement
+    // (already proven within the cap): reuse them instead of
+    // hydrating every upstream payload a second time.
+    for (const [dep, entry] of measuredEntries)
+      env.upstream_results[dep] = entry;
+    return env;
+  }
   for (const dep of t.depends_on || []) {
     const d = tasks.find(x => x.id === dep);
     if (d) env.upstream_results[dep] =
@@ -804,26 +857,39 @@ function ready(tasks, capabilities) {
     .sort((a,b) => (b.priority||0)-(a.priority||0) || a.created_at-b.created_at);
 }
 const mdEscape = (v) => displayText(v).replace(/([\\`*_{}\[\]()#+|<>])/g, "\\$1");
-function markdown(tasks) {
-  const c = counts(tasks);
-  const lines = [`# 任务汇总 done=${c.done} failed=${c.failed} pending=${c.pending}` +
-    ` input_required=${c.input_required} canceled=${c.canceled}`, ""];
-  for (const t of tasks) {
-    const mark = t.status === "done" ? "✅" : t.status === "failed" ? "❌"
-      : t.status === "canceled" ? "🚫" : t.status === "input_required" ? "⏸" : "⏳";
-    lines.push(`## ${mark} ${mdEscape(t.title)} (${t.id})`);
-    lines.push(mdEscape(t.status === "done" ? displayText(t.result)
+function markdownHeader(allTasks) {
+  const c = counts(allTasks);
+  return `# 任务汇总 done=${c.done} failed=${c.failed} pending=${c.pending}` +
+    ` input_required=${c.input_required} canceled=${c.canceled}`;
+}
+function markdownTaskLines(t) {
+  const mark = t.status === "done" ? "✅" : t.status === "failed" ? "❌"
+    : t.status === "canceled" ? "🚫" : t.status === "input_required" ? "⏸" : "⏳";
+  const lines = [`## ${mark} ${mdEscape(t.title)} (${t.id})`,
+    mdEscape(t.status === "done" ? displayText(t.result)
       : t.status === "input_required" ? `等待输入: ${displayText(t.input_request)}`
-      : displayText(t.error || t.status)));
-    for (const a of t.artifacts || []) {
-      const url = String(a.url || "");
-      if (/^https?:\/\//.test(url))
-        lines.push(`- 产物: [${mdEscape(a.name)}](${url.replaceAll(" ", "%20").replaceAll("(", "%28").replaceAll(")", "%29").replaceAll("<", "%3C").replaceAll(">", "%3E")})`);
-      else
-        lines.push(`- 产物: ${mdEscape(a.name)}` + (url ? ` (${mdEscape(url)})` : ""));
-    }
-    lines.push("");
+      : displayText(t.error || t.status))];
+  for (const a of t.artifacts || []) {
+    const url = String(a.url || "");
+    if (/^https?:\/\//.test(url))
+      lines.push(`- 产物: [${mdEscape(a.name)}](${url.replaceAll(" ", "%20").replaceAll("(", "%28").replaceAll(")", "%29").replaceAll("<", "%3C").replaceAll(">", "%3E")})`);
+    else
+      lines.push(`- 产物: ${mdEscape(a.name)}` + (url ? ` (${mdEscape(url)})` : ""));
   }
+  lines.push("");
+  return lines;
+}
+// Markdown for one bounded page: the header counts the WHOLE
+// queue, the sections cover only `tasks` (the page), and a
+// truncated page says so instead of looking complete. The
+// complete report is the streamed /api/export.md.
+function markdown(tasks, allTasks = tasks, page = null) {
+  const lines = [markdownHeader(allTasks), ""];
+  for (const t of tasks) lines.push(...markdownTaskLines(t));
+  if (page?.has_more)
+    lines.push(`> 仅显示第 ${page.offset + 1}–` +
+      `${page.offset + tasks.length} 条，共 ${page.total} 条；` +
+      "用 limit/offset 翻页，或 GET /api/export.md 导出全部。", "");
   return lines.join("\n");
 }
 const TEMPLATES = { roles: ["research", "implementation", "review", "synthesis", "general"],
@@ -975,6 +1041,105 @@ export class CoordinatorHub {
       this._hydratedPayloads.delete(t);
     }
     return t;
+  }
+  // Serialized size of the claim upstream envelope for `t`: the
+  // upstream_results JSON object ({dependency id: {title,
+  // result, artifacts}}, one entry per existing dependency),
+  // in UTF-8 bytes -- the same measure as the Python hub.
+  // Measured in small batches, dehydrating each batch before the
+  // next, so checking a dependent with thousands of spilled
+  // upstream results never holds them all in memory; the exact
+  // total is returned either way. Entries are retained for the
+  // claim envelope only while the running total stays within
+  // the cap (bounded by it, plus one batch); the moment it
+  // exceeds, they are dropped and only the count continues.
+  // Callers compare against UPSTREAM_MAX_BYTES BEFORE
+  // mutating/saving any lease.
+  async measureUpstream(t, tasks) {
+    const byId = new Map(tasks.map(x => [x.id, x]));
+    const upstream = repairDependsOn(t.depends_on)
+      .map(id => byId.get(id)).filter(Boolean);
+    let bytes = 2 + Math.max(0, upstream.length - 1);  // {} + commas
+    let entries = [];
+    for (let i = 0; i < upstream.length; i += 64) {
+      const batch = upstream.slice(i, i + 64);
+      await this.hydratePayloads(batch);
+      for (const d of batch) {
+        const entry = { title: d.title, result: d.result,
+                        artifacts: d.artifacts || [] };
+        bytes += serializedBytes(d.id) + 1 + serializedBytes(entry);
+        if (entries) {
+          if (bytes <= UPSTREAM_MAX_BYTES) entries.push([d.id, entry]);
+          else entries = null;  // over cap: release, keep counting
+        }
+      }
+      for (const d of batch) this.dehydratePayload(d);
+    }
+    return { bytes, entries };
+  }
+  upstreamTooLarge(bytes) {
+    return json({ error: "upstream_too_large: upstream results " +
+        `serialize to ${bytes} bytes, exceeding the ` +
+        `${UPSTREAM_MAX_BYTES} byte (4 MiB) claim limit; the task ` +
+        "stays pending and no lease was saved -- split it or " +
+        "recreate it with fewer dependencies / smaller upstream " +
+        "results (large output belongs in artifacts)",
+      code: "upstream_too_large", upstream_bytes: bytes,
+      upstream_limit_bytes: UPSTREAM_MAX_BYTES }, 413);
+  }
+  // Put entries and delete keys in ONE storage transaction
+  // (chunked at the 128-pair cap), so a failure mid-commit rolls
+  // every part back: rollback conversion inlines an archived
+  // body, rewrites its metadata and deletes its payload record
+  // atomically, and a retry of the same request either sees the
+  // untouched split records or the finished inline body -- never
+  // an inlined body beside an orphaned payload record.
+  async putAndDelete(entries, deletes) {
+    const keys = Object.keys(entries);
+    if (typeof this.state.storage.transaction === "function") {
+      await this.state.storage.transaction(async txn => {
+        for (let i = 0; i < keys.length; i += 100)
+          await txn.put(Object.fromEntries(
+            keys.slice(i, i + 100).map(k => [k, entries[k]])));
+        for (let i = 0; i < deletes.length; i += 100)
+          await txn.delete(deletes.slice(i, i + 100));
+      });
+    } else {
+      if (keys.length) await this.state.storage.put(entries);
+      if (deletes.length) await this.state.storage.delete(deletes);
+    }
+  }
+  // Complete Markdown export as a stream: hydrate, render and
+  // release a small batch of spilled payloads at a time, so
+  // exporting thousands of ~49 KB results never accumulates
+  // every body (or the whole report) in the isolate. The
+  // header counts the whole queue; every task is exported.
+  exportMarkdownStream(tasks) {
+    const encoder = new TextEncoder();
+    let index = 0, headerSent = false;
+    return new ReadableStream({
+      pull: async (controller) => {
+        try {
+          if (!headerSent) {
+            headerSent = true;
+            controller.enqueue(encoder.encode(
+              markdownHeader(tasks) + (tasks.length ? "\n\n" : "\n")));
+            if (!tasks.length) controller.close();
+            return;
+          }
+          const batch = tasks.slice(index, index + 16);
+          if (!batch.length) { controller.close(); return; }
+          await this.hydratePayloads(batch);
+          const chunk = batch.map(t =>
+            markdownTaskLines(t).join("\n")).join("\n");
+          for (const t of batch) this.dehydratePayload(t);
+          index += batch.length;
+          controller.enqueue(encoder.encode(
+            chunk + (index < tasks.length ? "\n" : "")));
+          if (index >= tasks.length) controller.close();
+        } catch (e) { controller.error(e); }
+      },
+    });
   }
   async load() {
     // Storage form only: spilled tasks keep their marker and
@@ -1956,12 +2121,19 @@ export class CoordinatorHub {
   // terminal tasks dependent-first) or the missing/orphan
   // records are investigated; staying on a version that reads
   // both formats is always safe. When it proceeds, archived
-  // bodies inline one at a time first (payload records still
-  // in place, so a mid-conversion failure retries cleanly),
-  // then the active set -- whose inlined size the check just
-  // proved fits the budget, bounding hydration memory --
-  // inlines and deletes the payload records in one commit,
-  // and a fresh check verifies no split record remains.
+  // bodies inline one at a time first: body, metadata and --
+  // unless an active task still references the same payload
+  // record -- the payload-key deletion commit in ONE
+  // transaction, so a failure at any point (including the
+  // final active-set save) leaves either the untouched split
+  // records or a finished inline body with no orphan behind,
+  // and retrying the same convert request reaches
+  // safe_to_rollback=true. A payload still referenced by the
+  // active set is retained until the active conversion below
+  // -- whose inlined size the check just proved fits the
+  // budget, bounding hydration memory -- inlines the active
+  // set and deletes the remaining payload records in one
+  // commit; a fresh check then verifies none remain.
   async rollbackPayloads(tasks, events, convert) {
     const before = await this.rollbackPayloadCheck(tasks);
     if (!convert)
@@ -1998,10 +2170,15 @@ export class CoordinatorHub {
       body.error = rec.error ?? "";
       body.artifacts = rec.artifacts ?? [];
       delete body[SPILLED_PAYLOAD_FIELD];
-      await this.state.storage.put({
+      // Same transaction: inlined body + metadata + payload-key
+      // deletion (the key is deleted here only when no active
+      // task still references it; a shared record is deleted by
+      // the final active commit below, and until then stays
+      // referenced -- never an orphan a retry cannot clear).
+      await this.putAndDelete({
         [archivedTaskKey(id)]: body,
         [archivedMetaKey(id)]: archivedMetaOf(body),
-      });
+      }, ref.active.length ? [] : [taskPayloadKey(id)]);
     }
     const activeSpilled = tasks.filter(t =>
       t && t[SPILLED_PAYLOAD_FIELD]);
@@ -2574,17 +2751,22 @@ export class CoordinatorHub {
     // Stall maintenance must see running tasks before heartbeat reap
     // requeues them (stall timeout > heartbeat timeout by default), so it
     // skips the reap like the Python hub; every other route reaps first.
+    // Rollback check/conversion likewise dispatches BEFORE the
+    // generic reap: it must observe the original storage state.
+    // Reaping first would hydrate an expired running task whose
+    // payload record is missing, clearing its split marker and
+    // saving the requeue -- destroying exactly the evidence the
+    // check exists to report, and possibly answering
+    // safe_to_rollback=true over a missing payload. The check
+    // itself rewrites nothing; other routes keep reaping.
     // Reap is a recovery transition (hard ceiling): an over-budget
     // legacy set must never make every route -- archive included --
     // fail before it can be shrunk.
-    const isStallMaintenance = req.method === "POST" &&
-      url.pathname === "/api/maintenance/stalls";
-    if (!isStallMaintenance && await this.reap(tasks, events))
+    const skipReap = req.method === "POST" &&
+      (url.pathname === "/api/maintenance/stalls" ||
+       url.pathname === "/api/maintenance/rollback-payloads");
+    if (!skipReap && await this.reap(tasks, events))
       await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
-    // Reads that return every task's result/error/artifacts
-    // hydrate spilled payloads (batched, <=128 keys per get);
-    // every other route leaves them as bare references.
-    const hydrateForRead = () => this.hydratePayloads(tasks);
     if (req.method === "GET" && url.pathname === "/api/workers") {
       const workers = await this.loadWorkers();
       return json({ workers: dispatchOrder(workers, tasks) });
@@ -2592,14 +2774,35 @@ export class CoordinatorHub {
     if (req.method === "GET" && url.pathname === "/api/templates") {
       return json(TEMPLATES);
     }
+    // Bounded full reads (see READ_PAGE_*): list/summary/state/
+    // board return one limit/offset page by default and hydrate
+    // only that page's spilled payloads -- a queue of thousands
+    // of ~49 KB results can no longer OOM the isolate on a
+    // plain read, while a small queue still reads complete.
+    // counts/total always describe the whole queue; the
+    // complete report is the streamed /api/export.md below.
+    const readPage = req.method === "GET" &&
+      ["/api/tasks", "/api/summary", "/api/state", "/"]
+        .includes(url.pathname) ? parseReadPage(url) : null;
+    if (req.method === "GET" &&
+        ["/api/tasks", "/api/summary", "/api/state", "/"]
+          .includes(url.pathname) && !readPage)
+      return json({ error: "limit/offset must be unsigned " +
+        "integers (limit >= 1)" }, 400);
+    const page = readPage ? pageOf(tasks, readPage) : null;
     if (req.method === "GET" && url.pathname === "/api/tasks") {
-      await hydrateForRead();
-      return json({ counts: counts(tasks), tasks: tasks.map(taskDict) });
+      await this.hydratePayloads(page.items);
+      return json({ counts: counts(tasks),
+        tasks: page.items.map(taskDict), total: page.total,
+        limit: page.limit, offset: page.offset,
+        has_more: page.has_more, next_offset: page.next_offset });
     }
     if (req.method === "GET" && url.pathname === "/api/summary") {
-      await hydrateForRead();
+      await this.hydratePayloads(page.items);
       const workers = Object.values(await this.loadWorkers());
       return json({ version: VERSION, counts: counts(tasks), total: tasks.length,
+        limit: page.limit, offset: page.offset,
+        has_more: page.has_more, next_offset: page.next_offset,
         workers: { total: workers.length,
                    online: workers.filter(w => now() - w.last_seen <= 120).length,
                    with_capacity: workers.filter(
@@ -2611,24 +2814,26 @@ export class CoordinatorHub {
                        weekly_free_quota_resets_at:
                          w.weekly_free_quota_resets_at,
                        online: w.online })) },
-        tasks: tasks.map(t => ({ ...taskDict(t),
+        tasks: page.items.map(t => ({ ...taskDict(t),
           created_at: t.created_at, finished_at: t.finished_at || 0 })),
-        markdown: markdown(tasks) });
+        markdown: markdown(page.items, tasks, page) });
     }
     if (req.method === "GET" && url.pathname === "/api/state") {
-      await hydrateForRead();
+      await this.hydratePayloads(page.items);
       const workers = await this.loadWorkers();
       return json({ version: VERSION, counts: counts(tasks),
-        tasks: Object.fromEntries(tasks.map(t => [t.id, taskDict(t)])),
+        tasks: Object.fromEntries(page.items.map(t => [t.id, taskDict(t)])),
+        total: page.total, limit: page.limit, offset: page.offset,
+        has_more: page.has_more, next_offset: page.next_offset,
         workers: Object.fromEntries(Object.values(workers).map(w =>
           [w.name, workerDict(w, tasks)])),
         events: events.slice(-100) });
     }
     if (req.method === "GET" && url.pathname === "/api/export.md") {
-      await hydrateForRead();
-      return new Response(markdown(tasks), { headers: { ...SEC_HEADERS,
-        "content-type": "text/markdown; charset=utf-8",
-        "content-disposition": 'attachment; filename="muse-summary-report.md"' } });
+      return new Response(this.exportMarkdownStream(tasks),
+        { headers: { ...SEC_HEADERS,
+          "content-type": "text/markdown; charset=utf-8",
+          "content-disposition": 'attachment; filename="muse-summary-report.md"' } });
     }
     if (req.method === "GET" && url.pathname === "/api/events") {
       const q = url.searchParams;
@@ -2641,19 +2846,23 @@ export class CoordinatorHub {
       return json({ events: evs.slice(-limit) });
     }
     if (req.method === "GET" && url.pathname === "/") {
-      await hydrateForRead();
+      await this.hydratePayloads(page.items);
       const art = t => (t.artifacts || []).map(a =>
         /^https?:\/\//.test(a.url || "")
           ? `<a href="${esc(a.url)}">${esc(a.name)}</a>` : esc(a.name)).join(" ");
-      const rows = tasks.map(t => `<tr><td>${esc(t.title)}</td><td>${esc(t.status)}</td>` +
+      const rows = page.items.map(t => `<tr><td>${esc(t.title)}</td><td>${esc(t.status)}</td>` +
         `<td>${esc(t.claimed_by)}</td><td>${esc(displayText(t.result || t.error || "").slice(0, 120))} ${art(t)}</td></tr>`).join("");
       const evs = events.slice(-30)
         .map(e => `#${e.seq} ${e.type} task=${e.task_id} worker=${e.worker}`).join("\n");
+      const pageNote = page.has_more || page.offset
+        ? `<p>第 ${page.offset + 1}–${page.offset + page.items.length} 条` +
+          ` / 共 ${page.total} 条（?limit=&amp;offset= 翻页；` +
+          `完整报告 GET /api/export.md）</p>` : "";
       return new Response(`<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5>` +
         `<title>Muse Task Coordinator</title><h1>任务看板 ${esc(JSON.stringify(counts(tasks)))}</h1>` +
-        `<p><button onclick="exportMarkdown()">导出汇总报告</button></p>` +
+        `<p><button onclick="exportMarkdown()">导出汇总报告（本页）</button></p>${pageNote}` +
         `<table border=1 cellspacing=0 cellpadding=6><tr><th>任务<th>状态<th>执行者<th>结果/产物${rows}</table>` +
-        `<h2>事件 Trace</h2><pre>${esc(evs)}</pre><pre id="summary">${esc(markdown(tasks))}</pre>` +
+        `<h2>事件 Trace</h2><pre>${esc(evs)}</pre><pre id="summary">${esc(markdown(page.items, tasks, page))}</pre>` +
         // Export from the rendered summary; never store the bearer
         // token in localStorage, where any XSS could steal it.
         `<script>async function exportMarkdown(){let md=document.getElementById("summary").textContent;` +
@@ -2906,22 +3115,28 @@ export class CoordinatorHub {
         await this.saveEvents(events, { workers });
         return new Response(null, { status: 204 });
       }
+      // Upstream envelope cap, measured in batches BEFORE the
+      // lease mutates or saves: over-cap returns an explicit
+      // 413, the task stays pending, and no lease/card/event
+      // from this request is stored.
+      const upstream = await this.measureUpstream(next, tasks);
+      if (upstream.bytes > UPSTREAM_MAX_BYTES)
+        return this.upstreamTooLarge(upstream.bytes);
       next.status = "running"; next.claimed_by = worker;
       next.claim_id = crypto.randomUUID(); next.notified = false;
       next.cascade_failed = false;
       next.heartbeat_at = now(); next.updated_at = now();
       next.progress_ledger = { ...next.progress_ledger, stalled: false };
       this.record(events, "task_claimed", next.id, next.claimed_by);
-      // Upstream envelope: hydrate only the claimed task and
-      // its dependencies (batched), capture the envelope, then
-      // release the payloads so the commit below neither reads
-      // nor rewrites any other spilled payload.
-      const byId = new Map(tasks.map(t => [t.id, t]));
-      const upstream = (next.depends_on || [])
-        .map(id => byId.get(id)).filter(Boolean);
-      await this.hydratePayloads([next, ...upstream]);
-      const claimEnvelope = envelopeWithUpstream(next, tasks);
-      for (const t of [next, ...upstream]) this.dehydratePayload(t);
+      // Upstream envelope: reuse the entries the measurement
+      // retained (within the cap); hydrate only the claimed
+      // task itself, capture the envelope, then release its
+      // payload so the commit below neither reads nor rewrites
+      // any spilled payload.
+      await this.hydratePayload(next);
+      const claimEnvelope =
+        envelopeWithUpstream(next, tasks, upstream.entries);
+      this.dehydratePayload(next);
       // Card and lease commit atomically; a capacity refusal
       // discards both (the card never reaches storage).
       await this.saveTasksAndEvents(tasks, events, { workers });
@@ -3240,6 +3455,15 @@ export class CoordinatorHub {
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: yieldReason });
           } else {
+            // Same upstream cap as /api/claim (Python parity),
+            // before the lease mutates or the generic commit
+            // below saves it: over-cap is an explicit 413, the
+            // task stays pending, nothing from this request is
+            // stored. (Re-claiming one's own running task above
+            // takes no new lease and is not re-checked.)
+            const upstream = await this.measureUpstream(t, tasks);
+            if (upstream.bytes > UPSTREAM_MAX_BYTES)
+              return this.upstreamTooLarge(upstream.bytes);
             t.status = "running"; t.claimed_by = w.name;
             t.claim_id = crypto.randomUUID(); t.notified = false;
             t.cascade_failed = false;

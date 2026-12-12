@@ -19,7 +19,9 @@ result raises ResultRejected and leaves the task running for resubmission.
 import copy, json, re, time
 from .identity import valid_worker_name
 from .queue import (Task, TaskStatus, MAX_RETRIES, MAX_WORKERS,
-                    merge_artifacts, default_progress_ledger)
+                    merge_artifacts, default_progress_ledger,
+                    UpstreamTooLarge, upstream_result_entry,
+                    check_upstream_envelope_size)
 
 PROTOCOL_VERSION = 1
 MAX_RESULT_BYTES = 50000  # 50 KB; larger output travels as artifact reference
@@ -254,9 +256,11 @@ def task_envelope(task, queue=None):
         for dep in task.depends_on:
             d = queue.get(dep)
             if d is not None:
-                env["upstream_results"][dep] = {
-                    "title": d.title, "result": d.result,
-                    "artifacts": list(getattr(d, "artifacts", []) or [])}
+                env["upstream_results"][dep] = upstream_result_entry(d)
+        # Same cap the claim paths check before saving a lease,
+        # enforced here too so no caller can build (and then fail
+        # encoding) an oversize envelope: UpstreamTooLarge, web 413.
+        check_upstream_envelope_size(env["upstream_results"])
     return env
 
 def encode(msg): return json.dumps(msg, ensure_ascii=False)

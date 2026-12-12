@@ -5253,3 +5253,195 @@ class TestCodeRabbitPR4(unittest.TestCase):
             self.assertEqual(attempts.count("bark"), 1)
         finally:
             srv.shutdown(); srv.server_close()
+
+
+class TestUpstreamEnvelopeCap(unittest.TestCase):
+    """Round-11 #4: upstream envelope cap (4 MiB, Worker parity).
+
+    A claim whose upstream_results would exceed the cap is refused
+    BEFORE any lease is saved -- 413 upstream_too_large at the web
+    hub, task stays pending, no claim_id minted or leaked -- on
+    both the ordinary /api/claim path and the direct message claim,
+    and envelope construction enforces the same cap.
+    """
+    def _queue(self, parent_count=84, result_len=50000):
+        # 84 x 50 KB results alone exceed 4 MiB before overhead.
+        q = TaskQueue(); parents = []
+        for i in range(parent_count):
+            p = q.add(f"P{i}", "p")
+            p.status = TaskStatus.DONE; p.result = "x" * result_len
+            parents.append(p)
+        child = q.add("child", "p", depends_on=[p.id for p in parents])
+        return q, child
+    def _srv(self, q, store=None):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(q, store=store, allow_no_auth=True))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def _req(self, base, path, obj):
+        import json, urllib.request, urllib.error
+        req = urllib.request.Request(
+            base + path, data=json.dumps(obj).encode(),
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+    def _assert_unleased(self, child):
+        self.assertEqual(child.status, TaskStatus.PENDING)
+        self.assertEqual(child.claimed_by, "")
+        self.assertEqual(child.claim_id, "")
+
+    def test_claim_next_upstream_too_large_no_lease(self):
+        from coordinator import UpstreamTooLarge
+        q, child = self._queue()
+        with self.assertRaises(UpstreamTooLarge) as cm:
+            q.claim_next("w")
+        self.assertIn("upstream_too_large", str(cm.exception))
+        self._assert_unleased(child)
+        # Repeatable refusal, never a stranded running lease.
+        with self.assertRaises(UpstreamTooLarge):
+            q.claim_next("w")
+        self._assert_unleased(child)
+        reasons = [e["detail"].get("reason") for e in q.events()
+                   if e["type"] == "task_claim_rejected"]
+        self.assertEqual(reasons, ["upstream_too_large"] * 2)
+
+    def test_claim_task_and_message_claim_upstream_too_large(self):
+        from coordinator import UpstreamTooLarge, claim_msg, apply_message
+        q, child = self._queue()
+        with self.assertRaises(UpstreamTooLarge):
+            q.claim_task(child.id, "w")
+        self._assert_unleased(child)
+        with self.assertRaises(UpstreamTooLarge):
+            apply_message(q, claim_msg(child.id, "w"))
+        self._assert_unleased(child)
+
+    def test_web_claim_and_direct_claim_413_no_lease_saved(self):
+        q, child = self._queue()
+        saves = []
+        class Store:
+            def save(self, queue):
+                saves.append({t.id: (t.status, t.claim_id)
+                              for t in queue.all()})
+        srv, base = self._srv(q, store=Store())
+        try:
+            code, out = self._req(base, "/api/claim", {"worker": "w"})
+            self.assertEqual(code, 413)
+            self.assertIn("upstream_too_large", out["error"])
+            self.assertNotIn("claim_id", out)
+            self._assert_unleased(child)
+            code, out = self._req(base, "/api/message", {
+                "type": "claim", "task_id": child.id, "worker": "w"})
+            self.assertEqual(code, 413)
+            self.assertIn("upstream_too_large", out["error"])
+            self.assertNotIn("claim_id", out)
+            self._assert_unleased(child)
+            # No persisted snapshot ever held a lease for the child.
+            self.assertTrue(saves)
+            for snap in saves:
+                self.assertEqual(snap[child.id],
+                                 (TaskStatus.PENDING, ""))
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_task_envelope_upstream_too_large(self):
+        from coordinator import UpstreamTooLarge, task_envelope
+        q, child = self._queue()
+        with self.assertRaises(UpstreamTooLarge):
+            task_envelope(child, q)
+        # Without a queue there is no upstream payload to cap.
+        self.assertNotIn("upstream_results", task_envelope(child))
+        self._assert_unleased(child)
+
+    def test_under_cap_many_upstream_still_claimable(self):
+        from coordinator import task_envelope
+        q, child = self._queue(parent_count=80)  # 80 x 50 KB < 4 MiB
+        claimed = q.claim_next("w")
+        self.assertEqual(claimed.id, child.id)
+        self.assertTrue(claimed.claim_id)
+        env = task_envelope(child, q)
+        self.assertEqual(len(env["upstream_results"]), 80)
+
+    def test_upstream_cap_exact_boundary_and_utf8_measure(self):
+        import json
+        from coordinator import (UpstreamTooLarge,
+                                 MAX_UPSTREAM_ENVELOPE_BYTES)
+        from coordinator.queue import check_upstream_envelope_size
+        # ensure_ascii=False measure: a CJK char costs its 3 UTF-8
+        # bytes, not the 6-byte \uXXXX escape.
+        entry = {"title": "t", "result": "界", "artifacts": []}
+        compact = json.dumps({"d": entry}, ensure_ascii=False,
+                             separators=(",", ":")).encode("utf-8")
+        self.assertEqual(check_upstream_envelope_size({"d": entry}),
+                         len(compact))
+        for extra, claimable in ((0, True), (1, False)):
+            q = TaskQueue(); parent = q.add("P", "p")
+            parent.status = TaskStatus.DONE
+            empty = {"title": "P", "result": "", "artifacts": []}
+            overhead = len(json.dumps(
+                {parent.id: empty}, ensure_ascii=False,
+                separators=(",", ":")).encode("utf-8"))
+            parent.result = "x" * (
+                MAX_UPSTREAM_ENVELOPE_BYTES - overhead + extra)
+            child = q.add("child", "p", depends_on=[parent.id])
+            if claimable:  # exactly at the cap ships
+                self.assertEqual(q.claim_next("w").id, child.id)
+                self.assertTrue(child.claim_id)
+            else:  # one byte over refuses before the lease
+                with self.assertRaises(UpstreamTooLarge):
+                    q.claim_next("w")
+                self._assert_unleased(child)
+
+    def test_web_claim_envelope_failure_rolls_back_lease(self):
+        # Even if envelope encoding fails after claim_next returned
+        # a lease, the lease is rolled back (pending, no claim_id)
+        # and never persisted as running.
+        import coordinator.web as web_mod
+        from coordinator import UpstreamTooLarge
+        q = TaskQueue(); task = q.add("A", "p")
+        saves = []
+        class Store:
+            def save(self, queue):
+                saves.append({t.id: (t.status, t.claim_id)
+                              for t in queue.all()})
+        srv, base = self._srv(q, store=Store())
+        orig = web_mod.task_envelope
+        def boom(t, queue=None):
+            raise UpstreamTooLarge("upstream_too_large: forced")
+        web_mod.task_envelope = boom
+        try:
+            code, out = self._req(base, "/api/claim", {"worker": "w"})
+        finally:
+            web_mod.task_envelope = orig
+            srv.shutdown(); srv.server_close()
+        self.assertEqual(code, 413)
+        self.assertIn("upstream_too_large", out["error"])
+        self.assertNotIn("claim_id", out)
+        self._assert_unleased(task)
+        self.assertTrue(saves)
+        for snap in saves:
+            self.assertEqual(snap[task.id], (TaskStatus.PENDING, ""))
+
+    def test_create_depends_on_over_8192_is_400(self):
+        q = TaskQueue()
+        srv, base = self._srv(q)
+        try:
+            code, out = self._req(base, "/api/tasks", {
+                "title": "too many", "prompt": "p",
+                "depends_on": [f"dep-{i}" for i in range(8193)]})
+            self.assertEqual(code, 400)
+            self.assertIn("8192", out["error"])
+            self.assertEqual(q.all(), [])  # nothing stored
+            code, out = self._req(base, "/api/tasks", {
+                "title": "at cap", "prompt": "p",
+                "depends_on": [f"dep-{i}" for i in range(8192)]})
+            self.assertEqual(code, 201)
+            self.assertEqual(len(out["task"]["depends_on"]), 8192)
+        finally:
+            srv.shutdown(); srv.server_close()

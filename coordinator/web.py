@@ -11,10 +11,13 @@ GET  /api/state     one-shot board state {counts,tasks:{id:..},workers:{..},even
 GET  /api/export.md Markdown summary download (board export button)
 POST /api/claim     {"worker":"name","capabilities":[..]} -> next ready task
                     whose required_capabilities the worker holds (or 204;
-                    also 204 when the worker is at max_concurrency)
+                    also 204 when the worker is at max_concurrency;
+                    upstream results over the 4 MiB envelope cap -> 413
+                    upstream_too_large, no lease saved)
 POST /api/message   protocol message (heartbeat/result/input_required,
                     artifacts, idempotency_key); guarded result -> 422,
-                    result/input not from the claiming worker -> 409
+                    result/input not from the claiming worker -> 409,
+                    direct claim over the upstream cap -> 413
 POST /api/tasks/{id}/approve  input_required -> pending, owner response
                     ({"response":..} or the body itself) appended to context
 POST /api/tasks/{id}/cancel   non-terminal -> canceled, dependents fail
@@ -70,7 +73,7 @@ from .notify import (deliver_task_finished_detailed,
                      notifier_has_custom_entry)
 
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
-from .queue import STALL_TIMEOUT_SEC
+from .queue import STALL_TIMEOUT_SEC, UpstreamTooLarge
 from .summary import summarize, summary_dict
 
 TEMPLATES = {
@@ -508,14 +511,35 @@ async function exportMarkdown() {{
                 # concurrent claims by this worker can never both pass
                 # a stale active_count or a just-raised card. caps=None
                 # inside claim_next falls back to the registered card;
-                # no requested ceiling uses the card limit alone.
-                t = queue.claim_next(worker, caps,
-                                     max_concurrency=requested_mc,
-                                     identity_limits=yield_identities)
+                # no requested ceiling uses the card limit alone. The
+                # upstream-envelope cap is checked inside that same
+                # critical section, before the lease: oversize raises
+                # UpstreamTooLarge with the task still pending and no
+                # claim_id minted (413, never a saved lease the client
+                # cannot receive).
+                try:
+                    t = queue.claim_next(worker, caps,
+                                         max_concurrency=requested_mc,
+                                         identity_limits=yield_identities)
+                except UpstreamTooLarge as e:
+                    persist()  # rejection event / card, never a lease
+                    return self._send(413, json.dumps({"error": str(e)}))
+                if t is None:
+                    persist()
+                    return self._send(204, b"")  # at capacity / none ready
+                # Encode the envelope BEFORE persisting the lease, so
+                # an encoding failure can roll the lease back instead
+                # of stranding the task running under a claim_id the
+                # client never received.
+                try:
+                    payload = json.dumps(task_envelope(t, queue),
+                                         ensure_ascii=False).encode("utf-8")
+                except UpstreamTooLarge as e:
+                    queue.rollback_claim(t.id, worker, t.claim_id)
+                    persist()
+                    return self._send(413, json.dumps({"error": str(e)}))
                 persist()
-                if t is None: return self._send(204, b"")  # at capacity / none ready
-                self._send(200, json.dumps(task_envelope(t, queue),
-                                           ensure_ascii=False))
+                self._send(200, payload)
             elif path == "/api/message":
                 if body.get("type") in ("result", "input_required"):
                     # Exact hub-token check on what will actually be
@@ -578,6 +602,11 @@ async function exportMarkdown() {{
                     return self._send(409, '{"error":"claim_id required"}')
                 try: outcome = apply_message_outcome(
                     queue, body, identity_limits=yield_identities)
+                except UpstreamTooLarge as e:
+                    # Direct claim refused before any lease was saved:
+                    # task stays pending, no claim_id in the response.
+                    persist()
+                    return self._send(413, json.dumps({"error": str(e)}))
                 except ResultRejected as e:  # acceptance/size/secret guard
                     persist()
                     return self._send(422, json.dumps({"error": str(e)}))

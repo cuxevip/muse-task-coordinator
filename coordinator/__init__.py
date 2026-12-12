@@ -1,6 +1,7 @@
 """Muse Task Coordinator."""
 from .queue import (Task, TaskQueue, TaskStatus, normalize_artifacts, merge_artifacts,
-                    normalize_capabilities, normalize_depends_on)
+                    normalize_capabilities, normalize_depends_on,
+                    UpstreamTooLarge, MAX_UPSTREAM_ENVELOPE_BYTES)
 from .dispatcher import Dispatcher
 from .summary import summarize, summary_dict
 from .store import SQLiteStore
@@ -16,5 +17,6 @@ __all__ = ["Task", "TaskQueue", "TaskStatus", "Dispatcher", "summarize", "summar
            "normalize_depends_on", "task_envelope", "claim_msg", "heartbeat_msg", "result_msg",
            "register_msg", "apply_message", "apply_message_detailed",
            "apply_message_outcome", "InvalidTransition",
-           "ResultRejected"]
+           "ResultRejected", "UpstreamTooLarge",
+           "MAX_UPSTREAM_ENVELOPE_BYTES"]
 __version__ = "0.7.0"

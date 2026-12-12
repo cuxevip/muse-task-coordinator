@@ -13,6 +13,7 @@ QUOTA_HIGH_PERCENT = 50       # weekly free quota >= this = high tier
 QUOTA_YIELD_FRESH_SEC = 900   # high-quota worker seen this recently gets first claim
 QUOTA_REPORT_MAX_AGE_SEC = 7 * 86400  # older/reset-passed report = unknown, ask again
 QUOTA_URGENT_PRIORITY = 900   # owner-marked urgent tasks bypass quota yielding
+MAX_UPSTREAM_ENVELOPE_BYTES = 4 * 1024 * 1024  # upstream_results cap (Worker parity)
 # ===== 配置区结束 =====
 import copy, json, math, threading, time, uuid
 from .identity import valid_worker_name
@@ -269,6 +270,49 @@ def normalize_depends_on(depends_on):
         dep=dep.strip()
         if dep not in seen: seen.add(dep); out.append(dep)
     return out
+
+class UpstreamTooLarge(ValueError):
+    """Upstream results exceed the claim-envelope cap; web maps to 413.
+
+    Raised BEFORE any lease is saved (claim paths) and at envelope
+    construction, so a task whose dependencies' results total more
+    than MAX_UPSTREAM_ENVELOPE_BYTES stays pending with no claim_id
+    minted instead of being leased and then failing to encode.
+    """
+
+def upstream_result_entry(task):
+    """One upstream_results entry, shared by the envelope builder and
+    the claim-path size check so both measure exactly what ships."""
+    return {"title": task.title, "result": task.result,
+            "artifacts": list(getattr(task, "artifacts", []) or [])}
+
+def check_upstream_envelope_size(upstream_results):
+    """Byte size of upstream_results as compact JSON, or raise
+    UpstreamTooLarge past MAX_UPSTREAM_ENVELOPE_BYTES.
+
+    The measure is the upstream_results object serialized with
+    ensure_ascii=False and compact separators -- the JSON.stringify
+    byte count the Worker hub uses for the same cap. Entries are
+    serialized one at a time and counting stops as soon as the cap
+    is passed, so checking a huge dependency set never materializes
+    the whole upstream serialization (each result is itself capped
+    at 50 KB on submission).
+    """
+    total = 2  # the enclosing {}
+    for index, (dep, entry) in enumerate(upstream_results.items()):
+        total += (1 if index else 0) \
+            + len(json.dumps(dep, ensure_ascii=False,
+                             separators=(",", ":")).encode("utf-8")) \
+            + 1 \
+            + len(json.dumps(entry, ensure_ascii=False,
+                             separators=(",", ":")).encode("utf-8"))
+        if total > MAX_UPSTREAM_ENVELOPE_BYTES:
+            raise UpstreamTooLarge(
+                "upstream_too_large: upstream results exceed "
+                f"{MAX_UPSTREAM_ENVELOPE_BYTES} bytes in the claim "
+                "envelope; split the dependency set or move large "
+                "output to artifacts")
+    return total
 
 def repair_depends_on(value):
     """Legacy stored depends_on -> (kept_ids, dropped_count).
@@ -701,6 +745,52 @@ class TaskQueue:
             t.progress_ledger={**default_progress_ledger(),
                                **t.progress_ledger,"stalled":False}
         self.record_event("task_claimed",t.id,worker=worker)
+    def _check_upstream_locked(self, t, worker):
+        """Refuse a fresh claim whose upstream envelope is oversize.
+
+        Runs inside the claim critical section, before _claim_locked
+        mints the lease: an oversize dependency set raises
+        UpstreamTooLarge with the task still pending and no claim_id
+        created, instead of leasing first and failing while encoding
+        the envelope (which stranded the task running with the
+        client never receiving the lease). Only active dependencies
+        count, matching the claim gate (every parent done in the
+        active set) and deduping repeated ids exactly as the
+        envelope's upstream_results object does.
+        """
+        try:
+            check_upstream_envelope_size({
+                dep: upstream_result_entry(self._tasks[dep])
+                for dep in (t.depends_on or []) if dep in self._tasks})
+        except UpstreamTooLarge:
+            self.record_event(
+                "task_claim_rejected", t.id, worker=worker,
+                detail={"reason": "upstream_too_large",
+                        "limit_bytes": MAX_UPSTREAM_ENVELOPE_BYTES})
+            raise
+    def rollback_claim(self, tid, worker, claim_id):
+        """Undo exactly the lease (tid, worker, claim_id) -> pending.
+
+        For a claim whose envelope could not be encoded/delivered
+        after claim_next returned it: the task goes back to pending
+        with no claim_id instead of staying running under a lease
+        the client never received. A lease that has since moved on
+        (re-claimed, canceled, completed) is left untouched.
+        """
+        with self._lock:
+            t=self._tasks.get(tid)
+            if t is None or t.status!=TaskStatus.RUNNING \
+                    or t.claimed_by!=worker or not claim_id \
+                    or getattr(t,"claim_id","")!=claim_id:
+                return False
+            t.status=TaskStatus.PENDING; t.claimed_by=""
+            t.heartbeat_at=0.0; t.claim_id=""; t.updated_at=time.time()
+            self.record_event(
+                "task_claim_rejected", t.id, worker=worker,
+                detail={"reason": "upstream_too_large",
+                        "limit_bytes": MAX_UPSTREAM_ENVELOPE_BYTES,
+                        "lease_rolled_back": True})
+            return True
     def claim_task(self, tid, worker, capabilities=None, max_concurrency=None,
                    weekly_free_quota_percent=None,
                    weekly_free_quota_resets_at=None,
@@ -723,7 +813,10 @@ class TaskQueue:
         the claim itself was a replay). identity_limits, when given,
         is the CURRENT identity configuration ({name: {capabilities,
         max_concurrency}}) quota yielding may defer to; None means
-        no identity configuration (registered cards decide).
+        no identity configuration (registered cards decide). A fresh
+        claim whose upstream envelope exceeds
+        MAX_UPSTREAM_ENVELOPE_BYTES raises UpstreamTooLarge before
+        any lease is saved (task stays pending, no claim_id minted).
         """
         if max_concurrency is not None and (
                 type(max_concurrency) is not int
@@ -801,6 +894,10 @@ class TaskQueue:
                 self.record_event("task_claim_rejected",t.id,worker=worker,
                                   detail={"reason":reason})
                 return t,False,reason
+            # Capacity gate last, still before the lease: a claim
+            # that would otherwise succeed fails explicitly (413 at
+            # the web hub) instead of leasing an unencodable task.
+            self._check_upstream_locked(t, worker)
             self._claim_locked(t,worker)
             return t,True,None
     def claim_next(self, worker, capabilities=None, max_concurrency=None,
@@ -821,7 +918,9 @@ class TaskQueue:
         uses the registered card limit alone. The card itself is
         never rewritten here -- only register_worker changes it.
         identity_limits is the current identity configuration quota
-        yielding may defer to (see claim_task).
+        yielding may defer to (see claim_task). Selecting a task
+        whose upstream envelope exceeds MAX_UPSTREAM_ENVELOPE_BYTES
+        raises UpstreamTooLarge before any lease is saved.
         """
         if max_concurrency is not None and (
                 type(max_concurrency) is not int
@@ -854,6 +953,11 @@ class TaskQueue:
             # still claim tasks only this worker is eligible for.
             for t in self._ready_locked(caps):
                 if not self._quota_yield_reason_locked(worker, t, context):
+                    # Same pre-lease capacity gate as claim_task:
+                    # the selected task's upstream envelope must fit
+                    # before any lease is saved (UpstreamTooLarge,
+                    # task stays pending, no claim_id minted).
+                    self._check_upstream_locked(t, worker)
                     self._claim_locked(t,worker)
                     return t
             return None
