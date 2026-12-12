@@ -1887,6 +1887,61 @@ export class CoordinatorHub {
     return this.persist(events, { tasks, ...extra }, deletes, verify,
                         capacityMode);
   }
+  // Would first-yield stamps adding `addedBytes` to the active
+  // set survive persist()'s budget check ("budget" mode, payload
+  // spill included)? The baseline is the set as loaded for this
+  // request; a claim scan mutates nothing but the stamps, so
+  // baseline + addedBytes is the exact pre-spill size. Spill
+  // savings mirror persist() and are totalled once per scan
+  // (`state` memoises them): spilling largest-first fits iff
+  // the total saving covers the excess. No baseline (never in
+  // the claim routes, which load through fetchInner) measures
+  // the current set directly, stamps already applied included.
+  canPersistYieldStamps(tasks, addedBytes, state) {
+    const baseline = this._tasksBaselines.get(tasks);
+    const bytes = baseline ? baseline.bytes + addedBytes
+      : storageTasksBytes(tasks);
+    if (bytes <= ACTIVE_TASKS_MAX_BYTES) return true;
+    if (baseline && bytes <= baseline.bytes) return true;
+    if (state.spillSavings == null) {
+      let savings = 0;
+      for (const t of tasks) {
+        if (t[SPILLED_PAYLOAD_FIELD]) continue;
+        if (!t.result && !t.error && !(t.artifacts || []).length)
+          continue;
+        const stripped = { ...t, [SPILLED_PAYLOAD_FIELD]: true,
+                           result: "", error: "", artifacts: [] };
+        const saving = serializedBytes(t) - serializedBytes(stripped);
+        if (saving > 0) savings += saving;
+      }
+      state.spillSavings = savings;
+    }
+    return bytes - state.spillSavings <= ACTIVE_TASKS_MAX_BYTES;
+  }
+  // Stamp a first yield only when the stamp can actually be
+  // persisted with this claim attempt. A legacy active set over
+  // the soft budget (still under the hard ceiling, nothing
+  // spillable) would refuse the stamp commit: yielding anyway
+  // would restart the 60s window on every poll and starve the
+  // task behind a high-quota worker who never claims it. In
+  // that case the stamp is reverted and the caller treats the
+  // task as not yielding, so it goes through the normal claim
+  // capacity check (an explicit 507 with its recovery, never a
+  // silent 204 loop). An existing stamp inside its window
+  // always yields -- it is already persisted and the window
+  // still ends on schedule. `addedBytes` is the stamp growth
+  // already accepted earlier in the same scan; the returned
+  // delta is this stamp's growth when it stands.
+  applyQuotaYield(tasks, task, addedBytes, state) {
+    const prev = validQuotaValue(task.quota_yield_since, null) || 0;
+    if (!stampQuotaYield(task)) return { yielded: true, delta: 0 };
+    const delta = JSON.stringify(task.quota_yield_since).length -
+      JSON.stringify(prev).length;
+    if (this.canPersistYieldStamps(tasks, addedBytes + delta, state))
+      return { yielded: true, delta };
+    task.quota_yield_since = prev;
+    return { yielded: false, delta: 0 };
+  }
   // Pre-upgrade result-key migration. Old submissions stored their
   // idempotency key unscoped, in one of two shapes:
   //   processed:<raw> = {key: raw, task_id, ts}  (no executor)
@@ -3839,29 +3894,15 @@ export class CoordinatorHub {
       // (identity-configured, assigned caps, free slot).
       const counts = activeCounts(tasks);
       const identities = cfg.identitiesConfigured ? cfg.identities : null;
-      let quotaYieldStamped = false;
-      const candidates = ready(tasks, capsSet).filter(t => {
-        const reason = quotaYieldReason(worker, t, allWorkers,
-                                        counts, identities);
-        if (reason === "quota_priority")
-          quotaYieldStamped = stampQuotaYield(t) || quotaYieldStamped;
-        return !reason;
-      });
-      if (!candidates.length) {
-        // Persist a first-yield stamp with the card/events, or
-        // the 60s window would restart on every poll. A legacy
-        // active set too full to store the stamp still answers
-        // 204 (card/events only) rather than failing the poll.
-        if (quotaYieldStamped) {
-          try {
-            await this.saveTasksAndEvents(tasks, events, { workers });
-          } catch (e) {
-            if (e.code !== "tasks_storage_limit") throw e;
-            await this.saveEvents(events, { workers });
-          }
-        } else await this.saveEvents(events, { workers });
-        return new Response(null, { status: 204 });
-      }
+      // Scan ready tasks in priority order, judging quota
+      // yield and claimability candidate by candidate (Python
+      // claim_next parity): only a candidate actually skipped
+      // for quota starts its 60s yield window, and selecting a
+      // claimable candidate stops the scan -- a normal task
+      // behind a selected urgent task is never stamped, so its
+      // window starts at the first poll that really yields it.
+      // A yielded task ahead of the selected candidate keeps
+      // its first-yield stamp, persisted with the claim commit.
       // Upstream envelope cap, measured in batches BEFORE the
       // lease mutates or saves. An over-cap candidate -- a
       // candidate whose parent's spilled payload is missing or
@@ -3891,7 +3932,29 @@ export class CoordinatorHub {
         entryBytes: new Map(), entries: new Map(),
         retainedBytes: 0, blockedParents: new Set() };
       let next = null, firstBlocker = null;
-      for (const candidate of candidates) {
+      let quotaYieldStamped = false, yieldStampBytes = 0;
+      const yieldCapacity = {};
+      for (const candidate of ready(tasks, capsSet)) {
+        const reason = quotaYieldReason(worker, candidate,
+                                        allWorkers, counts,
+                                        identities);
+        if (reason === "quota_exhausted") continue;
+        if (reason === "quota_priority") {
+          // Stamp only this actually-skipped candidate; when
+          // the stamp cannot be persisted (over-budget legacy
+          // set) the candidate does not yield at all and falls
+          // through to the normal claimability/capacity checks
+          // below instead of restarting its window every poll.
+          const applied = this.applyQuotaYield(
+            tasks, candidate, yieldStampBytes, yieldCapacity);
+          if (applied.yielded) {
+            if (applied.delta) {
+              quotaYieldStamped = true;
+              yieldStampBytes += applied.delta;
+            }
+            continue;
+          }
+        }
         // Own payload first, read-only: a candidate whose own
         // split record is missing/corrupt is skipped before
         // any upstream metering or lease mutation, its marker
@@ -3912,6 +3975,24 @@ export class CoordinatorHub {
           next = candidate; break;
         }
         firstBlocker ??= { bytes: measured.bytes };
+      }
+      if (!next && !firstBlocker) {
+        // Nothing claimable and nothing blocked: every ready
+        // candidate yielded (or the worker is exhausted / no
+        // candidate is ready). Persist a first-yield stamp
+        // with the card/events, or the 60s window would
+        // restart on every poll; the stamp was already judged
+        // persistable above, so a capacity refusal here is
+        // only a safety net and still answers 204.
+        if (quotaYieldStamped) {
+          try {
+            await this.saveTasksAndEvents(tasks, events, { workers });
+          } catch (e) {
+            if (e.code !== "tasks_storage_limit") throw e;
+            await this.saveEvents(events, { workers });
+          }
+        } else await this.saveEvents(events, { workers });
+        return new Response(null, { status: 204 });
       }
       if (!next) {
         if (quotaYieldStamped) {
@@ -4318,8 +4399,15 @@ export class CoordinatorHub {
           } else if (activeCount(tasks, w.name) >= effectiveMaxConcurrency) {
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: "max_concurrency" });
-          } else if (yieldReason) {
-            if (yieldReason === "quota_priority") stampQuotaYield(t);
+          } else if (yieldReason &&
+              (yieldReason !== "quota_priority" ||
+               // Stamp the first yield only when it can be
+               // persisted; an over-budget legacy set that
+               // would refuse the stamp must not yield either
+               // (the window would restart on every attempt) --
+               // fall through to the claim below and its normal
+               // capacity check instead.
+               this.applyQuotaYield(tasks, t, 0, {}).yielded)) {
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: yieldReason });
           } else {

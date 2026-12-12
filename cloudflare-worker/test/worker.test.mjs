@@ -3715,6 +3715,127 @@ test("quota yield window: 60s from first yield, then low/unknown may claim",
   }
 });
 
+test("quota yield stamps only candidates actually skipped", async () => {
+  // Priority scan (Python parity): selecting a claimable
+  // candidate stops the scan, so a normal task behind it does
+  // not start its 60s yield window; a normal task ahead of the
+  // selected candidate that really yielded keeps its stamp.
+  const nowSec = Date.now() / 1000;
+  const card = (name, pct, caps) => ({ name, capabilities: caps,
+    tools: [], model_tier: "unknown", cost_level: "unknown",
+    max_concurrency: 2, tasks_done: 0, tasks_failed: 0,
+    registered_at: nowSec, last_seen: nowSec,
+    weekly_free_quota_percent: pct, quota_reported_at: nowSec,
+    weekly_free_quota_resets_at: null });
+  const scenario = (tasks) => {
+    const store = new Map([
+      ["tasks", tasks],
+      ["workers", { low: card("low", 10, ["coding", "review"]),
+                    high: card("high", 90, ["coding"]) }],
+    ]);
+    return { store, h: hubOfStore(store) };
+  };
+  const byId = (store, id) =>
+    store.get("tasks").find(t => t.id === id);
+
+  // urgent A ahead of normal B: low claims A, B is not stamped;
+  // B's window starts only at the later poll that yields it
+  let { store, h } = scenario([
+    baseTask({ id: "urgent", priority: 950,
+               required_capabilities: ["coding"] }),
+    baseTask({ id: "normal", priority: 10,
+               required_capabilities: ["coding"] }),
+  ]);
+  let res = await post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding", "review"] });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "urgent");
+  assert.equal(byId(store, "normal").quota_yield_since || 0, 0);
+  await post(h, "/api/message", { type: "result",
+    task_id: "urgent", worker: "low", ok: true, result: "done" });
+  assert.equal((await post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding", "review"] })).status,
+    204);
+  assert.ok(byId(store, "normal").quota_yield_since > 0);
+
+  // normal B ahead of C, which only low can take (high lacks
+  // review): B really yielded, so its first stamp persists
+  // with C's claim commit
+  ({ store, h } = scenario([
+    baseTask({ id: "yielded", priority: 10,
+               required_capabilities: ["coding"] }),
+    baseTask({ id: "only-low", priority: 9,
+               required_capabilities: ["review"] }),
+  ]));
+  res = await post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding", "review"] });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "only-low");
+  assert.ok(byId(store, "yielded").quota_yield_since > 0);
+  assert.equal(byId(store, "yielded").status, "pending");
+});
+
+test("quota yield over the soft budget: no stamp, no silent yield",
+  async () => {
+  // Legacy active set over the soft byte budget (under the
+  // hard ceiling) with nothing spillable: the first-yield
+  // stamp itself cannot be stored, so the low worker must not
+  // yield -- it goes through the normal claim capacity check
+  // and gets the explicit 507 instead of a 204 whose 60s
+  // window restarts on every poll.
+  const nowSec = Date.now() / 1000;
+  const card = (name, pct) => ({ name, capabilities: ["coding"],
+    tools: [], model_tier: "unknown", cost_level: "unknown",
+    max_concurrency: 1, tasks_done: 0, tasks_failed: 0,
+    registered_at: nowSec, last_seen: nowSec,
+    weekly_free_quota_percent: pct, quota_reported_at: nowSec,
+    weekly_free_quota_resets_at: null });
+  const scenario = (over = {}) => {
+    const store = new Map([
+      ["tasks", seedNearBudget([baseTask({ id: "target",
+        required_capabilities: ["coding"], ...over })], -10000)],
+      ["workers", { low: card("low", 10), high: card("high", 90) }],
+    ]);
+    return { store, h: hubOfStore(store) };
+  };
+
+  // ordinary claim: 507 with recovery, task untouched, and a
+  // repeat poll is the same explicit refusal, never a 204 loop
+  let { store, h } = scenario();
+  for (let i = 0; i < 2; i++) {
+    const res = await post(h, "/api/claim",
+      { worker: "low", capabilities: ["coding"] });
+    assert.equal(res.status, 507);
+    const body = await res.json();
+    assert.equal(body.code, "tasks_storage_limit");
+    assert.equal(body.recovery, "archive_terminal_tasks_then_retry");
+  }
+  assert.equal(store.get("tasks")[0].status, "pending");
+  assert.equal(store.get("tasks")[0].quota_yield_since || 0, 0);
+
+  // direct claim by id: same no-yield capacity refusal
+  ({ store, h } = scenario());
+  const direct = await post(h, "/api/message",
+    { type: "claim", task_id: "target", worker: "low",
+      capabilities: ["coding"] });
+  assert.equal(direct.status, 507);
+  assert.equal((await direct.json()).code, "tasks_storage_limit");
+  assert.equal(store.get("tasks")[0].status, "pending");
+  assert.equal(store.get("tasks")[0].quota_yield_since || 0, 0);
+
+  // an already-persisted stamp inside its window still yields
+  // over budget (the window ends on schedule); once it has
+  // passed, the claim attempt meets the capacity check
+  const stamp = nowSec - 10;
+  ({ store, h } = scenario({ quota_yield_since: stamp }));
+  assert.equal((await post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding"] })).status, 204);
+  assert.equal(store.get("tasks")[0].quota_yield_since, stamp);
+  ({ store, h } = scenario({ quota_yield_since: nowSec - 61 }));
+  assert.equal((await post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding"] })).status, 507);
+});
+
 test("notification retry never writes back the pre-wait snapshot", async () => {
   const store = new Map([["tasks", [
     baseTask({ id: "a", status: "done", finished_at: 2000,

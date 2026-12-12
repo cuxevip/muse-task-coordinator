@@ -940,8 +940,17 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             t.error = ""
             ev = "task_done"
         else:
-            t.error = _deepcopy_value(
-                msg.get("error", "worker failed"))
+            # Worker parity (body.error || "worker failed"): an
+            # explicitly empty error -- null, "", 0, false -- is
+            # the default, never stored as-is; a structured error
+            # (including []/{}, truthy in JS) is kept verbatim.
+            error = msg.get("error", "worker failed")
+            if error is None or error == "" or error is False \
+                    or (isinstance(error, (int, float))
+                        and not isinstance(error, bool)
+                        and error == 0):
+                error = "worker failed"
+            t.error = _deepcopy_value(error)
             t.retries += 1
             t.status = TaskStatus.PENDING if t.retries <= MAX_RETRIES else TaskStatus.FAILED
             ev = "task_retry" if t.status == TaskStatus.PENDING else "task_failed"

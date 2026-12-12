@@ -33,6 +33,11 @@ POST /api/maintenance/archive   owner-only: archive terminal tasks out of
                     or {"task_ids":[..]}); depended-on and
                     notification-pending tasks are never archived,
                     idempotency records stay live, creation works again
+POST /api/maintenance/rollback-payloads owner-only: rollback
+                    precheck (Worker route/report shape): archived
+                    tasks still carrying a creation idempotency key
+                    no active task carries would duplicate on replay
+                    under pre-archive code; ids+count only, no keys
 POST /api/maintenance/unarchive owner-only: restore archived tasks
                     ({"task_ids":[..]}), quota- and dependency-bound;
                     an archived cycle restores whole in one batch
@@ -1091,6 +1096,24 @@ async function exportMarkdown() {{
                     result["delivered"] = delivered
                     result["settled"] = settled
                 self._send(200, dumps_js_json(result, ensure_ascii=False))
+            elif path == "/api/maintenance/rollback-payloads":
+                # Owner-only rollback precheck (Worker parity):
+                # Python has no spilled payloads to convert, so
+                # this reports the one rollback precondition that
+                # applies here -- archived creation keys pre-archive
+                # code cannot dedup against (see queue.
+                # rollback_create_key_report). Read-only: nothing
+                # is moved, converted, or persisted, whatever
+                # "convert" the body asks for; converted stays
+                # false because there is nothing to convert.
+                if not self._owner_authorized(principal):
+                    return self._send(403, '{"error":"owner token required"}')
+                report = queue.rollback_create_key_report()
+                self._send(200, dumps_js_json(
+                    {"ok": True,
+                     "convert_requested": bool(body.get("convert")),
+                     "converted": False, **report},
+                    ensure_ascii=False))
             elif path in ("/api/maintenance/archive",
                           "/api/maintenance/unarchive"):
                 # Owner-only maintenance: archiving retires terminal

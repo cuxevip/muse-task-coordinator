@@ -36,7 +36,16 @@ def _post(url, payload, headers=None):
 def _task_body_text(task):
     """Result/error as notification text: a structured value
     ships as its JS JSON form, never a Python repr slice."""
-    value = task.result or task.error or ""
+    # Empty containers are a real body ("[]"/"{}"), not a missing
+    # one: JS truthiness (Worker displayText(result || error))
+    # keeps []/{} where Python's `or` would drop them for "".
+    # Scalar fallback is unchanged: "", None, 0 and False fall
+    # through to the error, then to "".
+    value = ""
+    for candidate in (task.result, task.error):
+        if isinstance(candidate, (list, dict, tuple)) or candidate:
+            value = candidate
+            break
     if isinstance(value, str):
         return value
     return dumps_js_json(sanitize_text_value(value),

@@ -7,7 +7,7 @@
 - CommandAdapter: run a shell command, task JSON on stdin, stdout = result.
 - HttpAdapter: POST envelope to a collaborator endpoint, expect result message JSON.
 """
-import time, urllib.request
+import locale, time, urllib.request
 from .protocol import task_envelope, decode
 from .queue import dumps_js_json
 from .netguard import check_url, urlopen
@@ -32,12 +32,22 @@ class SubagentAdapter:
         raise TimeoutError(f"subagent timeout: {task.id}")
 
 class CommandAdapter:
-    def __init__(self, command, timeout=3600):
+    def __init__(self, command, timeout=3600, encoding=None):
+        # encoding=None keeps the stdlib default
+        # (locale.getpreferredencoding(False)), the decoding
+        # subprocess.run(text=True) gave this adapter before the
+        # capped reader: a CP1252-default process still reads a
+        # command's b'caf\xe9' as 'café' instead of failing the
+        # task on a fixed UTF-8 decode. Pin encoding="utf-8" (or
+        # any codec) to override; decoding stays strict and the
+        # output cap still applies.
         self.command, self.timeout = command, timeout
+        self.encoding = encoding or locale.getpreferredencoding(False)
     def __call__(self, task):
         # No hub credentials in the child env; output capped while reading.
         rc, out, err = run_capped(self.command, dumps_js_json(task_envelope(task), separators=(", ", ": ")),
-                                  timeout=self.timeout)
+                                  timeout=self.timeout,
+                                  encoding=self.encoding)
         if rc != 0: raise RuntimeError(err.strip()[-500:] or f"exit {rc}")
         return out.strip()
 

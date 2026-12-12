@@ -34,7 +34,8 @@ import hashlib
 import json
 import math
 import re
-from .queue import _js_string
+from .queue import (MAX_CONTEXT_CHARS, _js_string,
+                    normalize_lone_surrogates)
 
 # Keys a spec may carry that TaskQueue.add accepts directly.
 _TASK_KEYS = ("title", "prompt", "context", "priority", "artifacts",
@@ -59,6 +60,20 @@ def _spec(step, *, name, pattern, depends_on=(), extra_context=""):
     if extra_context:
         note += " " + extra_context
     spec["context"] = (ctx + "\n" + note).strip()
+    # The merged context (caller's context + pattern note, and for
+    # non-final maker-checker rounds the preserved acceptance
+    # criteria riding in the note) is judged by the queue's own
+    # creation cap HERE, at spec-build time: individually legal
+    # context/acceptance values can merge past it, and finding
+    # that out in enqueue() would leave the earlier specs (the
+    # maker) created with no checker and no id mapping returned.
+    # Length is judged on the stored form, as queue.add does
+    # (lone-surrogate normalization first: a valid pair is one
+    # character stored, however many code points it arrived as).
+    if len(normalize_lone_surrogates(spec["context"])) \
+            > MAX_CONTEXT_CHARS:
+        raise ValueError(
+            f"context exceeds {MAX_CONTEXT_CHARS} characters")
     spec["name"] = name
     spec["depends_on"] = list(depends_on)
     if step.get("output_key"):

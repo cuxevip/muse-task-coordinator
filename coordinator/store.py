@@ -76,6 +76,26 @@ PROCESSED_META_SCHEMA = """CREATE TABLE IF NOT EXISTS processed_key_meta(
 DELIVERED_CHANNELS_META_SCHEMA = """CREATE TABLE IF NOT EXISTS
  notification_delivered_channel_meta(
  task_id TEXT PRIMARY KEY, channels TEXT DEFAULT '[]')"""
+# Structured result/error type info also lives in a side table
+# the old hub ignores, for the same rollback reason: result_json/
+# error_json are columns the pre-structured-value hub does not
+# know, so its save (INSERT OR REPLACE with its own column list)
+# rewrites each task row without them, resetting both to NULL --
+# the TEXT columns still carry the JSON text, but the type is
+# gone and a structured {"answer": [...]} would reload as the
+# plain string '{"answer": [...]}' after re-upgrading. save()
+# therefore writes the JSON columns to BOTH the row and this
+# side table in the same transaction; the old hub's replace
+# clears only the columns, and load() merges the side record
+# back (only where the TEXT column still holds exactly that
+# JSON text, so a value the old hub genuinely rewrote to a
+# different string is never overridden by a stale side record).
+# A value legitimately back to a plain string deletes its side
+# row in that same save, so nothing resurrects; departed tasks'
+# side rows delete with them.
+VALUE_META_SCHEMA = """CREATE TABLE IF NOT EXISTS
+ task_value_meta(
+ task_id TEXT PRIMARY KEY, result_json TEXT, error_json TEXT)"""
 COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
         "depends_on,context,claimed_by,heartbeat_at,priority,idempotency_key,artifacts,"
         "required_capabilities,role,expected_output,acceptance,budget,task_ledger,"
@@ -255,6 +275,7 @@ class SQLiteStore:
             self._db.execute(PROCESSED_SCHEMA)
             self._db.execute(PROCESSED_META_SCHEMA)
             self._db.execute(DELIVERED_CHANNELS_META_SCHEMA)
+            self._db.execute(VALUE_META_SCHEMA)
             # Pre-identity rows keep the legacy marker: created_by
             # is added WITHOUT a default, so existing rows read back
             # NULL -- distinct from an explicitly empty creator (""),
@@ -307,6 +328,27 @@ class SQLiteStore:
                     "IS NOT NULL "
                     "AND notification_delivered_channels "
                     "NOT IN ('', '[]')")
+            # Backfill the value side table from the columns (a
+            # database written before the side table existed, or
+            # by an interim build with the columns but no side
+            # table): a non-NULL JSON column is the current truth
+            # and replaces any older side record. Rows whose
+            # columns are both NULL are untouched -- that is
+            # either a plain-string value (side row legitimately
+            # deleted by save) or an old-hub rollback that cleared
+            # the columns, whose surviving side record must be
+            # preserved for load() to merge back, never erased
+            # here. Active rows win a corrupt duplicate id over
+            # archived ones, as in load(): archived first, then
+            # active replaces.
+            for table in ("archived_tasks", "tasks"):
+                self._db.execute(
+                    "INSERT OR REPLACE INTO task_value_meta"
+                    "(task_id, result_json, error_json) "
+                    "SELECT id, result_json, error_json "
+                    f"FROM {table} "
+                    "WHERE result_json IS NOT NULL "
+                    "OR error_json IS NOT NULL")
             # Processed-key order is the eviction order, and
             # task_id/worker are the attribution bound in the same
             # record as the key; both live in processed_key_meta
@@ -654,6 +696,45 @@ class SQLiteStore:
                         "notification_delivered_channel_meta "
                         "WHERE task_id=?",
                         [(tid,) for tid in departed_side])
+                # Structured-value side table, same transaction
+                # and same contract as the delivered-channels one
+                # above: changed tasks sync their result_json/
+                # error_json record (both back to plain strings
+                # deletes the side row, so a cleared structured
+                # value never resurrects), departed tasks' rows
+                # delete with them, unchanged tasks keep the row
+                # their last save (or the open-time backfill)
+                # wrote -- an old-hub rollback in between cleared
+                # only the columns, and load() merged the side
+                # record back before this save could run.
+                existing_value_side={r[0]: (r[1], r[2])
+                    for r in self._db.execute(
+                        "SELECT task_id, result_json, error_json "
+                        "FROM task_value_meta")}
+                for t in snap["tasks"] + (snap.get("archived")
+                                          or []):
+                    tid=_text(t.id)
+                    desired=(_value_columns(t.result)[1],
+                             _value_columns(t.error)[1])
+                    if existing_value_side.get(tid) == desired:
+                        continue
+                    if desired == (None, None):
+                        self._db.execute(
+                            "DELETE FROM task_value_meta "
+                            "WHERE task_id=?", (tid,))
+                    else:
+                        self._db.execute(
+                            "INSERT OR REPLACE INTO task_value_meta"
+                            "(task_id, result_json, error_json) "
+                            "VALUES (?,?,?)",
+                            (tid, desired[0], desired[1]))
+                departed_value_side=sorted(
+                    set(existing_value_side) - live_ids)
+                if departed_value_side:
+                    self._db.executemany(
+                        "DELETE FROM task_value_meta "
+                        "WHERE task_id=?",
+                        [(tid,) for tid in departed_value_side])
                 # Workers/events/processed keys write only when
                 # their fingerprint moved (None = unchanged): a
                 # heartbeat rewrites none of them.
@@ -759,8 +840,17 @@ class SQLiteStore:
             side_channel_rows = self._db.execute(
                 "SELECT task_id, channels FROM "
                 "notification_delivered_channel_meta").fetchall()
+            # Structured-value side record (see VALUE_META_SCHEMA):
+            # merged in build() where an old-hub rollback cleared
+            # the result_json/error_json columns.
+            side_value_rows = self._db.execute(
+                "SELECT task_id, result_json, error_json FROM "
+                "task_value_meta").fetchall()
         repairs = []
         truncations = []  # (task_id, worker, detail) legacy-limit repairs
+        side_values = {task_id: (result_json, error_json)
+                       for task_id, result_json, error_json
+                       in side_value_rows}
         side_channels = {}
         for task_id, raw in side_channel_rows:
             try:
@@ -863,7 +953,7 @@ class SQLiteStore:
             def _text(v):
                 return normalize_lone_surrogates(v) \
                     if isinstance(v, str) else v
-            def _stored_value(text, json_text):
+            def _stored_value(text, json_text, side_json=None):
                 # result_json/error_json carry a structured
                 # value's type; NULL means the TEXT column is
                 # the (string) value itself, as every legacy
@@ -873,6 +963,23 @@ class SQLiteStore:
                     try:
                         return sanitize_text_value(
                             json.loads(json_text))
+                    except Exception:
+                        pass
+                elif side_json is not None and text == side_json:
+                    # Old-hub rollback: its INSERT OR REPLACE
+                    # cleared the JSON column but kept the TEXT
+                    # column, which for a structured value holds
+                    # exactly this JSON text -- the side record
+                    # restores the type. The exact-text match is
+                    # the guard: a value the old hub rewrote to
+                    # a different string does not match and is
+                    # never overridden by the stale side record.
+                    # (The primed row hash still describes the
+                    # cleared column, so the first save rewrites
+                    # the column from the restored value.)
+                    try:
+                        return sanitize_text_value(
+                            json.loads(side_json))
                     except Exception:
                         pass
                 return _text(text or "")
@@ -891,9 +998,11 @@ class SQLiteStore:
             t = Task(title=_text(r[1]), prompt=_text(r[2]), id=r[0],
                      status=status,
                      result=_stored_value(
-                         r[4], r[32] if len(r) > 32 else None),
+                         r[4], r[32] if len(r) > 32 else None,
+                         side_values.get(r[0], (None, None))[0]),
                      error=_stored_value(
-                         r[5], r[33] if len(r) > 33 else None),
+                         r[5], r[33] if len(r) > 33 else None,
+                         side_values.get(r[0], (None, None))[1]),
                      retries=r[6] or 0,
                      created_at=r[7] or time.time(),
                      finished_at=r[8] or 0.0, depends_on=deps,

@@ -8276,11 +8276,12 @@ class TestUpstreamEnvelopeCap(unittest.TestCase):
             parents.append(parent)
         child = q.add("child", "p",
                       depends_on=[p.id for p in parents])
-        expected = len(json.dumps(
+        expected_bytes = json.dumps(
             {p.id: {"title": p.title, "result": [1] * 24000,
                     "artifacts": []} for p in parents},
             ensure_ascii=False,
-            separators=(",", ":")).encode("utf-8"))
+            separators=(",", ":")).encode("utf-8")
+        expected = len(expected_bytes)
         self.assertLessEqual(expected, MAX_UPSTREAM_ENVELOPE_BYTES)
         env = task_envelope(child, q)
         self.assertEqual(
@@ -8311,7 +8312,16 @@ class TestUpstreamEnvelopeCap(unittest.TestCase):
                 separators=(",", ":")).encode("utf-8"))
             self.assertEqual(sent, expected)
             self.assertLessEqual(sent, MAX_UPSTREAM_ENVELOPE_BYTES)
-            self.assertNotIn(b"1.0", raw)
+            # Only the upstream_results raw fragment is judged:
+            # a legitimate envelope timestamp (created_at
+            # 1710000001.01) contains b"1.0" without any upstream
+            # 1 being sent as 1.0. upstream_results is the
+            # envelope's last key, so the fragment runs to the
+            # closing brace.
+            marker = b'"upstream_results":'
+            fragment = raw[raw.index(marker) + len(marker):-1]
+            self.assertEqual(fragment, expected_bytes)
+            self.assertNotIn(b"1.0", fragment)
             self.assertEqual(child2.status, TaskStatus.RUNNING)
         finally:
             store.close()
@@ -8333,5 +8343,237 @@ class TestUpstreamEnvelopeCap(unittest.TestCase):
                 "depends_on": [f"dep-{i}" for i in range(8192)]})
             self.assertEqual(code, 201)
             self.assertEqual(len(out["task"]["depends_on"]), 8192)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+class TestCodeRabbitPR4Round19(unittest.TestCase):
+    """Round 19 (Python): CommandAdapter locale-default encoding,
+    empty-container notification bodies, empty-error default,
+    NaN position in normalize_json_value, structured result/error
+    in the persistence fingerprint, structured-value type info
+    surviving an old-hub downgrade via the side table, and the
+    archived creation-key rollback precheck."""
+
+    def test_command_adapter_default_and_configured_encoding(self):
+        import sys
+        from unittest.mock import patch
+        import coordinator.adapters as adapters
+        from coordinator import CommandAdapter
+        cmd = (f"{sys.executable} -c \"import sys; "
+               "sys.stdout.buffer.write(b'caf\\xe9\\n')\"")
+        q = TaskQueue(); task = q.add("A", "p")
+        # Configured encoding decodes CP1252 output.
+        self.assertEqual(
+            CommandAdapter(cmd, encoding="cp1252")(task), "café")
+        # Default is the stdlib locale encoding, not fixed UTF-8:
+        # a CP1252-default process reads the same bytes as café.
+        with patch.object(adapters.locale, "getpreferredencoding",
+                          return_value="cp1252"):
+            adapter = CommandAdapter(cmd)
+        self.assertEqual(adapter(task), "café")
+        # Strict decoding is retained: pinning UTF-8 still fails.
+        with self.assertRaises(UnicodeDecodeError):
+            CommandAdapter(cmd, encoding="utf-8")(task)
+        # The output cap is retained under a configured encoding.
+        from coordinator.procutil import run_capped
+        with self.assertRaises(RuntimeError):
+            run_capped(cmd, "", cap=2, encoding="cp1252")
+
+    def test_notify_empty_container_body_preserved(self):
+        from coordinator.notify import Notifier
+        sent = []
+        notifier = Notifier(
+            webhook_url="https://example.com/hook",
+            sender=lambda url, payload: sent.append(payload))
+        q = TaskQueue(); task = q.add("A", "p")
+        task.status = TaskStatus.DONE
+        for result, error, body in (
+                ([], "", "[]"), ({}, "", "{}"),
+                ("", "boom", "boom"), (0, "", ""),
+                (None, [], "[]"), (False, {}, "{}"),
+                ("text", "boom", "text")):
+            task.result, task.error = result, error
+            task.notification_delivered_channels = []
+            notifier.task_finished_detailed(task)
+            self.assertEqual(sent[-1]["body"], body,
+                             (result, error))
+
+    def test_empty_error_defaults_to_worker_failed(self):
+        from coordinator.protocol import apply_message, claim_msg, result_msg
+        for error in (None, "", 0, False):
+            q = TaskQueue(); task = q.add("A", "p")
+            apply_message(q, claim_msg(task.id, "w"))
+            apply_message(q, result_msg(
+                task.id, "w", False, error=error,
+                claim_id=task.claim_id))
+            self.assertEqual(task.error, "worker failed", error)
+        # Non-empty structured errors are kept verbatim, []/{} too.
+        for error in ({"code": 7}, ["x"], [], {}):
+            q = TaskQueue(); task = q.add("A", "p")
+            apply_message(q, claim_msg(task.id, "w"))
+            apply_message(q, result_msg(
+                task.id, "w", False, error=error,
+                claim_id=task.claim_id))
+            self.assertEqual(task.error, error)
+
+    def test_normalize_nan_position_does_not_decide(self):
+        from coordinator.queue import normalize_json_value
+        nan = float("nan")
+        self.assertEqual(normalize_json_value([1.0, nan]), [1, None])
+        self.assertEqual(normalize_json_value([nan, 1.0]), [None, 1])
+        self.assertEqual(normalize_json_value({"a": [2.0, nan]}),
+                         {"a": [2, None]})
+        # Ordinary integral doubles keep the integer fast path.
+        out = normalize_json_value([1.0, 2.0, 3.0])
+        self.assertEqual(out, [1, 2, 3])
+        self.assertTrue(all(type(v) is int for v in out))
+
+    def _store(self):
+        import os, tempfile
+        from coordinator import SQLiteStore
+        path = tempfile.mktemp(suffix=".db")
+        self.addCleanup(lambda: os.path.exists(path)
+                        and os.unlink(path))
+        return SQLiteStore(path), path
+
+    def test_structured_value_inplace_edit_persists(self):
+        store, path = self._store()
+        q = TaskQueue(); task = q.add("A", "p")
+        task.result = {"answer": ["a"]}
+        task.error = {"detail": ["x"]}
+        task.status = TaskStatus.DONE
+        store.save(q)
+        # In-place edits through the live task bump no revision;
+        # the fingerprint must still catch them on the next save.
+        q.get(task.id).result["answer"].append("b")
+        q.get(task.id).error["detail"].append("y")
+        store.save(q); store.close()
+        from coordinator import SQLiteStore
+        q2 = SQLiteStore(path).load()
+        self.assertEqual(q2.get(task.id).result,
+                         {"answer": ["a", "b"]})
+        self.assertEqual(q2.get(task.id).error,
+                         {"detail": ["x", "y"]})
+
+    def test_structured_type_survives_old_hub_downgrade(self):
+        import sqlite3
+        from coordinator import SQLiteStore
+        from coordinator.store import COLS
+        store, path = self._store()
+        q = TaskQueue(); task = q.add("A", "p")
+        task.result = {"answer": ["a"]}
+        task.error = ["e1"]
+        task.status = TaskStatus.DONE
+        store.save(q); store.close()
+        # Simulate the old hub's save: INSERT OR REPLACE with its
+        # own column list (no result_json/error_json), which
+        # resets both columns to NULL; the side table is ignored.
+        db = sqlite3.connect(path)
+        cols = [c for c in COLS.split(",")
+                if c not in ("result_json", "error_json")]
+        row = db.execute(
+            f"SELECT {','.join(cols)} FROM tasks WHERE id=?",
+            (task.id,)).fetchone()
+        db.execute(
+            f"INSERT OR REPLACE INTO tasks({','.join(cols)}) "
+            f"VALUES ({','.join('?' * len(cols))})", row)
+        db.commit()
+        cleared = db.execute(
+            "SELECT result, result_json, error_json FROM tasks "
+            "WHERE id=?", (task.id,)).fetchone()
+        db.close()
+        self.assertEqual(cleared[1:], (None, None))
+        # Re-upgrade: type info is restored from the side table,
+        # and the first save rewrites the cleared columns.
+        store = SQLiteStore(path); q2 = store.load()
+        self.assertEqual(q2.get(task.id).result, {"answer": ["a"]})
+        self.assertEqual(q2.get(task.id).error, ["e1"])
+        store.save(q2); store.close()
+        db = sqlite3.connect(path)
+        restored = db.execute(
+            "SELECT result_json, error_json FROM tasks WHERE id=?",
+            (task.id,)).fetchone()
+        db.close()
+        self.assertIsNotNone(restored[0])
+        self.assertIsNotNone(restored[1])
+        # A value the old hub genuinely rewrote to a different
+        # string is never overridden by the stale side record.
+        db = sqlite3.connect(path)
+        db.execute("UPDATE tasks SET result='plain new', "
+                   "result_json=NULL WHERE id=?", (task.id,))
+        db.commit(); db.close()
+        store = SQLiteStore(path); q3 = store.load()
+        self.assertEqual(q3.get(task.id).result, "plain new")
+        # Legitimately clearing back to a string deletes the side
+        # row: nothing resurrects on the next reload.
+        q3.get(task.id).error = "plain error"
+        store.save(q3); store.close()
+        db = sqlite3.connect(path)
+        side = db.execute(
+            "SELECT result_json, error_json FROM task_value_meta "
+            "WHERE task_id=?", (task.id,)).fetchone()
+        db.close()
+        self.assertIsNone(side)
+        q4 = SQLiteStore(path).load()
+        self.assertEqual(q4.get(task.id).error, "plain error")
+
+    def test_archived_create_key_rollback_report(self):
+        import json, threading, urllib.error, urllib.request
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        q = TaskQueue()
+        listed = q.add("listed", "p", idempotency_key="key-listed",
+                       created_by="owner")
+        carried = q.add("carried", "p", idempotency_key="key-carried",
+                        created_by="owner")
+        plain = q.add("plain", "p")
+        for task in (listed, carried, plain):
+            task.status = TaskStatus.DONE
+            task.notified = True
+        q.archive_terminal()
+        self.assertEqual(len(q.archived()), 3)
+        # An active task carrying the same key (another creator's
+        # scope) makes that archived key safe under old code.
+        q.add("carrier", "p", idempotency_key="key-carried",
+              created_by="other")
+        report = q.rollback_create_key_report()
+        self.assertEqual(report["archived_create_key_count"], 1)
+        self.assertEqual(report["archived_create_key_task_ids"],
+                         [listed.id])
+        self.assertEqual(report["rollback_warnings"],
+                         ["archived_create_keys_present"])
+        self.assertFalse(report["safe_to_rollback"])
+        owner = "owner-token-0123456789abcdef01234"
+        shared = "shared-token-0123456789abcdef0123"
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(q, token=shared, owner_token=owner))
+        threading.Thread(target=srv.serve_forever,
+                         daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            def post(token=""):
+                req = urllib.request.Request(
+                    base + "/api/maintenance/rollback-payloads",
+                    data=b"{}", method="POST",
+                    headers={"Content-Type": "application/json",
+                             **({"Authorization": f"Bearer {token}"}
+                                if token else {})})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, r.read()
+                except urllib.error.HTTPError as e:
+                    return e.code, e.read()
+            code, _ = post()
+            self.assertEqual(code, 401)  # no principal at all
+            code, _ = post(shared)
+            self.assertEqual(code, 403)  # owner-only
+            code, raw = post(owner)
+            self.assertEqual(code, 200)
+            out = json.loads(raw)
+            self.assertEqual(out["archived_create_key_count"], 1)
+            self.assertEqual(out["archived_create_key_task_ids"],
+                             [listed.id])
+            self.assertNotIn(b"key-listed", raw)  # ids only
         finally:
             srv.shutdown(); srv.server_close()

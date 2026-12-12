@@ -213,7 +213,7 @@ The script uses Python's stdlib online backup API for a consistent snapshot, kee
 
 Restore only while stopped, then restore ownership and mode `600` and remove stale `-wal`/`-shm`/`-journal` sidecars. Full systemd and Docker restore commands are in [DEPLOYMENT.md](DEPLOYMENT.md). Back up before upgrades and rehearse a restore at least once.
 
-## 7. Updates and token rotation
+## 7. Updates, rollback, and token rotation
 
 Back up first, then pull and test:
 
@@ -225,6 +225,16 @@ python3 -m unittest discover -s tests
 - systemd: re-run `sudo sh deploy/install.sh` to refresh program files (an existing `/etc/muse-coordinator.env` is preserved), then `sudo systemctl restart muse-coordinator` and check `/health`. The installer resets ownership of the program directory to `coordinator`; the database stays in place.
 - Docker: run `docker compose up -d --build` from `deploy/` to rebuild and restart; volume data is preserved. Then check `/health` and the logs.
 - Token rotation: replace `COORDINATOR_TOKEN` in the env file with a new random value, then update every worker; allow a short cutover window. For systemd, `sudo systemctl restart muse-coordinator` applies it. For Docker you must recreate the container from `deploy/` with `docker compose up -d --force-recreate coordinator` — `docker compose restart` does not refresh the container environment, so the old token would keep working. Verify afterwards: the old token gets `401` on `/api/tasks`, the new one gets `200`.
+
+### Rollback/downgrade precondition: archived creation keys
+
+The Python/SQLite hub follows the same rule as the Worker hub: code predating archive deduplicates creation against the active set alone and cannot see archived tasks or their creation idempotency keys; after a downgrade, replaying the creation key of a still-archived task makes the old code create a duplicate. Before rolling back to such a version, satisfy this checklist and re-verify every item before deploying the old code or resuming writes:
+
+1. Pause creators, workers, and all writes, and wait for every already-issued request to finish; take an online backup per section 6 and record the current version and backup location.
+2. Inventory the still-archived tasks that carry a creation idempotency key, listing task ids only — never echo or distribute the raw keys. The Python hub has no archived-creation-key inventory report like the Worker hub's `rollback-payloads`; reconcile from the archive maintenance records or a read-only backup, and if the inventory cannot be made reliably, treat replayable archived creation keys as present.
+3. Satisfy one of: (1) restore every listed task to the active set with `POST /api/maintenance/unarchive` (subject to the active quota and dependencies — archive active terminal tasks to make room and restore in batches if needed), then re-check that the list is empty and no replayable creation key remains archived; or (2) confirm creation-key replays are paused — no creator will replay a listed key during or after the downgrade (or those keys are explicitly retired and will never be reused) — and keep that pause until you re-upgrade to a version that reads archived creation records or restore the listed tasks.
+4. If neither holds, do not roll back and do not resume creation replays. Archived history that must stay accessible after the downgrade likewise has to be restored first per (1): old code will not surface archived tasks.
+5. After deploying the old version, check `/health` and the task list before resuming writes; if you later re-upgrade and archive keyed tasks again, run this checklist again before the next downgrade.
 
 ## 8. Troubleshooting
 

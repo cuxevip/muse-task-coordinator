@@ -161,22 +161,28 @@ class TestWeeklyQuotaDispatch(unittest.TestCase):
         # task; after the window low/unknown may claim.
         q = self._q()
         task = q.add("A", "p", required_capabilities=["coding"])
-        self.assertIsNone(q.claim_next("low"))
-        since = task.quota_yield_since
-        self.assertGreater(since, 0)
-        # Repeated yields and a registration refresh do not
-        # extend the window.
-        self.assertIsNone(q.claim_next("unknown"))
-        q.register_worker("high", ["coding"],
-                          weekly_free_quota_percent=90)
-        self.assertIsNone(q.claim_next("low"))
-        self.assertEqual(task.quota_yield_since, since)
-        task.quota_yield_since = time.time() - 59
-        self.assertIsNone(q.claim_next("low"))
-        self.assertLess(task.quota_yield_since,
-                        time.time() - 58)
-        task.quota_yield_since = time.time() - 60
-        claimed = q.claim_next("low")
+        # Fixed clock: the 59s/60s boundary is judged exactly,
+        # never against a wall clock that a paused test process
+        # could drift past between stamping and claiming.
+        import coordinator.queue as queue_module
+        clock = [time.time()]
+        with patch.object(queue_module.time, "time",
+                          side_effect=lambda: clock[0]):
+            self.assertIsNone(q.claim_next("low"))
+            since = task.quota_yield_since
+            self.assertEqual(since, clock[0])
+            # Repeated yields and a registration refresh do not
+            # extend the window.
+            self.assertIsNone(q.claim_next("unknown"))
+            q.register_worker("high", ["coding"],
+                              weekly_free_quota_percent=90)
+            self.assertIsNone(q.claim_next("low"))
+            self.assertEqual(task.quota_yield_since, since)
+            clock[0] = since + 59
+            self.assertIsNone(q.claim_next("low"))
+            self.assertEqual(task.quota_yield_since, since)
+            clock[0] = since + 60
+            claimed = q.claim_next("low")
         self.assertEqual(claimed.id, task.id)
         self.assertEqual(task.quota_yield_since, 0)  # claimed
         # Unknown tier likewise, direct claim likewise.

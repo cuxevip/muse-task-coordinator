@@ -290,6 +290,35 @@ class PatternsTest(unittest.TestCase):
         self.assertEqual(q.all(), [])
 
 
+    def test_merged_context_over_cap_fails_at_spec_build(self):
+        # Individually legal context + acceptance merge past the
+        # queue's 500000-char context cap on the non-final checker
+        # (criteria preserved in its context): the spec builder
+        # must refuse before enqueue() creates the maker and
+        # strands it without a checker or an id mapping.
+        maker = step("make")
+        checker = step("check", context="x" * 495000,
+                       acceptance="y" * 9000)
+        with self.assertRaises(ValueError) as cm:
+            maker_checker(maker, checker, max_iterations=2)
+        self.assertIn("context exceeds 500000", str(cm.exception))
+        q = TaskQueue()
+        with self.assertRaises(ValueError):
+            enqueue(q, maker_checker(maker, checker,
+                                     max_iterations=2))
+        self.assertEqual(q.all(), [])  # no half-created pair
+        # Under the cap the full criteria and the final-round
+        # guardrail survive intact.
+        checker = step("check", context="x" * 1000,
+                       acceptance="y" * 9000)
+        specs = maker_checker(maker, checker, max_iterations=2)
+        self.assertIn("y" * 9000, specs[1]["context"])
+        self.assertIn("末轮", specs[3]["context"])
+        ids = enqueue(q, specs)
+        self.assertEqual(len(ids), 4)
+        self.assertEqual(len(q.all()), 4)
+
+
 class RunCappedTest(unittest.TestCase):
     """procutil.run_capped and worker_client._run_capped must stay in
     sync: I/O failures are reported, never returned as success."""

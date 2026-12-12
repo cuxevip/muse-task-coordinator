@@ -6,6 +6,7 @@ WORKER_ONLINE_SEC = 120
 EVENT_LIMIT = 10000          # append-only trace kept in memory / store
 EVENT_DETAIL_MAX_BYTES = 4096  # one event detail cap (Worker parity)
 MAX_TASKS = 10000            # stored-task quota; creation past it -> 429
+MAX_CONTEXT_CHARS = 500000   # context length cap at creation (patterns pre-checks it)
 MAX_WORKERS = 256            # registered-worker quota
 MAX_PROCESSED_KEYS = 50000   # result idempotency keys kept (oldest evicted)
 PRIORITY_MIN, PRIORITY_MAX = -1000, 1000  # clamp: no priority starvation
@@ -758,8 +759,16 @@ def normalize_json_value(value):
         if children and set(map(type, children)) == {float} \
                 and -9007199254740992 <= min(children) \
                 and max(children) <= 9007199254740992:
-            ints = list(map(int, children))
-            if list(map(float, ints)) == list(children):
+            try:
+                ints = list(map(int, children))
+            except (ValueError, OverflowError):
+                # A NaN past the first element slips the min/max
+                # range check (every NaN comparison is false) and
+                # int() then raises: fall through to the per-item
+                # loop, which maps NaN to null like any position.
+                ints = None
+            if ints is not None \
+                    and list(map(float, ints)) == list(children):
                 return ints  # integral doubles -> integers
         out = []
         for child in children:
@@ -1888,7 +1897,7 @@ class TaskQueue:
         # same poisoning as heartbeat next_action.
         cleaned={}
         for fname, value, cap in (("title", title, 500), ("prompt", prompt, 200000),
-                                  ("context", context, 500000),
+                                  ("context", context, MAX_CONTEXT_CHARS),
                                   ("role", role, 64),
                                   ("expected_output", expected_output, 10000),
                                   ("acceptance", acceptance, 10000)):
@@ -2559,12 +2568,27 @@ class TaskQueue:
                 return ("set", frozenset(
                     walk(item, seen) for item in value))
             return _typed_leaf_token(value)
-        return tuple(walk(getattr(task, name, None), frozenset())
-                     for name in ("depends_on", "artifacts",
-                                  "required_capabilities", "budget",
-                                  "task_ledger", "progress_ledger",
-                                  "input_request",
-                                  "notification_delivered_channels"))
+        fields = tuple(walk(getattr(task, name, None), frozenset())
+                       for name in ("depends_on", "artifacts",
+                                    "required_capabilities", "budget",
+                                    "task_ledger", "progress_ledger",
+                                    "input_request",
+                                    "notification_delivered_channels"))
+        # Structured result/error ride the fingerprint too: they
+        # are persisted values now, and an in-place edit through
+        # queue.get(id) (result["answer"].append(...)) bumps no
+        # revision, so without this the next save saw an
+        # unchanged task and the edit never reached disk. A
+        # scalar (above all a plain-text result) keeps the fast
+        # path: a constant placeholder, never scanned or hashed
+        # -- assignment of a new scalar bumps _revision anyway.
+        values = tuple(
+            walk(value, frozenset())
+            if isinstance(value, (dict, list, tuple, set, frozenset))
+            else None
+            for value in (getattr(task, "result", None),
+                          getattr(task, "error", None)))
+        return fields + values
     def snapshot(self, persisted=None):
         """One consistent snapshot for persistence.
 
@@ -3579,6 +3603,43 @@ class TaskQueue:
             return {"restored":restored,"skipped":skipped,
                     "active_count":len(self._tasks),
                     "archived_count":len(self._archived)}
+    def rollback_create_key_report(self):
+        """Archived creation keys a pre-archive rollback cannot see.
+
+        Code predating archive/tombstones deduplicates creation
+        against the active set alone: replaying the creation key
+        of an archived task after rolling back to it would create
+        a duplicate instead of returning the original. This is
+        the low-cost guard -- an owner-only maintenance check
+        (POST /api/maintenance/rollback-payloads, the Worker's
+        route and report shape) listing how many archived tasks
+        still carry a creation idempotency key that no active
+        task carries, so the operator can restore those tasks
+        (or pause creation-key replays) before rolling back.
+        Only task ids are reported, never the raw keys. An
+        archived key an active task also carries is safe (the
+        old code still dedups against the active carrier) and
+        is not listed -- the Worker's exact caliber.
+        """
+        with self._lock:
+            active_keys={t.idempotency_key
+                         for t in self._tasks.values()
+                         if isinstance(t.idempotency_key, str)
+                         and t.idempotency_key}
+            task_ids=[t.id for t in self._archived.values()
+                      if isinstance(t.idempotency_key, str)
+                      and t.idempotency_key
+                      and t.idempotency_key not in active_keys]
+            return {
+                "safe_to_rollback": not task_ids,
+                "convertible": True,
+                "blockers": [],
+                "archived_create_key_count": len(task_ids),
+                "archived_create_key_task_ids": task_ids,
+                "rollback_warnings":
+                    ["archived_create_keys_present"]
+                    if task_ids else [],
+            }
     def cascade_failed(self, parent_id, reason="failed"):
         """Fail non-terminal dependents of a failed/canceled task, recursively.
 

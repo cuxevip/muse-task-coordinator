@@ -211,7 +211,7 @@ docker compose -f deploy/docker-compose.yml cp \
 
 恢复必须停服后进行，并恢复属主与 `600` 权限、删除旧的 `-wal`/`-shm`/`-journal` 附属文件。systemd 与 Docker 的完整恢复命令见 [DEPLOYMENT.md](DEPLOYMENT.md#备份与恢复vps-sqlite)。升级前先备份，并实际演练一次恢复。
 
-## 7. 更新与令牌轮换
+## 7. 更新、回滚与令牌轮换
 
 更新前先备份，再拉取新代码并跑测试：
 
@@ -223,6 +223,16 @@ python3 -m unittest discover -s tests
 - systemd：重新运行 `sudo sh deploy/install.sh` 覆盖程序文件（已有 `/etc/muse-coordinator.env` 不会被覆盖），然后 `sudo systemctl restart muse-coordinator` 并检查 `/health`。注意安装脚本会把程序目录属主重置为 `coordinator`，数据库文件保留在原目录。
 - Docker：在 `deploy/` 运行 `docker compose up -d --build` 重建并滚动重启，命名卷数据保留；随后检查 `/health` 与日志。
 - 轮换令牌：把 env 文件中的 `COORDINATOR_TOKEN` 改为新随机值，再逐个更新协作者，预留短暂停机窗口。systemd 版执行 `sudo systemctl restart muse-coordinator` 即生效；Docker 版必须在 `deploy/` 执行 `docker compose up -d --force-recreate coordinator` 重建容器——`docker compose restart` 不会更新容器环境变量，旧令牌会继续有效。轮换后验证：用旧令牌请求 `/api/tasks` 应返回 `401`，用新令牌应返回 `200`。
+
+### 回滚/降级前置条件：归档创建键
+
+Python/SQLite 中枢与 Worker 中枢口径一致：不支持归档的旧代码做创建去重时只查活跃集，完全看不到已归档任务及其创建幂等键；降级后只要有人重放某个仍归档任务的创建键，旧代码就会再建一个重复任务。回滚到这类旧版之前必须先满足下面清单，部署旧版、恢复写入之前逐项核对：
+
+1. 暂停创建方、协作者与一切写入，等待已发出的请求全部结束；按第 6 节做一次在线备份，并记录当前版本与备份位置。
+2. 盘点仍归档且带创建幂等键的任务，清单只记任务 ID、不要回显或外发原始键。Python 中枢没有 Worker 中枢 `rollback-payloads` 那样的归档创建键盘点报告，须依据归档维护记录或只读备份核对；无法可靠盘点时按「仍有可重放归档创建键」处理。
+3. 二选一：①用 `POST /api/maintenance/unarchive` 把清单中的任务全部恢复回活跃集（受活跃配额与依赖约束，装不下就先归档活跃终态任务腾位、分批恢复），恢复后复核清单为空、没有仍归档的可重放创建键；或②确认暂停一切创建键重放——所有创建方在降级期间及降级后都不会重放清单中的键（或这些键已明确退役、永不再用），并保持暂停直至重新升级到能读归档创建记录的版本或把清单任务恢复为止。
+4. 两者都做不到就不要回滚、不要恢复创建重放。降级后仍需访问归档历史的，也须先按①恢复需要的任务：旧代码不会展示归档任务。
+5. 部署旧版后先检查 `/health` 与任务列表，再恢复写入；恢复写入后若重新升级并再次归档带创建键的任务，下一次降级须重走本清单。
 
 ## 8. 常见问题
 
