@@ -1,0 +1,25 @@
+# Muse Task Coordinator hub — Docker Compose (stdlib server, SQLite volume)
+# Usage: cp muse-coordinator.env.example .env  # set COORDINATOR_TOKEN, never commit .env
+#        docker compose up -d --build
+# Binds localhost only; put an HTTPS reverse proxy in front for external access.
+services:
+  coordinator:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    environment:
+      HOST: 0.0.0.0
+      PORT: "9529"
+      DB_PATH: /data/coordinator.db
+      COORDINATOR_TOKEN: ${COORDINATOR_TOKEN:?set COORDINATOR_TOKEN in deploy/.env}
+      BARK_KEY: ${BARK_KEY:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      NOTIFY_WEBHOOK_URL: ${NOTIFY_WEBHOOK_URL:-}
+    volumes:
+      - coordinator-data:/data
+    ports:
+      - "127.0.0.1:9529:9529"
+volumes:
+  coordinator-data:

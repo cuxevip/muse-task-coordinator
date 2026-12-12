@@ -3,20 +3,82 @@
 Any Muse / subagent / script can collaborate by speaking this protocol:
   coordinator -> worker : {"type":"task","task":{...envelope...}}
   worker -> coordinator : {"type":"claim","task_id":..,"worker":..}
-                          {"type":"heartbeat","task_id":..,"worker":..}
-                          {"type":"result","task_id":..,"worker":..,"ok":true,"result":".."}
-                          {"type":"result","task_id":..,"worker":..,"ok":false,"error":".."}
+                          {"type":"heartbeat","task_id":..,"worker":..,
+                           "progress":{..}}  # merged into progress_ledger
+                          {"type":"input_required","task_id":..,"worker":..,
+                           "input_request":{"question":..}}
+                          {"type":"result","task_id":..,"worker":..,"ok":true,
+                           "result":"..","artifacts":[{"name":..,"url":..}],
+                           "acceptance_passed":true,
+                           "idempotency_key":".."}   # dup key applied once
+Result guards: acceptance criteria require acceptance_passed=true on ok,
+payload over 50 KB is rejected (send an artifact reference instead), and
+payloads that look like credentials/private keys are rejected. A rejected
+result raises ResultRejected and leaves the task running for resubmission.
 """
-import json, time
-from .queue import Task, TaskStatus
+import json, re, time
+from .queue import (Task, TaskStatus, MAX_RETRIES, merge_artifacts,
+                    normalize_capabilities, default_progress_ledger)
 
 PROTOCOL_VERSION = 1
+MAX_RESULT_BYTES = 50000  # 50 KB; larger output travels as artifact reference
 
-def task_envelope(task):
-    return {"protocol": PROTOCOL_VERSION, "type": "task", "task": {
+# Credential-shaped strings only: long token bodies, not the bare words
+# "password"/"bearer"/"token" in ordinary prose.
+SECRET_PATTERNS = [
+    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{16,}"),
+    re.compile(r"\b(?:ghp|github_pat|xox[baprs]|sk_live|sk_test)_[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+]
+
+class ResultRejected(ValueError):
+    """Result failed a guard; web maps this to 422."""
+
+def validate_result(task, msg):
+    """Return a rejection reason, or None if the result may be applied."""
+    if msg.get("ok") and str(getattr(task, "acceptance", "") or "").strip() \
+            and msg.get("acceptance_passed") is not True:
+        return "acceptance criteria require acceptance_passed=true"
+    serialized = json.dumps({"result": msg.get("result"), "error": msg.get("error"),
+                             "artifacts": msg.get("artifacts") or []},
+                            ensure_ascii=False, default=str)
+    if len(serialized.encode("utf-8")) > MAX_RESULT_BYTES:
+        return ("result payload exceeds 50 KB; upload large output as an "
+                "artifact and send its URI")
+    if any(pat.search(serialized) for pat in SECRET_PATTERNS):
+        return ("result appears to contain a credential or private key; "
+                "redact it before submission")
+    return None
+
+def task_envelope(task, queue=None):
+    env = {"protocol": PROTOCOL_VERSION, "type": "task", "task": {
         "id": task.id, "title": task.title, "prompt": task.prompt,
         "depends_on": list(task.depends_on), "created_at": task.created_at,
-        "context": getattr(task, "context", ""), "priority": getattr(task, "priority", 0)}}
+        "context": getattr(task, "context", ""), "priority": getattr(task, "priority", 0),
+        "idempotency_key": getattr(task, "idempotency_key", ""),
+        "required_capabilities": list(getattr(task, "required_capabilities", []) or []),
+        "artifacts": list(getattr(task, "artifacts", []) or []),
+        "status": task.status.value,
+        "role": getattr(task, "role", "general"),
+        "expected_output": getattr(task, "expected_output", ""),
+        "acceptance": getattr(task, "acceptance", ""),
+        "budget": dict(getattr(task, "budget", {}) or {}),
+        "task_ledger": dict(getattr(task, "task_ledger", {}) or {}),
+        "progress_ledger": dict(getattr(task, "progress_ledger", {}) or {}),
+        "stall_count": getattr(task, "stall_count", 0),
+        "input_request": getattr(task, "input_request", None),
+        "updated_at": getattr(task, "updated_at", task.created_at)}}
+    if queue is not None:  # upstream results ride along; no shared memory needed
+        env["upstream_results"] = {}
+        for dep in task.depends_on:
+            d = queue.get(dep)
+            if d is not None:
+                env["upstream_results"][dep] = {
+                    "title": d.title, "result": d.result,
+                    "artifacts": list(getattr(d, "artifacts", []) or [])}
+    return env
 
 def encode(msg): return json.dumps(msg, ensure_ascii=False)
 def decode(raw):
@@ -26,35 +88,109 @@ def decode(raw):
     return msg
 
 def claim_msg(task_id, worker): return {"protocol": PROTOCOL_VERSION, "type": "claim", "task_id": task_id, "worker": worker, "ts": time.time()}
-def register_msg(worker, capabilities=None): return {"protocol": PROTOCOL_VERSION, "type": "register", "worker": worker, "capabilities": list(capabilities or []), "ts": time.time()}
-def heartbeat_msg(task_id, worker): return {"protocol": PROTOCOL_VERSION, "type": "heartbeat", "task_id": task_id, "worker": worker, "ts": time.time()}
-def result_msg(task_id, worker, ok, result="", error=""):
-    return {"protocol": PROTOCOL_VERSION, "type": "result", "task_id": task_id, "worker": worker,
-            "ok": bool(ok), "result": result, "error": error, "ts": time.time()}
+def register_msg(worker, capabilities=None, tools=None, model_tier=None,
+                 cost_level=None, max_concurrency=None):
+    msg = {"protocol": PROTOCOL_VERSION, "type": "register", "worker": worker,
+           "capabilities": list(capabilities or []), "ts": time.time()}
+    for k, v in (("tools", tools), ("model_tier", model_tier),
+                 ("cost_level", cost_level), ("max_concurrency", max_concurrency)):
+        if v is not None: msg[k] = v
+    return msg
+def heartbeat_msg(task_id, worker, progress=None):
+    msg = {"protocol": PROTOCOL_VERSION, "type": "heartbeat", "task_id": task_id,
+           "worker": worker, "ts": time.time()}
+    if progress is not None: msg["progress"] = progress
+    return msg
+def input_required_msg(task_id, worker, input_request=None):
+    return {"protocol": PROTOCOL_VERSION, "type": "input_required",
+            "task_id": task_id, "worker": worker,
+            "input_request": input_request or {}, "ts": time.time()}
+def result_msg(task_id, worker, ok, result="", error="", artifacts=None,
+               idempotency_key="", acceptance_passed=None):
+    msg = {"protocol": PROTOCOL_VERSION, "type": "result", "task_id": task_id,
+           "worker": worker, "ok": bool(ok), "result": result, "error": error,
+           "artifacts": list(artifacts or []),
+           "idempotency_key": idempotency_key or "", "ts": time.time()}
+    if acceptance_passed is not None: msg["acceptance_passed"] = bool(acceptance_passed)
+    return msg
 
 def apply_message(queue, msg):
-    """Apply a worker message to the queue. Returns affected task or None."""
+    """Apply a worker message to the queue. Returns affected task or None.
+
+    A result carrying an already-seen idempotency_key is a no-op (trace
+    records message_deduplicated), so retries never double-count.
+    """
     if msg.get("type") == "register":
-        queue.register_worker(msg.get("worker","anon"), msg.get("capabilities")); return None
+        queue.register_worker(msg.get("worker","anon"), msg.get("capabilities"),
+                              tools=msg.get("tools"), model_tier=msg.get("model_tier"),
+                              cost_level=msg.get("cost_level"),
+                              max_concurrency=msg.get("max_concurrency"))
+        return None
     queue.touch_worker(msg.get("worker",""))
     t = queue.get(msg.get("task_id", ""))
     if t is None: return None
-    typ = msg.get("type")
+    typ = msg.get("type"); worker = msg.get("worker", "")
     if typ == "claim":
+        required = set(getattr(t, "required_capabilities", []) or [])
+        if required and "capabilities" in msg and \
+                not required <= set(normalize_capabilities(msg.get("capabilities"))):
+            queue.record_event("task_claim_rejected", t.id, worker=worker,
+                               detail={"required_capabilities": sorted(required)})
+            return t
         if t.status == TaskStatus.PENDING:
-            t.status = TaskStatus.RUNNING; t.claimed_by = msg.get("worker", ""); t.heartbeat_at = time.time()
+            t.status = TaskStatus.RUNNING; t.claimed_by = worker
+            t.heartbeat_at = t.updated_at = time.time()
+            if isinstance(getattr(t, "progress_ledger", None), dict):
+                t.progress_ledger = {**default_progress_ledger(),
+                                     **t.progress_ledger, "stalled": False}
+            queue.record_event("task_claimed", t.id, worker=worker)
     elif typ == "heartbeat":
-        t.heartbeat_at = time.time()
+        t.heartbeat_at = t.updated_at = time.time()
+        progress = msg.get("progress")
+        if isinstance(progress, dict) and progress:
+            t.progress_ledger = {**default_progress_ledger(),
+                                 **(getattr(t, "progress_ledger", {}) or {}), **progress}
+    elif typ == "input_required":
+        req = msg.get("input_request")
+        if isinstance(req, str): req = {"question": req}
+        elif not isinstance(req, dict):
+            req = {"question": str(msg.get("question") or "")}
+        t.status = TaskStatus.INPUT_REQUIRED; t.input_request = req
+        t.claimed_by = ""; t.heartbeat_at = 0.0; t.updated_at = time.time()
+        queue.record_event("input_required", t.id, worker=worker, detail=dict(req))
     elif typ == "result":
+        key = str(msg.get("idempotency_key") or "")
+        if key and queue.was_processed(key):
+            queue.record_event("message_deduplicated", t.id, worker=worker,
+                               detail={"idempotency_key": key})
+            return t
+        reason = validate_result(t, msg)
+        if reason:
+            queue.record_event("result_rejected", t.id, worker=worker,
+                               detail={"reason": reason})
+            raise ResultRejected(reason)
+        if key: queue.mark_processed(key)
+        if msg.get("artifacts"):
+            t.artifacts = merge_artifacts(getattr(t, "artifacts", []), msg["artifacts"])
         if msg.get("ok"):
             t.status = TaskStatus.DONE; t.result = msg.get("result", ""); t.error = ""
+            ev = "task_done"
         else:
             t.error = msg.get("error", "worker failed"); t.retries += 1
-            from .queue import MAX_RETRIES
             t.status = TaskStatus.PENDING if t.retries <= MAX_RETRIES else TaskStatus.FAILED
-        t.finished_at = time.time()
-        w=queue._workers.get(msg.get("worker",""))
-        if w: w["tasks_done" if t.status==TaskStatus.DONE else "tasks_failed"]=w.get("tasks_done" if t.status==TaskStatus.DONE else "tasks_failed",0)+1
+            ev = "task_retry" if t.status == TaskStatus.PENDING else "task_failed"
+        t.finished_at = t.updated_at = time.time()
+        if t.status == TaskStatus.PENDING:  # retry: free the worker slot
+            t.claimed_by = ""; t.heartbeat_at = 0.0
+        queue.record_event(ev, t.id, worker=worker,
+                           detail={"retries": t.retries, "error": t.error,
+                                   "artifacts": len(getattr(t, "artifacts", []) or [])})
+        w=queue._workers.get(worker)
+        if w and t.status in (TaskStatus.DONE, TaskStatus.FAILED):
+            k="tasks_done" if t.status==TaskStatus.DONE else "tasks_failed"
+            w[k]=w.get(k,0)+1
+        if t.status == TaskStatus.FAILED:
+            queue.cascade_failed(t.id)
     else:
         raise ValueError(f"unknown message type: {typ}")
     return t

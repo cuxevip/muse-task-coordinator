@@ -160,3 +160,544 @@ class TestV040(unittest.TestCase):
         with urllib.request.urlopen(base+"/api/workers") as r:
             self.assertEqual(json.loads(r.read())["workers"][0]["name"],"muse-2")
         srv.shutdown()
+
+class TestV050(unittest.TestCase):
+    def _srv(self, q, token=""):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token))
+        threading.Thread(target=srv.serve_forever,daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def test_idempotency_key_dedup_queue_and_web(self):
+        import json, urllib.request
+        q=TaskQueue()
+        a=q.add("A","p",idempotency_key="k1"); b=q.add("A2","p2",idempotency_key="k1")
+        self.assertEqual(a.id,b.id); self.assertEqual(len(q.all()),1)
+        srv,base=self._srv(q)
+        def post(path,obj):
+            req=urllib.request.Request(base+path,data=json.dumps(obj).encode(),
+                                       headers={"Content-Type":"application/json"})
+            with urllib.request.urlopen(req) as r: return r.status,json.loads(r.read())
+        code1,env1=post("/api/tasks",{"title":"B","prompt":"p","idempotency_key":"k2"})
+        code2,env2=post("/api/tasks",{"title":"B","prompt":"p","idempotency_key":"k2"})
+        self.assertEqual((code1,env1["deduplicated"]),(201,False))
+        self.assertEqual((code2,env2["deduplicated"]),(200,True))
+        self.assertEqual(env1["task"]["id"],env2["task"]["id"]); self.assertEqual(len(q.all()),2)
+        srv.shutdown()
+    def test_event_trace_and_artifacts(self):
+        from coordinator import claim_msg, result_msg, apply_message
+        q=TaskQueue(); q.register_worker("muse-2",["code"])
+        a=q.add("A","p")
+        apply_message(q, claim_msg(a.id,"muse-2"))
+        apply_message(q, result_msg(a.id,"muse-2",True,result="done",
+            artifacts=[{"name":"报告","url":"https://example.com/r.md"},
+                       "https://example.com/r.md",
+                       {"name":"报告","url":"https://example.com/r.md"}],
+            idempotency_key="res-1"))
+        # duplicate result message: no state change, no double count
+        apply_message(q, result_msg(a.id,"muse-2",False,error="boom",
+                                    idempotency_key="res-1"))
+        self.assertEqual(a.status,TaskStatus.DONE); self.assertEqual(a.retries,0)
+        self.assertEqual(len(a.artifacts),2)  # dict + string form, exact dup dropped
+        types=[e["type"] for e in q.events(task_id=a.id)]
+        self.assertEqual(types,["task_created","task_claimed","task_done","message_deduplicated"])
+        seqs=[e["seq"] for e in q.events()]
+        self.assertEqual(seqs,sorted(seqs))
+        self.assertEqual([e["type"] for e in q.events(since=seqs[-2])],["message_deduplicated"])
+        self.assertIn("[报告](https://example.com/r.md)",summarize(q))
+    def test_health_summary_events_api(self):
+        import json, urllib.request, urllib.error
+        q=TaskQueue(); a=q.add("A","p",idempotency_key="k9")
+        srv,base=self._srv(q,token="s3cret")
+        with urllib.request.urlopen(base+"/health") as r:  # no auth needed
+            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.6.0")
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(base+"/api/summary")
+        self.assertEqual(cm.exception.code,401)
+        auth={"Authorization":"Bearer s3cret"}
+        with urllib.request.urlopen(urllib.request.Request(base+"/api/summary",headers=auth)) as r:
+            s=json.loads(r.read())
+        self.assertEqual(s["counts"]["pending"],1); self.assertEqual(s["total"],1)
+        self.assertEqual(s["tasks"][0]["idempotency_key"],"k9"); self.assertIn("任务汇总",s["markdown"])
+        with urllib.request.urlopen(urllib.request.Request(
+                base+f"/api/events?task_id={a.id}&type=task_created",headers=auth)) as r:
+            evs=json.loads(r.read())["events"]
+        self.assertEqual(len(evs),1); self.assertEqual(evs[0]["detail"]["title"],"A")
+        srv.shutdown()
+    def test_store_persists_trace_artifacts_dedup(self):
+        import os, tempfile
+        from coordinator import SQLiteStore, result_msg, apply_message
+        path=tempfile.mktemp(suffix=".db")
+        store=SQLiteStore(path); q=TaskQueue()
+        a=q.add("A","p",idempotency_key="k1")
+        apply_message(q,result_msg(a.id,"w",True,result="ok",
+                      artifacts=[{"name":"out","ref":"https://example.com/o"}],
+                      idempotency_key="res-1"))
+        store.save(q); store.close()
+        q2=SQLiteStore(path).load()
+        t=q2.get(a.id)
+        self.assertEqual(t.artifacts,[{"name":"out","url":"https://example.com/o"}])
+        self.assertEqual(q2.add("A","p",idempotency_key="k1").id,a.id)  # dedup after restart
+        self.assertTrue(q2.was_processed("res-1"))
+        self.assertEqual([e["type"] for e in q2.events(task_id=a.id)],
+                         ["task_created","task_done","task_deduplicated"])
+        os.unlink(path)
+    def test_dispatcher_dict_artifacts_and_trace(self):
+        q=TaskQueue(); q.add("A","p")
+        Dispatcher(q,lambda t:{"result":"ok","artifacts":["/tmp/out.md"]}).run_all()
+        t=q.all()[0]
+        self.assertEqual(t.result,"ok")
+        self.assertEqual(t.artifacts,[{"name":"/tmp/out.md","url":"/tmp/out.md"}])
+        self.assertEqual([e["type"] for e in q.events(task_id=t.id)],
+                         ["task_created","task_claimed","task_done"])
+    def test_worker_client_artifacts(self):
+        import sys; sys.path.insert(0,".")
+        from worker_client import run_once
+        q=TaskQueue(); q.add("A","p")
+        srv,base=self._srv(q)
+        cmd=("python3 -c \"import json;print(json.dumps({'result':'done',"
+             "'artifacts':[{'name':'r','url':'https://example.com/r'}]}))\"")
+        self.assertTrue(run_once(base,"","muse-2",cmd))
+        t=q.all()[0]
+        self.assertEqual(t.result,"done")
+        self.assertEqual(t.artifacts,[{"name":"r","url":"https://example.com/r"}])
+        srv.shutdown()
+
+class TestCapsStateExportDemo(unittest.TestCase):
+    def _srv(self, q, token=""):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token))
+        threading.Thread(target=srv.serve_forever,daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def test_caps_claim_routing(self):
+        import json, urllib.request, urllib.error
+        q=TaskQueue()
+        q.add("research-task","p",priority=9,required_capabilities=["research"])
+        q.add("any-task","p",priority=1)
+        self.assertEqual([t.title for t in q.ready(capabilities=[])],["any-task"])
+        self.assertEqual([t.title for t in q.ready(capabilities="research,coding")][0],
+                         "research-task")
+        srv,base=self._srv(q)
+        def post(path,obj):
+            req=urllib.request.Request(base+path,data=json.dumps(obj).encode(),
+                                       headers={"Content-Type":"application/json"})
+            try:
+                with urllib.request.urlopen(req) as r:
+                    body=r.read(); return r.status,json.loads(body) if body else None
+            except urllib.error.HTTPError as e: return e.code,None
+        # no caps: high-priority research task is skipped, any-task claimed
+        code,env=post("/api/claim",{"worker":"plain"})
+        self.assertEqual(env["task"]["title"],"any-task")
+        # caps via claim body (max_concurrency=2: scholar claims again below
+        # while this task is still running; default 1 would return 204)
+        code,env=post("/api/claim",{"worker":"scholar","caps":"research","max_concurrency":2})
+        self.assertEqual(env["task"]["title"],"research-task")
+        self.assertEqual(env["task"]["required_capabilities"],["research"])
+        # registered caps survive a later claim without caps field
+        q.add("research-2","p",required_capabilities=["research"])
+        code,env=post("/api/claim",{"worker":"scholar"})
+        self.assertEqual(env["task"]["title"],"research-2")
+        srv.shutdown()
+    def test_state_export_upstream(self):
+        import json, urllib.request
+        from coordinator import claim_msg, result_msg, apply_message
+        q=TaskQueue(); q.register_worker("muse-2",["code"])
+        a=q.add("A","p"); b=q.add("B","p",depends_on=[a.id])
+        apply_message(q,claim_msg(a.id,"muse-2"))
+        apply_message(q,result_msg(a.id,"muse-2",True,result="A-out",
+                      artifacts=[{"name":"r","url":"https://example.com/r"}]))
+        srv,base=self._srv(q)
+        def post(path,obj):
+            req=urllib.request.Request(base+path,data=json.dumps(obj).encode(),
+                                       headers={"Content-Type":"application/json"})
+            with urllib.request.urlopen(req) as r: return r.status,json.loads(r.read() or b"{}")
+        code,env=post("/api/claim",{"worker":"muse-2","capabilities":["code"]})
+        self.assertEqual(env["task"]["id"],b.id)
+        self.assertEqual(env["upstream_results"][a.id]["result"],"A-out")
+        self.assertEqual(env["upstream_results"][a.id]["artifacts"][0]["name"],"r")
+        with urllib.request.urlopen(base+"/api/state") as r:
+            st=json.loads(r.read())
+        self.assertEqual(st["counts"]["done"],1)
+        self.assertEqual(st["tasks"][a.id]["status"],"done")
+        self.assertTrue(st["workers"]["muse-2"]["online"])
+        self.assertEqual(st["workers"]["muse-2"]["capabilities"],["code"])
+        self.assertIn("task_done",[e["type"] for e in st["events"]])
+        with urllib.request.urlopen(base+"/api/export.md") as r:
+            md=r.read().decode()
+            self.assertIn("text/markdown",r.headers["Content-Type"])
+            self.assertIn("muse-summary-report.md",r.headers["Content-Disposition"])
+        self.assertIn("A-out",md); self.assertIn("[r](https://example.com/r)",md)
+        with urllib.request.urlopen(base+"/") as r:
+            board=r.read().decode()
+        self.assertIn("导出汇总报告",board); self.assertIn("exportMarkdown",board)
+        srv.shutdown()
+    def test_orchestrator_demo_dedup(self):
+        import os, subprocess, sys
+        q=TaskQueue(); srv,base=self._srv(q)
+        env={**os.environ,"MUSE_HUB_URL":base,"COORDINATOR_TOKEN":""}
+        for _ in range(2):  # rerun must not duplicate the DAG
+            out=subprocess.run([sys.executable,"orchestrator_demo.py"],
+                               capture_output=True,text=True,env=env,timeout=30)
+            self.assertEqual(out.returncode,0,out.stderr)
+        self.assertEqual(len(q.all()),3)
+        titles={t.title:t for t in q.all()}
+        integ=[t for t in q.all() if t.required_capabilities==["review"]][0]
+        self.assertEqual(len(integ.depends_on),2)
+        self.assertEqual([t.title for t in q.ready(capabilities=["research"])],
+                         ["设计 API 协议与数据表结构"])
+        srv.shutdown()
+    def test_store_caps_persist(self):
+        import os, tempfile
+        from coordinator import SQLiteStore
+        path=tempfile.mktemp(suffix=".db")
+        store=SQLiteStore(path); q=TaskQueue()
+        a=q.add("A","p",required_capabilities="research, coding")
+        store.save(q); store.close()
+        q2=SQLiteStore(path).load()
+        self.assertEqual(q2.get(a.id).required_capabilities,["research","coding"])
+        os.unlink(path)
+
+class TestFullMerge(unittest.TestCase):
+    """FULL-package features merged into the Python hub: role/acceptance/
+    budget/ledgers, worker capability cards, result guards, input_required
+    + approve, cancel cascade, templates, stall detection."""
+    def _srv(self, q, token=""):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(q,token=token))
+        threading.Thread(target=srv.serve_forever,daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def _post(self, base, path, obj):
+        import json, urllib.request, urllib.error
+        req=urllib.request.Request(base+path,data=json.dumps(obj).encode(),
+                                   headers={"Content-Type":"application/json"})
+        try:
+            with urllib.request.urlopen(req) as r:
+                body=r.read(); return r.status,json.loads(body) if body else None
+        except urllib.error.HTTPError as e:
+            body=e.read(); return e.code,json.loads(body) if body else None
+    def _get(self, base, path):
+        import json, urllib.request
+        with urllib.request.urlopen(base+path) as r: return r.status,json.loads(r.read())
+
+    def test_task_fields_defaults_and_envelope(self):
+        from coordinator import task_envelope
+        q=TaskQueue(); a=q.add("A","p")
+        self.assertEqual((a.role,a.expected_output,a.acceptance,a.budget),
+                         ("general","","",{}))
+        self.assertEqual(a.task_ledger,{"known_facts":[],"unknowns":[],
+                                        "assumptions":[],"plan":[]})
+        self.assertEqual(a.progress_ledger,{"completion":0,"stalled":False,
+                                            "next_action":""})
+        self.assertEqual((a.stall_count,a.input_request),(0,None))
+        self.assertEqual(a.updated_at,a.created_at)
+        b=q.add("B","p",role="review",expected_output="verdict",
+                acceptance="tests pass",budget={"tokens":1000},
+                task_ledger={"plan":["read diff"]},
+                progress_ledger={"completion":10})
+        env=task_envelope(b)["task"]
+        self.assertEqual(env["role"],"review"); self.assertEqual(env["acceptance"],"tests pass")
+        self.assertEqual(env["budget"],{"tokens":1000})
+        self.assertEqual(env["task_ledger"]["plan"],["read diff"])
+        self.assertEqual(env["task_ledger"]["known_facts"],[])  # defaults merged
+        self.assertEqual(env["progress_ledger"]["completion"],10)
+        self.assertEqual(q.counts()["input_required"],0)
+        self.assertEqual(q.counts()["canceled"],0)
+        with self.assertRaises(ValueError): q.add("C","p",budget=[1])
+        with self.assertRaises(ValueError): q.add("C","p",task_ledger="x")
+
+    def test_worker_capability_card_and_active_count(self):
+        from coordinator import claim_msg, apply_message
+        q=TaskQueue()
+        w=q.register_worker("muse-2",["code"],tools="git, web",
+                            model_tier="high",cost_level="free",max_concurrency=2)
+        self.assertEqual(w["tools"],["git","web"]); self.assertEqual(w["model_tier"],"high")
+        self.assertEqual(w["cost_level"],"free"); self.assertEqual(w["max_concurrency"],2)
+        self.assertEqual(w["active_count"],0)
+        a=q.add("A","p"); apply_message(q,claim_msg(a.id,"muse-2"))
+        self.assertEqual(q.workers()[0]["active_count"],1)
+        self.assertEqual(q.get_worker("muse-2")["active_count"],1)
+        # re-register without card fields keeps the card
+        q.register_worker("muse-2")
+        self.assertEqual(q.get_worker("muse-2")["max_concurrency"],2)
+        self.assertEqual(q.get_worker("muse-2")["tools"],["git","web"])
+        for bad in (0,33,-1):
+            with self.assertRaises(ValueError):
+                q.register_worker("muse-2",max_concurrency=bad)
+        q.register_worker("plain")
+        plain=q.get_worker("plain")
+        self.assertEqual((plain["tools"],plain["model_tier"],plain["max_concurrency"]),
+                         ([],"unknown",1))
+
+    def test_result_acceptance_guard(self):
+        from coordinator import claim_msg, result_msg, apply_message
+        from coordinator.protocol import ResultRejected
+        q=TaskQueue(); a=q.add("A","p",acceptance="tests pass")
+        apply_message(q,claim_msg(a.id,"w"))
+        with self.assertRaises(ResultRejected):
+            apply_message(q,result_msg(a.id,"w",True,result="done"))
+        with self.assertRaises(ValueError):  # subclass: protocol callers see ValueError
+            apply_message(q,result_msg(a.id,"w",True,result="done",acceptance_passed=False))
+        self.assertEqual(a.status,TaskStatus.RUNNING)  # resubmittable
+        self.assertIn("result_rejected",[e["type"] for e in q.events(task_id=a.id)])
+        apply_message(q,result_msg(a.id,"w",True,result="done",acceptance_passed=True))
+        self.assertEqual(a.status,TaskStatus.DONE)
+        # failure results need no attestation; no-acceptance tasks unaffected
+        b=q.add("B","p",acceptance="x"); apply_message(q,claim_msg(b.id,"w"))
+        apply_message(q,result_msg(b.id,"w",False,error="boom"))
+        self.assertEqual(b.status,TaskStatus.PENDING)
+
+    def test_result_size_and_secret_guards(self):
+        from coordinator import claim_msg, result_msg, apply_message
+        from coordinator.protocol import ResultRejected
+        q=TaskQueue(); a=q.add("A","p"); apply_message(q,claim_msg(a.id,"w"))
+        with self.assertRaises(ResultRejected):  # >50 KB payload
+            apply_message(q,result_msg(a.id,"w",True,result="x"*60000,
+                                       idempotency_key="big-1"))
+        self.assertEqual(a.status,TaskStatus.RUNNING)
+        # rejection does not consume the idempotency key
+        apply_message(q,result_msg(a.id,"w",True,result="small",
+                                   idempotency_key="big-1"))
+        self.assertEqual(a.status,TaskStatus.DONE)
+        secrets=["-----BEGIN RSA PRIVATE KEY-----",
+                 "Authorization: Bearer "+"x"*24,
+                 "token ghp_"+"A"*16,
+                 "key AKIA"+"1234567890ABCDEF",
+                 "sk-"+"a"*24]
+        for i,secret in enumerate(secrets):
+            t=q.add(f"S{i}","p"); apply_message(q,claim_msg(t.id,"w"))
+            with self.assertRaises(ResultRejected,msg=secret[:20]):
+                apply_message(q,result_msg(t.id,"w",True,result=f"leaked {secret}"))
+            self.assertEqual(t.status,TaskStatus.RUNNING)
+        # ordinary prose mentioning credentials is not rejected
+        t=q.add("ok","p"); apply_message(q,claim_msg(t.id,"w"))
+        apply_message(q,result_msg(t.id,"w",True,result=(
+            "the password field is required; the bearer of this news paid "
+            "the token fee; Bearer token auth is documented; sk-short ok")))
+        self.assertEqual(t.status,TaskStatus.DONE)
+
+    def test_heartbeat_progress_and_input_required_flow(self):
+        from coordinator import claim_msg, heartbeat_msg, apply_message
+        from coordinator.protocol import input_required_msg
+        q=TaskQueue(); q.register_worker("w",max_concurrency=1)
+        a=q.add("A","p",context="bg"); apply_message(q,claim_msg(a.id,"w"))
+        apply_message(q,heartbeat_msg(a.id,"w",progress={"completion":40,
+                                                          "next_action":"tests"}))
+        self.assertEqual(a.progress_ledger["completion"],40)
+        self.assertEqual(a.progress_ledger["next_action"],"tests")
+        self.assertFalse(a.progress_ledger["stalled"])
+        self.assertGreaterEqual(a.updated_at,a.created_at)
+        apply_message(q,input_required_msg(a.id,"w",{"question":"which region?"}))
+        self.assertEqual(a.status,TaskStatus.INPUT_REQUIRED)
+        self.assertEqual(a.input_request,{"question":"which region?"})
+        self.assertEqual(q.get_worker("w")["active_count"],0)  # slot freed
+        self.assertEqual(q.counts()["input_required"],1)
+        self.assertIn("等待输入",summarize(q))
+        q.approve_task(a.id,"use Singapore")
+        self.assertEqual(a.status,TaskStatus.PENDING); self.assertIsNone(a.input_request)
+        self.assertIn("Owner response:\nuse Singapore",a.context)
+        with self.assertRaises(ValueError): q.approve_task(a.id,"again")
+        self.assertIsNone(q.approve_task("nope","x"))
+        types=[e["type"] for e in q.events(task_id=a.id)]
+        self.assertIn("input_required",types); self.assertIn("owner_approved",types)
+
+    def test_cancel_cascades_to_dependents(self):
+        from coordinator import claim_msg, apply_message
+        q=TaskQueue(); a=q.add("A","p"); b=q.add("B","p",depends_on=[a.id])
+        c=q.add("C","p",depends_on=[b.id]); d=q.add("D","p")
+        q.cancel_task(a.id,reason="no longer needed")
+        self.assertEqual(a.status,TaskStatus.CANCELED); self.assertEqual(a.error,"no longer needed")
+        self.assertEqual(b.status,TaskStatus.FAILED); self.assertIn("canceled",b.error)
+        self.assertEqual(c.status,TaskStatus.FAILED)  # recursive
+        self.assertEqual(d.status,TaskStatus.PENDING)
+        self.assertEqual(q.counts()["canceled"],1)
+        with self.assertRaises(ValueError): q.cancel_task(a.id)  # terminal
+        self.assertIsNone(q.cancel_task("nope"))
+        # canceling a running task frees the worker slot
+        q.register_worker("w",max_concurrency=1)
+        apply_message(q,claim_msg(d.id,"w"))
+        self.assertEqual(q.get_worker("w")["active_count"],1)
+        q.cancel_task(d.id)
+        self.assertEqual(q.get_worker("w")["active_count"],0)
+
+    def test_web_task_fields_templates_and_422(self):
+        q=TaskQueue(); srv,base=self._srv(q)
+        code,env=self._post(base,"/api/tasks",{
+            "title":"A","prompt":"p","role":"implementation",
+            "expected_output":"patch","acceptance":"tests pass",
+            "budget":{"seconds":600},"task_ledger":{"plan":["x"]}})
+        self.assertEqual(code,201)
+        task=env["task"]
+        self.assertEqual((task["role"],task["acceptance"],task["budget"]),
+                         ("implementation","tests pass",{"seconds":600}))
+        code,listing=self._get(base,"/api/tasks")
+        listed=listing["tasks"][0]
+        for field in ("role","expected_output","acceptance","budget","task_ledger",
+                      "progress_ledger","stall_count","input_request","updated_at"):
+            self.assertIn(field,listed)
+        self.assertEqual(listing["counts"]["canceled"],0)
+        code,tpl=self._get(base,"/api/templates")
+        self.assertEqual(code,200)
+        self.assertIn("research",tpl["roles"]); self.assertIn("review",tpl["role_descriptions"])
+        self.assertTrue(any(s["steps"]==["research","implementation","review","synthesis"]
+                            for s in tpl["sops"]))
+        code,env=self._post(base,"/api/claim",{"worker":"w"})
+        tid=env["task"]["id"]
+        code,err=self._post(base,"/api/message",{"type":"result","task_id":tid,
+            "worker":"w","ok":True,"result":"done"})  # no acceptance_passed
+        self.assertEqual(code,422); self.assertIn("acceptance_passed",err["error"])
+        self.assertEqual(q.get(tid).status,TaskStatus.RUNNING)
+        code,_=self._post(base,"/api/message",{"type":"result","task_id":tid,
+            "worker":"w","ok":True,"result":"done","acceptance_passed":True})
+        self.assertEqual(code,200); self.assertEqual(q.get(tid).status,TaskStatus.DONE)
+        code,_=self._post(base,"/api/tasks",{"title":"bad","prompt":"p","budget":[1]})
+        self.assertEqual(code,400)
+        srv.shutdown()
+
+    def test_web_approve_cancel_ledger(self):
+        q=TaskQueue(); a=q.add("A","p",context="bg")
+        b=q.add("B","p",depends_on=[a.id])
+        srv,base=self._srv(q)
+        code,env=self._post(base,"/api/claim",{"worker":"w"})
+        self.assertEqual(env["task"]["id"],a.id)
+        code,_=self._post(base,"/api/message",{"type":"input_required",
+            "task_id":a.id,"worker":"w","input_request":{"question":"region?"}})
+        self.assertEqual(code,200); self.assertEqual(a.status,TaskStatus.INPUT_REQUIRED)
+        code,out=self._post(base,f"/api/tasks/{a.id}/approve",{"response":"Singapore"})
+        self.assertEqual((code,out["status"]),(200,"pending"))
+        self.assertIn("Owner response:\nSingapore",a.context)
+        code,_=self._post(base,f"/api/tasks/{a.id}/approve",{"response":"again"})
+        self.assertEqual(code,409)  # no longer awaiting input
+        code,_=self._post(base,"/api/tasks/nope/approve",{"response":"x"})
+        self.assertEqual(code,404)
+        code,out=self._post(base,f"/api/tasks/{a.id}/ledger",{
+            "task_ledger":{"known_facts":["f1"]},"progress_ledger":{"completion":50}})
+        self.assertEqual(code,200)
+        self.assertEqual(out["task_ledger"]["known_facts"],["f1"])
+        self.assertEqual(out["progress_ledger"]["completion"],50)
+        self.assertEqual(a.task_ledger["plan"],[])  # defaults preserved
+        code,_=self._post(base,f"/api/tasks/{a.id}/ledger",{"task_ledger":[1]})
+        self.assertEqual(code,400)
+        code,out=self._post(base,f"/api/tasks/{a.id}/cancel",{"reason":"stop"})
+        self.assertEqual((code,out["status"]),(200,"canceled"))
+        self.assertEqual(b.status,TaskStatus.FAILED)  # cascade
+        code,_=self._post(base,f"/api/tasks/{a.id}/cancel",{})
+        self.assertEqual(code,409)  # already terminal
+        code,_=self._post(base,"/api/tasks/nope/cancel",{})
+        self.assertEqual(code,404)
+        srv.shutdown()
+
+    def test_web_stalls_maintenance(self):
+        import time as _t
+        from coordinator import claim_msg, apply_message
+        q=TaskQueue(); a=q.add("A","p"); fresh=q.add("F","p")
+        apply_message(q,claim_msg(a.id,"w")); apply_message(q,claim_msg(fresh.id,"w"))
+        a.updated_at=_t.time()-2000; a.heartbeat_at=_t.time()-2000
+        srv,base=self._srv(q)
+        code,out=self._post(base,"/api/maintenance/stalls",{})
+        self.assertEqual((code,out["detected"]),(200,[a.id]))
+        self.assertEqual(a.stall_count,1); self.assertTrue(a.progress_ledger["stalled"])
+        self.assertIn("stall_detected",[e["type"] for e in q.events(task_id=a.id)])
+        code,out=self._post(base,"/api/maintenance/stalls",{})  # not re-counted
+        self.assertEqual(out["detected"],[]); self.assertEqual(a.stall_count,1)
+        srv.shutdown()
+
+    def test_web_claim_max_concurrency(self):
+        q=TaskQueue(); q.add("A","p"); q.add("B","p")
+        srv,base=self._srv(q)
+        code,w=self._post(base,"/api/workers",{"worker":"w","capabilities":["code"],
+            "tools":["git"],"model_tier":"high","cost_level":"free","max_concurrency":1})
+        self.assertEqual(code,201)
+        self.assertEqual((w["tools"],w["model_tier"],w["active_count"]),(["git"],"high",0))
+        for bad in (0,33):
+            code,_=self._post(base,"/api/workers",{"worker":"x","max_concurrency":bad})
+            self.assertEqual(code,400)
+        code,env=self._post(base,"/api/claim",{"worker":"w"})
+        self.assertEqual(code,200); first=env["task"]["id"]
+        code,env=self._post(base,"/api/claim",{"worker":"w"})
+        self.assertEqual(code,204); self.assertIsNone(env)  # at max_concurrency
+        code,workers=self._get(base,"/api/workers")
+        card=[x for x in workers["workers"] if x["name"]=="w"][0]
+        self.assertEqual(card["active_count"],1); self.assertEqual(card["max_concurrency"],1)
+        self._post(base,"/api/message",{"type":"result","task_id":first,
+                                        "worker":"w","ok":True,"result":"ok"})
+        code,env=self._post(base,"/api/claim",{"worker":"w"})
+        self.assertEqual(code,200); self.assertNotEqual(env["task"]["id"],first)
+        srv.shutdown()
+
+    def test_store_persists_new_fields_and_card(self):
+        import os, tempfile
+        from coordinator import SQLiteStore, claim_msg, apply_message
+        from coordinator.protocol import input_required_msg
+        path=tempfile.mktemp(suffix=".db")
+        store=SQLiteStore(path); q=TaskQueue()
+        q.register_worker("w",["code"],tools=["git"],model_tier="high",
+                          cost_level="free",max_concurrency=3)
+        a=q.add("A","p",role="review",expected_output="verdict",
+                acceptance="ok",budget={"tokens":5},
+                task_ledger={"plan":["p1"]},progress_ledger={"completion":30},
+                stall_count=2)
+        apply_message(q,claim_msg(a.id,"w"))
+        apply_message(q,input_required_msg(a.id,"w",{"question":"q?"}))
+        store.save(q); store.close()
+        q2=SQLiteStore(path).load(); t=q2.get(a.id)
+        self.assertEqual(t.status,TaskStatus.INPUT_REQUIRED)
+        self.assertEqual((t.role,t.expected_output,t.acceptance,t.budget),
+                         ("review","verdict","ok",{"tokens":5}))
+        self.assertEqual(t.task_ledger["plan"],["p1"])
+        self.assertEqual(t.progress_ledger["completion"],30)
+        self.assertEqual(t.stall_count,2); self.assertEqual(t.input_request,{"question":"q?"})
+        self.assertGreater(t.updated_at,0)
+        card=q2.get_worker("w")
+        self.assertEqual((card["tools"],card["model_tier"],card["max_concurrency"],
+                          card["active_count"]),(["git"],"high",3,0))
+        os.unlink(path)
+
+    def test_store_migrates_old_db(self):
+        import os, sqlite3, tempfile, time as _t
+        from coordinator import SQLiteStore
+        path=tempfile.mktemp(suffix=".db")
+        db=sqlite3.connect(path)  # pre-merge schema: no role/ledger columns
+        db.execute("""CREATE TABLE tasks(id TEXT PRIMARY KEY, title TEXT, prompt TEXT,
+            status TEXT, result TEXT, error TEXT, retries INTEGER, created_at REAL,
+            finished_at REAL, depends_on TEXT, context TEXT, claimed_by TEXT,
+            heartbeat_at REAL, priority INTEGER DEFAULT 0,
+            idempotency_key TEXT DEFAULT '', artifacts TEXT DEFAULT '[]',
+            required_capabilities TEXT DEFAULT '[]')""")
+        db.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   ("old1","Old","p","pending","","",0,_t.time(),0,"[]","","",0,0,"","[]","[]"))
+        db.commit(); db.close()
+        store=SQLiteStore(path)  # opening migrates the schema
+        cols=[r[1] for r in store._db.execute("PRAGMA table_info(tasks)")]
+        for col in ("role","acceptance","budget","task_ledger","progress_ledger",
+                    "stall_count","input_request","updated_at"):
+            self.assertIn(col,cols)
+        q=store.load(); t=q.get("old1")
+        self.assertEqual((t.role,t.budget,t.stall_count,t.input_request),
+                         ("general",{},0,None))
+        self.assertEqual(t.task_ledger["plan"],[])
+        self.assertEqual(t.updated_at,t.created_at)
+        t.role="research"; store.save(q); store.close()
+        self.assertEqual(SQLiteStore(path).load().get("old1").role,"research")
+        os.unlink(path)
+
+    def test_worker_client_card_and_acceptance(self):
+        import sys; sys.path.insert(0,".")
+        from worker_client import run_once, register_worker
+        q=TaskQueue(); q.add("A","p",acceptance="command exits 0")
+        srv,base=self._srv(q)
+        code,_=register_worker(base,"","muse-2",["code"],tools=["git","web"],
+                               model_tier="high",cost_level="free",max_concurrency=2)
+        self.assertEqual(code,201)
+        card=q.get_worker("muse-2")
+        self.assertEqual((card["tools"],card["model_tier"],card["max_concurrency"]),
+                         (["git","web"],"high",2))
+        # command success attests acceptance_passed, so the guarded task completes
+        self.assertTrue(run_once(base,"","muse-2","echo done-ok"))
+        t=q.all()[0]
+        self.assertEqual(t.status,TaskStatus.DONE); self.assertEqual(t.result,"done-ok")
+        srv.shutdown()

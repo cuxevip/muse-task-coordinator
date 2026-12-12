@@ -4,24 +4,38 @@ POLL_INTERVAL_SEC = 0.05  # 队列轮询间隔
 # ===== 配置区结束 =====
 import threading, time
 from concurrent.futures import ThreadPoolExecutor
-from .queue import TaskStatus, MAX_RETRIES
+from .queue import TaskStatus, MAX_RETRIES, merge_artifacts
 
 class Dispatcher:
     """Dispatch ready tasks to worker callables in parallel.
 
-    worker(task) -> str result. Plug in a Muse subagent spawner,
+    worker(task) -> str result, or {"result":..,"artifacts":[{name,url}]}.
+    Plug in a Muse subagent spawner,
     an API call, or any callable. Retries failed tasks up to MAX_RETRIES.
     """
     def __init__(self, queue, worker, max_parallel=MAX_PARALLEL, store=None, notifier=None):
         self.queue=queue; self.worker=worker; self.max_parallel=max_parallel; self.store=store; self.notifier=notifier
     def _run_one(self, task):
         task.status=TaskStatus.RUNNING; task.heartbeat_at=time.time()
+        self.queue.record_event("task_claimed", task.id, worker="dispatcher")
         try:
-            task.result=self.worker(task) or ""
+            out=self.worker(task)
+            if isinstance(out, dict):
+                task.result=str(out.get("result") or "")
+                if out.get("artifacts"):
+                    task.artifacts=merge_artifacts(getattr(task,"artifacts",[]), out["artifacts"])
+            else:
+                task.result=out or ""
             task.status=TaskStatus.DONE
+            self.queue.record_event("task_done", task.id, worker="dispatcher",
+                detail={"artifacts":len(getattr(task,"artifacts",[]) or [])})
         except Exception as e:
             task.error=str(e); task.retries+=1
             task.status=TaskStatus.PENDING if task.retries<=MAX_RETRIES else TaskStatus.FAILED
+            self.queue.record_event(
+                "task_retry" if task.status==TaskStatus.PENDING else "task_failed",
+                task.id, worker="dispatcher",
+                detail={"retries":task.retries,"error":task.error})
         finally:
             task.finished_at=time.time()
             if self.store: self.store.save(self.queue)
@@ -45,6 +59,8 @@ class Dispatcher:
                     for t in self.queue.all():
                         if t.status==TaskStatus.PENDING:
                             t.status=TaskStatus.FAILED; t.error="dependency failed"
+                            self.queue.record_event("task_failed", t.id,
+                                detail={"error":"dependency failed"})
                     break
                 time.sleep(POLL_INTERVAL_SEC)
         return self.queue.counts()

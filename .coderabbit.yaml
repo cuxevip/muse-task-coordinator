@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# muse-task-coordinator — CodeRabbit 自动审查配置
+language: "zh-CN"
+early_access: false
+tone_instructions: "直接干脆，先结论后理由；只报会影响合并的问题，不挑格式毛病。安全问题排第一。"
+reviews:
+  profile: "assertive"
+  request_changes_workflow: true
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        这是多 Muse 任务协作中枢（Python 标准库 + Cloudflare Worker 双实现），审查重点按顺序：
+        1. 安全：Bearer 鉴权绕过、凭据写死/进日志/进任务信封、SSRF、
+           注入、未鉴权接口、结果护栏被绕过（凭据模式、超大载荷）。
+        2. 脱敏：公开仓绝不写死真实 IP、端口、域名、邮箱、令牌，一律占位符。
+        3. 双实现一致：Python 与 Worker 的 API、状态机、护栏规则须一致，
+           改一处同步另一处。
+        4. 并发与持久化：领取原子性、幂等键、心跳重派、SQLite/DO 迁移兼容旧数据。
+        5. 版本纪律：改代码升版本号，CHANGELOG 中英双语同步，README 顶部版本同步。
+chat:
+  auto_reply: true

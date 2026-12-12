@@ -1,14 +1,69 @@
 # ===== 配置区（按需修改）=====
 MAX_RETRIES = 2
 HEARTBEAT_TIMEOUT_SEC = 300  # running task with older heartbeat is requeued
+STALL_TIMEOUT_SEC = 900      # running task with no update this long is stalled
 WORKER_ONLINE_SEC = 120
+EVENT_LIMIT = 10000          # append-only trace kept in memory / store
 # ===== 配置区结束 =====
-import threading, time, uuid
+import json, threading, time, uuid
 from dataclasses import dataclass, field
 from enum import Enum
 
 class TaskStatus(Enum):
     PENDING="pending"; RUNNING="running"; DONE="done"; FAILED="failed"
+    INPUT_REQUIRED="input_required"; CANCELED="canceled"
+
+TERMINAL_STATUSES=(TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELED)
+
+def default_task_ledger():
+    return {"known_facts":[],"unknowns":[],"assumptions":[],"plan":[]}
+def default_progress_ledger():
+    return {"completion":0,"stalled":False,"next_action":""}
+def normalize_ledger(ledger, default):
+    """Ledger dict merged over defaults; non-dict is a caller error."""
+    if ledger is None: return default()
+    if not isinstance(ledger, dict): raise ValueError("ledger must be an object")
+    return {**default(), **ledger}
+def normalize_budget(budget):
+    if budget is None: return {}
+    if not isinstance(budget, dict): raise ValueError("budget must be an object")
+    return dict(budget)
+
+def normalize_artifacts(artifacts):
+    """Normalize artifact references to [{name, url, kind?}], deduped.
+
+    Accepts strings (path/URL) or dicts with name/url (ref/path as url alias).
+    Large results stay outside the message body; only references travel.
+    """
+    out=[]; seen=set()
+    for item in artifacts or []:
+        if isinstance(item, str):
+            name=url=item.strip()
+        elif isinstance(item, dict):
+            url=str(item.get("url") or item.get("ref") or item.get("path") or "").strip()
+            name=str(item.get("name") or url).strip()
+        else:
+            continue
+        if not name and not url: continue
+        name=name or url
+        if (name,url) in seen: continue
+        seen.add((name,url))
+        entry={"name":name,"url":url}
+        if isinstance(item, dict) and item.get("kind"): entry["kind"]=str(item["kind"])
+        out.append(entry)
+    return out
+
+def merge_artifacts(existing, new):
+    return normalize_artifacts(list(existing or [])+list(new or []))
+
+def normalize_capabilities(caps):
+    """Accept list or comma string -> deduped capability labels."""
+    if isinstance(caps, str): caps=caps.split(",")
+    out=[]
+    for c in caps or []:
+        c=str(c).strip()
+        if c and c not in out: out.append(c)
+    return out
 
 @dataclass
 class Task:
@@ -26,24 +81,107 @@ class Task:
     claimed_by: str = ""
     heartbeat_at: float = 0.0
     priority: int = 0  # higher runs first; ties break by created_at
+    idempotency_key: str = ""  # same key re-submitted returns this task
+    artifacts: list = field(default_factory=list)  # [{name,url}] references
+    required_capabilities: list = field(default_factory=list)  # claim needs all
+    role: str = "general"          # research/implementation/review/synthesis/...
+    expected_output: str = ""      # what a good result looks like
+    acceptance: str = ""           # criteria; ok result must attest acceptance_passed
+    budget: dict = field(default_factory=dict)  # e.g. {"tokens":..,"seconds":..}
+    task_ledger: dict = field(default_factory=default_task_ledger)
+    progress_ledger: dict = field(default_factory=default_progress_ledger)
+    stall_count: int = 0
+    input_request: dict = None     # set while status == input_required
+    updated_at: float = field(default_factory=time.time)
 
 class TaskQueue:
-    """Thread-safe task queue with dependency gating."""
+    """Thread-safe task queue with dependency gating, event trace, dedup."""
     def __init__(self):
         self._tasks={}; self._workers={}; self._lock=threading.Lock()
-    def add(self, title, prompt, depends_on=None, context="", priority=0):
-        t=Task(title=title,prompt=prompt,depends_on=depends_on or [],context=context,priority=int(priority))
-        with self._lock: self._tasks[t.id]=t
+        self._events=[]; self._event_seq=0
+        self._idem={}          # idempotency_key -> task_id
+        self._processed=set()  # processed message idempotency keys
+
+    # ---- event trace (append-only) ----
+    def record_event(self, type, task_id="", worker="", detail=None):
+        with self._lock:
+            self._event_seq+=1
+            ev={"seq":self._event_seq,"ts":time.time(),"type":type,
+                "task_id":task_id or "","worker":worker or "","detail":dict(detail or {})}
+            self._events.append(ev)
+            if len(self._events)>EVENT_LIMIT: del self._events[:len(self._events)-EVENT_LIMIT]
+            return dict(ev)
+    def events(self, task_id=None, type=None, since=0, limit=100):
+        limit=max(1,min(int(limit or 100),1000))
+        with self._lock:
+            evs=[dict(e) for e in self._events
+                 if e["seq"]>int(since or 0)
+                 and (not task_id or e["task_id"]==task_id)
+                 and (not type or e["type"]==type)]
+        return evs[-limit:]
+
+    # ---- idempotent messages ----
+    def mark_processed(self, key):
+        """True if key is new (caller should apply), False if duplicate."""
+        if not key: return True
+        with self._lock:
+            if key in self._processed: return False
+            self._processed.add(key); return True
+    def was_processed(self, key):
+        with self._lock: return bool(key) and key in self._processed
+
+    def add(self, title, prompt, depends_on=None, context="", priority=0,
+            idempotency_key="", artifacts=None, required_capabilities=None,
+            role="general", expected_output="", acceptance="", budget=None,
+            task_ledger=None, progress_ledger=None, stall_count=0,
+            input_request=None):
+        key=str(idempotency_key or "")
+        if key:
+            existing=self.get_by_idempotency_key(key)
+            if existing is not None:
+                self.record_event("task_deduplicated", existing.id,
+                                  detail={"idempotency_key":key})
+                return existing
+        t=Task(title=title,prompt=prompt,depends_on=depends_on or [],context=context,
+               priority=int(priority),idempotency_key=key,
+               artifacts=normalize_artifacts(artifacts),
+               required_capabilities=normalize_capabilities(required_capabilities),
+               role=str(role or "general"), expected_output=str(expected_output or ""),
+               acceptance=str(acceptance or ""), budget=normalize_budget(budget),
+               task_ledger=normalize_ledger(task_ledger, default_task_ledger),
+               progress_ledger=normalize_ledger(progress_ledger, default_progress_ledger),
+               stall_count=int(stall_count or 0),
+               input_request=dict(input_request) if isinstance(input_request, dict) else None)
+        t.updated_at=t.created_at
+        with self._lock:
+            if key and key in self._idem and self._idem[key] in self._tasks:
+                return self._tasks[self._idem[key]]
+            self._tasks[t.id]=t
+            if key: self._idem[key]=t.id
+        self.record_event("task_created", t.id,
+                          detail={"title":t.title,"priority":t.priority,
+                                  "depends_on":list(t.depends_on),
+                                  **({"idempotency_key":key} if key else {})})
         return t
+    def get_by_idempotency_key(self, key):
+        with self._lock:
+            tid=self._idem.get(str(key or ""))
+            return self._tasks.get(tid) if tid else None
     def get(self, tid):
         with self._lock: return self._tasks.get(tid)
     def all(self):
         with self._lock: return list(self._tasks.values())
-    def ready(self):
-        """Pending tasks whose dependencies are done."""
+    def ready(self, capabilities=None):
+        """Pending tasks whose dependencies are done.
+
+        capabilities=None: no capability filter (dispatcher / board).
+        Otherwise only tasks whose required_capabilities are all held.
+        """
+        caps=None if capabilities is None else set(normalize_capabilities(capabilities))
         with self._lock:
             ready=[t for t in self._tasks.values() if t.status==TaskStatus.PENDING
-                    and all(self._tasks.get(d) and self._tasks[d].status==TaskStatus.DONE for d in t.depends_on)]
+                    and all(self._tasks.get(d) and self._tasks[d].status==TaskStatus.DONE for d in t.depends_on)
+                    and (caps is None or set(getattr(t,"required_capabilities",[]) or [])<=caps)]
             return sorted(ready, key=lambda t: (-t.priority, t.created_at))
     def counts(self):
         c={s.value:0 for s in TaskStatus}
@@ -51,12 +189,50 @@ class TaskQueue:
         return c
 
     # ---- collaborator registry ----
-    def register_worker(self, name, capabilities=None, meta=None):
+    def register_worker(self, name, capabilities=None, meta=None, tools=None,
+                        model_tier=None, cost_level=None, max_concurrency=None):
+        """Register/refresh a worker capability card.
+
+        Card fields left as None keep their registered values; defaults are
+        tools=[], model_tier/cost_level="unknown", max_concurrency=1 (1-32).
+        """
+        if max_concurrency is not None:
+            max_concurrency=int(max_concurrency)
+            if not 1<=max_concurrency<=32:
+                raise ValueError("max_concurrency must be between 1 and 32")
         now=time.time()
         with self._lock:
+            is_new=name not in self._workers
             w=self._workers.get(name, {"name":name,"registered_at":now,"tasks_done":0,"tasks_failed":0})
-            w.update(capabilities=list(capabilities or []), meta=dict(meta or {}), last_seen=now)
-            self._workers[name]=w; return dict(w)
+            if capabilities is not None:
+                w["capabilities"]=normalize_capabilities(capabilities)
+            if tools is not None:
+                w["tools"]=normalize_capabilities(tools)
+            if model_tier is not None: w["model_tier"]=str(model_tier)
+            if cost_level is not None: w["cost_level"]=str(cost_level)
+            if max_concurrency is not None: w["max_concurrency"]=max_concurrency
+            w.setdefault("capabilities",[]); w.setdefault("tools",[])
+            w.setdefault("model_tier","unknown"); w.setdefault("cost_level","unknown")
+            w.setdefault("max_concurrency",1)
+            w.update(meta=dict(meta or {}) if meta is not None else w.get("meta",{}), last_seen=now)
+            self._workers[name]=w; out=self._worker_dict_locked(w, now)
+        if is_new: self.record_event("worker_registered", worker=name,
+                                     detail={"capabilities":normalize_capabilities(capabilities)})
+        return out
+    def _worker_dict_locked(self, w, now=None):
+        now=now or time.time()
+        out=dict(w)
+        out.setdefault("capabilities",[]); out.setdefault("tools",[])
+        out.setdefault("model_tier","unknown"); out.setdefault("cost_level","unknown")
+        out.setdefault("max_concurrency",1); out.setdefault("meta",{})
+        out["active_count"]=sum(1 for t in self._tasks.values()
+                                if t.status==TaskStatus.RUNNING and t.claimed_by==w["name"])
+        out["online"]=now-w.get("last_seen",0)<=WORKER_ONLINE_SEC
+        return out
+    def get_worker(self, name):
+        with self._lock:
+            w=self._workers.get(name)
+            return self._worker_dict_locked(w) if w else None
     def touch_worker(self, name):
         if not name: return
         with self._lock:
@@ -65,7 +241,97 @@ class TaskQueue:
     def workers(self, online_sec=WORKER_ONLINE_SEC):
         now=time.time()
         with self._lock:
-            return [dict(w, online=now-w.get("last_seen",0)<=online_sec) for w in self._workers.values()]
+            out=[]
+            for w in self._workers.values():
+                d=self._worker_dict_locked(w, now)
+                d["online"]=now-w.get("last_seen",0)<=online_sec
+                out.append(d)
+            return out
+    # ---- owner / maintenance operations ----
+    def cascade_failed(self, parent_id, reason="failed"):
+        """Fail non-terminal dependents of a failed/canceled task, recursively."""
+        now=time.time(); failed=[]
+        with self._lock:
+            queue=[parent_id]
+            while queue:
+                pid=queue.pop(0)
+                for t in self._tasks.values():
+                    if pid in t.depends_on and t.status in (TaskStatus.PENDING, TaskStatus.INPUT_REQUIRED):
+                        t.status=TaskStatus.FAILED
+                        t.error=f"dependency {pid} {reason}"
+                        t.finished_at=now; t.updated_at=now
+                        t.claimed_by=""; t.heartbeat_at=0.0
+                        failed.append((t.id,pid)); queue.append(t.id)
+        for tid,pid in failed:
+            self.record_event("dependency_failed", tid,
+                              detail={"dependency":pid,"reason":reason})
+        return [tid for tid,_ in failed]
+    def approve_task(self, tid, response=None):
+        """input_required -> pending, owner response appended to context.
+
+        Returns the task, None if unknown; ValueError if not awaiting input.
+        """
+        t=self.get(tid)
+        if t is None: return None
+        if t.status!=TaskStatus.INPUT_REQUIRED:
+            raise ValueError("task is not awaiting input")
+        text=response if isinstance(response, str) else json.dumps(response or {}, ensure_ascii=False)
+        t.context=(t.context or "")+"\n\nOwner response:\n"+text
+        t.status=TaskStatus.PENDING; t.input_request=None
+        t.claimed_by=""; t.heartbeat_at=0.0; t.updated_at=time.time()
+        self.record_event("owner_approved", t.id, detail={"response":response})
+        return t
+    def cancel_task(self, tid, reason=""):
+        """Non-terminal -> canceled; dependents cascade to failed.
+
+        Returns the task, None if unknown; ValueError if already terminal.
+        """
+        t=self.get(tid)
+        if t is None: return None
+        if t.status in TERMINAL_STATUSES:
+            raise ValueError("task is already terminal")
+        worker=t.claimed_by
+        t.status=TaskStatus.CANCELED; t.finished_at=time.time(); t.updated_at=t.finished_at
+        if reason: t.error=str(reason)
+        t.claimed_by=""; t.heartbeat_at=0.0
+        self.record_event("task_canceled", t.id, worker=worker,
+                          detail={"reason":str(reason or "")})
+        self.cascade_failed(t.id, reason="canceled")
+        return t
+    def update_ledger(self, tid, task_ledger=None, progress_ledger=None):
+        """Merge ledger updates; returns task or None. ValueError on non-dict."""
+        for led in (task_ledger, progress_ledger):
+            if led is not None and not isinstance(led, dict):
+                raise ValueError("ledger must be an object")
+        t=self.get(tid)
+        if t is None: return None
+        if task_ledger: t.task_ledger={**default_task_ledger(), **(t.task_ledger or {}), **task_ledger}
+        if progress_ledger: t.progress_ledger={**default_progress_ledger(), **(t.progress_ledger or {}), **progress_ledger}
+        t.updated_at=time.time()
+        self.record_event("ledger_updated", t.id,
+                          detail={"task_ledger":task_ledger or {},
+                                  "progress_ledger":progress_ledger or {}})
+        return t
+    def detect_stalls(self, timeout=STALL_TIMEOUT_SEC, now=None):
+        """Mark running tasks with no update for `timeout` sec as stalled.
+
+        Already-stalled tasks are not re-counted until progress clears the
+        flag. Returns newly detected task ids.
+        """
+        now=now or time.time(); detected=[]
+        with self._lock:
+            for t in self._tasks.values():
+                if t.status!=TaskStatus.RUNNING: continue
+                if now-(getattr(t,"updated_at",0) or t.created_at)<=timeout: continue
+                led={**default_progress_ledger(), **(t.progress_ledger or {})}
+                if led.get("stalled"): continue
+                led["stalled"]=True; led["stall_detected_at"]=now
+                t.progress_ledger=led; t.stall_count=int(t.stall_count or 0)+1
+                t.updated_at=now; detected.append((t.id,t.claimed_by))
+        for tid,worker in detected:
+            self.record_event("stall_detected", tid, worker=worker,
+                              detail={"stall_timeout_sec":timeout})
+        return [tid for tid,_ in detected]
     def reap_stale(self, timeout=HEARTBEAT_TIMEOUT_SEC, now=None):
         """Requeue running tasks whose heartbeat expired (worker died). Returns requeued ids."""
         now=now or time.time(); out=[]
@@ -73,5 +339,9 @@ class TaskQueue:
             for t in self._tasks.values():
                 if t.status==TaskStatus.RUNNING and t.heartbeat_at and now-t.heartbeat_at>timeout:
                     t.status=TaskStatus.PENDING; t.error="heartbeat expired, requeued"
-                    t.claimed_by=""; t.heartbeat_at=0.0; out.append(t.id)
-        return out
+                    t.updated_at=now
+                    out.append((t.id,t.claimed_by)); t.claimed_by=""; t.heartbeat_at=0.0
+        for tid,worker in out:
+            self.record_event("task_requeued", tid, worker=worker,
+                              detail={"reason":"heartbeat_expired"})
+        return [tid for tid,_ in out]

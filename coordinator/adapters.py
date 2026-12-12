@@ -46,4 +46,6 @@ class HttpAdapter:
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             msg = decode(r.read().decode())
         if not msg.get("ok"): raise RuntimeError(msg.get("error", "remote worker failed"))
+        if msg.get("artifacts"):
+            return {"result": msg.get("result", ""), "artifacts": msg["artifacts"]}
         return msg.get("result", "")

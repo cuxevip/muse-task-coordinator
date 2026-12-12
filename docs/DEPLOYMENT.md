@@ -1,0 +1,75 @@
+# 部署指南 / Deployment
+
+当前版本 v0.6.0。两种中枢同一 API：Cloudflare Worker（零运维）或 VPS Python 版（标准库零依赖，systemd / Docker 二选一）。以下均为占位符，勿把真实令牌、域名、IP 提交进仓库。
+
+## 方式一：Cloudflare Worker
+
+```bash
+cd cloudflare-worker
+npx wrangler secret put COORDINATOR_TOKEN   # 输入随机长令牌，勿提交
+npx wrangler deploy
+npm test                                    # node --test，无需 wrangler
+```
+
+Durable Object 单写队列，通知走 `NOTIFY_WEBHOOK_URL` secret（可指向 Bark/Telegram 中转）。细节见 `cloudflare-worker/README.md`。
+
+## 方式二：VPS + systemd
+
+```bash
+git clone https://github.com/jimu2000/muse-task-coordinator.git
+cd muse-task-coordinator
+sudo sh deploy/install.sh                   # 装到 /opt/muse-task-coordinator，建系统用户
+sudoedit /etc/muse-coordinator.env          # 设置 COORDINATOR_TOKEN（文件 600）
+sudo systemctl start muse-coordinator
+curl http://127.0.0.1:9529/health
+curl -H "Authorization: Bearer <token>" http://127.0.0.1:9529/api/tasks
+```
+
+入口为 `python3 -m coordinator.server`，环境变量：`HOST`（默认 `127.0.0.1`）、`PORT`（默认 `9529`）、`DB_PATH`（默认 `coordinator.db`，systemd 版为 `/opt/muse-task-coordinator/coordinator.db`）、`COORDINATOR_TOKEN`，可选通知 `BARK_KEY` / `TELEGRAM_BOT_TOKEN`+`TELEGRAM_CHAT_ID` / `NOTIFY_WEBHOOK_URL`。对外访问用 `deploy/nginx.conf.example` 反代 + HTTPS，令牌走 Bearer，勿裸奔公网 HTTP。
+
+## 方式三：VPS + Docker Compose
+
+```bash
+cd deploy
+cp muse-coordinator.env.example .env        # 改 COORDINATOR_TOKEN 为随机长令牌；.env 勿提交
+docker compose up -d --build
+curl http://127.0.0.1:9529/health
+```
+
+`deploy/Dockerfile` 基于 `python:3.12-slim`，只复制 `coordinator/` 包，入口 `python3 -m coordinator.server`，无第三方依赖（不引入 FastAPI 等框架）。容器内 `HOST=0.0.0.0`、`PORT=9529`、`DB_PATH=/data/coordinator.db`，SQLite 持久化在命名卷 `coordinator-data`；compose 默认只绑 `127.0.0.1:9529`，对外仍应经 HTTPS 反代。通知变量同 systemd 版，写进 `.env` 即可。
+
+## 协作者接入
+
+```bash
+python3 worker_client.py --hub https://coordinator.example.com --token <token> \
+  --worker muse-2 --caps research,coding --command '<agent 命令>' [--once]
+```
+
+命令从 stdin 读任务信封 JSON，stdout 作结果（stdout 为 `{"result":..,"artifacts":[...]}` 时附产物引用），非零退出回传失败触发重试；执行中每 60 秒发心跳。只对可信任务与命令使用。编排演示：`MUSE_HUB_URL=<中枢地址> COORDINATOR_TOKEN=<token> python3 orchestrator_demo.py [--wait]`（幂等 DAG，可重跑）。
+
+## 备份与恢复（VPS SQLite）
+
+```bash
+# systemd 版（默认路径）
+sudo sh deploy/backup_sqlite.sh
+# Docker 版：先把卷内库拷出，或对宿主机路径指定 DB_PATH
+DB_PATH=/path/to/coordinator.db BACKUP_DIR=/var/backups/muse-coordinator sh deploy/backup_sqlite.sh
+```
+
+脚本用 Python 标准库 `sqlite3` 在线备份 API（一致性快照，无需停服、不依赖 `sqlite3` CLI），产物 `coordinator-<UTC时间戳>.db`，默认保留 14 天（`BACKUP_KEEP_DAYS` 可调）。恢复：停服后把备份文件拷回 `DB_PATH` 再启动；重启后 `running` 任务自动回 `pending`。Worker 版数据在 Durable Object storage，备份策略取决于 Cloudflare 账号工具，本项目不内置导出。
+
+建议用 cron/systemd timer 每日跑一次备份，并把备份同步到异机；只备在本机不算备份。
+
+## 安全清单
+
+- `COORDINATOR_TOKEN` 用随机长令牌（32 字节以上），只放 env 文件（600）/ Worker secret / compose `.env`，不进仓库、不进任务 context、不进产物。
+- 中枢只绑本机或内网，对外一律 HTTPS 反代；看板与 API 同等鉴权，不要把无令牌实例暴露公网。
+- 通知密钥（Bark/Telegram/Webhook）同令牌管理；任务信封与结果里不放任何凭据、私钥。
+- 协作者能力声明只是声明，不是沙箱证明；`worker_client.py --command` 只跑可信命令。
+- 定期备份 SQLite 并验证可恢复；升级前先备份。
+
+---
+
+## English summary
+
+Two hubs, one API. Cloudflare: `cd cloudflare-worker && npx wrangler secret put COORDINATOR_TOKEN && npx wrangler deploy`. VPS systemd: `sudo sh deploy/install.sh`, set `COORDINATOR_TOKEN` in `/etc/muse-coordinator.env` (mode 600), `systemctl start muse-coordinator`. VPS Docker: `cd deploy && cp muse-coordinator.env.example .env` (set a long random token), `docker compose up -d --build` — stdlib-only image (`python:3.12-slim`, entrypoint `python3 -m coordinator.server`, no FastAPI), SQLite on the `coordinator-data` volume at `/data/coordinator.db`, bound to `127.0.0.1:9529`. Env: `HOST`, `PORT` (9529), `DB_PATH`, `COORDINATOR_TOKEN`, optional `BARK_KEY` / `TELEGRAM_BOT_TOKEN`+`TELEGRAM_CHAT_ID` / `NOTIFY_WEBHOOK_URL`. Back up with `deploy/backup_sqlite.sh` (Python stdlib online backup, 14-day retention); restore by copying the file back to `DB_PATH` while stopped. Always put HTTPS in front for external access and never commit real tokens, domains, or IPs.
