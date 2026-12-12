@@ -4806,6 +4806,268 @@ class TestCodeRabbitPR4(unittest.TestCase):
         finally:
             srv.shutdown(); srv.server_close()
 
+    def test_heartbeat_next_action_shared_truncation(self):
+        # Round 10 #4: next_action keeps the first 500 Unicode
+        # code points, then the longest prefix whose JSON
+        # serialization fits 512 bytes -- the same rule (and the
+        # same stored prefix) as the Worker. 200 CJK characters
+        # are 602 JSON bytes, so both ends keep 170.
+        import json as _json
+        from coordinator import claim_msg, heartbeat_msg, apply_message
+        cases = [
+            ("汉" * 200, "汉" * 170),
+            ("汉" * 170, "汉" * 170),          # exactly 512 bytes
+            ("汉" * 170 + "a", "汉" * 170),    # one byte over
+            ("a" * 600, "a" * 500),            # code-point cap
+            ('"' * 300, '"' * 255),            # JSON escape cost
+            ("\U0001F600" * 200, "\U0001F600" * 127),
+            ("next: run tests", "next: run tests"),
+        ]
+        for raw, expected in cases:
+            q = TaskQueue(); task = q.add("T", "p")
+            apply_message(q, claim_msg(task.id, "w"))
+            apply_message(q, heartbeat_msg(
+                task.id, "w", progress={"next_action": raw},
+                claim_id=task.claim_id))
+            stored = task.progress_ledger["next_action"]
+            self.assertEqual(stored, expected, repr(raw[:12]))
+            self.assertLessEqual(
+                len(_json.dumps(stored, ensure_ascii=False)
+                    .encode("utf-8")), 512)
+
+    def test_detailed_notifier_entry_wins_over_legacy(self):
+        # Round 10 #5: a notifier providing BOTH a legacy entry
+        # (task_finished / notify, sent list only) and an explicit
+        # detailed entry (notify_detailed / task_finished_detailed)
+        # must route through the detailed one -- the legacy return
+        # would discard the detailed entry's failed channels and
+        # settle a task whose custom channel never delivered.
+        from coordinator import Notifier
+        from coordinator.notify import deliver_task_finished_detailed
+        def boom(url, payload, headers=None):
+            raise AssertionError("built-in sender must not run")
+
+        class BothFinishedAndNotifyDetailed(Notifier):
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                self.legacy_calls = 0; self.seen_skips = []
+            def task_finished(self, t):
+                self.legacy_calls += 1; return ["webhook"]
+            def notify_detailed(self, title, body, event="task",
+                                task_id="", skip_channels=()):
+                self.seen_skips.append(list(skip_channels))
+                if not skip_channels:
+                    return {"configured": ["webhook", "custom"],
+                            "sent": ["webhook"],
+                            "failed": ["custom"], "skipped": []}
+                return {"configured": ["webhook", "custom"],
+                        "sent": ["custom"], "failed": [],
+                        "skipped": ["webhook"]}
+        q = TaskQueue(); task = q.add("T", "p")
+        task.status = TaskStatus.DONE
+        both = BothFinishedAndNotifyDetailed(
+            webhook_url="https://example.com/hook", sender=boom)
+        outcome = deliver_task_finished_detailed(both, task)
+        self.assertFalse(outcome["settled"])
+        self.assertEqual(outcome["configured"],
+                         ["webhook", "custom"])
+        self.assertEqual(outcome["failed"], ["custom"])
+        self.assertEqual(both.legacy_calls, 0)
+        # retry re-enters the detailed entry, skipping webhook
+        outcome = deliver_task_finished_detailed(both, task)
+        self.assertTrue(outcome["settled"])
+        self.assertEqual(both.seen_skips, [[], ["webhook"]])
+        self.assertEqual(both.legacy_calls, 0)
+
+        class BothNotifyAndDetailed(Notifier):
+            def __init__(self):
+                super().__init__(); self.legacy_calls = 0
+            def notify(self, title, body, event="task", task_id=""):
+                self.legacy_calls += 1; return ["custom"]
+            def task_finished_detailed(self, t):
+                return {"configured": ["custom"], "sent": [],
+                        "failed": ["custom"], "skipped": []}
+        task2 = q.add("T2", "p"); task2.status = TaskStatus.DONE
+        both2 = BothNotifyAndDetailed()
+        outcome = deliver_task_finished_detailed(both2, task2)
+        self.assertFalse(outcome["settled"])
+        self.assertEqual(both2.legacy_calls, 0)
+
+        class BothNotifyAndNotifyDetailed(Notifier):
+            def __init__(self):
+                super().__init__(); self.legacy_calls = 0
+            def notify(self, title, body, event="task", task_id=""):
+                self.legacy_calls += 1; return ["custom"]
+            def notify_detailed(self, title, body, event="task",
+                                task_id="", skip_channels=()):
+                return {"configured": ["custom"], "sent": [],
+                        "failed": ["custom"], "skipped": []}
+        task3 = q.add("T3", "p"); task3.status = TaskStatus.DONE
+        both3 = BothNotifyAndNotifyDetailed()
+        self.assertFalse(
+            deliver_task_finished_detailed(both3, task3)["settled"])
+        self.assertEqual(both3.legacy_calls, 0)
+
+        # duck-typed notifier: same priority
+        class DuckBoth:
+            def __init__(self):
+                self.legacy_calls = 0
+            def task_finished(self, t):
+                self.legacy_calls += 1; return ["custom"]
+            def notify_detailed(self, title, body, event="task",
+                                task_id="", skip_channels=()):
+                return {"configured": ["custom"], "sent": [],
+                        "failed": ["custom"], "skipped": []}
+        task4 = q.add("T4", "p"); task4.status = TaskStatus.DONE
+        duck = DuckBoth()
+        self.assertFalse(
+            deliver_task_finished_detailed(duck, task4)["settled"])
+        self.assertEqual(duck.legacy_calls, 0)
+
+    def test_explicit_detailed_not_presettled_by_builtin_channels(self):
+        # Round 10 #6: an explicit detailed entry that adds a
+        # custom channel beside a built-in one must not be
+        # pre-settled from configured_channels on retry -- the
+        # built-in channel being delivered says nothing about the
+        # custom one. Its outcome's configured set decides.
+        from coordinator import Notifier
+        from coordinator.notify import deliver_task_finished_detailed
+
+        class CustomDetailed(Notifier):
+            def __init__(self):
+                super().__init__(bark_key="k"); self.calls = 0
+            def task_finished_detailed(self, t):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"configured": ["bark", "custom"],
+                            "sent": ["bark"], "failed": ["custom"],
+                            "skipped": []}
+                return {"configured": ["bark", "custom"],
+                        "sent": ["custom"], "failed": [],
+                        "skipped": ["bark"]}
+        q = TaskQueue(); task = q.add("T", "p")
+        task.status = TaskStatus.DONE
+        notifier = CustomDetailed()
+        outcome = deliver_task_finished_detailed(notifier, task)
+        self.assertFalse(outcome["settled"])
+        self.assertEqual(outcome["configured"], ["bark", "custom"])
+        self.assertEqual(task.notification_delivered_channels,
+                         ["bark"])
+        # retry: built-in list is fully delivered, yet the entry
+        # is called again and only its outcome settles the task
+        outcome = deliver_task_finished_detailed(notifier, task)
+        self.assertEqual(notifier.calls, 2)
+        self.assertTrue(outcome["settled"])
+        self.assertEqual(outcome["sent"], ["custom"])
+        self.assertEqual(outcome["delivered_channels"],
+                         ["bark", "custom"])
+
+        # same through an explicit notify_detailed entry
+        class CustomNotifyDetailed(Notifier):
+            def __init__(self):
+                super().__init__(bark_key="k")
+                self.seen_skips = []
+            def notify_detailed(self, title, body, event="task",
+                                task_id="", skip_channels=()):
+                self.seen_skips.append(list(skip_channels))
+                if not skip_channels:
+                    return {"configured": ["bark", "custom"],
+                            "sent": ["bark"], "failed": ["custom"],
+                            "skipped": []}
+                return {"configured": ["bark", "custom"],
+                        "sent": ["custom"], "failed": [],
+                        "skipped": ["bark"]}
+        task2 = q.add("T2", "p"); task2.status = TaskStatus.DONE
+        notifier2 = CustomNotifyDetailed()
+        self.assertFalse(
+            deliver_task_finished_detailed(notifier2, task2)["settled"])
+        outcome = deliver_task_finished_detailed(notifier2, task2)
+        self.assertTrue(outcome["settled"])
+        self.assertEqual(notifier2.seen_skips, [[], ["bark"]])
+
+        # detailed entry reporting its custom channel deconfigured
+        # settles by its outcome -- after being called, not before
+        class DeconfiguredDetailed(Notifier):
+            def __init__(self):
+                super().__init__(bark_key="k"); self.calls = 0
+            def task_finished_detailed(self, t):
+                self.calls += 1
+                return {"configured": ["bark"], "sent": [],
+                        "failed": [], "skipped": ["bark"]}
+        task3 = q.add("T3", "p"); task3.status = TaskStatus.DONE
+        task3.notification_delivered_channels = ["bark"]
+        notifier3 = DeconfiguredDetailed()
+        outcome = deliver_task_finished_detailed(notifier3, task3)
+        self.assertEqual(notifier3.calls, 1)
+        self.assertTrue(outcome["settled"])
+
+        # plain built-in notifier keeps deconfigured settlement:
+        # every still-configured channel delivered settles without
+        # sending anything again
+        def boom(url, payload, headers=None):
+            raise AssertionError("built-in sender must not run")
+        task4 = q.add("T4", "p"); task4.status = TaskStatus.DONE
+        task4.notification_delivered_channels = ["bark"]
+        outcome = deliver_task_finished_detailed(
+            Notifier(bark_key="k", sender=boom), task4)
+        self.assertTrue(outcome["settled"])
+        self.assertEqual(outcome["sent"], [])
+        self.assertEqual(outcome["skipped"], ["bark"])
+
+    def test_delivered_channels_round_trip_without_caps(self):
+        # Round 10 #7: save and restore share one contract -- a
+        # delivered 65-character channel name and a 17th channel
+        # survive a restart exactly, so an acked channel is never
+        # re-sent. (Restore used to cap at 64 chars / 16 channels
+        # while save persisted the whole list.)
+        import json as _json, os, sqlite3, tempfile
+        from coordinator import SQLiteStore
+        channels = ["c" * 65] + [f"ch{i}" for i in range(16)]
+        self.assertEqual(len(channels), 17)
+        path = tempfile.mktemp(suffix=".db")
+        try:
+            q = TaskQueue(); task = q.add("T", "p")
+            task.status = TaskStatus.DONE
+            task.notification_delivered_channels = list(channels)
+            store = SQLiteStore(path); store.save(q)
+            q2 = store.load()
+            self.assertEqual(
+                q2.get(task.id).notification_delivered_channels,
+                channels)
+            # a second save/load cycle is stable too
+            store.save(q2)
+            self.assertEqual(
+                store.load().get(task.id)
+                .notification_delivered_channels, channels)
+            store.close()
+            # already-saved record written by an older/other
+            # writer: restore preserves it whole as well
+            db = sqlite3.connect(path)
+            db.execute(
+                "UPDATE tasks SET "
+                "notification_delivered_channels=? WHERE id=?",
+                (_json.dumps(channels), task.id))
+            db.commit(); db.close()
+            store = SQLiteStore(path)
+            self.assertEqual(
+                store.load().get(task.id)
+                .notification_delivered_channels, channels)
+            store.close()
+            # corrupt entries normalize the same way on save:
+            # duplicates / empties / non-strings never round-trip
+            q = TaskQueue(); task = q.add("T", "p")
+            task.notification_delivered_channels = [
+                "bark", "bark", "", None, 7, "c" * 65]
+            store = SQLiteStore(path); store.save(q)
+            self.assertEqual(
+                store.load().get(task.id)
+                .notification_delivered_channels,
+                ["bark", "c" * 65])
+            store.close()
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
     def test_credential_trailing_hyphen_still_detected(self):
         # Round 9 #8: token bodies ending in "-" (a non-word char)
         # must still match; the possessive quantifier eats the

@@ -80,6 +80,31 @@ def _row_hash(row):
             h.update(b"v%r;" % (value,))
     return h.digest()
 
+def _delivered_channels(value):
+    """Per-channel delivery record under ONE save/restore contract.
+
+    Deduped non-empty strings, with NO length or count cap on
+    either side: save() writes exactly what load() restores. The
+    old restore-side caps (64 characters, 16 channels) silently
+    dropped a 65-character channel name -- and a 17th channel --
+    that a custom notifier had already delivered to and save()
+    had persisted whole, so the next retry after a restart
+    re-sent an acked notification. Channel names come from the
+    notifier's own configuration (trusted local code), not from
+    a remote payload; if new channel configurations ever need a
+    limit, it belongs in pre-send validation, never in silently
+    discarding an already-acked record on restore. A corrupt
+    non-list value reads as nothing delivered (the retry then
+    re-sends, at-least-once, never loses delivery).
+    """
+    channels=[]
+    if isinstance(value, (list, tuple)):
+        for channel in value:
+            if isinstance(channel, str) and channel \
+                    and channel not in channels:
+                channels.append(channel)
+    return channels
+
 def _safe_depends_on(raw):
     """Stored depends_on, repaired -> (kept_ids, dropped_count).
 
@@ -221,7 +246,7 @@ class SQLiteStore:
                          else getattr(t, "created_by", "") or "",
                          1 if getattr(t, "notification_recovery_pending",
                                       False) else 0,
-                         json.dumps(list(getattr(
+                         json.dumps(_delivered_channels(getattr(
                              t, "notification_delivered_channels",
                              []) or [])))
                 # Active and archived sets sync EXACTLY, deletions
@@ -408,24 +433,18 @@ class SQLiteStore:
                                     "dependency cycle")):
                 notified = True
                 recovery_pending = False
-            # Per-channel delivery record, repaired like other
-            # stored lists: only deduped short strings survive, a
-            # corrupt value reads as nothing delivered (the retry
-            # then re-sends, at-least-once, never loses delivery).
-            delivered_channels = []
+            # Per-channel delivery record: the same contract
+            # save() writes (see _delivered_channels) -- every
+            # deduped non-empty channel name survives, however
+            # long or however many, so an acked channel is never
+            # re-sent after a restart. A corrupt value reads as
+            # nothing delivered (at-least-once re-send).
             try:
                 raw_channels = json.loads(r[30] or "[]") \
                     if len(r) > 30 else []
             except Exception:
                 raw_channels = []
-            if isinstance(raw_channels, list):
-                for channel in raw_channels:
-                    if isinstance(channel, str) and channel \
-                            and len(channel) <= 64 \
-                            and channel not in delivered_channels:
-                        delivered_channels.append(channel)
-                    if len(delivered_channels) >= 16:
-                        break
+            delivered_channels = _delivered_channels(raw_channels)
             t = Task(title=r[1], prompt=r[2], id=r[0], status=status, result=r[4] or "",
                      error=r[5] or "", retries=r[6] or 0, created_at=r[7] or time.time(),
                      finished_at=r[8] or 0.0, depends_on=deps,

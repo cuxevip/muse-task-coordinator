@@ -13,16 +13,22 @@ import { CoordinatorHub } from "../src/worker.js";
 // not exceed 8 MiB: put() measures the JSON UTF-8 byte size of every
 // single value (plus its key) and throws past the limit, so a commit
 // that would store an over-limit active set fails here too. The
-// worker budgets the active set 64 KiB under this cap.
+// worker budgets the active set 64 KiB under this cap. Likewise one
+// get()/put()/delete() call takes at most 128 keys/pairs, and
+// list() honours prefix/startAfter/limit paging like the real API.
 const DO_KEY_VALUE_MAX_BYTES = 8 * 1024 * 1024;
 const storedPairBytes = (key, value) => new TextEncoder()
   .encode(key + JSON.stringify(value)).length;
 function makeState(store) {
   return { storage: {
-    get: async k => Array.isArray(k)
-      ? new Map(k.filter(x => store.has(x))
-          .map(x => [x, structuredClone(store.get(x))]))
-      : structuredClone(store.get(k)),
+    get: async k => {
+      if (Array.isArray(k) && k.length > 128)
+        throw new RangeError("get supports up to 128 keys");
+      return Array.isArray(k)
+        ? new Map(k.filter(x => store.has(x))
+            .map(x => [x, structuredClone(store.get(x))]))
+        : structuredClone(store.get(k));
+    },
     put: async (k, v) => {
       const entries = typeof k === "object" ? k : { [k]: v };
       if (Object.keys(entries).length > 128)
@@ -57,9 +63,16 @@ function makeState(store) {
         throw e;
       }
     },
-    list: async ({ prefix = "" } = {}) => new Map(
-      [...store.entries()].filter(([k]) => k.startsWith(prefix)).sort()
-        .map(([k, v]) => [k, structuredClone(v)])),
+    list: async ({ prefix = "", startAfter = null,
+                   limit = null } = {}) => {
+      let entries = [...store.entries()]
+        .filter(([k]) => k.startsWith(prefix) &&
+          (startAfter == null || k > startAfter))
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      if (limit != null) entries = entries.slice(0, limit);
+      return new Map(entries
+        .map(([k, v]) => [k, structuredClone(v)]));
+    },
   } };
 }
 function hub(env = {}) {
@@ -3383,7 +3396,8 @@ test("enlarging writes past the tasks byte budget: reserve, spill, 507", async (
   assert.equal(listed.tasks.find(t => t.id === "run").result.length,
     20000);
   // replay deduplicates; archive keeps the payload record and
-  // stores the body stripped; unarchive hydrates it back
+  // stores the body stripped; unarchive restores the reference
+  // and the next full read hydrates it back on demand
   res = await post(h, "/api/message", resultBody);
   assert.equal((await res.json()).deduplicated, true);
   res = await post(h, "/api/maintenance/archive", { task_ids: ["run"] });
@@ -3845,4 +3859,309 @@ test("weekly quota reset bound matches Python (max ok, max+1 rejected)", async (
     { worker: "w2", weekly_free_quota_resets_at: MAX + 1 });
   assert.equal(res.status, 400);
   assert.equal("w2" in h.store.get("workers"), false);
+});
+
+// Count task-payload:<id> keys read through storage.get (single
+// or batched), so tests can prove a path hydrates only what it
+// returns -- or nothing at all.
+function countPayloadGets(h) {
+  const counter = { keys: 0, batches: [],
+    reset() { this.keys = 0; this.batches = []; } };
+  const origGet = h.state.storage.get;
+  h.state.storage.get = async (k) => {
+    const keys = Array.isArray(k) ? k : [k];
+    const payloadKeys = keys.filter(x =>
+      typeof x === "string" && x.startsWith("task-payload:"));
+    if (payloadKeys.length) {
+      counter.keys += payloadKeys.length;
+      counter.batches.push(payloadKeys.length);
+    }
+    return origGet(k);
+  };
+  return counter;
+}
+const spilledDone = (id, over = {}) => baseTask({ id, status: "done",
+  finished_at: 2000, _spilled_payload_v1: true, ...over });
+
+test("128/129 spilled payloads: claim, heartbeat, archive, full read", async () => {
+  for (const n of [128, 129]) {
+    const ids = Array.from({ length: n }, (_, i) => `p-${i}`);
+    const payloadOf = (id) => ({ result: `result-${id}`, error: "",
+      artifacts: [{ name: "r", url: "https://example.com/" + id }] });
+    // claim + heartbeat enter processing with n spilled payloads
+    // already active; only the claimed child's one upstream
+    // payload is read, heartbeat reads none, and no payload
+    // record is blanked by either commit
+    let store = new Map([
+      ["tasks", [...ids.map(id => spilledDone(id)),
+        baseTask({ id: "child", depends_on: ["p-0"] })]],
+      ...ids.map(id => ["task-payload:" + id, payloadOf(id)]),
+    ]);
+    let h = hubOfStore(store);
+    let counter = countPayloadGets(h);
+    const claim = await post(h, "/api/claim", { worker: "w" });
+    assert.equal(claim.status, 200, `n=${n} claim`);
+    const claimBody = await claim.json();
+    assert.equal(claimBody.task.id, "child");
+    assert.equal(claimBody.upstream_results["p-0"].result, "result-p-0");
+    assert.equal(claimBody.upstream_results["p-0"].artifacts[0].url,
+      "https://example.com/p-0");
+    assert.equal(counter.keys, 1, `n=${n} claim payload reads`);
+    counter.reset();
+    const beat = await post(h, "/api/message", { type: "heartbeat",
+      task_id: "child", worker: "w",
+      progress: { completion: 10, next_action: "continue" } });
+    assert.equal(beat.status, 200, `n=${n} heartbeat`);
+    assert.equal(counter.keys, 0, `n=${n} heartbeat payload reads`);
+    assert.equal(store.get("task-payload:p-1").result, "result-p-1");
+    assert.equal(store.get("tasks").find(t => t.id === "p-1").result, "");
+
+    // archive enters processing and moves all n spilled tasks
+    // without reading any payload; records stay for on-demand
+    // hydration of the archived bodies
+    store = new Map([
+      ["tasks", ids.map(id => spilledDone(id))],
+      ...ids.map(id => ["task-payload:" + id, payloadOf(id)]),
+    ]);
+    h = hubOfStore(store);
+    counter = countPayloadGets(h);
+    const arch = await post(h, "/api/maintenance/archive",
+      { task_ids: ids });
+    assert.equal(arch.status, 200, `n=${n} archive`);
+    assert.equal((await arch.json()).archived.length, n);
+    assert.equal(counter.keys, 0, `n=${n} archive payload reads`);
+    assert.equal(store.get("archived:p-1")._spilled_payload_v1, true);
+    assert.equal(store.get("task-payload:p-1").result, "result-p-1");
+
+    // a full read hydrates every payload, batched at <=128 keys
+    // per get (the stub enforces the real DO cap)
+    store = new Map([
+      ["tasks", ids.map(id => spilledDone(id))],
+      ...ids.map(id => ["task-payload:" + id, payloadOf(id)]),
+    ]);
+    h = hubOfStore(store);
+    counter = countPayloadGets(h);
+    const listed = await (await get(h, "/api/tasks")).json();
+    assert.equal(listed.tasks.length, n);
+    assert.equal(listed.tasks[n - 1].result, `result-p-${n - 1}`);
+    assert.equal(counter.keys, n, `n=${n} full-read payload reads`);
+    assert.ok(counter.batches.every(b => b <= 128),
+      `n=${n} batches ${counter.batches}`);
+    assert.equal(counter.batches.length, n === 128 ? 1 : 2);
+  }
+});
+
+test("unarchive of a large spilled batch reads no payload bodies", async () => {
+  const n = 300;
+  const ids = Array.from({ length: n }, (_, i) => `arch-${i}`);
+  const bigResult = "x".repeat(49000);
+  const store = new Map([["archived_count", n]]);
+  for (const id of ids) {
+    const body = spilledDone(id);
+    store.set("archived:" + id, body);
+    store.set("archived-meta:" + id, { task_id: id, status: "done",
+      depends_on: [], bytes: bytesOf(body) });
+    store.set("task-payload:" + id,
+      { result: bigResult, error: "", artifacts: [] });
+  }
+  const h = hubOfStore(store);
+  const counter = countPayloadGets(h);
+  const res = await post(h, "/api/maintenance/unarchive",
+    { task_ids: ids });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).restored.length, n);
+  // Only storage-form records moved: not one of the 300 ~49 KB
+  // payloads was read into the restore request.
+  assert.equal(counter.keys, 0);
+  const active = store.get("tasks");
+  assert.equal(active.length, n);
+  assert.ok(active.every(t => t._spilled_payload_v1 === true &&
+    t.result === ""));
+  assert.equal(store.get("task-payload:arch-0").result.length, 49000);
+  // On demand afterwards: a dependent's claim hydrates exactly
+  // the one upstream payload it returns.
+  await post(h, "/api/tasks",
+    { title: "child", prompt: "p", depends_on: ["arch-0"] });
+  counter.reset();
+  const claim = await (await post(h, "/api/claim",
+    { worker: "w" })).json();
+  assert.equal(claim.upstream_results["arch-0"].result.length, 49000);
+  assert.equal(counter.keys, 1);
+});
+
+test("heartbeat next_action: 500 code points, then JSON <=512 bytes", async () => {
+  const store = new Map([["tasks", [
+    baseTask({ id: "run", status: "running", claimed_by: "w",
+      claim_id: "c1", heartbeat_at: Date.now() / 1000 }),
+  ]]]);
+  const h = hubOfStore(store);
+  const cases = [
+    // 200 Han characters: 2 + 170*3 = 512 JSON bytes exactly
+    ["汉".repeat(200), "汉".repeat(170)],
+    ["a".repeat(600), "a".repeat(500)],
+    // code-point cut never splits a surrogate pair
+    ["a".repeat(499) + "\u{1F600}" + "b".repeat(10),
+     "a".repeat(499) + "\u{1F600}"],
+    ["\u{1F600}".repeat(200), "\u{1F600}".repeat(127)],
+    ["\u0001".repeat(500), "\u0001".repeat(85)],
+    ["汉".repeat(499) + "a", "汉".repeat(170)],
+  ];
+  for (const [input, expected] of cases) {
+    const res = await post(h, "/api/message", { type: "heartbeat",
+      task_id: "run", worker: "w", claim_id: "c1",
+      progress: { next_action: input } });
+    assert.equal(res.status, 200);
+    const stored = store.get("tasks")[0].progress_ledger.next_action;
+    assert.equal(stored, expected);
+    assert.ok(bytesOf(stored) <= 512);
+    assert.ok([...stored].length <= 500);
+  }
+});
+
+test("rollback-payloads: owner check, convert, verify; unsafe refused", async () => {
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const WORKER = "worker-token-0123456789abcdef0123";
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const worker = { authorization: `Bearer ${WORKER}` };
+  const archivedBody = spilledDone("old");
+  const store = new Map([
+    ["tasks", [spilledDone("parent"),
+      baseTask({ id: "child", depends_on: ["parent"] })]],
+    ["task-payload:parent", { result: "parent-result", error: "",
+      artifacts: [{ name: "r", url: "https://example.com/r" }] }],
+    ["archived:old", archivedBody],
+    ["archived-meta:old", { task_id: "old", status: "done",
+      depends_on: [], bytes: bytesOf(archivedBody) }],
+    ["task-payload:old", { result: "old-result", error: "",
+      artifacts: [] }],
+    ["archived_count", 1],
+  ]);
+  const h = hubOfStore(store, { COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({ "muse-2": WORKER }) });
+  // owner-only, like the other maintenance routes
+  assert.equal((await post(h, "/api/maintenance/rollback-payloads",
+    {}, worker)).status, 403);
+  assert.equal((await post(h, "/api/maintenance/rollback-payloads",
+    { convert: "yes" }, owner)).status, 400);
+  let res = await post(h, "/api/maintenance/rollback-payloads",
+    {}, owner);
+  assert.equal(res.status, 200);
+  let report = await res.json();
+  assert.equal(report.safe_to_rollback, false);
+  assert.equal(report.convertible, true);
+  assert.deepEqual(report.blockers, ["spilled_payloads_present"]);
+  assert.equal(report.spilled_active_count, 1);
+  assert.equal(report.spilled_archived_count, 1);
+  assert.equal(report.payload_record_count, 2);
+  assert.ok(report.inlined_active_bytes <= report.active_budget_bytes);
+  // check-only converted nothing
+  assert.equal(store.has("task-payload:parent"), true);
+  assert.equal(store.get("tasks")[0].result, "");
+
+  res = await post(h, "/api/maintenance/rollback-payloads",
+    { convert: true }, owner);
+  assert.equal(res.status, 200);
+  report = await res.json();
+  assert.equal(report.converted, true);
+  assert.equal(report.before.spilled_active_count, 1);
+  assert.equal(report.safe_to_rollback, true);
+  assert.equal(report.spilled_active_count, 0);
+  assert.equal(report.spilled_archived_count, 0);
+  assert.equal(report.payload_record_count, 0);
+  // old format restored everywhere: inline result/artifacts, no
+  // marker, no payload records, archived metadata re-measured
+  const parent = store.get("tasks").find(t => t.id === "parent");
+  assert.equal(parent.result, "parent-result");
+  assert.equal(parent.artifacts[0].url, "https://example.com/r");
+  assert.equal("_spilled_payload_v1" in parent, false);
+  assert.equal(store.has("task-payload:parent"), false);
+  assert.equal(store.has("task-payload:old"), false);
+  assert.equal(store.get("archived:old").result, "old-result");
+  assert.equal("_spilled_payload_v1" in store.get("archived:old"),
+    false);
+  assert.equal(store.get("archived-meta:old").bytes,
+    bytesOf(store.get("archived:old")));
+  assert.ok([...store.values()].some(v =>
+    v && v.type === "rollback_payloads_converted"));
+  // the dependent now claims with the upstream result inline in
+  // the tasks value alone -- what a pre-spill version would read
+  const claim = await (await post(h, "/api/claim", {}, worker)).json();
+  assert.equal(claim.upstream_results.parent.result, "parent-result");
+  report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {}, owner)).json();
+  assert.equal(report.safe_to_rollback, true);
+
+  // inlined active set past the budget: conversion refused
+  // whole, split records untouched, direct rollback prohibited
+  let store2 = new Map([
+    ["tasks", seedNearBudget([spilledDone("big")], 5000)],
+    ["task-payload:big", { result: "y".repeat(20000), error: "",
+      artifacts: [] }],
+  ]);
+  let h2 = hubOfStore(store2);
+  report = await (await post(h2,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.convertible, false);
+  assert.ok(report.blockers.includes("inlined_active_exceeds_budget"));
+  res = await post(h2, "/api/maintenance/rollback-payloads",
+    { convert: true });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).converted, false);
+  assert.equal(store2.get("tasks")[0]._spilled_payload_v1, true);
+  assert.equal(store2.get("task-payload:big").result.length, 20000);
+
+  // missing + orphan payload records block conversion/safety
+  store2 = new Map([
+    ["tasks", [spilledDone("gone")]],
+    ["task-payload:orphan", { result: "x", error: "", artifacts: [] }],
+  ]);
+  h2 = hubOfStore(store2);
+  report = await (await post(h2,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.safe_to_rollback, false);
+  assert.equal(report.convertible, false);
+  assert.deepEqual(report.missing_payload_ids, ["gone"]);
+  assert.deepEqual(report.orphan_payload_ids, ["orphan"]);
+  res = await post(h2, "/api/maintenance/rollback-payloads",
+    { convert: true });
+  assert.equal(res.status, 409);
+  assert.equal(store2.has("task-payload:orphan"), true);
+
+  // orphan alone: nothing to convert, still not safe, and the
+  // orphan record is never silently deleted
+  store2 = new Map([
+    ["task-payload:orphan", { result: "x", error: "", artifacts: [] }],
+  ]);
+  h2 = hubOfStore(store2);
+  res = await post(h2, "/api/maintenance/rollback-payloads",
+    { convert: true });
+  assert.equal(res.status, 200);
+  report = await res.json();
+  assert.equal(report.converted, false);
+  assert.equal(report.safe_to_rollback, false);
+  assert.deepEqual(report.orphan_payload_ids, ["orphan"]);
+  assert.equal(store2.has("task-payload:orphan"), true);
+
+  // archived body that cannot hold its payload inline within
+  // the 8 MiB pair cap: refused, records untouched
+  const bigBody = spilledDone("huge",
+    { context: "x".repeat(8380000) });
+  store2 = new Map([
+    ["archived:huge", bigBody],
+    ["archived-meta:huge", { task_id: "huge", status: "done",
+      depends_on: [], bytes: bytesOf(bigBody) }],
+    ["task-payload:huge", { result: "y".repeat(20000), error: "",
+      artifacts: [] }],
+    ["archived_count", 1],
+  ]);
+  h2 = hubOfStore(store2);
+  report = await (await post(h2,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.convertible, false);
+  assert.deepEqual(report.archived_over_limit_ids, ["huge"]);
+  res = await post(h2, "/api/maintenance/rollback-payloads",
+    { convert: true });
+  assert.equal(res.status, 409);
+  assert.equal(store2.get("archived:huge")._spilled_payload_v1, true);
+  assert.equal(store2.has("task-payload:huge"), true);
 });

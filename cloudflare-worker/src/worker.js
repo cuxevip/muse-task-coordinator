@@ -40,13 +40,23 @@ const serializedBytes = (v) =>
 // claim/result/heartbeat commit would push the single "tasks"
 // value past its budget, persist() spills the largest payloads
 // to per-task task-payload:<id> records in the same atomic
-// commit (load() hydrates them back), so an accepted pending
-// task can always be claimed and completed -- sequentially, in
-// dependency chains, with no archive/cancel needed to make room
-// -- while admission only ever holds back this small reserve.
+// commit, so an accepted pending task can always be claimed and
+// completed -- sequentially, in dependency chains, with no
+// archive/cancel needed to make room -- while admission only
+// ever holds back this small reserve. Spilled payloads are
+// hydrated back ON DEMAND only (the claimed task and its
+// upstream dependencies, a single result/notification target,
+// or a read that returns every result): load() itself never
+// reads payload records, so claim/heartbeat/archive/unarchive
+// stay usable -- and bounded in memory -- however many spilled
+// payloads the active or archived set holds.
 const TASK_TRANSITION_RESERVE_BYTES = 1024;
 const SPILLED_PAYLOAD_FIELD = "_spilled_payload_v1";
 const taskPayloadKey = (id) => "task-payload:" + id;
+// SQLite Durable Object storage caps one get()/put()/delete()
+// call at 128 keys/pairs: every multi-key read below batches
+// at or under this (writes chunk at 100 in persist()).
+const STORAGE_GET_MAX_KEYS = 128;
 const nonTerminalCount = (tasks) => tasks.filter(t =>
   !["done", "failed", "canceled"].includes(t.status)).length;
 const reserveBytesFor = (tasks) =>
@@ -71,6 +81,15 @@ function capJsonBytes(str, max) {
   }
   return chars.slice(0, lo).join("");
 }
+// Heartbeat next_action truncation, the shared two-hub rule
+// (Python parity): first the first 500 Unicode code points,
+// then the longest prefix whose JSON serialization fits 512
+// bytes. Both steps cut on code-point boundaries, so a
+// surrogate pair / multi-byte character is never split, and
+// both hubs store the identical prefix (200 Han characters
+// keep 170: 2 quote bytes + 170*3 = 512).
+const capNextAction = (str) =>
+  capJsonBytes([...str].slice(0, 500).join(""), 512);
 // Explicit capacity error for a write that would enlarge the
 // active set past its byte budget. Raised BEFORE anything is
 // written (the whole commit -- tasks, events, workers, any
@@ -887,44 +906,81 @@ export class CoordinatorHub {
     // the worker-card write gets by riding each caller's own
     // commit entries instead of a shared pending slot.
     this._tasksBaselines = new WeakMap();
+    // Task objects whose spilled payload is currently hydrated
+    // in memory (authoritative): persist() rewrites the payload
+    // record only for these. A spilled task that was never
+    // hydrated in this request is a bare reference -- its
+    // payload record is left untouched, never overwritten with
+    // the inline empties. Keyed by object identity, so
+    // concurrent requests never share hydration state.
+    this._hydratedPayloads = new WeakSet();
   }
   setTasksBaseline(tasks) {
     const bytes = storageTasksBytes(tasks);
     this._tasksBaselines.set(tasks,
       { bytes, effective: bytes + reserveBytesFor(tasks) });
   }
-  // Restore a spilled task's result/error/artifacts from its
-  // task-payload:<id> record (marker stays set in memory, so
-  // the next persist strips and rewrites the record in the same
-  // commit). A missing/corrupt record clears the marker: the
-  // inline empties are all that remains either way, and keeping
-  // the marker would rewrite an empty record forever.
-  async hydratePayload(t) {
-    if (!t || !t[SPILLED_PAYLOAD_FIELD]) return t;
-    const rec = await this.state.storage.get(taskPayloadKey(t.id));
+  // Restore spilled tasks' result/error/artifacts from their
+  // task-payload:<id> records, on demand and in batches of at
+  // most STORAGE_GET_MAX_KEYS keys per get() (the SQLite DO
+  // cap). The marker stays set in memory, so the next persist
+  // strips the task back to storage form and rewrites the
+  // record in the same commit. A missing/corrupt record clears
+  // the marker: the inline empties are all that remains either
+  // way, and keeping the marker would rewrite an empty record
+  // forever. Callers hydrate only what they are about to read
+  // or mutate -- never the whole active set by default.
+  applyPayloadRecord(t, rec) {
     if (isObj(rec)) {
       t.result = rec.result ?? "";
       t.error = rec.error ?? "";
       t.artifacts = rec.artifacts ?? [];
-    } else delete t[SPILLED_PAYLOAD_FIELD];
+      this._hydratedPayloads.add(t);
+    } else {
+      delete t[SPILLED_PAYLOAD_FIELD];
+      this._hydratedPayloads.delete(t);
+    }
+    return t;
+  }
+  async hydratePayload(t) {
+    if (!t || !t[SPILLED_PAYLOAD_FIELD] ||
+        this._hydratedPayloads.has(t))
+      return t;
+    const rec = await this.state.storage.get(taskPayloadKey(t.id));
+    return this.applyPayloadRecord(t, rec);
+  }
+  async hydratePayloads(tasks) {
+    const marked = (tasks || []).filter(t =>
+      t && t[SPILLED_PAYLOAD_FIELD] &&
+      !this._hydratedPayloads.has(t));
+    for (let i = 0; i < marked.length; i += STORAGE_GET_MAX_KEYS) {
+      const chunk = marked.slice(i, i + STORAGE_GET_MAX_KEYS);
+      const records = await this.state.storage.get(
+        chunk.map(t => taskPayloadKey(t.id)));
+      for (const t of chunk)
+        this.applyPayloadRecord(t,
+          records?.get?.(taskPayloadKey(t.id)));
+    }
+    return tasks;
+  }
+  // Drop a hydrated payload back to a bare reference, releasing
+  // its result/error/artifacts: bulk paths that touch one
+  // payload at a time (notification retry) never accumulate the
+  // whole batch in memory. The payload record in storage is
+  // untouched; a later persist leaves it as-is.
+  dehydratePayload(t) {
+    if (t && t[SPILLED_PAYLOAD_FIELD] &&
+        this._hydratedPayloads.has(t)) {
+      t.result = ""; t.error = ""; t.artifacts = [];
+      this._hydratedPayloads.delete(t);
+    }
     return t;
   }
   async load() {
+    // Storage form only: spilled tasks keep their marker and
+    // inline empties until a caller hydrates them on demand.
     const tasks = (await this.state.storage.get("tasks")) || [];
     this.setTasksBaseline(tasks);
-    const marked = tasks.filter(t => t && t[SPILLED_PAYLOAD_FIELD]);
-    if (marked.length) {
-      const records = await this.state.storage.get(
-        marked.map(t => taskPayloadKey(t.id)));
-      for (const t of marked) {
-        const rec = records?.get?.(taskPayloadKey(t.id));
-        if (isObj(rec)) {
-          t.result = rec.result ?? "";
-          t.error = rec.error ?? "";
-          t.artifacts = rec.artifacts ?? [];
-        } else delete t[SPILLED_PAYLOAD_FIELD];
-      }
-    }
     return tasks;
   }
   async loadWorkers() {
@@ -1048,6 +1104,9 @@ export class CoordinatorHub {
         for (const c of candidates) {
           if (tasksBytes <= budget) break;
           c.t[SPILLED_PAYLOAD_FIELD] = true;
+          // The payload is in memory: this commit writes its
+          // record below, like any hydrated payload.
+          this._hydratedPayloads.add(c.t);
           stored[c.i] = c.stripped;
           tasksBytes -= c.saving;
           effectiveBytes -= c.saving;
@@ -1061,8 +1120,15 @@ export class CoordinatorHub {
           capacityMode === "reserve"
             ? nonTerminalCount(tasksArray) : 0);
       out.tasks = stored;
+      // Rewrite payload records only for tasks whose payload is
+      // hydrated in memory. An unhydrated spilled task is a bare
+      // reference: its record stays exactly as stored, so a
+      // claim/heartbeat/archive/unarchive commit over thousands
+      // of spilled tasks neither reads nor rewrites their
+      // payloads (and can never blank them with inline empties).
       for (const t of tasksArray)
-        if (t[SPILLED_PAYLOAD_FIELD])
+        if (t[SPILLED_PAYLOAD_FIELD] &&
+            this._hydratedPayloads.has(t))
           out[taskPayloadKey(t.id)] = { result: t.result ?? "",
             error: t.error ?? "", artifacts: t.artifacts ?? [] };
     }
@@ -1461,9 +1527,10 @@ export class CoordinatorHub {
       const existing = await this.state.storage.get(archivedTaskKey(t.id));
       if (!existing) {
         // A spilled task archives in storage form (marker only);
-        // its task-payload:<id> record stays and is hydrated
-        // back on replay/unarchive, so the archived body pair
-        // never re-inflates past the single-value limit.
+        // its task-payload:<id> record stays untouched and is
+        // hydrated back only on demand (replay, a dependent's
+        // claim, a full read), so the archived body pair never
+        // re-inflates past the single-value limit.
         entries[archivedTaskKey(t.id)] = storageTask(t);
         totalArchived += 1;
       }
@@ -1500,8 +1567,14 @@ export class CoordinatorHub {
   //
   // Memory bound: ordering and budgeting read only the lightweight
   // archived-meta:<id> records; archived bodies are loaded
-  // afterwards, sequentially, for the selected tasks only, and
-  // their total is bounded by the active-set byte budget. A legacy
+  // afterwards, sequentially, for the selected tasks only, in
+  // storage form, and their total is bounded by the active-set
+  // byte budget. Spilled results are NOT hydrated here: the
+  // restored task keeps its marker and the task-payload:<id>
+  // record stays put, so restoring thousands of ~49 KB results
+  // moves only the small storage-form records and never holds
+  // the batch's payloads in memory -- a later claim/read
+  // hydrates the one payload it actually returns. A legacy
   // archived body predating metadata is scanned one at a time to
   // derive its metadata in memory (never the whole batch at once,
   // and the derived record is not persisted -- the next archive of
@@ -1666,12 +1739,20 @@ export class CoordinatorHub {
       ? counterBefore : await this.archivedTotal();
     if (!restoredIds.length)
       return { restored: [], skipped, active: tasks, totalArchived };
-    // Phase 2: load only the selected bodies, sequentially. Each
-    // must still match the metadata it was budgeted from; a
-    // mismatch (stale/corrupt metadata, concurrent rewrite) aborts
-    // the whole batch before any write rather than restoring a
-    // task the selection never accounted for.
+    // Phase 2: load only the selected bodies, sequentially, in
+    // storage form (spilled payloads stay referenced, never
+    // hydrated into the batch). Each must still match the
+    // metadata it was budgeted from; a mismatch (stale/corrupt
+    // metadata, concurrent rewrite) aborts the whole batch
+    // before any write rather than restoring a task the
+    // selection never accounted for.
     const restored = [];
+    // Cumulative storage-form charge as bodies land, so even
+    // metadata that understates a body's size aborts the batch
+    // after that one body instead of retaining the whole batch
+    // past the budget the selection was charged against.
+    let restoredCharge = storageTasksBytes(tasks) +
+      reserveBytesFor(tasks) - (tasks.length ? 0 : 1);
     for (const tid of restoredIds) {
       const body = await this.state.storage.get(archivedTaskKey(tid));
       const { meta } = metaById.get(tid);
@@ -1684,7 +1765,15 @@ export class CoordinatorHub {
         e.status = 409;
         throw e;
       }
-      await this.hydratePayload(body);
+      restoredCharge += serializedBytes(storageTask(body)) + 1 +
+        (TERMINAL_STATUSES.has(body.status)
+          ? 0 : TASK_TRANSITION_RESERVE_BYTES);
+      if (restoredCharge > ACTIVE_TASKS_MAX_BYTES) {
+        const e = new Error(
+          "archived tasks changed during unarchive; retry");
+        e.status = 409;
+        throw e;
+      }
       restored.push(body);
     }
     const active = [...tasks, ...restored];
@@ -1737,6 +1826,201 @@ export class CoordinatorHub {
       verify, "reserve");
     return { restored, skipped, active, totalArchived };
   }
+  // Scan one storage prefix a page at a time (startAfter +
+  // limit), handing each entry to `onEntry` and retaining
+  // nothing: rollback checks must find spilled archived bodies
+  // and payload records without loading every archived body or
+  // payload value into memory at once. Returns false when the
+  // storage backend cannot list (the check then fails closed).
+  async scanStoragePrefix(prefix, limit, onEntry) {
+    if (typeof this.state.storage.list !== "function") return false;
+    let startAfter = null;
+    for (;;) {
+      const opts = { prefix, limit };
+      if (startAfter) opts.startAfter = startAfter;
+      const page = await this.state.storage.list(opts);
+      if (!page || !page.size) break;
+      let progressed = false;
+      for (const [key, value] of page) {
+        if (startAfter && key <= startAfter) continue;
+        progressed = true;
+        startAfter = key;
+        await onEntry(key, value);
+      }
+      if (!progressed || page.size < limit) break;
+    }
+    return true;
+  }
+  // Rollback precheck for spilled payloads (POST
+  // /api/maintenance/rollback-payloads, owner-authorized like
+  // the other maintenance routes). A version predating payload
+  // spill reads only the "tasks" value: a spilled parent still
+  // looks done there, but its result/artifacts read back empty
+  // for a dependent's claim -- the token-invalidation/401
+  // rollback checks cannot see that. This check therefore
+  // inventories every split record (active markers, archived
+  // markers, payload records, orphans, missing records) and
+  // computes, one payload at a time, whether inlining them all
+  // back into the old single-value format fits: the active set
+  // within ACTIVE_TASKS_MAX_BYTES (margin kept for the old
+  // version's own writes) and each archived body within the
+  // 8 MiB key+value cap. `safe_to_rollback` is true only when
+  // no split record remains at all; `convertible` says the
+  // conversion below can safely make it so.
+  async rollbackPayloadCheck(tasks) {
+    const referenced = new Map();  // id -> {active: [t], archived}
+    const refOf = (id) => {
+      if (!referenced.has(id))
+        referenced.set(id, { active: [], archived: false });
+      return referenced.get(id);
+    };
+    let spilledActive = 0;
+    for (const t of tasks)
+      if (t && t[SPILLED_PAYLOAD_FIELD]) {
+        refOf(t.id).active.push(t);
+        spilledActive++;
+      }
+    let spilledArchived = 0;
+    const archivedListOk = await this.scanStoragePrefix(
+      "archived:", 1, async (key, body) => {
+        if (body && body.id === key.slice("archived:".length) &&
+            body[SPILLED_PAYLOAD_FIELD]) {
+          refOf(body.id).archived = true;
+          spilledArchived++;
+        }
+      });
+    const payloadIds = new Set();
+    const payloadListOk = await this.scanStoragePrefix(
+      "task-payload:", 8, async (key) => {
+        payloadIds.add(key.slice("task-payload:".length));
+      });
+    const missing = [], archivedOverLimit = [];
+    let inlinedActiveBytes = storageTasksBytes(tasks);
+    for (const [id, ref] of referenced) {
+      const rec = await this.state.storage.get(taskPayloadKey(id));
+      if (!isObj(rec)) { missing.push(id); continue; }
+      const payload = { result: rec.result ?? "",
+        error: rec.error ?? "", artifacts: rec.artifacts ?? [] };
+      for (const t of ref.active) {
+        const inlined = { ...t, ...payload };
+        delete inlined[SPILLED_PAYLOAD_FIELD];
+        inlinedActiveBytes += serializedBytes(inlined) -
+          serializedBytes(storageTask(t));
+      }
+      if (ref.archived) {
+        let body = await this.state.storage.get(archivedTaskKey(id));
+        if (!body || body.id !== id) { missing.push(id); continue; }
+        const inlined = { ...normalizeTask(body), ...payload };
+        delete inlined[SPILLED_PAYLOAD_FIELD];
+        if (archivedTaskKey(id).length + serializedBytes(inlined) >
+            DO_KEY_VALUE_MAX_BYTES)
+          archivedOverLimit.push(id);
+        body = null;
+      }
+    }
+    const orphans = [...payloadIds]
+      .filter(id => !referenced.has(id));
+    const listOk = archivedListOk && payloadListOk;
+    const blockers = [];
+    if (!listOk) blockers.push("storage_list_unavailable");
+    if (referenced.size) blockers.push("spilled_payloads_present");
+    if (missing.length) blockers.push("missing_payload_record");
+    if (orphans.length) blockers.push("orphan_payload_record");
+    if (inlinedActiveBytes > ACTIVE_TASKS_MAX_BYTES)
+      blockers.push("inlined_active_exceeds_budget");
+    if (archivedOverLimit.length)
+      blockers.push("archived_body_exceeds_limit");
+    const convertible = listOk && !missing.length &&
+      inlinedActiveBytes <= ACTIVE_TASKS_MAX_BYTES &&
+      !archivedOverLimit.length;
+    const report = {
+      safe_to_rollback: listOk && !referenced.size && !orphans.length,
+      convertible,
+      blockers,
+      spilled_active_count: spilledActive,
+      spilled_archived_count: listOk ? spilledArchived : null,
+      payload_record_count: listOk ? payloadIds.size : null,
+      missing_payload_ids: missing,
+      orphan_payload_ids: orphans,
+      archived_over_limit_ids: archivedOverLimit,
+      inlined_active_bytes: inlinedActiveBytes,
+      active_budget_bytes: ACTIVE_TASKS_MAX_BYTES,
+    };
+    return { report, referenced };
+  }
+  // Check (convert=false) or convert (convert=true) spilled
+  // payloads back to the pre-spill inline format. Conversion
+  // refuses whole (409, nothing inlined) when the check says
+  // the old format cannot hold the data -- direct rollback is
+  // then prohibited until the active set shrinks (archive
+  // terminal tasks dependent-first) or the missing/orphan
+  // records are investigated; staying on a version that reads
+  // both formats is always safe. When it proceeds, archived
+  // bodies inline one at a time first (payload records still
+  // in place, so a mid-conversion failure retries cleanly),
+  // then the active set -- whose inlined size the check just
+  // proved fits the budget, bounding hydration memory --
+  // inlines and deletes the payload records in one commit,
+  // and a fresh check verifies no split record remains.
+  async rollbackPayloads(tasks, events, convert) {
+    const before = await this.rollbackPayloadCheck(tasks);
+    if (!convert)
+      return { status: 200, body: { ok: true,
+        convert_requested: false, converted: false,
+        ...before.report } };
+    if (!before.report.convertible)
+      return { status: 409, body: { ok: false,
+        error: "spilled payloads cannot be safely inlined for " +
+          "rollback; do not deploy a version without " +
+          "split-payload support",
+        convert_requested: true, converted: false,
+        ...before.report } };
+    if (!before.referenced.size)
+      return { status: 200, body: { ok: true,
+        convert_requested: true, converted: false,
+        ...before.report } };
+    for (const [id, ref] of before.referenced) {
+      if (!ref.archived) continue;
+      const body = await this.state.storage.get(archivedTaskKey(id));
+      if (!body || body.id !== id ||
+          !body[SPILLED_PAYLOAD_FIELD])
+        continue;  // already inlined by an earlier partial run
+      const rec = await this.state.storage.get(taskPayloadKey(id));
+      if (!isObj(rec)) {
+        const e = new Error(
+          `payload record for archived task ${id} is missing; ` +
+          "conversion aborted, retry the check");
+        e.status = 409;
+        throw e;
+      }
+      normalizeTask(body);
+      body.result = rec.result ?? "";
+      body.error = rec.error ?? "";
+      body.artifacts = rec.artifacts ?? [];
+      delete body[SPILLED_PAYLOAD_FIELD];
+      await this.state.storage.put({
+        [archivedTaskKey(id)]: body,
+        [archivedMetaKey(id)]: archivedMetaOf(body),
+      });
+    }
+    const activeSpilled = tasks.filter(t =>
+      t && t[SPILLED_PAYLOAD_FIELD]);
+    await this.hydratePayloads(activeSpilled);
+    for (const t of activeSpilled) {
+      delete t[SPILLED_PAYLOAD_FIELD];
+      this._hydratedPayloads.delete(t);
+    }
+    this.record(events, "rollback_payloads_converted", "", "", {
+      spilled_active_count: before.report.spilled_active_count,
+      spilled_archived_count: before.report.spilled_archived_count,
+    });
+    await this.saveTasksAndEvents(tasks, events, {},
+      [...before.referenced.keys()].map(taskPayloadKey));
+    const after = await this.rollbackPayloadCheck(tasks);
+    return { status: 200, body: { ok: true,
+      convert_requested: true, converted: true,
+      before: before.report, ...after.report } };
+  }
   // Append to the trace; caller persists via saveEvents/saveTasksAndEvents.
   record(events, type, taskId = "", worker = "", detail = {}) {
     const seq = (events.length ? events[events.length - 1].seq : 0) + 1;
@@ -1744,10 +2028,13 @@ export class CoordinatorHub {
                   detail: capEventDetail(detail) });
     return events;
   }
-  reap(tasks, events) {
+  async reap(tasks, events) {
     const timeout = Number(this.env.HEARTBEAT_TIMEOUT_SEC ?? DEFAULT_HEARTBEAT_TIMEOUT_SEC);
     let changed = false;
     for (const t of tasks) if (t.status === "running" && t.heartbeat_at && now() - t.heartbeat_at > timeout) {
+      // Rewriting error on a spilled task must preserve its
+      // stored result/artifacts: hydrate this one payload first.
+      await this.hydratePayload(t);
       this.record(events, "task_requeued", t.id, t.claimed_by, { reason: "heartbeat_expired" });
       t.status = "pending"; t.error = "heartbeat expired, requeued"; t.claimed_by = "";
       t.heartbeat_at = 0; t.claim_id = ""; t.updated_at = now(); changed = true;
@@ -1755,13 +2042,16 @@ export class CoordinatorHub {
     return changed;
   }
   // Dependents of a failed/canceled task can never run: fail them transitively.
-  cascade(tasks, events, parentId) {
+  async cascade(tasks, events, parentId) {
     // input_required dependents fail too (Python parity): approving one
     // after its parent failed/canceled must not resurrect it to a
     // pending state the ready gate can never select.
     for (const t of tasks)
       if ((t.status === "pending" || t.status === "input_required") &&
           repairDependsOn(t.depends_on).includes(parentId)) {
+        // Same payload-preservation rule as reap: hydrate this
+        // dependent's spilled payload before rewriting its error.
+        await this.hydratePayload(t);
         t.status = "failed"; t.error = `dependency ${parentId} failed`;
         t.cascade_failed = true;
         // No executor, no notification owed: settled as notified
@@ -1775,7 +2065,7 @@ export class CoordinatorHub {
         t.input_request = null;
         this.record(events, "dependency_failed", t.id, "",
           { dependency: parentId, notification: "not_required" });
-        this.cascade(tasks, events, t.id);
+        await this.cascade(tasks, events, t.id);
       }
   }
   // Capability card: only fields actually provided overwrite the stored card,
@@ -2001,7 +2291,14 @@ export class CoordinatorHub {
         if (explicit) skipped[tid] = "limit";
         continue;
       }
-      const outcome = await this.notifyOnce(t);
+      // The webhook body reads result/error: hydrate this one
+      // spilled payload, then release it, so a bulk retry over
+      // many spilled results never holds them all at once. No
+      // channel configured needs no payload at all.
+      if (this.env.NOTIFY_WEBHOOK_URL) await this.hydratePayload(t);
+      let outcome;
+      try { outcome = await this.notifyOnce(t); }
+      finally { this.dehydratePayload(t); }
       if (outcome === "in_flight") {
         // Someone else is sending it right now: do not re-send,
         // but pending_count below still counts it as undelivered.
@@ -2282,8 +2579,12 @@ export class CoordinatorHub {
     // fail before it can be shrunk.
     const isStallMaintenance = req.method === "POST" &&
       url.pathname === "/api/maintenance/stalls";
-    if (!isStallMaintenance && this.reap(tasks, events))
+    if (!isStallMaintenance && await this.reap(tasks, events))
       await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
+    // Reads that return every task's result/error/artifacts
+    // hydrate spilled payloads (batched, <=128 keys per get);
+    // every other route leaves them as bare references.
+    const hydrateForRead = () => this.hydratePayloads(tasks);
     if (req.method === "GET" && url.pathname === "/api/workers") {
       const workers = await this.loadWorkers();
       return json({ workers: dispatchOrder(workers, tasks) });
@@ -2292,9 +2593,11 @@ export class CoordinatorHub {
       return json(TEMPLATES);
     }
     if (req.method === "GET" && url.pathname === "/api/tasks") {
+      await hydrateForRead();
       return json({ counts: counts(tasks), tasks: tasks.map(taskDict) });
     }
     if (req.method === "GET" && url.pathname === "/api/summary") {
+      await hydrateForRead();
       const workers = Object.values(await this.loadWorkers());
       return json({ version: VERSION, counts: counts(tasks), total: tasks.length,
         workers: { total: workers.length,
@@ -2313,6 +2616,7 @@ export class CoordinatorHub {
         markdown: markdown(tasks) });
     }
     if (req.method === "GET" && url.pathname === "/api/state") {
+      await hydrateForRead();
       const workers = await this.loadWorkers();
       return json({ version: VERSION, counts: counts(tasks),
         tasks: Object.fromEntries(tasks.map(t => [t.id, taskDict(t)])),
@@ -2321,6 +2625,7 @@ export class CoordinatorHub {
         events: events.slice(-100) });
     }
     if (req.method === "GET" && url.pathname === "/api/export.md") {
+      await hydrateForRead();
       return new Response(markdown(tasks), { headers: { ...SEC_HEADERS,
         "content-type": "text/markdown; charset=utf-8",
         "content-disposition": 'attachment; filename="muse-summary-report.md"' } });
@@ -2336,6 +2641,7 @@ export class CoordinatorHub {
       return json({ events: evs.slice(-limit) });
     }
     if (req.method === "GET" && url.pathname === "/") {
+      await hydrateForRead();
       const art = t => (t.artifacts || []).map(a =>
         /^https?:\/\//.test(a.url || "")
           ? `<a href="${esc(a.url)}">${esc(a.name)}</a>` : esc(a.name)).join(" ");
@@ -2466,6 +2772,8 @@ export class CoordinatorHub {
         // Persist tasks too so the legacy created_by migration (and any
         // other backfilled fields) lands with the dedup event.
         await this.saveTasksAndEvents(tasks, events);
+        // Envelope artifacts: hydrate only the replayed task.
+        await this.hydratePayload(existing);
         return json({ ...envelope(existing), deduplicated: true,
                       archived: false }, 200);
       }
@@ -2604,22 +2912,36 @@ export class CoordinatorHub {
       next.heartbeat_at = now(); next.updated_at = now();
       next.progress_ledger = { ...next.progress_ledger, stalled: false };
       this.record(events, "task_claimed", next.id, next.claimed_by);
+      // Upstream envelope: hydrate only the claimed task and
+      // its dependencies (batched), capture the envelope, then
+      // release the payloads so the commit below neither reads
+      // nor rewrites any other spilled payload.
+      const byId = new Map(tasks.map(t => [t.id, t]));
+      const upstream = (next.depends_on || [])
+        .map(id => byId.get(id)).filter(Boolean);
+      await this.hydratePayloads([next, ...upstream]);
+      const claimEnvelope = envelopeWithUpstream(next, tasks);
+      for (const t of [next, ...upstream]) this.dehydratePayload(t);
       // Card and lease commit atomically; a capacity refusal
       // discards both (the card never reaches storage).
       await this.saveTasksAndEvents(tasks, events, { workers });
-      return json(envelopeWithUpstream(next, tasks));
+      return json(claimEnvelope);
     }
     if (url.pathname === "/api/maintenance/archive" ||
         url.pathname === "/api/maintenance/unarchive" ||
-        url.pathname === "/api/maintenance/retry-notifications") {
+        url.pathname === "/api/maintenance/retry-notifications" ||
+        url.pathname === "/api/maintenance/rollback-payloads") {
       // Owner-authorized maintenance: archive/unarchive frees and
       // restores stored-task quota, retry-notifications re-sends
       // undelivered terminal notifications without re-executing
-      // tasks (see archiveTerminalTasks / unarchiveTasks /
-      // retryNotifications for the controlled rules; Python
-      // /api/maintenance/* interface). Same authorization as the
-      // stall maintenance scan and task creation: worker
-      // identities and, when an owner token is configured,
+      // tasks, rollback-payloads checks/converts spilled payloads
+      // back to the pre-spill inline format before a rollback
+      // (see archiveTerminalTasks / unarchiveTasks /
+      // retryNotifications / rollbackPayloads for the controlled
+      // rules; Python /api/maintenance/* interface). Same
+      // authorization as the stall maintenance scan and task
+      // creation: worker identities and, when an owner token is
+      // configured,
       // shared/anon callers are refused.
       if (!this.ownerAuthorized(principal))
         return json({ error: "owner token required" }, 403);
@@ -2633,6 +2955,16 @@ export class CoordinatorHub {
             await this.retryNotifications(tasks, events, limit, taskIds);
           return json({ ok: true, retried, delivered, settled, failed,
             skipped, pending_count: pending });
+        }
+        if (url.pathname ===
+            "/api/maintenance/rollback-payloads") {
+          if (body.convert != null &&
+              typeof body.convert !== "boolean")
+            return json({ error: "convert must be a boolean" }, 400);
+          const { status, body: report } =
+            await this.rollbackPayloads(tasks, events,
+                                        body.convert === true);
+          return json(report, status);
         }
         if (url.pathname === "/api/maintenance/archive") {
           // limit omitted or null: Python None -> default 1000
@@ -2712,7 +3044,7 @@ export class CoordinatorHub {
         t.status = "canceled"; t.claimed_by = ""; t.heartbeat_at = 0;
         t.claim_id = ""; t.finished_at = now(); t.updated_at = now();
         this.record(events, "task_canceled", t.id, "", {});
-        this.cascade(tasks, events, t.id);
+        await this.cascade(tasks, events, t.id);
         // Cancel (+cascade) is a recovery transition: it makes
         // tasks terminal/archivable, so it stays possible while
         // over budget (hard ceiling only).
@@ -2767,7 +3099,9 @@ export class CoordinatorHub {
           archivedTaskKey(body.task_id));
         if (archivedTask && archivedTask.id === body.task_id) {
           t = normalizeTask(archivedTask);
-          await this.hydratePayload(t);
+          // Only a result replay/notification reads the payload;
+          // claim/heartbeat/input on an archived task never do.
+          if (body.type === "result") await this.hydratePayload(t);
           isArchived = true;
         }
       }
@@ -2800,10 +3134,12 @@ export class CoordinatorHub {
                 Number.isFinite(body.progress.completion))
               prog.completion = Math.max(0, Math.min(100, body.progress.completion));
             if (typeof body.progress.next_action === "string")
-              // 500 chars, and JSON <=512 bytes so the transition
-              // reserve bound holds for escaped/control text too.
-              prog.next_action = capJsonBytes(
-                body.progress.next_action.slice(0, 500), 512);
+              // Shared two-hub rule (capNextAction): first 500
+              // Unicode code points, then JSON <=512 bytes, so
+              // the transition reserve bound holds for
+              // escaped/control text too.
+              prog.next_action = capNextAction(
+                body.progress.next_action);
             t.progress_ledger = { ...t.progress_ledger, ...prog };
           }
           if (t.progress_ledger.stalled)
@@ -2913,6 +3249,9 @@ export class CoordinatorHub {
           }
         }
       } else if (body.type === "result") {
+        // Artifact merge, result/error rewrite and the terminal
+        // notification all read this one task's payload.
+        await this.hydratePayload(t);
         const rawKey = String(body.idempotency_key || "");
         if (rawKey.length > 256)
           return json({ error: "idempotency_key too long" }, 400);
@@ -3007,7 +3346,8 @@ export class CoordinatorHub {
           this.record(events, ev, t.id, body.worker || "",
             { retries: t.retries, error: displayText(t.error),
               artifacts: (t.artifacts || []).length });
-          if (t.status === "failed") this.cascade(tasks, events, t.id);
+          if (t.status === "failed")
+            await this.cascade(tasks, events, t.id);
           if (t.status === "done" || t.status === "failed") {
             const workers = await this.loadWorkers();
             const w = workers[body.worker || ""];

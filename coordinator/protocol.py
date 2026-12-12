@@ -23,6 +23,38 @@ from .queue import (Task, TaskStatus, MAX_RETRIES, MAX_WORKERS,
 
 PROTOCOL_VERSION = 1
 MAX_RESULT_BYTES = 50000  # 50 KB; larger output travels as artifact reference
+# Heartbeat next_action, shared with the Worker: keep at most the
+# first 500 Unicode code points, then the longest prefix (again by
+# code points) whose JSON serialization fits in 512 bytes. The byte
+# cap is what the Worker's storage reserve needs; applying only the
+# code-point cap here kept e.g. 200 CJK characters (602 JSON bytes)
+# that the Worker truncated to 170, so the two ends stored
+# different prefixes of the same heartbeat.
+NEXT_ACTION_MAX_CODE_POINTS = 500
+NEXT_ACTION_MAX_JSON_BYTES = 512
+
+def _truncate_next_action(value):
+    """next_action under the shared code-point + JSON-byte caps."""
+    text = value[:NEXT_ACTION_MAX_CODE_POINTS]
+    # 2 bytes for the JSON quotes; each code point then costs its
+    # JSON-escaped UTF-8 length (json.dumps with ensure_ascii=False,
+    # matching JSON.stringify: only quotes, backslashes and control
+    # characters escape). A lone surrogate -- storable in a Python
+    # str from a crafted JSON payload -- serializes as \\uXXXX
+    # (6 bytes) in JSON.stringify but cannot UTF-8-encode here.
+    budget = NEXT_ACTION_MAX_JSON_BYTES - 2
+    kept = []
+    for char in text:
+        if 0xD800 <= ord(char) <= 0xDFFF:
+            cost = 6
+        else:
+            cost = len(json.dumps(char, ensure_ascii=False)
+                       .encode("utf-8")) - 2
+        if cost > budget:
+            break
+        budget -= cost
+        kept.append(char)
+    return "".join(kept)
 
 # Credential-shaped strings only: long token bodies, not the bare words
 # "password"/"bearer"/"token" in ordinary prose. Every unbounded
@@ -548,7 +580,7 @@ def _apply_message_locked(queue, msg, identity_limits=None):
                     merged["completion"] = max(0, min(100, comp))
                 nxt = progress.get("next_action")
                 if isinstance(nxt, str):
-                    merged["next_action"] = nxt[:500]
+                    merged["next_action"] = _truncate_next_action(nxt)
             merged["stalled"] = False
             t.progress_ledger = merged
     elif typ == "input_required":
