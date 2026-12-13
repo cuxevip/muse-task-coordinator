@@ -9250,3 +9250,87 @@ class TestCodeRabbitPR4Round22Python(unittest.TestCase):
             self.assertEqual(running.claim_id, "lease-nonce")
         finally:
             srv.shutdown(); srv.server_close()
+
+class TestCodeRabbitPR5Round1(unittest.TestCase):
+    OWNER = "owner-token-0123456789abcdef01234"
+    WIDE = "wide-token-0123456789abcdef012345"
+    def _srv(self, q, **kw):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv = ThreadingHTTPServer(("127.0.0.1", 0),
+                                  make_handler(q, **kw))
+        threading.Thread(target=srv.serve_forever,
+                         daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def _req(self, base, path, obj=None, token=""):
+        import json, urllib.request, urllib.error
+        data = json.dumps(obj).encode() if obj is not None else None
+        req = urllib.request.Request(base + path, data=data,
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": f"Bearer {token}"}
+                        if token else {})},
+            method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = r.read()
+                return r.status, json.loads(body) if body else None
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            return e.code, json.loads(body) if body else None
+    def test_meta_compact_json_byte_boundary(self):
+        # {"k":"a"*4088} is exactly 4096 compact bytes (Worker
+        # serializedBytes); default separators made it 4097.
+        q = TaskQueue()
+        w = q.register_worker("w", meta={"k": "a" * 4088})
+        self.assertEqual(w["meta"], {"k": "a" * 4088})
+        with self.assertRaises(ValueError):
+            q.register_worker("w", meta={"k": "a" * 4089})
+    def test_identity_ceiling_wider_than_card_caps(self):
+        caps = [f"cap-{i}" for i in range(70)] + ["x" * 200]
+        q = TaskQueue()
+        q.add("T", "p", required_capabilities=["cap-69"])
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            worker_tokens={"wide": {"token": self.WIDE,
+                                    "capabilities": caps}})
+        try:
+            # maintenance reachable, absent declaration claims
+            self.assertEqual(self._req(base,
+                "/api/maintenance/rollback-payloads", {},
+                self.OWNER)[0], 200)
+            code, env = self._req(base, "/api/claim", {}, self.WIDE)
+            self.assertEqual(code, 200)
+            self.assertEqual(env["task"]["title"], "T")
+            self.assertEqual(self._req(base, "/api/workers",
+                {"capabilities": caps}, self.WIDE)[0], 201)
+            # owner registering an over-cap card still refused
+            self.assertEqual(self._req(base, "/api/workers",
+                {"worker": "other", "capabilities": caps},
+                self.OWNER)[0], 400)
+        finally:
+            srv.shutdown()
+    def test_rate_limit_role_name_isolation(self):
+        import coordinator.web as web
+        q = TaskQueue()
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            worker_tokens={"owner": self.WIDE,
+                           "unauth": "unauth-token-0123456789abcdef012"})
+        old = web.RATE_LIMIT_PER_MIN
+        web.RATE_LIMIT_PER_MIN = 3
+        try:
+            for _ in range(3):
+                self.assertEqual(self._req(base, "/api/tasks",
+                    None, self.OWNER)[0], 200)
+            self.assertEqual(self._req(base, "/api/tasks",
+                None, self.OWNER)[0], 429)
+            # worker named "owner" keeps its own quota
+            self.assertEqual(self._req(base, "/api/workers",
+                {}, self.WIDE)[0], 201)
+            # exhaust the unauthenticated IP bucket
+            for _ in range(4):
+                self._req(base, "/api/tasks", None, "bad-token")
+            self.assertEqual(self._req(base, "/api/workers", {},
+                "unauth-token-0123456789abcdef012")[0], 201)
+        finally:
+            web.RATE_LIMIT_PER_MIN = old
+            srv.shutdown()

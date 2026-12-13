@@ -27,7 +27,7 @@ If a step needs my Cloudflare login or a confirmation click, stop and tell me wh
 ```text
 Deploy the Muse Task Coordinator hub to my VPS. Repo: https://github.com/jimu2000/muse-task-coordinator , guide: docs/VPS.en.md section 2.
 Requirements:
-1. Run the one-click script as root on the VPS: curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && less bootstrap.sh && sudo sh bootstrap.sh
+1. Run the one-click script as root on the VPS: curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && cat bootstrap.sh && sudo sh bootstrap.sh
    It installs deps, clones the source, generates a token, starts the systemd service, and health-checks it; rerunning updates in place and keeps the existing token and database.
 2. The generated COORDINATOR_TOKEN is shown once: remind me to save it in my password manager immediately, never forward it to other chats or commit it; keep /etc/muse-coordinator.env at mode 600.
 3. Verify: systemctl status muse-coordinator is healthy, curl http://127.0.0.1:9529/health responds, /api/tasks with the token returns JSON, without it returns 401.

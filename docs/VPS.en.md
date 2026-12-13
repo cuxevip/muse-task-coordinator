@@ -30,7 +30,7 @@ Prefer not to run commands yourself? Copy a [one-click deploy prompt for Muse](D
 One command as root on the VPS: installs git/python3, clones the source, generates a random token (shown once; save it in your password manager), installs and starts the systemd service, and health-checks it. Rerunning the same command updates in place; the existing token and database are kept:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && less bootstrap.sh && sudo sh bootstrap.sh
+curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && cat bootstrap.sh && sudo sh bootstrap.sh
 ```
 
 
@@ -207,6 +207,12 @@ docker compose -f deploy/docker-compose.yml exec -T \
   coordinator sh -s < deploy/backup_sqlite.sh
 docker compose -f deploy/docker-compose.yml cp \
   coordinator:/data/backups ./muse-coordinator-backups
+chmod 700 muse-coordinator-backups
+# After verifying the host copy (e.g. sha256sum
+# muse-coordinator-backups/*.db), delete the plaintext
+# snapshots from the service-writable volume
+docker compose -f deploy/docker-compose.yml exec -T coordinator \
+  sh -c 'test ! -L /data/backups && rm -f /data/backups/coordinator-*.db'
 ```
 
 The script uses Python's stdlib online backup API for a consistent snapshot, keeps 14 days by default (`BACKUP_KEEP_DAYS` adjusts this), and tightens backup permissions. Schedule it daily with cron or a systemd timer and copy backups off-host; a backup that only exists on the same machine is not a backup. Backups contain all task content: `chmod 700 muse-coordinator-backups` right after copying out, encrypt with `age`/`gpg` before off-host sync, and do not leave plaintext backups in the service-writable volume.

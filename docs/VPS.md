@@ -30,7 +30,7 @@ python3 -m unittest discover -s tests
 在 VPS 上以 root 运行一条命令即可：自动装 git/python3、克隆源码、生成随机令牌（只显示一次，请存入密码管理器）、安装并启动 systemd 服务、做健康检查。再次运行同一条命令即更新（拉最新代码、重装、重启），已有令牌与数据库不覆盖：
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && less bootstrap.sh && sudo sh bootstrap.sh
+curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && cat bootstrap.sh && sudo sh bootstrap.sh
 ```
 
 也可运行命令时用环境变量 COORDINATOR_TOKEN 预置自己的令牌（不要写进脚本或仓库）。脚本源码在 `deploy/bootstrap.sh` + `deploy/install.sh`，介意管道执行可先下载审阅再运行。部署后按下面「启动并验证」检查，并配 HTTPS 反向代理对外。
@@ -205,6 +205,11 @@ docker compose -f deploy/docker-compose.yml exec -T \
   coordinator sh -s < deploy/backup_sqlite.sh
 docker compose -f deploy/docker-compose.yml cp \
   coordinator:/data/backups ./muse-coordinator-backups
+chmod 700 muse-coordinator-backups
+# 核对宿主机副本完整（如 sha256sum muse-coordinator-backups/*.db）后，
+# 清掉卷内明文快照：服务可写卷里不留备份
+docker compose -f deploy/docker-compose.yml exec -T coordinator \
+  sh -c 'test ! -L /data/backups && rm -f /data/backups/coordinator-*.db'
 ```
 
 脚本用 Python 标准库在线备份 API 生成一致性快照，默认保留 14 天（`BACKUP_KEEP_DAYS` 可调），备份目录与文件权限收紧。建议用 cron 或 systemd timer 每日备份，并同步到异机；只备在本机不算备份。备份含全部任务内容：拷出后立刻 `chmod 700 muse-coordinator-backups`，异机同步前用 `age`/`gpg` 加密，不要把明文备份留在服务可写的卷里。

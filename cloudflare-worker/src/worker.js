@@ -440,22 +440,31 @@ function normalizeInputRequest(body) {
 // card's label keeps its exact old spelling too (recoverCaps
 // below), instead of either merging into the U+FFFD spelling.
 // Tokens never normalize.
-function normalizeCaps(caps) {
-  // Python parity: at most 64 labels, each <=128 chars. Unbounded
-  // caps/tools let one card approach the 1 MiB body cap and bloat
-  // the single workers value every claim rewrites.
+function normalizeCaps(caps, trustedCeiling = false) {
+  // Python parity: at most 64 labels, each <=128 Unicode code
+  // points (not UTF-16 units: 65 non-BMP chars are 65 code
+  // points). Unbounded caps/tools let one card approach the
+  // 1 MiB body cap and bloat the single workers value every
+  // claim rewrites. trustedCeiling is only for the operator's
+  // own identity configuration (COORDINATOR_WORKER_TOKENS):
+  // that list is trusted config, not request input, so the
+  // card caps must not make a pre-existing wider ceiling
+  // unparseable at upgrade (every route would throw before
+  // auth, maintenance included). Labels still normalize and
+  // dedupe exactly as declarations do; a declaration filtered
+  // to that ceiling is bounded by the config itself.
   if (typeof caps === "string") caps = caps.split(",");
   if (!Array.isArray(caps)) caps = [];
   const out = [], seen = new Set();
   for (const c of caps || []) {
     const v = sanitizeText(String(c).trim());
-    if (v.length > 128) {
+    if (!trustedCeiling && exceedsCodePoints(v, 128)) {
       const e = new Error("capability label too long"); e.status = 400;
       throw e;
     }
     if (v && !seen.has(v)) { seen.add(v); out.push(v); }
   }
-  if (out.length > 64) {
+  if (!trustedCeiling && out.length > 64) {
     const e = new Error("capabilities capped at 64 labels");
     e.status = 400; throw e;
   }
@@ -804,7 +813,7 @@ function quotaYieldReason(worker, task, workers, counts, identities) {
     // intersection keeps the two spellings distinct.
     const registered = recoverCaps(other.capabilities ?? []);
     const ceiling = spec?.capabilities == null ? null
-      : normalizeCaps(spec.capabilities);
+      : normalizeCaps(spec.capabilities, true);
     const caps = ceiling === null ? registered
       : registered.filter(c => ceiling.includes(c));
     if (!hasLegacyCapabilityLabel(task) &&
@@ -1208,11 +1217,26 @@ function markdownTaskLines(t) {
       : t.status === "input_required" ? `等待输入: ${displayText(t.input_request)}`
       : displayText(effectiveError(t) || t.status))];
   for (const a of t.artifacts || []) {
+    // Python summary parity: the name sits inside [..](..) on
+    // one line, so control chars (newlines included) fold to a
+    // space; an http(s) URL percent-encodes every char that
+    // could break out of the link destination, controls too.
+    const name = mdEscape(String(a.name ?? "")
+      .replace(/[\x00-\x1f\x7f]+/g, " "));
     const url = String(a.url || "");
-    if (/^https?:\/\//.test(url))
-      lines.push(`- 产物: [${mdEscape(a.name)}](${url.replaceAll(" ", "%20").replaceAll("(", "%28").replaceAll(")", "%29").replaceAll("<", "%3C").replaceAll(">", "%3E")})`);
-    else
-      lines.push(`- 产物: ${mdEscape(a.name)}` + (url ? ` (${mdEscape(url)})` : ""));
+    if (/^https?:\/\//.test(url)) {
+      const safe = url.replaceAll(" ", "%20")
+        .replaceAll("(", "%28").replaceAll(")", "%29")
+        .replaceAll("<", "%3C").replaceAll(">", "%3E")
+        .replaceAll("[", "%5B").replaceAll("]", "%5D")
+        .replaceAll("\\", "%5C").replaceAll("\r", "%0D")
+        .replaceAll("\n", "%0A").replaceAll("\t", "%09")
+        .replace(/[\x00-\x1f\x7f]/g,
+          c => "%" + c.charCodeAt(0).toString(16)
+            .toUpperCase().padStart(2, "0"));
+      lines.push(`- 产物: [${name}](${safe})`);
+    } else
+      lines.push(`- 产物: ${name}` + (url ? ` (${mdEscape(url)})` : ""));
   }
   lines.push("");
   return lines;
@@ -1287,7 +1311,7 @@ function parseWorkerTokens(raw) {
         return { identities: {}, configured: true, error: `worker ${name}: capabilities must be a list` };
       // Ceiling labels normalize like declarations (normalizeCaps
       // sanitizes lone surrogates); the token above never does.
-      caps = normalizeCaps(caps);
+      caps = normalizeCaps(caps, true);
     }
     const mc = spec.max_concurrency ?? null;
     if (mc != null && (!Number.isInteger(mc) || mc < 1 || mc > 32))
@@ -2191,11 +2215,17 @@ export class CoordinatorHub {
   // in one persist (chunked transaction past 128 entries).
   async archiveTerminalTasks(tasks, events, limit, taskIds) {
     const explicit = taskIds != null;
-    let notifiedIds = new Set();
+    let confirmedIds = new Set(), unconfirmedIds = new Set();
+    let recoveryIds = new Set();
     if (typeof this.state.storage.list === "function") {
       const notified = await this.state.storage.list({ prefix: "notified:" });
-      notifiedIds = new Set([...notified.keys()]
-        .map(k => k.slice("notified:".length)));
+      for (const [k, rec] of notified)
+        (rec?.confirmed === true ? confirmedIds : unconfirmedIds)
+          .add(k.slice("notified:".length));
+      recoveryIds = new Set(
+        [...(await this.state.storage.list(
+          { prefix: "notification-recovery:" })).keys()]
+          .map(k => k.slice("notification-recovery:".length)));
     }
     const byId = new Map(tasks.map(t => [t.id, t]));
     const candidateIds = explicit
@@ -2216,14 +2246,23 @@ export class CoordinatorHub {
         // stored fields, so no trace-event evidence is consulted
         // here (events expire under retention pruning).
         const cascadeFailed = t.status === "failed" && t.cascade_failed;
-        // Settled = notified flag or the notified:<id> delivery
-        // record. A recovery-pending flag left in the stored
-        // snapshot from before delivery does not unsettle it
-        // (delivery is recorded outside the tasks snapshot, so
-        // the flag there can lag); it only blocks while the
-        // notification is genuinely undelivered.
-        const settled = t.notified || notifiedIds.has(tid);
+        // Settled = a confirmed delivery record, or the
+        // notified flag with no contrary record. A legacy
+        // unconfirmed attempt record (pre-confirmation code
+        // wrote it after ANY attempt) proves no delivery: it
+        // blocks archiving until receiver reconciliation and
+        // an explicit resend settle it, exactly like a
+        // recovery record (known-undelivered) does -- archiving
+        // either would strand the obligation outside the
+        // pending/unconfirmed inventories. A recovery-pending
+        // flag left in the stored snapshot from before a
+        // confirmed delivery does not unsettle it.
+        const settled = confirmedIds.has(tid) ||
+          (t.notified && !unconfirmedIds.has(tid) &&
+           !recoveryIds.has(tid));
         if ((!settled && !cascadeFailed) ||
+            (!confirmedIds.has(tid) &&
+             (unconfirmedIds.has(tid) || recoveryIds.has(tid))) ||
             (t.notification_recovery_pending && !settled) ||
             this._notifyClaims.has(tid))
           return "notification_pending";
@@ -2754,10 +2793,12 @@ export class CoordinatorHub {
   // missing/corrupt/orphan or still-unconverted payload (or
   // any other blocker) never qualifies for that exception.
   // The report also inventories pending_notification_task_ids:
-  // active done/failed tasks whose terminal notification is
-  // still undelivered, oldest first -- the same set
-  // retry-notifications counts as pending, in-progress sends
-  // included. Enumerating it is read-only: this route runs
+  // done/failed tasks whose terminal notification is still
+  // undelivered, oldest first, in-progress sends included --
+  // active ones (the set retry-notifications counts as
+  // pending) plus archived legacy ones archived before
+  // unconfirmed/recovery records blocked archiving, which stay
+  // explicitly resendable by id. Enumerating it is read-only: this route runs
   // before the generic lease reap, claims/sends nothing, and
   // exists so the operator can record the list and re-send in
   // subrequest-limit batches of explicit task_ids instead of
@@ -2795,6 +2836,7 @@ export class CoordinatorHub {
         carriersOf(t.idempotency_key).active.push(t.id);
     const archivedKeyed = [];  // {id, key}, scan order
     const archivedDoneIds = [];  // potential dependency parents
+    const archivedTerminal = [];  // notification inventory (light)
     const archivedListOk = await this.scanStoragePrefix(
       "archived:", 1, async (key, body) => {
         if (!body || body.id !== key.slice("archived:".length))
@@ -2804,6 +2846,14 @@ export class CoordinatorHub {
           spilledArchived++;
         }
         if (body.status === "done") archivedDoneIds.push(body.id);
+        if (body.status === "done" || body.status === "failed")
+          archivedTerminal.push({ id: body.id, status: body.status,
+            finished_at: body.finished_at,
+            created_at: body.created_at,
+            notified: !!body.notified,
+            cascade_failed: !!body.cascade_failed,
+            notification_recovery_pending:
+              !!body.notification_recovery_pending });
         if (typeof body.idempotency_key === "string" &&
             body.idempotency_key) {
           carriersOf(body.idempotency_key).archived.push(body.id);
@@ -2879,17 +2929,37 @@ export class CoordinatorHub {
         recoveryIds.add(
           key.slice("notification-recovery:".length));
       });
-    const pendingNotificationTaskIds = tasks
-      .filter(t => t &&
-        (t.status === "done" || t.status === "failed") &&
-        !t.notified && !notifiedIds.has(t.id) &&
+    // Known-undelivered = no confirmed record and (a recovery
+    // record -- a failed send, including a failed explicit
+    // resend of a legacy attempt, whose recovery record
+    // overrides the attempt record -- or no attempt record at
+    // all with the notified flag clear). A legacy attempt with
+    // no recovery record is unconfirmed (below), never pending.
+    // Archived terminal tasks ride the same inventory: one
+    // archived before unconfirmed/recovery blocked archiving
+    // must not drop out of reconciliation. Same-id active copy
+    // wins (one task, listed once).
+    const confirmedIds = new Set([...notifiedIds]
+      .filter(id => !unconfirmedIds.has(id)));
+    const inventoryById = new Map();
+    for (const t of archivedTerminal) inventoryById.set(t.id, t);
+    for (const t of tasks)
+      if (t && (t.status === "done" || t.status === "failed"))
+        inventoryById.set(t.id, t);
+    const inventory = [...inventoryById.values()];
+    const byFinished = (a, b) =>
+      ((a.finished_at || a.created_at) -
+       (b.finished_at || b.created_at)) ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const pendingNotificationTaskIds = inventory
+      .filter(t =>
+        !confirmedIds.has(t.id) &&
+        (recoveryIds.has(t.id) ||
+         (!t.notified && !unconfirmedIds.has(t.id))) &&
         !(t.cascade_failed &&
           !t.notification_recovery_pending &&
           !recoveryIds.has(t.id)))
-      .sort((a, b) =>
-        ((a.finished_at || a.created_at) -
-         (b.finished_at || b.created_at)) ||
-        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .sort(byFinished)
       .map(t => t.id);
     const missing = [], corrupt = [], archivedOverLimit = [];
     let inlinedActiveBytes = storageTasksBytes(tasks);
@@ -2951,16 +3021,18 @@ export class CoordinatorHub {
     const archivedDependencyParentTaskIds = archivedListOk
       ? [...new Set(archivedDoneIds)]
           .filter(id => !activeIds.has(id)) : null;
+    // Unconfirmed = legacy attempt, no recovery record yet:
+    // delivery unknown, reconcile with the receiver and resend
+    // only confirmed-undelivered ids explicitly. Once an
+    // explicit resend fails, the recovery record moves the
+    // task to pending above. Archived bodies included.
     const unconfirmedNotificationTaskIds =
-      notifiedListOk ? tasks
-        .filter(t => t &&
-          (t.status === "done" || t.status === "failed") &&
-          unconfirmedIds.has(t.id))
-        .sort((a, b) =>
-          ((a.finished_at || a.created_at) -
-           (b.finished_at || b.created_at)) ||
-          (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-        .map(t => t.id) : null;
+      notifiedListOk && recoveryListOk && archivedListOk
+        ? inventory
+          .filter(t => unconfirmedIds.has(t.id) &&
+            !recoveryIds.has(t.id))
+          .sort(byFinished)
+          .map(t => t.id) : null;
     const rollbackWarnings = [];
     if (archivedListOk && archivedCreateKeyTaskIds.length)
       rollbackWarnings.push("archived_create_keys_present");
@@ -3000,7 +3072,7 @@ export class CoordinatorHub {
       // enumerated: a partial list must never pose as the
       // complete manual re-send inventory.
       pending_notification_task_ids:
-        notifiedListOk && recoveryListOk
+        notifiedListOk && recoveryListOk && archivedListOk
           ? pendingNotificationTaskIds : null,
       // Python parity field: delivery here is recorded in the
       // notified:<id> record itself, so there is no delivered-
@@ -3208,7 +3280,8 @@ export class CoordinatorHub {
   }
   // Capability card: only fields actually provided overwrite the stored card,
   // so a bare claim never resets a registered max_concurrency / tools / tier.
-  async register(name, card, events, updateCard = true) {
+  async register(name, card, events, updateCard = true,
+                 trustedCaps = false) {
     if (!validWorkerName(name)) {
       const e = new Error("worker name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}");
       e.status = 400; throw e;
@@ -3230,7 +3303,7 @@ export class CoordinatorHub {
     // the registered card -- an explicit [] would erase it.
     if (updateCard) {
       const caps = card.capabilities ?? card.caps;
-      if (caps != null) w.capabilities = normalizeCaps(caps);
+      if (caps != null) w.capabilities = normalizeCaps(caps, trustedCaps);
       if (card.tools != null) w.tools = normalizeCaps(card.tools);
       for (const f of ["model_tier", "cost_level"])
         if (card[f] != null) {
@@ -3242,7 +3315,7 @@ export class CoordinatorHub {
             e.status = 400; throw e;
           }
           const text = sanitizeText(String(card[f]));
-          if (text.length > 64) {
+          if (exceedsCodePoints(text, 64)) {
             const e = new Error(`${f} must be text <= 64 chars`);
             e.status = 400; throw e;
           }
@@ -3321,7 +3394,7 @@ export class CoordinatorHub {
       // the same way when its notifier has no channels) -- archive
       // maintenance must not retain the task forever.
       const existing = await this.state.storage.get(key);
-      if (!existing || (force && existing.confirmed !== true))
+      if (!existing || existing.confirmed !== true)
         await this.state.storage.put(key,
           { task_id: task.id, ts: now(), confirmed: true });
       task.notified = true;
@@ -3337,26 +3410,30 @@ export class CoordinatorHub {
       task.notification_recovery_pending = false;
       return "settled";
     }
-    if (existing && !force) {
-      // Legacy attempt record (see rollbackPayloadCheck): not
-      // proof of delivery, but a replay must not resend it
-      // indiscriminately either -- only an explicit owner
-      // retry (force, after receiver reconciliation) does.
-      task.notified = true;
-      task.notification_recovery_pending = false;
-      return "settled";
-    }
-    if (task.notified && !existing) return "settled";
     if (this._notifyClaims.has(task.id)) return "in_flight";
     // Replay cooldown: a failing webhook must not be re-POSTed on
     // every executor replay (amplification). Owner retry passes
     // force=true; first attempt (no recovery record) always sends.
     const rec = await this.state.storage.get(
       "notification-recovery:" + task.id);
+    if (existing && !force && !rec) {
+      // Legacy attempt record (see rollbackPayloadCheck): not
+      // proof of delivery, but a replay must not resend it
+      // indiscriminately either -- only an explicit owner
+      // retry (force, after receiver reconciliation) does. A
+      // recovery record beside it means a send is already
+      // known to have failed: that is pending, and a replay
+      // re-triggers it like any undelivered notification.
+      task.notified = true;
+      task.notification_recovery_pending = false;
+      return "settled";
+    }
+    if (task.notified && !existing && !rec) return "settled";
     const priorAttempts = rec?.attempts || 0;
     if (!force) {
       if (rec && priorAttempts >= 3 && Number.isFinite(rec.ts) &&
           now() - rec.ts < 60) {
+        task.notified = false;
         task.notification_recovery_pending = true;
         return "failed";
       }
@@ -3387,17 +3464,38 @@ export class CoordinatorHub {
     this._notifyClaims.add(task.id);
     try {
       if (!await this.notify(task)) {
-        // Undelivered: write no notified record and keep the flag
-        // clear, so archive maintenance retains the task; leave a
-        // recovery record (outside the tasks snapshot, so no
-        // stale overwrite) so the executor's replay -- keyed or
-        // not -- re-triggers delivery.
+        // Undelivered: keep the flag clear, so archive
+        // maintenance retains the task; leave a recovery record
+        // (outside the tasks snapshot, so no stale overwrite)
+        // so the executor's replay -- keyed or not --
+        // re-triggers delivery. A legacy unconfirmed attempt
+        // record is revoked in the same commit: left in place,
+        // later reads/archive/rollback would treat the attempt
+        // as settled again. The revocation re-checks inside
+        // the transaction so a concurrent confirmed delivery
+        // is never deleted; consumers also let the recovery
+        // record override a legacy record that predates this
+        // revocation.
         task.notified = false;
         task.notification_recovery_pending = true;
-        await this.state.storage.put(
-          "notification-recovery:" + task.id,
-          { task_id: task.id, ts: now(),
-            attempts: priorAttempts + 1 });
+        const recovery = { task_id: task.id, ts: now(),
+          attempts: priorAttempts + 1 };
+        if (typeof this.state.storage.transaction === "function")
+          await this.state.storage.transaction(async txn => {
+            const current = await txn.get(key);
+            if (current && current.confirmed !== true)
+              await txn.delete(key);
+            await txn.put("notification-recovery:" + task.id,
+                          recovery);
+          });
+        else {
+          const current = await this.state.storage.get(key);
+          if (current && current.confirmed !== true &&
+              typeof this.state.storage.delete === "function")
+            await this.state.storage.delete(key);
+          await this.state.storage.put(
+            "notification-recovery:" + task.id, recovery);
+        }
         return "failed";
       }
       task.notified = true;
@@ -3468,10 +3566,16 @@ export class CoordinatorHub {
       // when the owner names the task explicitly (after
       // receiver reconciliation); a bulk retry never resends
       // it indiscriminately and pending_count excludes it.
+      // Once a recovery record stands beside it, a send is
+      // known to have failed: that is ordinary pending, bulk
+      // included, whatever the snapshot flag says.
       if (t.cascade_failed && !t.notification_recovery_pending &&
           !recoveryIds.has(t.id) && !unconfirmedIds.has(t.id))
         return "notification_not_required";
       if (this._notifyClaims.has(t.id)) return "in_progress";
+      if (recoveryIds.has(t.id) &&
+          !(notifiedIds.has(t.id) && !unconfirmedIds.has(t.id)))
+        return null;
       if (unconfirmedIds.has(t.id))
         return explicit ? null : "already_notified";
       if (t.notified || notifiedIds.has(t.id)) return "already_notified";
@@ -3490,14 +3594,31 @@ export class CoordinatorHub {
     // against a fresh re-read -- never by writing this snapshot.
     const outcomes = [];  // {tid, outcome, claimedBy, trace}
     for (const tid of candidateIds) {
-      const t = byId.get(tid);
-      if (!t) {
-        if (explicit)
-          skipped[tid] = await this.state.storage.get(archivedMetaKey(tid)) ||
-              await this.state.storage.get(archivedTaskKey(tid))
+      let t = byId.get(tid);
+      if (!t && explicit) {
+        // Archived legacy task with an unsettled notification
+        // (archived before unconfirmed/recovery records blocked
+        // archiving): still explicitly resendable by id, so
+        // the rollback inventory is actionable. The delivery/
+        // recovery records are the authority; the archived
+        // body itself is not rewritten. A settled archived
+        // task keeps the plain "archived" skip.
+        const body = await this.state.storage.get(
+          archivedTaskKey(tid));
+        if (body && body.id === tid &&
+            (body.status === "done" || body.status === "failed") &&
+            !(notifiedIds.has(tid) && !unconfirmedIds.has(tid)) &&
+            (unconfirmedIds.has(tid) || recoveryIds.has(tid) ||
+             !body.notified))
+          t = normalizeTask(body);
+        else {
+          skipped[tid] = await this.state.storage.get(
+              archivedMetaKey(tid)) || body
             ? "archived" : "not_found";
-        continue;
+          continue;
+        }
       }
+      if (!t) continue;
       const reason = skipReasonOf(t);
       if (reason) {
         if (explicit) skipped[tid] = reason;
@@ -3543,11 +3664,15 @@ export class CoordinatorHub {
       if (outcome === "delivered") {
         delivered.push(tid);
         notifiedIds.add(tid);
+        unconfirmedIds.delete(tid);
+        recoveryIds.delete(tid);
       } else if (outcome === "settled") {
         // No channel configured: cleared without sending, never
         // reported as delivered (Python interface parity).
         settled.push(tid);
         notifiedIds.add(tid);
+        unconfirmedIds.delete(tid);
+        recoveryIds.delete(tid);
       } else {
         failed.push(tid);
         recoveryIds.add(tid);
@@ -3566,7 +3691,9 @@ export class CoordinatorHub {
     // not to re-send, never a reason to stop counting.
     const isPending = (t) =>
       (t.status === "done" || t.status === "failed") &&
-      !t.notified && !notifiedIds.has(t.id) &&
+      !(notifiedIds.has(t.id) && !unconfirmedIds.has(t.id)) &&
+      (recoveryIds.has(t.id) ||
+       (!t.notified && !unconfirmedIds.has(t.id))) &&
       !(t.cascade_failed && !t.notification_recovery_pending &&
         !recoveryIds.has(t.id));
     if (!outcomes.length)
@@ -3602,8 +3729,10 @@ export class CoordinatorHub {
           // never unset a confirmed notification. A legacy
           // unconfirmed record is not that delivery: our
           // failed explicit resend makes it known-undelivered.
-          if (unconfirmedIds.has(tid) ||
-              (!t.notified && !notifiedIds.has(tid))) {
+          if (!(notifiedIds.has(tid) &&
+                !unconfirmedIds.has(tid)) &&
+              (recoveryIds.has(tid) || unconfirmedIds.has(tid) ||
+               !t.notified)) {
             t.notified = false;
             t.notification_recovery_pending = true;
             notifiedIds.delete(tid);
@@ -3696,7 +3825,10 @@ export class CoordinatorHub {
   }
   rateLimited(principal, req, create = false) {
     const ip = req.headers.get("cf-connecting-ip") || "";
-    const who = principal.name || principal.role;
+    // Role AND bound name: a worker literally named "owner" (or
+    // "shared"/"unauth") must not share the owner/shared/
+    // unauthenticated bucket and burn its quota (Python parity).
+    const who = `${principal.role}|${principal.name || ""}`;
     const nowMs = Date.now();
     const check = (key, limit) => {
       const hits = (this._rate.get(key) || []).filter(t => nowMs - t < 60000);
@@ -3714,6 +3846,14 @@ export class CoordinatorHub {
     if (create && check(`create|principal|${who}`,
                          RATE_LIMIT_CREATE_PER_MIN)) return true;
     return create && check(`create|${who}|${ip}`, RATE_LIMIT_CREATE_PER_MIN);
+  }
+  // A worker declaration already filtered to (or stamped from)
+  // its configured ceiling is bounded by trusted config, so
+  // the request-card caps do not apply to it (see
+  // normalizeCaps); every other declaration stays capped.
+  trustedCaps(principal, cfg) {
+    return principal.role === "worker" &&
+      cfg.identities[principal.name]?.capabilities != null;
   }
   identityGate(principal, cfg, body) {
     // Worker token: may omit worker (filled from token), never name
@@ -3733,7 +3873,7 @@ export class CoordinatorHub {
       // declaration and strand the claim. An explicit empty
       // list stays empty (no fallback below); the token itself
       // is never normalized.
-      const ceiling = normalizeCaps(spec.capabilities);
+      const ceiling = normalizeCaps(spec.capabilities, true);
       for (const field of ["capabilities", "caps"]) {
         if (body[field] != null) {
           const declared = typeof body[field] === "string"
@@ -3766,6 +3906,11 @@ export class CoordinatorHub {
                       recovery: e.recovery, bytes: e.bytes,
                       budget_bytes: e.budgetBytes,
                       reserved_bytes: e.reservedBytes || 0 }, 507);
+      // Input-validation refusals carry .status (e.g. an
+      // over-long capability label on create/claim, where the
+      // normalizeCaps call has no local try): answer the
+      // controlled JSON error, never an unhandled throw.
+      if (e?.status) return json({ error: e.message }, e.status);
       throw e;
     }
   }
@@ -3878,18 +4023,29 @@ export class CoordinatorHub {
           (k.startsWith("notified:") ? notified : recovery).set(k, v);
       }
       for (const t of tasks) {
-        if (notified.has("notified:" + t.id)) {
-          // Delivery record is authoritative: a recovery-pending
-          // flag left in the stored snapshot from before delivery
-          // (the executor's replay writes the record and deletes
-          // the recovery record without re-saving the tasks array)
-          // must not contradict it in outputs.
+        const rec = notified.get("notified:" + t.id);
+        if (rec?.confirmed === true) {
+          // Confirmed delivery record is authoritative: a
+          // recovery-pending flag left in the stored snapshot
+          // from before delivery (the executor's replay writes
+          // the record and deletes the recovery record without
+          // re-saving the tasks array) must not contradict it.
+          t.notified = true;
+          t.notification_recovery_pending = false;
+        } else if (recovery.has("notification-recovery:" + t.id)) {
+          // Known-undelivered: the recovery record overrides a
+          // legacy unconfirmed attempt record and any lagging
+          // notified flag in the snapshot.
+          t.notified = false;
+          t.notification_recovery_pending = true;
+        } else if (rec) {
+          // Legacy attempt, delivery unknown (unconfirmed
+          // inventory): keep the historical notified reading
+          // until reconciliation/explicit resend settles it.
           t.notified = true;
           t.notification_recovery_pending = false;
         } else if (t.notified) {
           t.notification_recovery_pending = false;
-        } else if (recovery.has("notification-recovery:" + t.id)) {
-          t.notification_recovery_pending = true;
         }
       }
     }
@@ -4054,7 +4210,8 @@ export class CoordinatorHub {
         return json({ error: "worker card appears to contain a credential; redact it" }, 422);
       let registered;
       try {
-        registered = await this.register(body.worker || "anon", body, events);
+        registered = await this.register(body.worker || "anon", body,
+          events, true, this.trustedCaps(principal, cfg));
       } catch (e) {
         if (e.status) return json({ error: e.message }, e.status);
         throw e;
@@ -4285,7 +4442,8 @@ export class CoordinatorHub {
       let w, workers;
       try {
         ({ card: w, workers } =
-          await this.register(worker, card, events));  // card fields optional
+          await this.register(worker, card, events, true,
+            this.trustedCaps(principal, cfg)));  // card fields optional
       } catch (e) {
         if (e.status) return json({ error: e.message }, e.status);
         throw e;
@@ -4297,7 +4455,8 @@ export class CoordinatorHub {
       // stored-card fallback keeps its exact labels, so a
       // legacy lone-surrogate card cannot claim a U+FFFD task.
       const capsSet = new Set(caps == null
-        ? recoverCaps(w.capabilities) : normalizeCaps(caps));
+        ? recoverCaps(w.capabilities)
+        : normalizeCaps(caps, this.trustedCaps(principal, cfg)));
       const identityCap = cfg.identities[w.name]?.max_concurrency;
       const effectiveMaxConcurrency = Math.min(w.max_concurrency,
         requestedCap, identityCap ?? Infinity);
@@ -4517,8 +4676,12 @@ export class CoordinatorHub {
           const { delivered, settled, failed, retried, skipped,
                   pending } =
             await this.retryNotifications(tasks, events, limit, taskIds);
+          // persistence_pending: Python parity field. Delivery
+          // here is recorded in the notified:<id> record itself,
+          // so nothing delivered is ever awaiting a flush.
           return json({ ok: true, retried, delivered, settled, failed,
-            skipped, pending_count: pending });
+            skipped, persistence_pending: [],
+            pending_count: pending });
         }
         if (url.pathname ===
             "/api/maintenance/rollback-payloads") {
@@ -4800,7 +4963,9 @@ export class CoordinatorHub {
           // task (Python claim_task parity).
           const declaredCaps = body.capabilities ?? body.caps;
           const caps = declaredCaps == null
-            ? recoverCaps(w.capabilities) : normalizeCaps(declaredCaps);
+            ? recoverCaps(w.capabilities)
+            : normalizeCaps(declaredCaps,
+                this.trustedCaps(principal, cfg));
           // Server-side ceiling: a direct claim only reads the card
           // (register updateCard=false), so the identityGate-clamped
           // body.max_concurrency never lands on it and a stale or
@@ -4952,16 +5117,26 @@ export class CoordinatorHub {
         // original result carried no key to replay, while a
         // legacy terminal task with no such evidence keeps the
         // usual 409 (claimed_by alone proves nothing).
+        const notifiedRecord = await this.state.storage.get(
+          "notified:" + t.id);
+        const recoveryRecord = await this.state.storage.get(
+          "notification-recovery:" + t.id);
         const notificationRecovery =
           (t.status === "done" || t.status === "failed") &&
-          !t.notified && !!body.worker &&
+          !!body.worker &&
           body.worker === t.claimed_by &&
           this.notificationResendAuthorized(principal, t,
                                             body.worker) &&
-          !await this.state.storage.get("notified:" + t.id) &&
-          (t.notification_recovery_pending ||
-           await this.state.storage.get(
-             "notification-recovery:" + t.id));
+          notifiedRecord?.confirmed !== true &&
+          // Known-undelivered evidence: a recovery record
+          // (which also overrides a legacy attempt record and
+          // a lagging notified flag), or the snapshot marker
+          // with no attempt record at all. A legacy attempt
+          // alone is unknown delivery: no indiscriminate
+          // executor resend, owner explicit retry only.
+          (!!recoveryRecord ||
+           (!t.notified && !notifiedRecord &&
+            t.notification_recovery_pending));
         if (notificationRecovery &&
             !(key && (scopedReplay || legacyRecovery))) {
           deduplicated = true;

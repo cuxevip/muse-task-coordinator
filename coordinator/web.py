@@ -314,7 +314,10 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             return not owner_token
         def _rate_limited(self, principal, create=False):
             ip = self.client_address[0] if self.client_address else ""
-            who = principal[1] or principal[0]
+            # Role AND bound name: a worker literally named
+            # "owner" (or "shared"/"unauth") must not share the
+            # owner/shared/unauthenticated bucket (Worker parity).
+            who = f"{principal[0]}|{principal[1]}"
             # Principal bucket is the binding one: rotating egress IPs
             # must not mint fresh allowance. IP bucket stays as aux.
             if not rate_ok(f"principal|{who}", RATE_LIMIT_PER_MIN):
@@ -565,7 +568,11 @@ async function exportMarkdown() {{
                         weekly_free_quota_percent=body.get(
                             "weekly_free_quota_percent"),
                         weekly_free_quota_resets_at=body.get(
-                            "weekly_free_quota_resets_at"))
+                            "weekly_free_quota_resets_at"),
+                        capabilities_trusted=(
+                            principal[0] == "worker" and
+                            identities[principal[1]].get(
+                                "capabilities") is not None))
                 except (ValueError, TypeError) as e:
                     return self._send(400, dumps_js_json({"error": str(e)}))
                 persist(); self._send(201, dumps_js_json(w, ensure_ascii=False))
@@ -665,7 +672,11 @@ async function exportMarkdown() {{
                         weekly_free_quota_percent=body.get(
                             "weekly_free_quota_percent"),
                         weekly_free_quota_resets_at=body.get(
-                            "weekly_free_quota_resets_at"))
+                            "weekly_free_quota_resets_at"),
+                        capabilities_trusted=(
+                            principal[0] == "worker" and
+                            identities[principal[1]].get(
+                                "capabilities") is not None))
                 except (ValueError, TypeError) as e:
                     return self._send(400, dumps_js_json({"error": str(e)}))
                 # Capacity check + selection + claim are one atomic

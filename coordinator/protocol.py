@@ -25,7 +25,8 @@ from .queue import (Task, TaskStatus, MAX_RETRIES, MAX_WORKERS,
                     validate_idempotency_key, _metered_json_bytes,
                     normalize_lone_surrogates, sanitize_text_value,
                     normalize_json_value, normalize_js_number,
-                    dumps_js_json, _deepcopy_value)
+                    dumps_js_json, _deepcopy_value,
+                    _ceiling_bound_capabilities)
 
 PROTOCOL_VERSION = 1
 MAX_RESULT_BYTES = 50000  # 50 KB; larger output travels as artifact reference
@@ -706,7 +707,12 @@ def _apply_message_locked(queue, msg, identity_limits=None,
                               weekly_free_quota_percent=msg.get(
                                   "weekly_free_quota_percent"),
                               weekly_free_quota_resets_at=msg.get(
-                                  "weekly_free_quota_resets_at"))
+                                  "weekly_free_quota_resets_at"),
+                              capabilities_trusted=
+                              _ceiling_bound_capabilities(
+                                  msg.get("capabilities"),
+                                  msg.get("worker","anon"),
+                                  identity_limits))
         return None, False, False
     t = queue.get(msg.get("task_id", ""))
     if t is None:

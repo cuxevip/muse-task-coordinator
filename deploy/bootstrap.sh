@@ -2,7 +2,7 @@
 # Muse Task Coordinator — VPS 一键自动部署 / 更新（Debian/Ubuntu）
 #
 # 一键安装（在 VPS 上以 root 执行）：
-#   curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && less bootstrap.sh && sudo sh bootstrap.sh
+#   curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && cat bootstrap.sh && sudo sh bootstrap.sh
 # 再次运行同一条命令即为更新（git pull + 重装程序文件 + 重启 + 健康检查），
 # 已有令牌与数据库不会被覆盖。
 #

@@ -1548,10 +1548,16 @@ def merge_artifacts(existing, new):
         raise ValueError("artifacts capped at 100 references")
     return out
 
-def _normalize_capabilities(caps, recover=False):
+def _normalize_capabilities(caps, recover=False, trusted_ceiling=False):
     """-> (deduped labels, dropped_over_cap_count). recover=True is
     the legacy-DB path: over-cap labels truncate, over-long labels
-    clip, instead of blocking startup (see _normalize_artifacts)."""
+    clip, instead of blocking startup (see _normalize_artifacts).
+    trusted_ceiling=True is only for a declaration already
+    filtered to (or stamped from) the operator's own identity
+    configuration: that ceiling is trusted config, not request
+    input, so the 64x128 card caps must not make a pre-existing
+    wider ceiling unusable at upgrade. Labels still normalize
+    and dedupe exactly as declarations do."""
     if isinstance(caps, str): caps=caps.split(",")
     if caps is not None and not isinstance(caps, (list, tuple, set)):
         if recover: return [], 0
@@ -1561,20 +1567,37 @@ def _normalize_capabilities(caps, recover=False):
         # Same FFFD rule on both sides of the gate (requirement and
         # worker declaration), so matching semantics are unchanged.
         c=normalize_lone_surrogates(_js_string(c).strip())
-        if len(c) > 128:
+        if len(c) > 128 and not trusted_ceiling:
             if not recover:
                 raise ValueError("capability label too long")
             c=c[:128]
         if c and c not in seen: seen.add(c); out.append(c)
-    if len(out) > MAX_CAPABILITIES:
+    if len(out) > MAX_CAPABILITIES and not trusted_ceiling:
         if not recover:
             raise ValueError("capabilities capped at 64 labels")
         return out[:MAX_CAPABILITIES], len(out) - MAX_CAPABILITIES
     return out, 0
 
-def normalize_capabilities(caps):
+def normalize_capabilities(caps, trusted_ceiling=False):
     """Accept list or comma string -> deduped capability labels."""
-    return _normalize_capabilities(caps)[0]
+    return _normalize_capabilities(
+        caps, trusted_ceiling=trusted_ceiling)[0]
+
+def _ceiling_bound_capabilities(caps, worker, identity_limits):
+    """True when caps are bounded by worker's configured identity
+    ceiling (identity_limits shape): every normalized label is in
+    the ceiling, so the trusted-config exemption applies. A
+    declaration carrying labels outside the ceiling -- or no
+    ceiling configured -- stays under the request-card caps."""
+    if not identity_limits or caps is None:
+        return False
+    spec=identity_limits.get(worker) or {}
+    ceiling=spec.get("capabilities")
+    if ceiling is None:
+        return False
+    declared=normalize_capabilities(caps, trusted_ceiling=True)
+    allowed=set(normalize_capabilities(ceiling, trusted_ceiling=True))
+    return set(declared) <= allowed
 
 def recover_capabilities(caps):
     """Legacy stored capability labels -> (kept, dropped_count);
@@ -2539,7 +2562,10 @@ class TaskQueue:
                 card=self._workers.get(worker) or {}
                 caps=_stored_capability_set(card.get("capabilities"))
             else:
-                caps=set(normalize_capabilities(capabilities))
+                caps=set(normalize_capabilities(
+                    capabilities,
+                    trusted_ceiling=_ceiling_bound_capabilities(
+                        capabilities, worker, identity_limits)))
             required=set(getattr(t,"required_capabilities",[]) or [])
             legacy=legacy_capability_labels(t)
             if legacy:
@@ -2654,7 +2680,10 @@ class TaskQueue:
                 card=self._workers.get(worker) or {}
                 caps=_stored_capability_set(card.get("capabilities"))
             else:
-                caps=set(normalize_capabilities(capabilities))
+                caps=set(normalize_capabilities(
+                    capabilities,
+                    trusted_ceiling=_ceiling_bound_capabilities(
+                        capabilities, worker, identity_limits)))
             limit=self._max_concurrency_locked(worker)
             if max_concurrency is not None:
                 limit=min(limit, max_concurrency)
@@ -3416,7 +3445,8 @@ class TaskQueue:
     def register_worker(self, name, capabilities=None, meta=None, tools=None,
                         model_tier=None, cost_level=None, max_concurrency=None,
                         weekly_free_quota_percent=None,
-                        weekly_free_quota_resets_at=None):
+                        weekly_free_quota_resets_at=None,
+                        capabilities_trusted=False):
         """Register/refresh a worker capability card.
 
         Card fields left as None keep their registered values; defaults are
@@ -3477,12 +3507,16 @@ class TaskQueue:
                     stack.extend((v, depth+1) for v in node)
                 if seen > 512:
                     raise ValueError("meta has too many entries (max 512)")
-            if len(json.dumps(clean_meta,
-                              ensure_ascii=False).encode()) > 4096:
+            # Compact JS JSON bytes, the Worker's serializedBytes
+            # rule: default separators would refuse a meta at
+            # exactly 4096 compact bytes (one space over).
+            if len(dumps_js_json(clean_meta,
+                                 ensure_ascii=False).encode()) > 4096:
                 raise ValueError("meta too large (max 4096 bytes serialized)")
         # Normalize caps/tools up front too: a bad label must not
         # half-update the stored card.
-        norm_caps = normalize_capabilities(capabilities) \
+        norm_caps = normalize_capabilities(
+            capabilities, trusted_ceiling=capabilities_trusted) \
             if capabilities is not None else None
         norm_tools = normalize_capabilities(tools) \
             if tools is not None else None
