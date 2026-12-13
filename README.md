@@ -82,3 +82,6 @@ python3 -m unittest discover -s tests
 - [x] 文档与部署：API/架构/部署/示例文档、SOP 模板、Docker Compose、SQLite 备份脚本
 - [x] 角色/验收/预算结构化字段、结果护栏校验、`input_required`/`canceled` 状态、双账本字段、能力卡、停滞检测
 - [ ] 多中枢联邦
+## 🤝 友情链接
+
+- [LINUX DO](https://linux.do/) — 新的理想型社区，本项目认可并链接 LINUX DO 社区。
