@@ -3836,6 +3836,48 @@ test("quota yield over the soft budget: no stamp, no silent yield",
     { worker: "low", capabilities: ["coding"] })).status, 507);
 });
 
+test("quota yield stamp persists when spill reaches the baseline",
+  async () => {
+  // Legacy active set over the soft budget by ~10 KB, with one
+  // spillable payload (~5 KB) that covers the stamp growth but
+  // cannot bring the set under the soft budget. persist()
+  // accepts the stamp commit because the spilled set is no
+  // larger than the loaded baseline, so the yield predictor
+  // must accept it too: the low worker yields (204, stamp
+  // persisted, payload spilled intact) instead of claiming
+  // the task ahead of the high-quota worker.
+  const nowSec = Date.now() / 1000;
+  const card = (name, pct) => ({ name, capabilities: ["coding"],
+    tools: [], model_tier: "unknown", cost_level: "unknown",
+    max_concurrency: 1, tasks_done: 0, tasks_failed: 0,
+    registered_at: nowSec, last_seen: nowSec,
+    weekly_free_quota_percent: pct, quota_reported_at: nowSec,
+    weekly_free_quota_resets_at: null });
+  const store = new Map([
+    ["tasks", seedNearBudget([
+      baseTask({ id: "old", status: "done", finished_at: 2000,
+                 result: "r".repeat(5000) }),
+      baseTask({ id: "target",
+                 required_capabilities: ["coding"] }),
+    ], -10000)],
+    ["workers", { low: card("low", 10), high: card("high", 90) }],
+  ]);
+  const h = hubOfStore(store);
+  const res = await post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding"] });
+  assert.equal(res.status, 204);
+  const stored = store.get("tasks");
+  const target = stored.find(t => t.id === "target");
+  assert.equal(target.status, "pending");
+  assert.ok(target.quota_yield_since > 0);
+  // the stamp commit spilled the done payload, still over the
+  // soft budget but no larger than the loaded baseline
+  assert.ok(bytesOf(stored) > BUDGET_BYTES);
+  assert.equal(stored.find(t => t.id === "old")
+    ._spilled_payload_v1, true);
+  assert.equal(store.get("task-payload:old").result.length, 5000);
+});
+
 test("notification retry never writes back the pre-wait snapshot", async () => {
   const store = new Map([["tasks", [
     baseTask({ id: "a", status: "done", finished_at: 2000,
@@ -5743,6 +5785,45 @@ test("split payload result/error may be any JSON value", async () => {
   }
 });
 
+test("failure error: non-finite number defaults, structured kept",
+  async () => {
+  // Python parity: JSON 1e400 is a non-finite float there and
+  // normalizes to None before the "worker failed" default is
+  // chosen; here it parses to Infinity and must take the same
+  // default instead of storing Infinity (which task lists
+  // would encode as null). Finite non-zero numbers and the
+  // structured [] / {} are kept verbatim; 0 defaults.
+  const seed = () => {
+    const store = new Map([["tasks", [
+      baseTask({ id: "run", status: "running", claimed_by: "w",
+                 claim_id: "c1",
+                 heartbeat_at: Date.now() / 1000 })]]]);
+    return { store, h: hubOfStore(store) };
+  };
+  for (const raw of ["1e400", "-1e400"]) {
+    const { store, h } = seed();
+    const res = await h.fetch(new Request(
+      "https://localhost/api/message", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: `{"type":"result","task_id":"run","worker":"w",` +
+          `"claim_id":"c1","ok":false,"error":${raw}}` }));
+    assert.equal(res.status, 200, raw);
+    assert.equal(store.get("tasks")[0].error, "worker failed");
+    const listed = await (await get(h, "/api/tasks")).json();
+    assert.equal(listed.tasks[0].error, "worker failed");
+  }
+  for (const [error, stored] of [
+      [0, "worker failed"], [42, 42], [[], []], [{}, {}]]) {
+    const { store, h } = seed();
+    const res = await post(h, "/api/message", { type: "result",
+      task_id: "run", worker: "w", claim_id: "c1", ok: false,
+      error });
+    assert.equal(res.status, 200, JSON.stringify(error));
+    assert.deepEqual(store.get("tasks")[0].error, stored);
+  }
+});
+
 test("own corrupt split payload: claim skips/refuses, no lease",
   async () => {
   // the pending candidate's OWN record is missing/corrupt:
@@ -6513,9 +6594,9 @@ test("rollback report inventories archived creation keys",
   // set alone, so an archived task's creation key would
   // duplicate on replay after rollback. The check/conversion
   // report lists those tasks (never the raw keys) as a warning
-  // precondition; safe_to_rollback speaks only to payloads and
-  // conversion does not clear the warning -- restoring the
-  // listed task does.
+  // precondition; safe_to_rollback speaks to payloads and
+  // creation-key conflicts (none here), and conversion does
+  // not clear the warning -- restoring the listed task does.
   const store = new Map([
     ["tasks", [baseTask({ id: "active", status: "done",
       finished_at: 2000, idempotency_key: "active-key" })]],
@@ -6524,17 +6605,17 @@ test("rollback report inventories archived creation keys",
       _transition_error_v1: "dependency parent failed" })],
     ["task-payload:old", { result: "", error: "older",
       artifacts: [] }],
-    ["archived:same", baseTask({ id: "same", status: "done",
-      finished_at: 2000, idempotency_key: "active-key" })],
     ["archived:nokey", baseTask({ id: "nokey", status: "done",
       finished_at: 2000 })],
-    ["archived_count", 3],
+    ["archived_count", 2],
   ]);
   const h = hubOfStore(store);
   let report = await (await post(h,
     "/api/maintenance/rollback-payloads", {})).json();
   assert.equal(report.archived_create_key_count, 1);
   assert.deepEqual(report.archived_create_key_task_ids, ["old"]);
+  assert.equal(report.create_key_conflict_count, 0);
+  assert.deepEqual(report.create_key_conflicts, []);
   assert.deepEqual(report.rollback_warnings,
     ["archived_create_keys_present"]);
   assert.equal(JSON.stringify(report).includes("create-old"),
@@ -6576,4 +6657,78 @@ test("rollback report inventories archived creation keys",
   const replayBody = await replay.json();
   assert.equal(replayBody.deduplicated, true);
   assert.equal(replayBody.task.id, "old");
+});
+
+test("rollback report flags same-key different-task conflicts",
+  async () => {
+  // Archived A (owner scope) and active B (another scope)
+  // carry the same bare creation key: pre-archive code builds
+  // its bare-key index from the active set alone, so the
+  // owner's replay would return B, not A. The other task is
+  // not an equivalent record -- the report names the conflict
+  // (ids only), holds safe_to_rollback=false, and conversion
+  // does not clear it. A merely-missing archived key is
+  // reported alongside, in its own list.
+  const store = new Map([
+    ["tasks", [baseTask({ id: "active-b", status: "done",
+      finished_at: 2000, created_by: "other-scope",
+      idempotency_key: "shared-create-key" })]],
+    ["archived:archived-a", spilledDone("archived-a", {
+      created_by: "owner",
+      idempotency_key: "shared-create-key" })],
+    ["task-payload:archived-a", { result: "a-result",
+      error: "", artifacts: [] }],
+    ["archived:missing-c", baseTask({ id: "missing-c",
+      status: "done", finished_at: 2000, created_by: "owner",
+      idempotency_key: "missing-create-key" })],
+    ["archived_count", 2],
+  ]);
+  const h = hubOfStore(store);
+  let report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.safe_to_rollback, false);
+  assert.equal(report.convertible, true);
+  assert.deepEqual(report.archived_create_key_task_ids,
+    ["missing-c"]);
+  assert.equal(report.create_key_conflict_count, 1);
+  assert.deepEqual(report.create_key_conflicts,
+    [{ archived_task_ids: ["archived-a"],
+       active_task_ids: ["active-b"] }]);
+  assert.deepEqual(report.create_key_conflict_task_ids,
+    ["archived-a", "active-b"]);
+  assert.deepEqual(report.rollback_warnings,
+    ["archived_create_keys_present",
+     "create_key_conflicts_present"]);
+  assert.ok(report.blockers
+    .includes("create_key_conflicts_present"));
+  assert.equal(JSON.stringify(report)
+    .includes("shared-create-key"), false);
+  assert.equal(JSON.stringify(report)
+    .includes("missing-create-key"), false);
+  // conversion inlines the payload but the conflict stands:
+  // still not safe to roll back until replays are paused or
+  // the conflict is resolved
+  report = await (await post(h,
+    "/api/maintenance/rollback-payloads",
+    { convert: true })).json();
+  assert.equal(report.converted, true);
+  assert.equal(report.safe_to_rollback, false);
+  assert.equal(report.create_key_conflict_count, 1);
+  assert.deepEqual(report.blockers,
+    ["create_key_conflicts_present"]);
+  assert.equal(store.get("archived:archived-a").result,
+    "a-result");
+  // restoring A alone does not resolve it: both carriers sit
+  // in the active set under the same bare key, still flagged
+  const restored = await (await post(h,
+    "/api/maintenance/unarchive",
+    { task_ids: ["archived-a"] })).json();
+  assert.deepEqual(restored.restored, ["archived-a"]);
+  report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.safe_to_rollback, false);
+  assert.equal(report.create_key_conflict_count, 1);
+  assert.deepEqual(report.create_key_conflicts,
+    [{ archived_task_ids: [],
+       active_task_ids: ["active-b", "archived-a"] }]);
 });

@@ -17,7 +17,7 @@ QUOTA_REPORT_MAX_AGE_SEC = 7 * 86400  # older/reset-passed report = unknown, ask
 QUOTA_URGENT_PRIORITY = 900   # owner-marked urgent tasks bypass quota yielding
 MAX_UPSTREAM_ENVELOPE_BYTES = 4 * 1024 * 1024  # upstream_results cap (Worker parity)
 # ===== 配置区结束 =====
-import copy, json, math, re, threading, time, uuid
+import copy, json, math, re, threading, time, uuid, weakref
 from .identity import valid_worker_name
 from dataclasses import dataclass, field
 from enum import Enum
@@ -451,15 +451,272 @@ def _deepcopy_value(value, memo=None):
                 _deepcopy_value(item, memo)
         return copied
     if isinstance(value, (tuple, set, frozenset)):
+        # Plain copies, never the tracked subclasses below: a
+        # snapshot copy is detached from the live task, and its
+        # containers must not carry (or deepcopy) the owner.
+        plain = tuple if isinstance(value, tuple) \
+            else frozenset if isinstance(value, frozenset) \
+            else set
         if set(map(type, value)) <= {str, int, float, bool,
                                      type(None)}:
             return value if isinstance(value, tuple) \
-                else type(value)(value)
-        copied = type(value)(
+                else plain(value)
+        copied = plain(
             _deepcopy_value(item, memo) for item in value)
         memo[id(value)] = copied
         return copied
     return copy.deepcopy(value, memo)
+
+# ---- mutation-tracked task containers ----
+# A task's container fields (result/error above all) are wrapped
+# in these subclasses on assignment, nested containers included,
+# and every in-place mutation bumps the owning task's _revision.
+# Persistence can then skip an unchanged task -- archived ones
+# in particular -- by (identity, revision) alone, instead of
+# fingerprinting every archived result on every heartbeat save
+# to discover that nothing changed. The wrapper is a copy: the
+# caller's original container is detached, so editing it after
+# assignment edits nothing the task holds (editing through the
+# task, queue.get(id).result["answer"].append(...), is the
+# supported in-place path and is tracked). Inserted containers
+# are wrapped the same way, so a nested edit through a freshly
+# appended dict/list is tracked too. Copies are plain: deepcopy
+# / copy / pickle of a tracked container yield ordinary
+# containers detached from the owner (a persistence snapshot
+# must never deepcopy the live task through its result).
+class _TrackedContainer:
+    __slots__ = ()
+    def _touch(self):
+        ref = getattr(self, "_owner_ref", None)
+        owner = ref() if ref is not None else None
+        if owner is not None:
+            object.__setattr__(
+                owner, "_revision",
+                getattr(owner, "_revision", 0) + 1)
+    def _wrap(self, value):
+        return _track_container(value, _container_owner(self))
+    def __deepcopy__(self, memo):
+        return _deepcopy_value(self, memo)
+    def __reduce_ex__(self, protocol):
+        return self.__reduce__()
+
+def _container_owner(container):
+    ref = getattr(container, "_owner_ref", None)
+    return ref() if ref is not None else None
+
+def _set_container_owner(container, owner):
+    try:
+        container._owner_ref = weakref.ref(owner) \
+            if owner is not None else None
+    except TypeError:
+        container._owner_ref = (lambda owner=owner: owner) \
+            if owner is not None else None
+    return container
+
+class _TrackedList(_TrackedContainer, list):
+    __slots__ = ("_owner_ref",)
+    def __copy__(self): return list(self)
+    def __reduce__(self): return (list, (list(self),))
+    def append(self, value):
+        list.append(self, self._wrap(value)); self._touch()
+    def extend(self, values):
+        wrapped = [self._wrap(v) for v in values]
+        if wrapped:
+            list.extend(self, wrapped); self._touch()
+    def insert(self, index, value):
+        list.insert(self, index, self._wrap(value)); self._touch()
+    def remove(self, value):
+        list.remove(self, value); self._touch()
+    def pop(self, index=-1):
+        value = list.pop(self, index); self._touch(); return value
+    def clear(self):
+        if self: list.clear(self); self._touch()
+    def sort(self, **kwargs):
+        list.sort(self, **kwargs); self._touch()
+    def reverse(self):
+        list.reverse(self); self._touch()
+    def __setitem__(self, index, value):
+        if isinstance(index, slice):
+            value = [self._wrap(v) for v in value]
+        else:
+            value = self._wrap(value)
+        list.__setitem__(self, index, value); self._touch()
+    def __delitem__(self, index):
+        list.__delitem__(self, index); self._touch()
+    def __iadd__(self, values):
+        self.extend(values); return self
+    def __imul__(self, count):
+        list.__imul__(self, count); self._touch(); return self
+
+class _TrackedDict(_TrackedContainer, dict):
+    __slots__ = ("_owner_ref",)
+    def __copy__(self): return dict(self)
+    def __reduce__(self): return (dict, (dict(self),))
+    def __setitem__(self, key, value):
+        dict.__setitem__(self, key, self._wrap(value))
+        self._touch()
+    def __delitem__(self, key):
+        dict.__delitem__(self, key); self._touch()
+    def clear(self):
+        if self: dict.clear(self); self._touch()
+    def pop(self, *args):
+        value = dict.pop(self, *args); self._touch(); return value
+    def popitem(self):
+        item = dict.popitem(self); self._touch(); return item
+    def setdefault(self, key, default=None):
+        if key in self: return dict.__getitem__(self, key)
+        value = self._wrap(default)
+        dict.__setitem__(self, key, value); self._touch()
+        return value
+    def update(self, *args, **kwargs):
+        items = []
+        for arg in args:
+            items.extend(arg.items() if hasattr(arg, "items")
+                         else arg)
+        items.extend(kwargs.items())
+        if items:
+            for key, value in items:
+                dict.__setitem__(self, key, self._wrap(value))
+            self._touch()
+    def __ior__(self, other):
+        self.update(other); return self
+
+class _TrackedSet(_TrackedContainer, set):
+    __slots__ = ("_owner_ref",)
+    def __repr__(self): return repr(set(self))
+    def __copy__(self): return set(self)
+    def __reduce__(self): return (set, (set(self),))
+    def __deepcopy__(self, memo):
+        if id(self) in memo: return memo[id(self)]
+        copied = {copy.deepcopy(v, memo) for v in self}
+        memo[id(self)] = copied
+        return copied
+    def add(self, value):
+        if value not in self:
+            set.add(self, value); self._touch()
+    def clear(self):
+        if self: set.clear(self); self._touch()
+    def discard(self, value):
+        if value in self:
+            set.discard(self, value); self._touch()
+    def pop(self):
+        value = set.pop(self); self._touch(); return value
+    def remove(self, value):
+        set.remove(self, value); self._touch()
+    def update(self, *others):
+        before = len(self); set.update(self, *others)
+        if len(self) != before: self._touch()
+    def intersection_update(self, *others):
+        before = len(self); set.intersection_update(self, *others)
+        if len(self) != before: self._touch()
+    def difference_update(self, *others):
+        before = len(self); set.difference_update(self, *others)
+        if len(self) != before: self._touch()
+    def symmetric_difference_update(self, other):
+        set.symmetric_difference_update(self, other); self._touch()
+    def __ior__(self, other):
+        self.update(other); return self
+    def __iand__(self, other):
+        self.intersection_update(other); return self
+    def __ixor__(self, other):
+        self.symmetric_difference_update(other); return self
+    def __isub__(self, other):
+        self.difference_update(other); return self
+
+_TRACKED_TYPES = (_TrackedList, _TrackedDict, _TrackedSet)
+_SCALAR_TYPES = {str, int, float, bool, type(None)}
+
+def _track_container(value, owner):
+    """value with every mutable container tracked to owner.
+
+    Dict/list/set become tracked copies (nested containers
+    included, sharing and dict/list cycles preserved); a tuple
+    is rebuilt only when a child changed (its mutable children
+    are tracked, the tuple itself needs no mark); frozensets
+    and scalars pass through. A container already tracked to
+    this owner is kept as-is, so moving a field's container to
+    another field of the same task keeps one tracked object.
+    Dict keys and set elements are hashable -- no mutable
+    container can hide in them -- and pass through unwrapped.
+    Iterative: a ledger nested past the recursion limit wraps
+    without blowing it, and a flat scalar array (the large
+    result shape) copies in C loops, not per element.
+    """
+    if not isinstance(value, (dict, list, tuple, set)):
+        return value
+    if isinstance(value, _TRACKED_TYPES) \
+            and _container_owner(value) is owner:
+        return value
+    memo = {}; in_progress = set(); stack = [(value, False)]
+    def wrapped_child(child):
+        if isinstance(child, (dict, list, tuple, set)):
+            # A tuple back-edge (cycle through a tuple) is not
+            # in memo yet: keep the original tuple there; such
+            # a value cannot persist as JSON anyway.
+            return memo.get(id(child), child)
+        return child
+    while stack:
+        orig, visited = stack.pop()
+        oid = id(orig)
+        if oid in memo and not visited:
+            continue
+        if not visited:
+            if isinstance(orig, _TRACKED_TYPES) \
+                    and _container_owner(orig) is owner:
+                memo[oid] = orig; continue
+            if isinstance(orig, set):
+                memo[oid] = _set_container_owner(
+                    _TrackedSet(orig), owner); continue
+            if isinstance(orig, list) and set(
+                    map(type, orig)) <= _SCALAR_TYPES:
+                memo[oid] = _set_container_owner(
+                    _TrackedList(orig), owner); continue
+            if isinstance(orig, dict) and set(
+                    map(type, orig)) <= _SCALAR_TYPES and set(
+                    map(type, orig.values())) <= _SCALAR_TYPES:
+                memo[oid] = _set_container_owner(
+                    _TrackedDict(orig), owner); continue
+            if isinstance(orig, (dict, list)):
+                memo[oid] = _set_container_owner(
+                    _TrackedDict() if isinstance(orig, dict)
+                    else _TrackedList(), owner)
+                stack.append((orig, True))
+                children = orig.values() \
+                    if isinstance(orig, dict) else orig
+                for child in children:
+                    if isinstance(child, (dict, list, tuple, set)) \
+                            and id(child) not in memo:
+                        stack.append((child, False))
+                continue
+            # Tuple: rebuild after its children wrap.
+            if oid in in_progress:
+                continue
+            in_progress.add(oid); stack.append((orig, True))
+            for child in orig:
+                if isinstance(child, (dict, list, tuple, set)) \
+                        and id(child) not in memo:
+                    stack.append((child, False))
+        elif isinstance(orig, dict):
+            wrapped = memo[oid]
+            for key, child in orig.items():
+                dict.__setitem__(
+                    wrapped, key, wrapped_child(child))
+        elif isinstance(orig, list):
+            list.extend(memo[oid],
+                        [wrapped_child(c) for c in orig])
+        else:  # tuple
+            in_progress.discard(oid)
+            children = [wrapped_child(c) for c in orig]
+            memo[oid] = orig if all(
+                c is o for c, o in zip(children, orig)) \
+                else tuple(children)
+    return memo.get(id(value), value)
+
+# Task fields whose container values are mutation-tracked.
+_CONTAINER_FIELDS = frozenset((
+    "depends_on", "artifacts", "required_capabilities", "budget",
+    "task_ledger", "progress_ledger", "input_request",
+    "notification_delivered_channels", "result", "error"))
 
 def sanitize_text_value(value):
     """normalize_lone_surrogates over a JSON-like value, deep-copied.
@@ -1576,15 +1833,18 @@ class Task:
     # it) and cleared on claim and on terminal transitions.
     quota_yield_since: float = 0.0
     # Persistence revision: bumped on every attribute assignment
-    # (direct mutation included), so the store can tell a changed
-    # row from an untouched archived one by (identity, revision)
-    # instead of scanning/hashing every archived body on each
-    # heartbeat save. In-place container edits ride the store's
-    # container fingerprint (see TaskQueue.snapshot). Not part of
-    # the task's identity or wire form.
+    # (direct mutation included) and on every in-place edit of a
+    # container field (the tracked containers above mark their
+    # owning task), so the store can tell a changed row from an
+    # untouched archived one by (identity, revision) alone --
+    # no fingerprint rescan of unmodified archived results on a
+    # heartbeat save (see TaskQueue.snapshot). Not part of the
+    # task's identity or wire form.
     _revision: int = field(default=0, repr=False, compare=False)
 
     def __setattr__(self, name, value):
+        if name in _CONTAINER_FIELDS:
+            value = _track_container(value, self)
         object.__setattr__(self, name, value)
         if name != "_revision":
             object.__setattr__(
@@ -2574,14 +2834,16 @@ class TaskQueue:
                                     "task_ledger", "progress_ledger",
                                     "input_request",
                                     "notification_delivered_channels"))
-        # Structured result/error ride the fingerprint too: they
-        # are persisted values now, and an in-place edit through
-        # queue.get(id) (result["answer"].append(...)) bumps no
-        # revision, so without this the next save saw an
-        # unchanged task and the edit never reached disk. A
-        # scalar (above all a plain-text result) keeps the fast
-        # path: a constant placeholder, never scanned or hashed
-        # -- assignment of a new scalar bumps _revision anyway.
+        # Structured result/error ride the fingerprint too.
+        # An in-place edit through queue.get(id)
+        # (result["answer"].append(...)) now bumps _revision via
+        # the tracked containers, so snapshot() only reaches
+        # this fingerprint for a task already known changed;
+        # the fingerprint remains the committed-state record a
+        # changed save compares against. A scalar (above all a
+        # plain-text result) keeps the fast path: a constant
+        # placeholder, never scanned or hashed -- assignment of
+        # a new scalar bumps _revision anyway.
         values = tuple(
             walk(value, frozenset())
             if isinstance(value, (dict, list, tuple, set, frozenset))
@@ -2599,11 +2861,13 @@ class TaskQueue:
         Without `persisted`, every task/worker/event/key is deep
         copied, as before. With the store's last-committed state
         for THIS queue, only changed records are copied: a task
-        whose (identity, _revision, container fingerprint) still
-        matches its committed entry contributes only its id and
-        revision -- its prompt/result bodies are neither copied,
-        scanned, nor hashed -- so a heartbeat save costs O(changed
-        rows + id sets), never O(archive bodies). Workers/events/
+        whose (identity, _revision) still matches its committed
+        entry contributes only its id and revision -- in-place
+        container edits bump _revision through the tracked
+        containers, so its prompt/result bodies are neither
+        copied, fingerprinted, scanned, nor hashed -- and a
+        heartbeat save costs O(changed rows + id sets), never
+        O(archive bodies). Workers/events/
         processed keys likewise come back as None when their
         fingerprint is unchanged (events: only the appended tail
         when they grew). Full id lists always ride along so the
@@ -2620,8 +2884,24 @@ class TaskQueue:
                 changed=[]; revisions={}
                 for task in source.values():
                     revision=getattr(task, "_revision", 0)
-                    fingerprint=self._container_fingerprint(task)
                     entry=cached.get(task.id)
+                    if entry is not None and entry[0] is task \
+                            and entry[1]==revision:
+                        # Unchanged since the committed save:
+                        # attribute assignment and in-place
+                        # container edits both bump _revision
+                        # (tracked containers mark their task),
+                        # so an untouched archived result is
+                        # skipped by identity+revision alone --
+                        # never fingerprinted, scanned, or
+                        # deep-compared on a heartbeat save,
+                        # however large the archive grows. The
+                        # committed fingerprint rides along
+                        # as-is for the next changed save.
+                        revisions[task.id]=(
+                            task, revision, entry[2])
+                        continue
+                    fingerprint=self._container_fingerprint(task)
                     # A committed fingerprint is reused as-is
                     # when it still matches: its deep snapshots
                     # are the independent copies the next save
@@ -3604,41 +3884,95 @@ class TaskQueue:
                     "active_count":len(self._tasks),
                     "archived_count":len(self._archived)}
     def rollback_create_key_report(self):
-        """Archived creation keys a pre-archive rollback cannot see.
+        """Creation keys a pre-archive rollback cannot resolve.
 
         Code predating archive/tombstones deduplicates creation
-        against the active set alone: replaying the creation key
-        of an archived task after rolling back to it would create
-        a duplicate instead of returning the original. This is
-        the low-cost guard -- an owner-only maintenance check
-        (POST /api/maintenance/rollback-payloads, the Worker's
-        route and report shape) listing how many archived tasks
-        still carry a creation idempotency key that no active
-        task carries, so the operator can restore those tasks
-        (or pause creation-key replays) before rolling back.
-        Only task ids are reported, never the raw keys. An
-        archived key an active task also carries is safe (the
-        old code still dedups against the active carrier) and
-        is not listed -- the Worker's exact caliber.
+        against the active set alone, by the BARE key (no creator
+        scope): replaying the creation key of an archived task
+        after rolling back to it would create a duplicate instead
+        of returning the original. This is the low-cost guard --
+        an owner-only maintenance check (POST
+        /api/maintenance/rollback-payloads, the Worker's route
+        and report shape). Only task ids are reported, never the
+        raw keys. Two distinct hazards, reported separately:
+
+        - Missing: an archived task whose key no other task
+          carries. Restoring it (or pausing creation-key
+          replays) clears this one.
+        - Conflict: one bare key carried by two or more distinct
+          tasks -- an archived task and an active one from
+          another creator scope, two archived, or two active.
+          The old bare-key index can hold only one of them, so a
+          replay returns whichever it indexed, not necessarily
+          the creator's original: the active carrier is NOT an
+          equivalent record and does not make the archived key
+          safe. Restoring the archived task alone does not clear
+          this either (both tasks are then active under one bare
+          key, still ambiguous); creation-key replays must stay
+          paused, or the conflict itself resolved (one task's
+          key retired), before rolling back.
+
+        safe_to_rollback is false while either hazard stands.
         """
         with self._lock:
-            active_keys={t.idempotency_key
-                         for t in self._tasks.values()
-                         if isinstance(t.idempotency_key, str)
-                         and t.idempotency_key}
-            task_ids=[t.id for t in self._archived.values()
-                      if isinstance(t.idempotency_key, str)
-                      and t.idempotency_key
-                      and t.idempotency_key not in active_keys]
+            # Bare key -> [(task, archived)] over both tables.
+            by_key={}
+            for archived, source in ((False, self._tasks),
+                                     (True, self._archived)):
+                for t in source.values():
+                    key=t.idempotency_key
+                    if isinstance(key, str) and key:
+                        by_key.setdefault(key, []).append(
+                            (t, archived))
+            missing_ids=[]; conflict_archived_ids=[]
+            conflict_active_ids=[]; conflict_count=0
+            for carriers in by_key.values():
+                if len(carriers)==1:
+                    t, archived=carriers[0]
+                    if archived:
+                        missing_ids.append(t.id)
+                    continue
+                conflict_count+=1
+                for t, archived in carriers:
+                    if archived:
+                        conflict_archived_ids.append(t.id)
+                    else:
+                        conflict_active_ids.append(t.id)
+            # Archived order (insertion), as the restore
+            # checklist has always listed them.
+            archived_order={tid: i for i, tid in
+                            enumerate(self._archived)}
+            missing_ids.sort(key=archived_order.__getitem__)
+            conflict_archived_ids.sort(
+                key=archived_order.__getitem__)
+            task_ids=sorted(
+                missing_ids + conflict_archived_ids,
+                key=archived_order.__getitem__)
+            warnings=[]
+            if task_ids:
+                warnings.append("archived_create_keys_present")
+            if conflict_count:
+                warnings.append("create_key_conflicts_present")
             return {
-                "safe_to_rollback": not task_ids,
+                "safe_to_rollback": not task_ids
+                    and not conflict_count,
                 "convertible": True,
                 "blockers": [],
                 "archived_create_key_count": len(task_ids),
                 "archived_create_key_task_ids": task_ids,
-                "rollback_warnings":
-                    ["archived_create_keys_present"]
-                    if task_ids else [],
+                "archived_create_key_missing_count":
+                    len(missing_ids),
+                "archived_create_key_missing_task_ids":
+                    missing_ids,
+                "create_key_conflict_count": conflict_count,
+                "create_key_conflict_task_ids":
+                    conflict_active_ids
+                    + conflict_archived_ids,
+                "archived_create_key_conflict_task_ids":
+                    conflict_archived_ids,
+                "active_create_key_conflict_task_ids":
+                    conflict_active_ids,
+                "rollback_warnings": warnings,
             }
     def cascade_failed(self, parent_id, reason="failed"):
         """Fail non-terminal dependents of a failed/canceled task, recursively.

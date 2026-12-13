@@ -134,6 +134,15 @@ const storageTask = (t) => t[SPILLED_PAYLOAD_FIELD]
   ? { ...t, result: "", error: "", artifacts: [] } : t;
 const storageTasksBytes = (tasks) =>
   serializedBytes(tasks.map(storageTask));
+// The one active-set budget verdict, shared by persist() and
+// the quota-yield stamp predictor: a write fits when it is at
+// or under the budget, OR no larger than the set as loaded
+// (a legacy over-budget set may shrink or hold its size, never
+// grow). Spilling payloads can therefore make a write fit by
+// bringing it back to the loaded baseline even when it stays
+// over the soft budget.
+const withinTasksBudget = (bytes, budget, baselineBytes) =>
+  bytes <= budget || bytes <= baselineBytes;
 // The inline form a rollback conversion produces: payload
 // fields back on the task, split marker gone, and a transition
 // error kept in metadata materialised into `error` (it is newer
@@ -1766,9 +1775,9 @@ export class CoordinatorHub {
                      effective: rawBytes + reserveBytesFor(raw) };
       }
       const overBudget = () => capacityMode === "reserve"
-        ? effectiveBytes > budget &&
-          effectiveBytes > baseline.effective
-        : tasksBytes > budget && tasksBytes > baseline.bytes;
+        ? !withinTasksBudget(effectiveBytes, budget,
+                             baseline.effective)
+        : !withinTasksBudget(tasksBytes, budget, baseline.bytes);
       if (overBudget() && capacityMode !== "reserve") {
         // Spill the largest payloads first until the value fits:
         // the payload records ride this same commit, so a result
@@ -1785,7 +1794,8 @@ export class CoordinatorHub {
         });
         candidates.sort((a, b) => b.saving - a.saving);
         for (const c of candidates) {
-          if (tasksBytes <= budget) break;
+          if (withinTasksBudget(tasksBytes, budget,
+                                baseline.bytes)) break;
           c.t[SPILLED_PAYLOAD_FIELD] = true;
           // The payload is in memory: this commit writes its
           // record below, like any hydrated payload.
@@ -1891,18 +1901,30 @@ export class CoordinatorHub {
   // set survive persist()'s budget check ("budget" mode, payload
   // spill included)? The baseline is the set as loaded for this
   // request; a claim scan mutates nothing but the stamps, so
-  // baseline + addedBytes is the exact pre-spill size. Spill
-  // savings mirror persist() and are totalled once per scan
-  // (`state` memoises them): spilling largest-first fits iff
-  // the total saving covers the excess. No baseline (never in
-  // the claim routes, which load through fetchInner) measures
-  // the current set directly, stamps already applied included.
+  // baseline + addedBytes is the exact pre-spill size. The
+  // verdict is persist()'s own withinTasksBudget: after
+  // spilling, at or under the soft budget OR no larger than
+  // the loaded baseline both fit -- a legacy over-budget set
+  // whose spillable payloads cover the stamp growth (but not
+  // the whole excess over the soft budget) still persists the
+  // stamp, so the low-quota worker yields instead of claiming
+  // early. Spill savings mirror persist() and are totalled
+  // once per scan (`state` memoises them): spilling
+  // largest-first fits iff the total saving covers the excess
+  // over whichever bound is nearer. With nothing spillable and
+  // the stamps growing the set past both bounds this stays
+  // false, and the claim meets persist()'s explicit capacity
+  // refusal. No baseline (never in the claim routes, which
+  // load through fetchInner) measures the current set
+  // directly, stamps already applied included, against the
+  // soft budget alone.
   canPersistYieldStamps(tasks, addedBytes, state) {
     const baseline = this._tasksBaselines.get(tasks);
+    const baselineBytes = baseline ? baseline.bytes : -Infinity;
     const bytes = baseline ? baseline.bytes + addedBytes
       : storageTasksBytes(tasks);
-    if (bytes <= ACTIVE_TASKS_MAX_BYTES) return true;
-    if (baseline && bytes <= baseline.bytes) return true;
+    if (withinTasksBudget(bytes, ACTIVE_TASKS_MAX_BYTES,
+                          baselineBytes)) return true;
     if (state.spillSavings == null) {
       let savings = 0;
       for (const t of tasks) {
@@ -1916,7 +1938,8 @@ export class CoordinatorHub {
       }
       state.spillSavings = savings;
     }
-    return bytes - state.spillSavings <= ACTIVE_TASKS_MAX_BYTES;
+    return withinTasksBudget(bytes - state.spillSavings,
+                             ACTIVE_TASKS_MAX_BYTES, baselineBytes);
   }
   // Stamp a first yield only when the stamp can actually be
   // persisted with this claim attempt. A legacy active set over
@@ -2603,17 +2626,28 @@ export class CoordinatorHub {
   // within ACTIVE_TASKS_MAX_BYTES (margin kept for the old
   // version's own writes) and each archived body within the
   // 8 MiB key+value cap. `safe_to_rollback` is true only when
-  // no split record remains at all; `convertible` says the
-  // conversion below can safely make it so. Both speak only to
-  // split payloads: the report separately inventories archived
-  // tasks still carrying a creation idempotency key that no
-  // active task carries (archived_create_key_*), because code
-  // predating archive/tombstones deduplicates creation against
-  // the active set alone and would create a duplicate on replay
+  // no split record remains at all and no creation-key conflict
+  // (below) exists; `convertible` says the conversion below
+  // can safely inline the payloads. The report separately
+  // inventories archived tasks still carrying a creation
+  // idempotency key that no active task carries
+  // (archived_create_key_*), because code predating
+  // archive/tombstones deduplicates creation against the
+  // active set alone and would create a duplicate on replay
   // of such a key. That is a rollback precondition (restore the
   // listed tasks, or pause creation-key replays until they are
   // restored or the keys are retired), surfaced as a warning --
-  // conversion inlines payloads and never clears it.
+  // conversion inlines payloads and never clears it. A key
+  // carried by DIFFERENT tasks (an archived task A and an
+  // active task B under different creator scopes, or any two
+  // distinct carriers) is not that safe case: the old code's
+  // bare-key index cannot distinguish the carriers, so a
+  // replay meant for A returns B. Such conflicts are reported
+  // as create_key_conflict_* with safe_to_rollback=false --
+  // restoring A alone does not resolve one (both carriers then
+  // sit in the active set under the same bare key, which this
+  // check still flags); creation-key replays must stay paused,
+  // or the conflict itself resolved/retired, before rollback.
   async rollbackPayloadCheck(tasks) {
     const referenced = new Map();  // id -> {active: [t], archived}
     const refOf = (id) => {
@@ -2628,15 +2662,24 @@ export class CoordinatorHub {
         spilledActive++;
       }
     let spilledArchived = 0;
-    // Archived creation keys with no active carrier: replaying
-    // one after a rollback to pre-archive code (active-set-only
-    // creation dedup) would duplicate the task. Only the task
-    // ids are retained -- the operator's restore checklist --
-    // never the raw keys.
-    const activeCreateKeys = new Set(tasks
-      .map(t => t?.idempotency_key)
-      .filter(k => typeof k === "string" && k));
-    const archivedCreateKeyTaskIds = [];
+    // Creation-key carriers, grouped by bare key: archived
+    // keys with no active carrier would duplicate on replay
+    // after a rollback to pre-archive code (active-set-only
+    // creation dedup), and a key with distinct carriers would
+    // replay to the wrong task. Raw keys live only in this
+    // grouping for the duration of the check; the report
+    // carries task ids alone, never the keys.
+    const createKeyCarriers = new Map();  // key -> {active, archived}
+    const carriersOf = (key) => {
+      if (!createKeyCarriers.has(key))
+        createKeyCarriers.set(key, { active: [], archived: [] });
+      return createKeyCarriers.get(key);
+    };
+    for (const t of tasks)
+      if (t && typeof t.idempotency_key === "string" &&
+          t.idempotency_key)
+        carriersOf(t.idempotency_key).active.push(t.id);
+    const archivedKeyed = [];  // {id, key}, scan order
     const archivedListOk = await this.scanStoragePrefix(
       "archived:", 1, async (key, body) => {
         if (!body || body.id !== key.slice("archived:".length))
@@ -2646,10 +2689,34 @@ export class CoordinatorHub {
           spilledArchived++;
         }
         if (typeof body.idempotency_key === "string" &&
-            body.idempotency_key &&
-            !activeCreateKeys.has(body.idempotency_key))
-          archivedCreateKeyTaskIds.push(body.id);
+            body.idempotency_key) {
+          carriersOf(body.idempotency_key).archived.push(body.id);
+          archivedKeyed.push({ id: body.id,
+                               key: body.idempotency_key });
+        }
       });
+    // Missing from the old code's view: no DIFFERENT active
+    // task carries the key (a same-id active copy is the same
+    // task, not a carrier that makes the key visible).
+    const archivedCreateKeyTaskIds = archivedKeyed
+      .filter(({ id, key }) => !createKeyCarriers.get(key).active
+        .some(activeId => activeId !== id))
+      .map(({ id }) => id);
+    // Conflicts: one bare key, distinct task ids among its
+    // carriers -- archived-vs-active, archived-vs-archived, or
+    // active-vs-active (the state restoring A alone leaves
+    // behind). The old bare-key index returns one carrier for
+    // every scope's replay, so none of these is safe.
+    const createKeyConflicts = [];
+    for (const { active, archived } of createKeyCarriers.values()) {
+      const distinct = new Set([...active, ...archived]);
+      if (distinct.size > 1)
+        createKeyConflicts.push({
+          archived_task_ids: [...new Set(archived)],
+          active_task_ids: [...new Set(active)] });
+    }
+    const createKeyConflictTaskIds = createKeyConflicts
+      .flatMap(c => [...c.archived_task_ids, ...c.active_task_ids]);
     const payloadIds = new Set();
     const payloadListOk = await this.scanStoragePrefix(
       "task-payload:", 8, async (key) => {
@@ -2701,11 +2768,19 @@ export class CoordinatorHub {
       blockers.push("inlined_active_exceeds_budget");
     if (archivedOverLimit.length)
       blockers.push("archived_body_exceeds_limit");
+    if (archivedListOk && createKeyConflicts.length)
+      blockers.push("create_key_conflicts_present");
     const convertible = listOk && !missing.length &&
       inlinedActiveBytes <= ACTIVE_TASKS_MAX_BYTES &&
       !archivedOverLimit.length;
+    const rollbackWarnings = [];
+    if (archivedListOk && archivedCreateKeyTaskIds.length)
+      rollbackWarnings.push("archived_create_keys_present");
+    if (archivedListOk && createKeyConflicts.length)
+      rollbackWarnings.push("create_key_conflicts_present");
     const report = {
-      safe_to_rollback: listOk && !referenced.size && !orphans.length,
+      safe_to_rollback: listOk && !referenced.size &&
+        !orphans.length && !createKeyConflicts.length,
       convertible,
       blockers,
       spilled_active_count: spilledActive,
@@ -2721,9 +2796,13 @@ export class CoordinatorHub {
         ? archivedCreateKeyTaskIds.length : null,
       archived_create_key_task_ids: archivedListOk
         ? archivedCreateKeyTaskIds : null,
-      rollback_warnings: archivedListOk &&
-          archivedCreateKeyTaskIds.length
-        ? ["archived_create_keys_present"] : [],
+      create_key_conflict_count: archivedListOk
+        ? createKeyConflicts.length : null,
+      create_key_conflict_task_ids: archivedListOk
+        ? createKeyConflictTaskIds : null,
+      create_key_conflicts: archivedListOk
+        ? createKeyConflicts : null,
+      rollback_warnings: rollbackWarnings,
     };
     return { report, referenced };
   }
@@ -2741,9 +2820,12 @@ export class CoordinatorHub {
   // transaction, so a failure at any point (including the
   // final active-set save) leaves either the untouched split
   // records or a finished inline body with no orphan behind,
-  // and retrying the same convert request reaches
-  // safe_to_rollback=true. A payload still referenced by the
-  // active set is retained until the active conversion below
+  // and retrying the same convert request clears the payload
+  // blockers (a creation-key conflict, if any, still holds
+  // safe_to_rollback=false until replays are paused or the
+  // conflict is resolved -- conversion never clears it). A
+  // payload still referenced by the active set is retained
+  // until the active conversion below
   // -- whose inlined size the check just proved fits the
   // budget, bounding hydration memory -- inlines the active
   // set and deletes the remaining payload records in one
@@ -4585,7 +4667,18 @@ export class CoordinatorHub {
           let ev;
           if (body.ok) { t.status = "done"; t.result = body.result ?? ""; t.error = ""; ev = "task_done"; }
           else {
-            t.error = body.error || "worker failed"; t.retries += 1;
+            // Python parity: a non-finite error number (JSON
+            // 1e400 parses to Infinity here, to a float the
+            // Python hub normalizes to None) becomes null
+            // BEFORE the default is chosen, so it stores
+            // "worker failed" -- never Infinity, which task
+            // lists would encode back as null. Finite non-zero
+            // numbers and structured errors ([], {}) are
+            // truthy and kept verbatim; 0/""/false/null take
+            // the default through the same ||.
+            const rawError = typeof body.error === "number" &&
+                !Number.isFinite(body.error) ? null : body.error;
+            t.error = rawError || "worker failed"; t.retries += 1;
             const max = Number(this.env.MAX_RETRIES ?? DEFAULT_MAX_RETRIES);
             t.status = t.retries <= max ? "pending" : "failed";
             ev = t.status === "pending" ? "task_retry" : "task_failed";

@@ -499,7 +499,15 @@ async function exportMarkdown() {{
                     return self._send(400, dumps_js_json(
                         {"error": "idempotency_key must not contain "
                                   "lone surrogates"}))
-            if path != "/api/maintenance/stalls":
+            # The rollback precheck is read-only and dispatched
+            # (with its owner authorization) without reaping:
+            # an expired lease must not be requeued -- claim_id
+            # cleared, event recorded -- by a check, least of
+            # all by a non-owner request that ends in 403
+            # (Worker parity: that route skips reap there too).
+            # Every other route keeps the existing reap.
+            if path not in ("/api/maintenance/stalls",
+                            "/api/maintenance/rollback-payloads"):
                 queue.reap_stale(heartbeat_timeout)
             if path == "/api/workers":
                 try:
@@ -1108,10 +1116,18 @@ async function exportMarkdown() {{
                 # false because there is nothing to convert.
                 if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
+                # Worker parity: convert is a boolean or absent/
+                # null (check only); "false"/0/[] are refused,
+                # never truthiness-coerced into a conversion.
+                convert = body.get("convert")
+                if convert is not None \
+                        and not isinstance(convert, bool):
+                    return self._send(400, dumps_js_json(
+                        {"error": "convert must be a boolean"}))
                 report = queue.rollback_create_key_report()
                 self._send(200, dumps_js_json(
                     {"ok": True,
-                     "convert_requested": bool(body.get("convert")),
+                     "convert_requested": convert is True,
                      "converted": False, **report},
                     ensure_ascii=False))
             elif path in ("/api/maintenance/archive",

@@ -8532,16 +8532,31 @@ class TestCodeRabbitPR4Round19(unittest.TestCase):
             task.notified = True
         q.archive_terminal()
         self.assertEqual(len(q.archived()), 3)
-        # An active task carrying the same key (another creator's
-        # scope) makes that archived key safe under old code.
-        q.add("carrier", "p", idempotency_key="key-carried",
-              created_by="other")
+        # An active task carrying the same bare key (another
+        # creator's scope) is NOT an equivalent record: the old
+        # bare-key index returns the carrier, not the archived
+        # original, so that key is a conflict, not safe (round
+        # 20). Both hazards are listed; only ids, never keys.
+        carrier = q.add("carrier", "p",
+                        idempotency_key="key-carried",
+                        created_by="other")
         report = q.rollback_create_key_report()
-        self.assertEqual(report["archived_create_key_count"], 1)
+        self.assertEqual(report["archived_create_key_count"], 2)
         self.assertEqual(report["archived_create_key_task_ids"],
-                         [listed.id])
+                         [listed.id, carried.id])
+        self.assertEqual(
+            report["archived_create_key_missing_task_ids"],
+            [listed.id])
+        self.assertEqual(report["create_key_conflict_count"], 1)
+        self.assertEqual(
+            report["archived_create_key_conflict_task_ids"],
+            [carried.id])
+        self.assertEqual(
+            report["active_create_key_conflict_task_ids"],
+            [carrier.id])
         self.assertEqual(report["rollback_warnings"],
-                         ["archived_create_keys_present"])
+                         ["archived_create_keys_present",
+                          "create_key_conflicts_present"])
         self.assertFalse(report["safe_to_rollback"])
         owner = "owner-token-0123456789abcdef01234"
         shared = "shared-token-0123456789abcdef0123"
@@ -8571,9 +8586,263 @@ class TestCodeRabbitPR4Round19(unittest.TestCase):
             code, raw = post(owner)
             self.assertEqual(code, 200)
             out = json.loads(raw)
-            self.assertEqual(out["archived_create_key_count"], 1)
+            self.assertEqual(out["archived_create_key_count"], 2)
             self.assertEqual(out["archived_create_key_task_ids"],
-                             [listed.id])
+                             [listed.id, carried.id])
+            self.assertEqual(out["create_key_conflict_count"], 1)
+            self.assertFalse(out["safe_to_rollback"])
             self.assertNotIn(b"key-listed", raw)  # ids only
+            self.assertNotIn(b"key-carried", raw)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+class TestCodeRabbitPR4Round20Python(unittest.TestCase):
+    """Round 20 (Python): tracked result containers (no archived
+    rescan per heartbeat), archived create-key conflicts, value
+    type bound to a verifiable version, rollback precheck without
+    reap, and Worker-parity convert validation."""
+
+    def _store(self):
+        import os, tempfile
+        from coordinator import SQLiteStore
+        path = tempfile.mktemp(suffix=".db")
+        self.addCleanup(lambda: os.path.exists(path)
+                        and os.unlink(path))
+        return SQLiteStore(path), path
+
+    def test_heartbeat_save_does_not_rescan_archived_results(self):
+        from coordinator import SQLiteStore
+        from coordinator.queue import Task
+        store, path = self._store()
+        q = TaskQueue()
+        archived_ids = []
+        for i in range(200):
+            task = Task(title=f"Old{i}", prompt="p",
+                        status=TaskStatus.DONE, notified=True,
+                        result={"answer": list(range(2000))})
+            q._archived[task.id] = task
+            archived_ids.append(task.id)
+        active = q.add("Active", "p")
+        store.save(q)  # initial full write of the archive
+        # Count container fingerprinting -- the per-task body
+        # scan -- on a heartbeat save: bounded by the one changed
+        # active task, independent of the 200 archived results.
+        calls = {"n": 0}
+        orig = TaskQueue._container_fingerprint
+        def counting(task):
+            calls["n"] += 1
+            return orig(task)
+        TaskQueue._container_fingerprint = staticmethod(counting)
+        try:
+            active.heartbeat_at = time.time()
+            store.save(q)
+            self.assertLessEqual(calls["n"], 1)
+            # In-place edits through the live archived task mark
+            # it (nested result, appended artifact, nested
+            # ledger) and persist on the next save, still with
+            # bounded scanning: only the edited task.
+            calls["n"] = 0
+            edited = q.get_archived(archived_ids[0])
+            edited.result["answer"].append(9999)
+            edited.artifacts.append(
+                {"name": "ref", "url": "https://example.invalid/r"})
+            edited.artifacts[0]["name"] = "renamed"
+            edited.task_ledger["plan"].append("nested-step")
+            store.save(q)
+            self.assertLessEqual(calls["n"], 1)
+        finally:
+            TaskQueue._container_fingerprint = staticmethod(orig)
+        store.close()
+        q2 = SQLiteStore(path).load()
+        restored = q2.get_archived(archived_ids[0])
+        self.assertEqual(restored.result["answer"][-1], 9999)
+        self.assertEqual(len(restored.result["answer"]), 2001)
+        self.assertEqual(restored.artifacts[0]["name"], "renamed")
+        self.assertEqual(restored.task_ledger["plan"],
+                         ["nested-step"])
+        # Assignment detaches the caller's container: editing the
+        # original afterwards edits nothing the task holds, while
+        # editing through the task is tracked (above).
+        original = {"answer": ["a"]}
+        active.result = original
+        original["answer"].append("detached")
+        self.assertEqual(active.result, {"answer": ["a"]})
+
+    def test_create_key_conflict_restore_alone_not_safe(self):
+        q = TaskQueue()
+        archived = q.add("A", "p", idempotency_key="shared-key",
+                         created_by="owner")
+        archived.status = TaskStatus.DONE
+        archived.notified = True
+        q.archive_terminal()
+        carrier = q.add("B", "p", idempotency_key="shared-key",
+                        created_by="other")
+        report = q.rollback_create_key_report()
+        self.assertFalse(report["safe_to_rollback"])
+        self.assertEqual(report["create_key_conflict_count"], 1)
+        self.assertEqual(
+            report["archived_create_key_conflict_task_ids"],
+            [archived.id])
+        self.assertEqual(
+            report["active_create_key_conflict_task_ids"],
+            [carrier.id])
+        self.assertEqual(
+            report["archived_create_key_missing_task_ids"], [])
+        self.assertIn("create_key_conflicts_present",
+                      report["rollback_warnings"])
+        # Restoring A alone is not enough: both tasks are then
+        # active under one bare key, still ambiguous to old code.
+        self.assertEqual(q.unarchive_tasks([archived.id])
+                         ["restored"], [archived.id])
+        report = q.rollback_create_key_report()
+        self.assertFalse(report["safe_to_rollback"])
+        self.assertEqual(report["archived_create_key_count"], 0)
+        self.assertEqual(report["create_key_conflict_count"], 1)
+        self.assertEqual(
+            set(report["create_key_conflict_task_ids"]),
+            {archived.id, carrier.id})
+        # Resolving the conflict itself clears the report.
+        carrier.idempotency_key = ""
+        report = q.rollback_create_key_report()
+        self.assertTrue(report["safe_to_rollback"])
+        self.assertEqual(report["rollback_warnings"], [])
+
+    def test_value_type_bound_to_version_not_display_text(self):
+        import sqlite3
+        from coordinator import SQLiteStore
+        from coordinator.store import COLS
+        def build():
+            store, path = self._store()
+            q = TaskQueue(); task = q.add("A", "p")
+            task.error = ["e1"]; task.retries = 1
+            task.finished_at = 1000.0
+            task.status = TaskStatus.PENDING
+            store.save(q); store.close()
+            return path, task.id
+        def old_hub_save(path, tid, **changes):
+            # The old hub's save: INSERT OR REPLACE with its own
+            # column list (no result_json/error_json), resetting
+            # both to NULL; the side table is ignored.
+            db = sqlite3.connect(path)
+            cols = [c for c in COLS.split(",")
+                    if c not in ("result_json", "error_json")]
+            row = dict(zip(cols, db.execute(
+                f"SELECT {','.join(cols)} FROM tasks WHERE id=?",
+                (tid,)).fetchone()))
+            row.update(changes)
+            db.execute(
+                f"INSERT OR REPLACE INTO tasks({','.join(cols)}) "
+                f"VALUES ({','.join('?' * len(cols))})",
+                [row[c] for c in cols])
+            db.commit(); db.close()
+        # Path 1: the old hub re-saves the row as-is. The value
+        # version still matches, so the structured type restores.
+        path, tid = build()
+        old_hub_save(path, tid)
+        q2 = SQLiteStore(path).load()
+        self.assertEqual(q2.get(tid).error, ["e1"])
+        self.assertIsInstance(q2.get(tid).error, list)
+        # Path 2: the old hub reclaims the task and submits a
+        # NEW plain string whose content is exactly '["e1"]'.
+        # Same display text, but retries/finished_at moved: the
+        # version mismatches and the string is kept, then stays
+        # a string across a save/reload (nothing resurrects).
+        path, tid = build()
+        old_hub_save(path, tid, retries=2, finished_at=2000.0,
+                     updated_at=2000.0)
+        store = SQLiteStore(path); q3 = store.load()
+        self.assertEqual(q3.get(tid).error, '["e1"]')
+        self.assertIsInstance(q3.get(tid).error, str)
+        store.save(q3); store.close()
+        q4 = SQLiteStore(path).load()
+        self.assertEqual(q4.get(tid).error, '["e1"]')
+        self.assertIsInstance(q4.get(tid).error, str)
+        # No version, no proof: an unversioned side record never
+        # restores a type from display text alone.
+        path, tid = build()
+        old_hub_save(path, tid)
+        db = sqlite3.connect(path)
+        db.execute("UPDATE task_value_meta SET "
+                   "result_version=NULL, error_version=NULL "
+                   "WHERE task_id=?", (tid,))
+        db.commit(); db.close()
+        q5 = SQLiteStore(path).load()
+        self.assertEqual(q5.get(tid).error, '["e1"]')
+        self.assertIsInstance(q5.get(tid).error, str)
+
+    def test_rollback_payloads_no_reap_convert_validation(self):
+        import json, threading, urllib.error, urllib.request
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        q = TaskQueue()
+        task = q.add("A", "p")
+        task.status = TaskStatus.RUNNING
+        task.claimed_by = "w"
+        task.claim_id = "lease-nonce"
+        task.heartbeat_at = time.time() - 10000  # long expired
+        owner = "owner-token-0123456789abcdef01234"
+        shared = "shared-token-0123456789abcdef0123"
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(q, token=shared, owner_token=owner))
+        threading.Thread(target=srv.serve_forever,
+                         daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        def post(path, body, token):
+            req = urllib.request.Request(
+                base + path,
+                data=json.dumps(body).encode(), method="POST",
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {token}"})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+        def assert_lease_intact():
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            self.assertEqual(task.claim_id, "lease-nonce")
+            self.assertEqual(task.claimed_by, "w")
+            self.assertNotIn(
+                "task_requeued",
+                [e["type"] for e in q.events(task_id=task.id)])
+        try:
+            # Non-owner: 403 and no in-memory mutation at all.
+            code, _ = post("/api/maintenance/rollback-payloads",
+                           {}, shared)
+            self.assertEqual(code, 403)
+            assert_lease_intact()
+            # Non-boolean convert is refused (Worker parity),
+            # still without reaping the expired lease.
+            for bad in ("false", 0, 1, [], {}):
+                code, out = post(
+                    "/api/maintenance/rollback-payloads",
+                    {"convert": bad}, owner)
+                self.assertEqual(code, 400, bad)
+                self.assertEqual(out["error"],
+                                 "convert must be a boolean")
+                assert_lease_intact()
+            # Absent / null / false: check only. True: requested,
+            # but Python has nothing to convert.
+            for body, requested in (({}, False),
+                                    ({"convert": None}, False),
+                                    ({"convert": False}, False),
+                                    ({"convert": True}, True)):
+                code, out = post(
+                    "/api/maintenance/rollback-payloads",
+                    body, owner)
+                self.assertEqual(code, 200, body)
+                self.assertEqual(out["convert_requested"],
+                                 requested)
+                self.assertFalse(out["converted"])
+                assert_lease_intact()
+            # Other routes keep reaping expired leases.
+            code, _ = post("/api/maintenance/archive", {}, owner)
+            self.assertEqual(code, 200)
+            self.assertEqual(task.status, TaskStatus.PENDING)
+            self.assertEqual(task.claim_id, "")
+            self.assertIn(
+                "task_requeued",
+                [e["type"] for e in q.events(task_id=task.id)])
         finally:
             srv.shutdown(); srv.server_close()
