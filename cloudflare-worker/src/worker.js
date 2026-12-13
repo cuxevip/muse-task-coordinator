@@ -682,6 +682,12 @@ function normalizeTask(t) {
     : typeof t.created_by === "string" ? t.created_by : "";
   t.notified = !!t.notified;
   t.notification_recovery_pending = !!t.notification_recovery_pending;
+  // Only when present: adding it to every stored task would
+  // grow the single tasks value; the notified:<id> record is
+  // the authority and GET reflection sets it in memory.
+  if ("notification_settled_no_channel" in t)
+    t.notification_settled_no_channel =
+      !!t.notification_settled_no_channel;
   // Transition-error metadata is hub-written text: anything
   // else stored under the field is junk and never displays.
   if (TRANSITION_ERROR_FIELD in t) {
@@ -1092,6 +1098,15 @@ function containsSecret(value, extraSecrets = [], patterns = true) {
   }
   return false;
 }
+// notified:<id> record classes: confirmed:true is proof of delivery;
+// settled_no_channel:true is settled ONLY because no webhook was
+// configured (nothing sent, resendable once one exists, archivable
+// meanwhile); anything else is a legacy unconfirmed attempt.
+const isConfirmedNotif = (rec) => rec?.confirmed === true;
+const isSettledNoChannelNotif = (rec) =>
+  rec?.settled_no_channel === true && rec?.confirmed !== true;
+const isUnconfirmedNotif = (rec) => !!rec &&
+  !isConfirmedNotif(rec) && !isSettledNoChannelNotif(rec);
 function validateResult(t, body) {
   if (body.artifacts != null && !Array.isArray(body.artifacts))
     return "artifacts must be an array";
@@ -1180,6 +1195,8 @@ function taskDict(t) {
     finished_at: t.finished_at || 0,
     notified: !!t.notified,
     notification_recovery_pending: !!t.notification_recovery_pending,
+    notification_settled_no_channel:
+      !!t.notification_settled_no_channel,
     artifacts: t.artifacts || [],
     required_capabilities: t.required_capabilities || [],
     depends_on: t.depends_on || [] };
@@ -2216,12 +2233,13 @@ export class CoordinatorHub {
   async archiveTerminalTasks(tasks, events, limit, taskIds) {
     const explicit = taskIds != null;
     let confirmedIds = new Set(), unconfirmedIds = new Set();
-    let recoveryIds = new Set();
+    let settledNoChannelIds = new Set(), recoveryIds = new Set();
     if (typeof this.state.storage.list === "function") {
       const notified = await this.state.storage.list({ prefix: "notified:" });
       for (const [k, rec] of notified)
-        (rec?.confirmed === true ? confirmedIds : unconfirmedIds)
-          .add(k.slice("notified:".length));
+        (isConfirmedNotif(rec) ? confirmedIds
+          : isSettledNoChannelNotif(rec) ? settledNoChannelIds
+          : unconfirmedIds).add(k.slice("notified:".length));
       recoveryIds = new Set(
         [...(await this.state.storage.list(
           { prefix: "notification-recovery:" })).keys()]
@@ -2258,10 +2276,12 @@ export class CoordinatorHub {
         // flag left in the stored snapshot from before a
         // confirmed delivery does not unsettle it.
         const settled = confirmedIds.has(tid) ||
+          settledNoChannelIds.has(tid) ||
           (t.notified && !unconfirmedIds.has(tid) &&
            !recoveryIds.has(tid));
         if ((!settled && !cascadeFailed) ||
             (!confirmedIds.has(tid) &&
+             !settledNoChannelIds.has(tid) &&
              (unconfirmedIds.has(tid) || recoveryIds.has(tid))) ||
             (t.notification_recovery_pending && !settled) ||
             this._notifyClaims.has(tid))
@@ -2911,6 +2931,7 @@ export class CoordinatorHub {
     // reaps a lease, claims a send, or writes a marker.
     const notifiedIds = new Set(), recoveryIds = new Set();
     const unconfirmedIds = new Set();
+    const settledNoChannelIds = new Set();
     const notifiedListOk = await this.scanStoragePrefix(
       "notified:", 100, async (key, rec) => {
         const id = key.slice("notified:".length);
@@ -2918,10 +2939,14 @@ export class CoordinatorHub {
         // Pre-confirmation code wrote this same record after
         // ANY attempt (non-2xx and swallowed network errors
         // included); only records carrying confirmed:true
-        // prove delivery. The rest are listed separately for
-        // receiver reconciliation, never as pending (no
+        // prove delivery. Legacy attempts are listed separately
+        // for receiver reconciliation, never as pending (no
         // indiscriminate resend) and never as delivered.
-        if (!rec || rec.confirmed !== true)
+        // Settled-no-channel records prove the opposite: nothing
+        // was sent, so they ARE pending inventory (below).
+        if (isSettledNoChannelNotif(rec))
+          settledNoChannelIds.add(id);
+        else if (!isConfirmedNotif(rec))
           unconfirmedIds.add(id);
       });
     const recoveryListOk = await this.scanStoragePrefix(
@@ -2940,7 +2965,8 @@ export class CoordinatorHub {
     // must not drop out of reconciliation. Same-id active copy
     // wins (one task, listed once).
     const confirmedIds = new Set([...notifiedIds]
-      .filter(id => !unconfirmedIds.has(id)));
+      .filter(id => !unconfirmedIds.has(id) &&
+        !settledNoChannelIds.has(id)));
     const inventoryById = new Map();
     for (const t of archivedTerminal) inventoryById.set(t.id, t);
     for (const t of tasks)
@@ -2955,6 +2981,8 @@ export class CoordinatorHub {
       .filter(t =>
         !confirmedIds.has(t.id) &&
         (recoveryIds.has(t.id) ||
+         settledNoChannelIds.has(t.id) ||
+         t.notification_settled_no_channel ||
          (!t.notified && !unconfirmedIds.has(t.id))) &&
         !(t.cascade_failed &&
           !t.notification_recovery_pending &&
@@ -3033,6 +3061,13 @@ export class CoordinatorHub {
             !recoveryIds.has(t.id))
           .sort(byFinished)
           .map(t => t.id) : null;
+    const settledNoChannelNotificationTaskIds =
+      notifiedListOk && recoveryListOk && archivedListOk
+        ? inventory
+          .filter(t => settledNoChannelIds.has(t.id) ||
+            t.notification_settled_no_channel)
+          .sort(byFinished)
+          .map(t => t.id) : null;
     const rollbackWarnings = [];
     if (archivedListOk && archivedCreateKeyTaskIds.length)
       rollbackWarnings.push("archived_create_keys_present");
@@ -3080,6 +3115,8 @@ export class CoordinatorHub {
       unpersisted_notification_task_ids: [],
       unconfirmed_notification_task_ids:
         unconfirmedNotificationTaskIds,
+      settled_no_channel_notification_task_ids:
+        settledNoChannelNotificationTaskIds,
       archived_dependency_parent_task_ids:
         archivedDependencyParentTaskIds,
       rollback_warnings: rollbackWarnings,
@@ -3268,6 +3305,8 @@ export class CoordinatorHub {
         // it as notification-pending forever (Python parity).
         t.notified = true;
         t.notification_recovery_pending = false;
+        if ("notification_settled_no_channel" in t)
+          t.notification_settled_no_channel = false;
         t.finished_at = now(); t.updated_at = now();
         t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
         t.quota_yield_since = 0;  // terminal: yield spell ends
@@ -3389,15 +3428,30 @@ export class CoordinatorHub {
   async notifyOnce(task, force = false) {
     const key = "notified:" + task.id;
     if (!this.env.NOTIFY_WEBHOOK_URL) {
-      // No delivery channel configured: nothing is pending, so the
-      // terminal notification is settled (Python hub marks notified
-      // the same way when its notifier has no channels) -- archive
-      // maintenance must not retain the task forever.
+      // No delivery channel configured: settled so archive
+      // maintenance must not retain the task forever, but NEVER
+      // recorded as confirmed delivery -- the record says
+      // settled_no_channel, so the rollback inventory keeps
+      // listing it and a later-configured webhook can still send
+      // it by explicit retry. A legacy unconfirmed attempt record
+      // is left untouched (delivery unknown, reconciliation owns
+      // it); a confirmed record stays confirmed.
       const existing = await this.state.storage.get(key);
-      if (!existing || existing.confirmed !== true)
-        await this.state.storage.put(key,
-          { task_id: task.id, ts: now(), confirmed: true });
-      task.notified = true;
+      if (isConfirmedNotif(existing)) {
+        task.notified = true;
+        task.notification_settled_no_channel = false;
+      } else if (isUnconfirmedNotif(existing)) {
+        task.notified = true;
+        task.notification_settled_no_channel = false;
+        return "settled";
+      } else {
+        if (!isSettledNoChannelNotif(existing))
+          await this.state.storage.put(key,
+            { task_id: task.id, ts: now(), confirmed: false,
+              settled_no_channel: true });
+        task.notified = true;
+        task.notification_settled_no_channel = true;
+      }
       task.notification_recovery_pending = false;
       if (typeof this.state.storage.delete === "function")
         await this.state.storage.delete(
@@ -3405,8 +3459,9 @@ export class CoordinatorHub {
       return "settled";
     }
     const existing = await this.state.storage.get(key);
-    if (existing && existing.confirmed === true) {
+    if (isConfirmedNotif(existing)) {
       task.notified = true;
+      task.notification_settled_no_channel = false;
       task.notification_recovery_pending = false;
       return "settled";
     }
@@ -3416,7 +3471,7 @@ export class CoordinatorHub {
     // force=true; first attempt (no recovery record) always sends.
     const rec = await this.state.storage.get(
       "notification-recovery:" + task.id);
-    if (existing && !force && !rec) {
+    if (isUnconfirmedNotif(existing) && !force && !rec) {
       // Legacy attempt record (see rollbackPayloadCheck): not
       // proof of delivery, but a replay must not resend it
       // indiscriminately either -- only an explicit owner
@@ -3425,15 +3480,18 @@ export class CoordinatorHub {
       // known to have failed: that is pending, and a replay
       // re-triggers it like any undelivered notification.
       task.notified = true;
+      task.notification_settled_no_channel = false;
       task.notification_recovery_pending = false;
       return "settled";
     }
-    if (task.notified && !existing && !rec) return "settled";
+    if (task.notified && !task.notification_settled_no_channel &&
+        !existing && !rec) return "settled";
     const priorAttempts = rec?.attempts || 0;
     if (!force) {
       if (rec && priorAttempts >= 3 && Number.isFinite(rec.ts) &&
           now() - rec.ts < 60) {
         task.notified = false;
+        task.notification_settled_no_channel = false;
         task.notification_recovery_pending = true;
         return "failed";
       }
@@ -3453,6 +3511,7 @@ export class CoordinatorHub {
       await this.hydratePayload(task);
       if (!this._hydratedPayloads.has(task)) {
         task.notified = false;
+        task.notification_settled_no_channel = false;
         task.notification_recovery_pending = true;
         await this.state.storage.put(
           "notification-recovery:" + task.id,
@@ -3477,6 +3536,7 @@ export class CoordinatorHub {
         // record override a legacy record that predates this
         // revocation.
         task.notified = false;
+        task.notification_settled_no_channel = false;
         task.notification_recovery_pending = true;
         const recovery = { task_id: task.id, ts: now(),
           attempts: priorAttempts + 1 };
@@ -3499,6 +3559,7 @@ export class CoordinatorHub {
         return "failed";
       }
       task.notified = true;
+      task.notification_settled_no_channel = false;
       task.notification_recovery_pending = false;
       await this.state.storage.put(key,
         { task_id: task.id, ts: now(), confirmed: true });
@@ -3543,20 +3604,27 @@ export class CoordinatorHub {
   async retryNotifications(tasks, _events, limit, taskIds) {
     const explicit = taskIds != null;
     let notifiedIds = new Set(), recoveryIds = new Set();
-    let unconfirmedIds = new Set();
-    if (typeof this.state.storage.list === "function") {
+    let unconfirmedIds = new Set(), settledNoChannelIds = new Set();
+    const loadNotifSets = async () => {
+      if (typeof this.state.storage.list !== "function") return;
       const notified = await this.state.storage.list(
         { prefix: "notified:" });
       notifiedIds = new Set([...notified.keys()]
         .map(k => k.slice("notified:".length)));
       unconfirmedIds = new Set([...notified]
-        .filter(([, rec]) => !rec || rec.confirmed !== true)
+        .filter(([, rec]) => isUnconfirmedNotif(rec) || !rec)
+        .map(([k]) => k.slice("notified:".length)));
+      settledNoChannelIds = new Set([...notified]
+        .filter(([, rec]) => isSettledNoChannelNotif(rec))
         .map(([k]) => k.slice("notified:".length)));
       recoveryIds = new Set(
         [...(await this.state.storage.list(
           { prefix: "notification-recovery:" })).keys()]
           .map(k => k.slice("notification-recovery:".length)));
-    }
+    };
+    await loadNotifSets();
+    const confirmedNotif = (id) => notifiedIds.has(id) &&
+      !unconfirmedIds.has(id) && !settledNoChannelIds.has(id);
     const byId = new Map(tasks.map(t => [t.id, t]));
     const skipReasonOf = (t) => {
       if (t.status !== "done" && t.status !== "failed")
@@ -3573,11 +3641,17 @@ export class CoordinatorHub {
           !recoveryIds.has(t.id) && !unconfirmedIds.has(t.id))
         return "notification_not_required";
       if (this._notifyClaims.has(t.id)) return "in_progress";
-      if (recoveryIds.has(t.id) &&
-          !(notifiedIds.has(t.id) && !unconfirmedIds.has(t.id)))
+      if (recoveryIds.has(t.id) && !confirmedNotif(t.id))
         return null;
       if (unconfirmedIds.has(t.id))
         return explicit ? null : "already_notified";
+      // Settled-no-channel: known undelivered. Explicit by-id
+      // always retries (settled again while no webhook); bulk
+      // retries only once a webhook exists to send through.
+      if (settledNoChannelIds.has(t.id) ||
+          t.notification_settled_no_channel)
+        return explicit || this.env.NOTIFY_WEBHOOK_URL
+          ? null : "already_notified";
       if (t.notified || notifiedIds.has(t.id)) return "already_notified";
       return null;
     };
@@ -3607,8 +3681,10 @@ export class CoordinatorHub {
           archivedTaskKey(tid));
         if (body && body.id === tid &&
             (body.status === "done" || body.status === "failed") &&
-            !(notifiedIds.has(tid) && !unconfirmedIds.has(tid)) &&
+            !confirmedNotif(tid) &&
             (unconfirmedIds.has(tid) || recoveryIds.has(tid) ||
+             settledNoChannelIds.has(tid) ||
+             body.notification_settled_no_channel ||
              !body.notified))
           t = normalizeTask(body);
         else {
@@ -3665,13 +3741,17 @@ export class CoordinatorHub {
         delivered.push(tid);
         notifiedIds.add(tid);
         unconfirmedIds.delete(tid);
+        settledNoChannelIds.delete(tid);
         recoveryIds.delete(tid);
       } else if (outcome === "settled") {
         // No channel configured: cleared without sending, never
-        // reported as delivered (Python interface parity).
+        // reported as delivered (Python interface parity). The
+        // settled-no-channel record stays distinguishable; a
+        // legacy unconfirmed record stays unconfirmed.
         settled.push(tid);
         notifiedIds.add(tid);
-        unconfirmedIds.delete(tid);
+        if (!unconfirmedIds.has(tid))
+          settledNoChannelIds.add(tid);
         recoveryIds.delete(tid);
       } else {
         failed.push(tid);
@@ -3681,6 +3761,7 @@ export class CoordinatorHub {
         // again, the attempt record notwithstanding.
         notifiedIds.delete(tid);
         unconfirmedIds.delete(tid);
+        settledNoChannelIds.delete(tid);
       }
       outcomes.push({ tid, outcome, claimedBy: t.claimed_by || "",
                       trace: true });
@@ -3691,8 +3772,13 @@ export class CoordinatorHub {
     // not to re-send, never a reason to stop counting.
     const isPending = (t) =>
       (t.status === "done" || t.status === "failed") &&
-      !(notifiedIds.has(t.id) && !unconfirmedIds.has(t.id)) &&
+      !confirmedNotif(t.id) &&
       (recoveryIds.has(t.id) ||
+       // Settled-no-channel counts pending only once a webhook
+       // exists; archived ones never reach this active count.
+       (!!this.env.NOTIFY_WEBHOOK_URL &&
+        (settledNoChannelIds.has(t.id) ||
+         t.notification_settled_no_channel)) ||
        (!t.notified && !unconfirmedIds.has(t.id))) &&
       !(t.cascade_failed && !t.notification_recovery_pending &&
         !recoveryIds.has(t.id));
@@ -3707,19 +3793,7 @@ export class CoordinatorHub {
     freshTasks.forEach(normalizeTask);
     this.setTasksBaseline(freshTasks);
     const freshEvents = await this.loadEvents();
-    if (typeof this.state.storage.list === "function") {
-      const notified = await this.state.storage.list(
-        { prefix: "notified:" });
-      notifiedIds = new Set([...notified.keys()]
-        .map(k => k.slice("notified:".length)));
-      unconfirmedIds = new Set([...notified]
-        .filter(([, rec]) => !rec || rec.confirmed !== true)
-        .map(([k]) => k.slice("notified:".length)));
-      recoveryIds = new Set(
-        [...(await this.state.storage.list(
-          { prefix: "notification-recovery:" })).keys()]
-          .map(k => k.slice("notification-recovery:".length)));
-    }
+    await loadNotifSets();
     const freshById = new Map(freshTasks.map(t => [t.id, t]));
     for (const { tid, outcome, claimedBy, trace } of outcomes) {
       const t = freshById.get(tid);
@@ -3729,19 +3803,24 @@ export class CoordinatorHub {
           // never unset a confirmed notification. A legacy
           // unconfirmed record is not that delivery: our
           // failed explicit resend makes it known-undelivered.
-          if (!(notifiedIds.has(tid) &&
-                !unconfirmedIds.has(tid)) &&
+          if (!confirmedNotif(tid) &&
               (recoveryIds.has(tid) || unconfirmedIds.has(tid) ||
-               !t.notified)) {
+               settledNoChannelIds.has(tid) || !t.notified)) {
             t.notified = false;
+            t.notification_settled_no_channel = false;
             t.notification_recovery_pending = true;
             notifiedIds.delete(tid);
+            settledNoChannelIds.delete(tid);
             recoveryIds.add(tid);
           }
         } else {
           t.notified = true;
+          t.notification_settled_no_channel =
+            outcome === "settled" && settledNoChannelIds.has(tid);
           t.notification_recovery_pending = false;
           notifiedIds.add(tid);
+          if (!t.notification_settled_no_channel)
+            settledNoChannelIds.delete(tid);
           recoveryIds.delete(tid);
         }
       }
@@ -3755,6 +3834,86 @@ export class CoordinatorHub {
                                   null, "hard");
     return { delivered, settled, failed, retried, skipped,
              pending: freshTasks.filter(isPending).length };
+  }
+  // Owner reconciliation registration (POST
+  // /api/maintenance/confirm-notifications): the receiver confirms
+  // a legacy unconfirmed / unsettled notification DID arrive, so
+  // record confirmed delivery WITHOUT resending (a forced resend
+  // could duplicate receiver processing) and release the task for
+  // archiving. Explicit task_ids only; active and archived
+  // done/failed tasks qualify. Python parity.
+  async confirmNotifications(tasks, events, taskIds) {
+    const confirmed = [], skipped = Object.create(null);
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    let changed = false;
+    for (const tid of taskIds) {
+      let t = byId.get(tid), archived = false;
+      if (!t) {
+        const body = await this.state.storage.get(
+          archivedTaskKey(tid));
+        if (body && body.id === tid) {
+          t = normalizeTask(body); archived = true;
+        }
+      }
+      if (!t) { skipped[tid] = "not_found"; continue; }
+      if (t.status !== "done" && t.status !== "failed") {
+        skipped[tid] = TERMINAL_STATUSES.has(t.status)
+          ? "notification_not_required" : "not_terminal";
+        continue;
+      }
+      if (this._notifyClaims.has(tid)) {
+        skipped[tid] = "in_progress"; continue;
+      }
+      const rec = await this.state.storage.get("notified:" + tid);
+      if (isConfirmedNotif(rec)) {
+        skipped[tid] = "already_notified"; continue;
+      }
+      await this.state.storage.put("notified:" + tid,
+        { task_id: tid, ts: now(), confirmed: true,
+          confirmed_via: "reconciliation" });
+      if (typeof this.state.storage.delete === "function")
+        await this.state.storage.delete(
+          "notification-recovery:" + tid);
+      if (!archived) {
+        t.notified = true;
+        t.notification_settled_no_channel = false;
+        t.notification_recovery_pending = false;
+        changed = true;
+      }
+      this.record(events, "notification_confirmed", tid,
+        t.claimed_by || "",
+        { trigger: "owner_maintenance", via: "reconciliation" });
+      changed = true;
+      confirmed.push(tid);
+    }
+    if (changed)
+      await this.saveTasksAndEvents(tasks, events, {}, [], null,
+                                    "hard");
+    // Active pending count, retryNotifications' isPending shape:
+    // settled-no-channel counts only once a webhook exists;
+    // archived ids never count.
+    let pending = 0;
+    if (typeof this.state.storage.list === "function") {
+      const notified = await this.state.storage.list(
+        { prefix: "notified:" });
+      const recovery = new Set(
+        [...(await this.state.storage.list(
+          { prefix: "notification-recovery:" })).keys()]
+          .map(k => k.slice("notification-recovery:".length)));
+      const recOf = new Map([...notified].map(([k, v]) =>
+        [k.slice("notified:".length), v]));
+      pending = tasks.filter(t =>
+        (t.status === "done" || t.status === "failed") &&
+        !isConfirmedNotif(recOf.get(t.id)) &&
+        (recovery.has(t.id) ||
+         (!!this.env.NOTIFY_WEBHOOK_URL &&
+          (isSettledNoChannelNotif(recOf.get(t.id)) ||
+           t.notification_settled_no_channel)) ||
+         (!t.notified && !isUnconfirmedNotif(recOf.get(t.id)))) &&
+        !(t.cascade_failed && !t.notification_recovery_pending &&
+          !recovery.has(t.id))).length;
+    }
+    return { confirmed, skipped, pending };
   }
   bearerOk(req, expected) {
     const auth = req.headers.get("authorization") || "";
@@ -4024,25 +4183,34 @@ export class CoordinatorHub {
       }
       for (const t of tasks) {
         const rec = notified.get("notified:" + t.id);
-        if (rec?.confirmed === true) {
+        if (isConfirmedNotif(rec)) {
           // Confirmed delivery record is authoritative: a
           // recovery-pending flag left in the stored snapshot
           // from before delivery (the executor's replay writes
           // the record and deletes the recovery record without
           // re-saving the tasks array) must not contradict it.
           t.notified = true;
+          t.notification_settled_no_channel = false;
           t.notification_recovery_pending = false;
         } else if (recovery.has("notification-recovery:" + t.id)) {
           // Known-undelivered: the recovery record overrides a
           // legacy unconfirmed attempt record and any lagging
           // notified flag in the snapshot.
           t.notified = false;
+          t.notification_settled_no_channel = false;
           t.notification_recovery_pending = true;
+        } else if (isSettledNoChannelNotif(rec)) {
+          // Settled only for lack of a channel: archivable, but
+          // never read as delivered.
+          t.notified = true;
+          t.notification_settled_no_channel = true;
+          t.notification_recovery_pending = false;
         } else if (rec) {
           // Legacy attempt, delivery unknown (unconfirmed
           // inventory): keep the historical notified reading
           // until reconciliation/explicit resend settles it.
           t.notified = true;
+          t.notification_settled_no_channel = false;
           t.notification_recovery_pending = false;
         } else if (t.notified) {
           t.notification_recovery_pending = false;
@@ -4077,7 +4245,8 @@ export class CoordinatorHub {
     const skipReap = req.method === "POST" &&
       (url.pathname === "/api/maintenance/stalls" ||
        url.pathname === "/api/maintenance/rollback-payloads" ||
-       url.pathname === "/api/maintenance/retry-notifications");
+       url.pathname === "/api/maintenance/retry-notifications" ||
+       url.pathname === "/api/maintenance/confirm-notifications");
     if (!skipReap && await this.reap(tasks, events))
       await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
     if (req.method === "GET" && url.pathname === "/api/workers") {
@@ -4411,6 +4580,12 @@ export class CoordinatorHub {
                     archived: false }, 201);
     }
     if (url.pathname === "/api/claim") {
+      // Claim rewrites the card like /api/workers: same scan first.
+      if (containsSecret({ capabilities: body.capabilities ?? body.caps,
+            tools: body.tools, meta: body.meta, metadata: body.metadata,
+            model_tier: body.model_tier, cost_level: body.cost_level },
+          hubSecrets))
+        return json({ error: "worker card appears to contain a credential; redact it" }, 422);
       const worker = body.worker || "anon";
       let caps = body.capabilities ?? body.caps;
       // The request's max_concurrency is a per-claim ceiling only
@@ -4543,8 +4718,12 @@ export class CoordinatorHub {
           if (!leaseReserves) {
             const bounds = candidates.map(c =>
               this.claimLeaseGrowthUpperBound([c], worker));
-            leaseReserves = bounds.map((_, i) =>
-              Math.max(0, ...bounds.slice(i + 1)));
+            leaseReserves = new Array(bounds.length);
+            let suffixMax = 0;
+            for (let i = bounds.length - 1; i >= 0; i--) {
+              leaseReserves[i] = suffixMax;
+              if (bounds[i] > suffixMax) suffixMax = bounds[i];
+            }
           }
           const applied = this.applyQuotaYield(
             tasks, candidate, yieldStampBytes, yieldCapacity,
@@ -4624,6 +4803,8 @@ export class CoordinatorHub {
       }
       next.status = "running"; next.claimed_by = worker;
       next.claim_id = crypto.randomUUID(); next.notified = false;
+      if ("notification_settled_no_channel" in next)
+        next.notification_settled_no_channel = false;
       next.quota_yield_since = 0;  // claimed: yield spell ends
       next.cascade_failed = false;
       next.heartbeat_at = now(); next.updated_at = now();
@@ -4653,6 +4834,7 @@ export class CoordinatorHub {
     if (url.pathname === "/api/maintenance/archive" ||
         url.pathname === "/api/maintenance/unarchive" ||
         url.pathname === "/api/maintenance/retry-notifications" ||
+        url.pathname === "/api/maintenance/confirm-notifications" ||
         url.pathname === "/api/maintenance/rollback-payloads") {
       // Owner-authorized maintenance: archive/unarchive frees and
       // restores stored-task quota, retry-notifications re-sends
@@ -4682,6 +4864,16 @@ export class CoordinatorHub {
           return json({ ok: true, retried, delivered, settled, failed,
             skipped, persistence_pending: [],
             pending_count: pending });
+        }
+        if (url.pathname ===
+            "/api/maintenance/confirm-notifications") {
+          if (body.task_ids == null)
+            return json({ error: "task_ids is required" }, 400);
+          const taskIds = parseTaskIds(body.task_ids);
+          const { confirmed, skipped, pending } =
+            await this.confirmNotifications(tasks, events, taskIds);
+          return json({ ok: true, confirmed, skipped,
+            persistence_pending: [], pending_count: pending });
         }
         if (url.pathname ===
             "/api/maintenance/rollback-payloads") {
@@ -5058,6 +5250,8 @@ export class CoordinatorHub {
             claimAuthorized = true;
             t.status = "running"; t.claimed_by = w.name;
             t.claim_id = crypto.randomUUID(); t.notified = false;
+            if ("notification_settled_no_channel" in t)
+              t.notification_settled_no_channel = false;
             t.quota_yield_since = 0;  // claimed: yield spell ends
             t.cascade_failed = false;
             t.heartbeat_at = now(); t.updated_at = now();
@@ -5135,6 +5329,12 @@ export class CoordinatorHub {
           // alone is unknown delivery: no indiscriminate
           // executor resend, owner explicit retry only.
           (!!recoveryRecord ||
+           // Settled-no-channel is recovery evidence only once
+           // a webhook exists to send through; with none, a
+           // replay keeps ordinary key/lease semantics.
+           (!!this.env.NOTIFY_WEBHOOK_URL &&
+            (isSettledNoChannelNotif(notifiedRecord) ||
+             t.notification_settled_no_channel)) ||
            (!t.notified && !notifiedRecord &&
             t.notification_recovery_pending));
         if (notificationRecovery &&

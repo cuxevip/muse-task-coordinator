@@ -7244,3 +7244,122 @@ test("archived unconfirmed stays inventoried and resendable",
     assert.equal(store.get("notified:old").confirmed, true);
   } finally { globalThis.fetch = origFetch; }
 });
+
+test("PR5 round2: claim card secret scan, settled-no-channel, confirm", async () => {
+  const secret = "Bearer " + "a".repeat(32);
+  const h = hub();
+  assert.equal((await post(h, "/api/workers",
+    { worker: "w", model_tier: secret })).status, 422);
+  assert.equal((await post(h, "/api/claim",
+    { worker: "w", model_tier: secret })).status, 422);
+  // clean claim on empty queue still registers + 204
+  assert.equal((await post(h, "/api/claim",
+    { worker: "w", model_tier: "high" })).status, 204);
+  const workers = await (await h.fetch(
+    new Request("https://localhost/api/workers"))).json();
+  assert.equal(workers.workers[0].model_tier, "high");
+  assert.ok(!JSON.stringify(workers).includes(secret));
+
+  // no webhook: settled record is distinguishable, archivable,
+  // inventoried; configuring a webhook later makes it sendable
+  const a = await (await post(h, "/api/tasks",
+    { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "done" });
+  const rec = h.store.get("notified:" + a.task.id);
+  assert.equal(rec.confirmed, false);
+  assert.equal(rec.settled_no_channel, true);
+  let report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.deepEqual(report.pending_notification_task_ids, [a.task.id]);
+  assert.deepEqual(
+    report.settled_no_channel_notification_task_ids, [a.task.id]);
+  let arch = await (await post(h, "/api/maintenance/archive",
+    { task_ids: [a.task.id] })).json();
+  assert.deepEqual(arch.archived, [a.task.id]);
+  // bulk retry never touches archived; pending_count active-only
+  let retry = await (await post(h,
+    "/api/maintenance/retry-notifications", {})).json();
+  assert.deepEqual(retry.retried, []);
+  assert.equal(retry.pending_count, 0);
+  // webhook appears (same store, new hub): explicit by-id sends
+  const h2 = new CoordinatorHub(makeState(h.store),
+    { ALLOW_NO_AUTH: "1",
+      NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  h2.store = h.store;
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    sent.push(JSON.parse(init.body).task_id);
+    return new Response("ok");
+  };
+  try {
+    retry = await (await post(h2,
+      "/api/maintenance/retry-notifications",
+      { task_ids: [a.task.id] })).json();
+    assert.deepEqual(retry.delivered, [a.task.id]);
+    assert.deepEqual(sent, [a.task.id]);
+    assert.equal(h.store.get("notified:" + a.task.id).confirmed,
+      true);
+    report = await (await post(h2,
+      "/api/maintenance/rollback-payloads", {})).json();
+    assert.deepEqual(report.pending_notification_task_ids, []);
+    assert.deepEqual(
+      report.settled_no_channel_notification_task_ids, []);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("PR5 round2: confirm-notifications registers without resending", async () => {
+  const base = { title: "t", prompt: "p", result: "ok", error: "",
+    retries: 0, created_at: 1000, finished_at: 2000, depends_on: [],
+    context: "", claimed_by: "w", heartbeat_at: 0, priority: 0,
+    idempotency_key: "", artifacts: [], required_capabilities: [],
+    created_by: "anon", notified: true };
+  const store = new Map([
+    ["tasks", [{ ...base, id: "legacy", status: "done" }]],
+    ["notified:legacy", { task_id: "legacy", ts: 1500 }],
+    ["archived:old", { ...base, id: "old", status: "failed",
+      error: "boom", notified: false }],
+  ]);
+  const h = new CoordinatorHub(makeState(store),
+    { ALLOW_NO_AUTH: "1",
+      NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  h.store = store;
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    sent.push(1); return new Response("ok");
+  };
+  try {
+    // legacy unconfirmed blocks archive until reconciled
+    let arch = await (await post(h, "/api/maintenance/archive",
+      { task_ids: ["legacy"] })).json();
+    assert.deepEqual(arch.skipped,
+      { legacy: "notification_pending" });
+    assert.equal((await post(h,
+      "/api/maintenance/confirm-notifications", {})).status, 400);
+    const out = await (await post(h,
+      "/api/maintenance/confirm-notifications",
+      { task_ids: ["legacy", "old", "missing"] })).json();
+    assert.deepEqual(out.confirmed, ["legacy", "old"]);
+    assert.deepEqual(out.skipped, { missing: "not_found" });
+    assert.equal(out.pending_count, 0);
+    assert.deepEqual(sent, []);  // nothing resent
+    assert.equal(store.get("notified:legacy").confirmed, true);
+    assert.equal(store.get("notified:legacy").confirmed_via,
+      "reconciliation");
+    arch = await (await post(h, "/api/maintenance/archive",
+      { task_ids: ["legacy"] })).json();
+    assert.deepEqual(arch.archived, ["legacy"]);
+    const again = await (await post(h,
+      "/api/maintenance/confirm-notifications",
+      { task_ids: ["legacy"] })).json();
+    assert.deepEqual(again.skipped,
+      { legacy: "already_notified" });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

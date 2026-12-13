@@ -9334,3 +9334,171 @@ class TestCodeRabbitPR5Round1(unittest.TestCase):
         finally:
             web.RATE_LIMIT_PER_MIN = old
             srv.shutdown()
+
+class TestCodeRabbitPR5Round2(unittest.TestCase):
+    OWNER = "owner-token-0123456789abcdef01234"
+    W2 = "worker2-token-0123456789abcdef012"
+    def _srv(self, q, **kw):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv = ThreadingHTTPServer(("127.0.0.1", 0),
+                                  make_handler(q, **kw))
+        threading.Thread(target=srv.serve_forever,
+                         daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def _req(self, base, path, obj=None, token=""):
+        import json, urllib.request, urllib.error
+        data = json.dumps(obj).encode() if obj is not None else None
+        req = urllib.request.Request(base + path, data=data,
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": f"Bearer {token}"}
+                        if token else {})},
+            method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = r.read()
+                return r.status, json.loads(body) if body else None
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            return e.code, json.loads(body) if body else None
+    def test_card_secret_scan_claim_and_message_register(self):
+        secret = "Bearer " + "a" * 32
+        q = TaskQueue()
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            worker_tokens={"muse-2": self.W2})
+        try:
+            for path, obj in (
+                    ("/api/workers", {"model_tier": secret}),
+                    ("/api/claim", {"model_tier": secret}),
+                    ("/api/message", {"type": "register",
+                                      "model_tier": secret})):
+                code, _ = self._req(base, path, obj, self.W2)
+                self.assertEqual(code, 422, path)
+            self.assertIsNone(q.get_worker("muse-2"))
+            # clean card still registers and claims (204: empty)
+            # register message writes the card (no task: 404 ok:false)
+            self.assertEqual(self._req(base, "/api/message",
+                {"type": "register", "model_tier": "high"},
+                self.W2)[0], 404)
+            self.assertEqual(q.get_worker("muse-2")["model_tier"],
+                             "high")
+            self.assertEqual(self._req(base, "/api/claim",
+                {"model_tier": "high"}, self.W2)[0], 204)
+        finally:
+            srv.shutdown()
+    def test_archived_unsettled_inventory_retry_and_confirm(self):
+        from coordinator import Notifier
+        sent = []
+        q = TaskQueue()
+        arch = q.add("Arch", "p"); arch.status = TaskStatus.DONE
+        arch.claimed_by = "w"; arch.finished_at = 100.0
+        q._archived[arch.id] = q._tasks.pop(arch.id)
+        legacy = q.add("Legacy", "p")
+        legacy.status = TaskStatus.DONE; legacy.claimed_by = "w"
+        report = q.rollback_create_key_report()
+        self.assertEqual(report["pending_notification_task_ids"],
+                         [arch.id, legacy.id])
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            worker_tokens={"muse-2": self.W2},
+            notifier=Notifier(
+                webhook_url="https://example.com/hook",
+                sender=lambda url, payload, headers=None:
+                    sent.append(payload)))
+        try:
+            # bulk retry never touches archived; pending_count
+            # counts active only
+            code, out = self._req(base,
+                "/api/maintenance/retry-notifications", {},
+                self.OWNER)
+            self.assertEqual(out["delivered"], [legacy.id])
+            self.assertEqual(out["pending_count"], 0)
+            self.assertEqual(len(sent), 1)
+            # archived still inventoried, explicit by-id resends
+            report = q.rollback_create_key_report()
+            self.assertEqual(report["pending_notification_task_ids"],
+                             [arch.id])
+            code, out = self._req(base,
+                "/api/maintenance/retry-notifications",
+                {"task_ids": [arch.id]}, self.OWNER)
+            self.assertEqual(out["delivered"], [arch.id])
+            self.assertEqual(out["pending_count"], 0)
+            self.assertTrue(q.get_archived(arch.id).notified)
+            # confirm-notifications: no resend, releases archive
+            owed = q.add("Owed", "p")
+            owed.status = TaskStatus.FAILED; owed.claimed_by = "w"
+            owed.notification_recovery_pending = True
+            code, _ = self._req(base,
+                "/api/maintenance/confirm-notifications",
+                {"task_ids": [owed.id]}, self.W2)
+            self.assertEqual(code, 403)
+            self.assertEqual(self._req(base,
+                "/api/maintenance/confirm-notifications", {},
+                self.OWNER)[0], 400)
+            attempts = len(sent)
+            code, out = self._req(base,
+                "/api/maintenance/confirm-notifications",
+                {"task_ids": [owed.id, "missing"]}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertEqual(out["confirmed"], [owed.id])
+            self.assertEqual(out["skipped"], {"missing": "not_found"})
+            self.assertEqual(len(sent), attempts)  # nothing resent
+            code, out = self._req(base, "/api/maintenance/archive",
+                {"task_ids": [owed.id]}, self.OWNER)
+            self.assertEqual(out["archived"], [owed.id])
+        finally:
+            srv.shutdown()
+    def test_settled_no_channel_distinct_and_resendable(self):
+        import os, tempfile
+        from coordinator import Notifier, SQLiteStore
+        q = TaskQueue()
+        done = q.add("Done", "p"); done.status = TaskStatus.DONE
+        done.claimed_by = "w"
+        srv, base = self._srv(q, owner_token=self.OWNER)
+        try:
+            code, out = self._req(base,
+                "/api/maintenance/retry-notifications", {},
+                self.OWNER)
+            self.assertEqual(out["settled"], [done.id])
+            self.assertEqual(out["delivered"], [])
+            self.assertEqual(out["pending_count"], 0)
+            self.assertTrue(done.notification_settled_no_channel)
+            report = q.rollback_create_key_report()
+            self.assertEqual(report["pending_notification_task_ids"],
+                             [done.id])
+            self.assertEqual(
+                report["settled_no_channel_notification_task_ids"],
+                [done.id])
+            # archivable while settled, marker persists
+            code, out = self._req(base, "/api/maintenance/archive",
+                {"task_ids": [done.id]}, self.OWNER)
+            self.assertEqual(out["archived"], [done.id])
+        finally:
+            srv.shutdown()
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path); store.save(q); store.close()
+        q2 = SQLiteStore(path).load()
+        self.assertTrue(
+            q2.get_archived(done.id).notification_settled_no_channel)
+        os.unlink(path)
+        # channel configured later: explicit resend delivers
+        sent = []
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            notifier=Notifier(
+                webhook_url="https://example.com/hook",
+                sender=lambda url, payload, headers=None:
+                    sent.append(payload)))
+        try:
+            code, out = self._req(base,
+                "/api/maintenance/retry-notifications",
+                {"task_ids": [done.id]}, self.OWNER)
+            self.assertEqual(out["delivered"], [done.id])
+            self.assertEqual(len(sent), 1)
+            self.assertFalse(
+                q.get_archived(done.id)
+                .notification_settled_no_channel)
+            self.assertEqual(
+                q.rollback_create_key_report()
+                ["pending_notification_task_ids"], [])
+        finally:
+            srv.shutdown()

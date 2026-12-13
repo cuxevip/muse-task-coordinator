@@ -203,11 +203,14 @@ sudo sh deploy/backup_sqlite.sh
 docker compose -f deploy/docker-compose.yml exec -T \
   -e DB_PATH=/data/coordinator.db -e BACKUP_DIR=/data/backups \
   coordinator sh -s < deploy/backup_sqlite.sh
+# 固定布局：先建宿主机目录，再拷卷内内容（/data/backups/.）进去，
+# 重复执行也不会嵌套成 muse-coordinator-backups/backups/。
+# 整链 && 连接：复制或核验（本次快照在顶层，sha256sum 覆盖它）
+# 任一步失败都停在这里、保留卷内快照，绝不先删后验。
+mkdir -p muse-coordinator-backups && chmod 700 muse-coordinator-backups && \
 docker compose -f deploy/docker-compose.yml cp \
-  coordinator:/data/backups ./muse-coordinator-backups
-chmod 700 muse-coordinator-backups
-# 核对宿主机副本完整（如 sha256sum muse-coordinator-backups/*.db）后，
-# 清掉卷内明文快照：服务可写卷里不留备份
+  coordinator:/data/backups/. ./muse-coordinator-backups/ && \
+sha256sum muse-coordinator-backups/coordinator-*.db && \
 docker compose -f deploy/docker-compose.yml exec -T coordinator \
   sh -c 'test ! -L /data/backups && rm -f /data/backups/coordinator-*.db'
 ```

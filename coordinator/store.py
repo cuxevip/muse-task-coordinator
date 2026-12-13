@@ -31,7 +31,8 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
  notification_recovery_pending INTEGER DEFAULT 0,
  notification_delivered_channels TEXT DEFAULT '[]',
  quota_yield_since REAL DEFAULT 0,
- result_json TEXT, error_json TEXT)"""
+ result_json TEXT, error_json TEXT,
+ notification_settled_no_channel INTEGER DEFAULT 0)"""
 # Archived terminal tasks: same columns, own table, out of the
 # active quota but retained complete and restorable (queue.
 # archive_terminal). Create-idempotency records are rebuilt from
@@ -105,7 +106,8 @@ COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
         "required_capabilities,role,expected_output,acceptance,budget,task_ledger,"
         "progress_ledger,stall_count,input_request,updated_at,claim_id,notified,created_by,"
         "notification_recovery_pending,notification_delivered_channels,"
-        "quota_yield_since,result_json,error_json")
+        "quota_yield_since,result_json,error_json,"
+        "notification_settled_no_channel")
 NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT ''"),
             ("artifacts","TEXT DEFAULT '[]'"), ("required_capabilities","TEXT DEFAULT '[]'"),
             ("role","TEXT DEFAULT 'general'"), ("expected_output","TEXT DEFAULT ''"),
@@ -135,7 +137,12 @@ NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT '
             # value, so an older hub still sees the content).
             # NULL means the TEXT column is the value itself.
             ("result_json","TEXT"),
-            ("error_json","TEXT"))
+            ("error_json","TEXT"),
+            # Settled only for lack of a notification channel
+            # (queue.Task.notification_settled_no_channel): not
+            # delivery, resendable once a channel is configured.
+            ("notification_settled_no_channel",
+             "INTEGER DEFAULT 0"))
 
 def _row_hash(row):
     """Content hash of one stored task row (tuple in COLS order).
@@ -730,7 +737,10 @@ class SQLiteStore:
                          # current pending round never yielded).
                          max(0.0, _float_col(getattr(
                              t, "quota_yield_since", 0.0))),
-                         result_json, error_json)
+                         result_json, error_json,
+                         1 if getattr(
+                             t,"notification_settled_no_channel",
+                             False) else 0)
                 # Active and archived sets sync EXACTLY, deletions
                 # included, in this transaction: an insert-only sync
                 # would resurrect an archived task as active on
@@ -1253,7 +1263,12 @@ class SQLiteStore:
                      created_by_legacy=created_by_legacy,
                      notification_recovery_pending=recovery_pending,
                      notification_delivered_channels=delivered_channels,
-                     quota_yield_since=float(quota_yield_since))
+                     quota_yield_since=float(quota_yield_since),
+                     notification_settled_no_channel=bool(
+                         len(r) > 34 and r[34]
+                         and notified
+                         and status in (TaskStatus.DONE,
+                                        TaskStatus.FAILED)))
             return t
         for r in rows:
             t = build(r)

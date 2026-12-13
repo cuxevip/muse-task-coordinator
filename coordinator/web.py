@@ -41,6 +41,9 @@ POST /api/maintenance/rollback-payloads owner-only: rollback
 POST /api/maintenance/unarchive owner-only: restore archived tasks
                     ({"task_ids":[..]}), quota- and dependency-bound;
                     an archived cycle restores whole in one batch
+POST /api/maintenance/confirm-notifications owner-only: register
+                    receiver-reconciled delivery without resending
+                    ({"task_ids":[..]}), releasing archive
 POST /api/maintenance/retry-notifications owner-only: resend
                     undelivered terminal notifications ({} = all
                     pending oldest first, {"task_ids":[..]} and/or
@@ -145,6 +148,8 @@ def _task_dict(t):
                 getattr(t, "notification_recovery_pending", False)),
             "notification_delivered_channels": list(getattr(
                 t, "notification_delivered_channels", []) or []),
+            "notification_settled_no_channel": bool(getattr(
+                t, "notification_settled_no_channel", False)),
             "updated_at": getattr(t, "updated_at", t.created_at)})
     raw_channels = getattr(
         t, "notification_delivered_channels", []) or []
@@ -549,7 +554,8 @@ async function exportMarkdown() {{
             # Every other route keeps the existing reap.
             if path not in ("/api/maintenance/stalls",
                             "/api/maintenance/rollback-payloads",
-                            "/api/maintenance/retry-notifications"):
+                            "/api/maintenance/retry-notifications",
+                            "/api/maintenance/confirm-notifications"):
                 queue.reap_stale(heartbeat_timeout)
             if path == "/api/workers":
                 rejection = secret_rejection(
@@ -657,6 +663,13 @@ async function exportMarkdown() {{
                 # to the registered card first would let any claim
                 # request raise its own limit. Validate it before
                 # touching the card so a bad value changes nothing.
+                rejection = secret_rejection(
+                    {k: body.get(k) for k in
+                     ("capabilities", "caps", "tools", "meta", "metadata",
+                      "model_tier", "cost_level")}, "worker card")
+                if rejection:
+                    return self._send(422, dumps_js_json(
+                        {"error": rejection}))
                 requested_mc = body.get("max_concurrency")
                 if requested_mc is not None and (
                         type(requested_mc) is not int
@@ -723,6 +736,15 @@ async function exportMarkdown() {{
                 persist()
                 self._send(200, payload)
             elif path == "/api/message":
+                if body.get("type") == "register":
+                    rejection = secret_rejection(
+                        {k: body.get(k) for k in
+                         ("capabilities", "caps", "tools", "meta",
+                          "metadata", "model_tier", "cost_level")},
+                        "worker card")
+                    if rejection:
+                        return self._send(422, dumps_js_json(
+                            {"error": rejection}))
                 if body.get("type") == "heartbeat":
                     # next_action is stored and rebroadcast in the next
                     # claim envelope: scan like result/ledger.
@@ -918,7 +940,7 @@ async function exportMarkdown() {{
                             # settle so archiving is not blocked
                             # forever (Worker parity).
                             queue.complete_notification(
-                                t.id, outcome="settled")
+                                t.id, outcome="settled_no_channel")
                         else:
                             try:
                                 delivery = \
@@ -937,7 +959,14 @@ async function exportMarkdown() {{
                                     t.id,
                                     delivery["delivered_channels"],
                                     outcome="delivered"
-                                    if delivery["sent"] else "settled")
+                                    if delivery["sent"] else
+                                    "settled_no_channel"
+                                    if not delivery.get("configured")
+                                    and not notifier_has_custom_entry(
+                                        notifier)
+                                    and not delivery[
+                                        "delivered_channels"]
+                                    else "settled")
                             else:
                                 # Some configured channel still
                                 # owed: record the delivered ones
@@ -998,10 +1027,20 @@ async function exportMarkdown() {{
                 # that commit succeeds.
                 if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
+                # A channel configured NOW makes settled-no-channel
+                # tasks genuinely pending (bulk included); with no
+                # channel they stay settled and only an explicit
+                # by-id retry re-reports them as settled.
+                _channels = getattr(notifier, "configured_channels",
+                                    None)
+                channel_configured = bool(notifier) and (
+                    _channels is None or bool(list(_channels))
+                    or notifier_has_custom_entry(notifier))
                 try:
                     selection = queue.pending_notifications(
                         task_ids=body.get("task_ids"),
-                        limit=body.get("limit"))
+                        limit=body.get("limit"),
+                        include_settled_no_channel=channel_configured)
                 except (ValueError, TypeError) as e:
                     return self._send(400, dumps_js_json({"error": str(e)}))
                 # Completions from an earlier attempt whose save
@@ -1047,7 +1086,7 @@ async function exportMarkdown() {{
                         # as settled, never as delivered. A custom
                         # entry is called below instead.
                         queue.complete_notification(
-                            tid, outcome="settled")
+                            tid, outcome="settled_no_channel")
                         settled.append(tid); outcome="settled"
                         delivery=None
                     else:
@@ -1066,7 +1105,14 @@ async function exportMarkdown() {{
                             queue.complete_notification(
                                 tid, delivery["delivered_channels"],
                                 outcome="delivered"
-                                if delivery["sent"] else "settled")
+                                if delivery["sent"] else
+                                    "settled_no_channel"
+                                    if not delivery.get("configured")
+                                    and not notifier_has_custom_entry(
+                                        notifier)
+                                    and not delivery[
+                                        "delivered_channels"]
+                                    else "settled")
                             if delivery["sent"]:
                                 delivered.append(tid)
                                 outcome="delivered"
@@ -1117,7 +1163,8 @@ async function exportMarkdown() {{
                           "failed": failed, "skipped": skipped,
                           "persistence_pending": [],
                           "pending_count":
-                              queue.notification_pending_count()}
+                              queue.notification_pending_count(
+                                  channel_configured)}
                 # Persist when anything was attempted/re-saved, or
                 # when an earlier partial channel ack in scope is
                 # still unconfirmed (this retry is the flush even
@@ -1171,6 +1218,48 @@ async function exportMarkdown() {{
                     result["delivered"] = delivered
                     result["settled"] = settled
                 self._send(200, dumps_js_json(result, ensure_ascii=False))
+            elif path == "/api/maintenance/confirm-notifications":
+                # Owner-only reconciliation registration: the
+                # receiver confirms a legacy unconfirmed / unsettled
+                # notification DID arrive, so record confirmed
+                # delivery WITHOUT resending (a forced resend could
+                # duplicate receiver processing) and release the
+                # task for archiving. Explicit task_ids only.
+                if not self._owner_authorized(principal):
+                    return self._send(403, '{"error":"owner token required"}')
+                if body.get("task_ids") is None:
+                    return self._send(400, dumps_js_json(
+                        {"error": "task_ids is required"}))
+                try:
+                    outcome = queue.confirm_notifications(
+                        body.get("task_ids"))
+                except (ValueError, TypeError) as e:
+                    return self._send(400, dumps_js_json(
+                        {"error": str(e)}))
+                result = {"ok": True,
+                          "confirmed": outcome["confirmed"],
+                          "skipped": outcome["skipped"],
+                          "persistence_pending": [],
+                          "pending_count":
+                              queue.notification_pending_count()}
+                if outcome["confirmed"]:
+                    try:
+                        persist()
+                    except Exception:
+                        # Still tracked unpersisted: re-submitting
+                        # the same ids re-saves without resending.
+                        result["ok"] = False
+                        result["persistence_pending"] = [
+                            tid for tid in outcome["confirmed"]
+                            if tid in queue.notification_unpersisted()]
+                        result["error"] = (
+                            "persistence failed; re-submit the same "
+                            "task_ids to flush")
+                        return self._send(
+                            500, dumps_js_json(result,
+                                               ensure_ascii=False))
+                self._send(200, dumps_js_json(result,
+                                              ensure_ascii=False))
             elif path == "/api/maintenance/rollback-payloads":
                 # Owner-only rollback precheck (Worker parity):
                 # Python has no spilled payloads to convert, so

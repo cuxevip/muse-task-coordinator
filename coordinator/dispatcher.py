@@ -8,7 +8,8 @@ from .queue import (TaskStatus, MAX_RETRIES, TERMINAL_STATUSES,
                     merge_artifacts, normalize_lone_surrogates,
                     legacy_capability_labels, _deepcopy_value)
 from .protocol import validate_result
-from .notify import deliver_task_finished_detailed
+from .notify import (deliver_task_finished_detailed,
+                     notifier_has_custom_entry)
 
 class Dispatcher:
     """Dispatch ready tasks to worker callables in parallel.
@@ -144,7 +145,7 @@ class Dispatcher:
                         # settle it so archive maintenance is not
                         # blocked forever (Worker parity).
                         self.queue.complete_notification(
-                            task.id, outcome="settled")
+                            task.id, outcome="settled_no_channel")
                     else:
                         try:
                             outcome=deliver_task_finished_detailed(
@@ -162,7 +163,13 @@ class Dispatcher:
                                 task.id,
                                 outcome["delivered_channels"],
                                 outcome="delivered"
-                                if outcome["sent"] else "settled")
+                                if outcome["sent"] else
+                                "settled_no_channel"
+                                if not outcome.get("configured")
+                                and not notifier_has_custom_entry(
+                                    self.notifier)
+                                and not outcome["delivered_channels"]
+                                else "settled")
                         else:
                             # Some configured channel still owed:
                             # record the delivered ones (a retry

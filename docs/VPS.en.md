@@ -205,12 +205,16 @@ sudo sh deploy/backup_sqlite.sh
 docker compose -f deploy/docker-compose.yml exec -T \
   -e DB_PATH=/data/coordinator.db -e BACKUP_DIR=/data/backups \
   coordinator sh -s < deploy/backup_sqlite.sh
+# Fixed layout: create the host dir first, then copy the volume
+# contents (/data/backups/.) into it -- reruns never nest into
+# muse-coordinator-backups/backups/. One && chain: if the copy or
+# the verification (this snapshot lands at the top level, so
+# sha256sum covers it) fails, the chain stops and the in-volume
+# snapshot is kept; deletion happens only after both succeed.
+mkdir -p muse-coordinator-backups && chmod 700 muse-coordinator-backups && \
 docker compose -f deploy/docker-compose.yml cp \
-  coordinator:/data/backups ./muse-coordinator-backups
-chmod 700 muse-coordinator-backups
-# After verifying the host copy (e.g. sha256sum
-# muse-coordinator-backups/*.db), delete the plaintext
-# snapshots from the service-writable volume
+  coordinator:/data/backups/. ./muse-coordinator-backups/ && \
+sha256sum muse-coordinator-backups/coordinator-*.db && \
 docker compose -f deploy/docker-compose.yml exec -T coordinator \
   sh -c 'test ! -L /data/backups && rm -f /data/backups/coordinator-*.db'
 ```
