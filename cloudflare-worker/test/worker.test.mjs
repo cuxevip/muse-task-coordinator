@@ -7462,3 +7462,81 @@ test("PR5 round3: records override stale settled flag; confirm atomic",
   assert.equal([...store2.values()].filter(v =>
     v && v.type === "notification_confirmed").length, 1);
 });
+
+test("retry batch: concurrent confirmed delivery is not settled",
+  async () => {
+  // settled means "no channel configured, cleared without
+  // sending -- check for manual resend". A candidate a
+  // concurrent request confirms while an earlier candidate's
+  // send is in flight was in fact delivered: the batch must
+  // skip it already_notified, never list it settled (or
+  // retried), and never re-send it.
+  const confirmed = (id) =>
+    ({ task_id: id, ts: 2000, confirmed: true });
+  const pending = (id, finished_at) => baseTask({ id,
+    status: "done", finished_at, notified: false });
+  let store = new Map([["tasks",
+    [pending("first", 2000), pending("second", 2100)]]]);
+  let h = hubOfStore(store,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    sent.push(JSON.parse(init.body).task_id);
+    // The concurrent delivery of "second" confirms (confirmed
+    // record stored) while this batch is still sending "first".
+    store.set("notified:second", confirmed("second"));
+    return new Response("ok");
+  };
+  try {
+    const retry = await (await post(h,
+      "/api/maintenance/retry-notifications",
+      { task_ids: ["first", "second"] })).json();
+    assert.deepEqual(sent, ["first"]);  // second never re-sent
+    assert.deepEqual(retry.delivered, ["first"]);
+    assert.deepEqual(retry.settled, []);
+    assert.deepEqual(retry.retried, ["first"]);
+    assert.deepEqual(retry.skipped,
+      { second: "already_notified" });
+    assert.equal(retry.pending_count, 0);
+    // the confirmed record is untouched, flag reflected
+    assert.deepEqual(store.get("notified:second"),
+      confirmed("second"));
+    const second = store.get("tasks")
+      .find(t => t.id === "second");
+    assert.equal(second.notified, true);
+    assert.equal(second.notification_settled_no_channel, false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // No channel configured: the same distinction. The first
+  // candidate genuinely settles (settled_no_channel record,
+  // never confirmed); a delivered record for the second
+  // landing during that settle must not be overwritten by a
+  // settled record nor reported settled.
+  store = new Map([["tasks",
+    [pending("quiet", 2000), pending("raced", 2100)]]]);
+  h = hubOfStore(store);
+  store.failPutWhen = (entries) => {
+    if ("notified:quiet" in entries)
+      store.set("notified:raced", confirmed("raced"));
+    return false;
+  };
+  const retry = await (await post(h,
+    "/api/maintenance/retry-notifications",
+    { task_ids: ["quiet", "raced"] })).json();
+  assert.deepEqual(retry.delivered, []);
+  assert.deepEqual(retry.settled, ["quiet"]);
+  assert.deepEqual(retry.retried, ["quiet"]);
+  assert.deepEqual(retry.skipped, { raced: "already_notified" });
+  assert.equal(retry.pending_count, 0);
+  assert.deepEqual(store.get("notified:raced"),
+    confirmed("raced"));  // delivered record preserved
+  assert.equal(store.get("notified:quiet").confirmed, false);
+  assert.equal(store.get("notified:quiet").settled_no_channel,
+    true);
+  const raced = store.get("tasks").find(t => t.id === "raced");
+  assert.equal(raced.notified, true);
+  assert.equal(raced.notification_settled_no_channel, false);
+});

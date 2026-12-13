@@ -3447,7 +3447,15 @@ export class CoordinatorHub {
       // is left untouched (delivery unknown, reconciliation owns
       // it); a confirmed record stays confirmed.
       const existing = await this.state.storage.get(key);
+      // "settled" means THIS call settled it without sending (no
+      // channel): a task a concurrent request already confirmed
+      // is "already_notified", never misreported as a no-channel
+      // settle the operator would manually re-send. A concurrent
+      // settled-no-channel record still returns "settled" below:
+      // it is known-undelivered and belongs on that list.
+      let already = false;
       if (isConfirmedNotif(existing)) {
+        already = true;
         task.notified = true;
         task.notification_settled_no_channel = false;
       } else if (isUnconfirmedNotif(existing)) {
@@ -3466,14 +3474,16 @@ export class CoordinatorHub {
       if (typeof this.state.storage.delete === "function")
         await this.state.storage.delete(
           "notification-recovery:" + task.id);
-      return "settled";
+      return already ? "already_notified" : "settled";
     }
     const existing = await this.state.storage.get(key);
     if (isConfirmedNotif(existing)) {
+      // Confirmed by an earlier/concurrent send: not a
+      // no-channel settle, and nothing is re-sent.
       task.notified = true;
       task.notification_settled_no_channel = false;
       task.notification_recovery_pending = false;
-      return "settled";
+      return "already_notified";
     }
     if (this._notifyClaims.has(task.id)) return "in_flight";
     // Replay cooldown: a failing webhook must not be re-POSTed on
@@ -3494,8 +3504,10 @@ export class CoordinatorHub {
       task.notification_recovery_pending = false;
       return "settled";
     }
+    // The flag alone (no record beside it) is likewise an
+    // earlier confirmation, not this call's settle.
     if (task.notified && !task.notification_settled_no_channel &&
-        !existing && !rec) return "settled";
+        !existing && !rec) return "already_notified";
     const priorAttempts = rec?.attempts || 0;
     if (!force) {
       if (rec && priorAttempts >= 3 && Number.isFinite(rec.ts) &&
@@ -3752,6 +3764,25 @@ export class CoordinatorHub {
         // Someone else is sending it right now: do not re-send,
         // but pending_count below still counts it as undelivered.
         if (explicit) skipped[tid] = "in_progress";
+        continue;
+      }
+      if (outcome === "already_notified") {
+        // A concurrent request confirmed delivery after this
+        // batch's snapshot, while an earlier candidate's send
+        // was in flight: this batch neither sent nor settled
+        // it, so it is skipped already_notified -- never listed
+        // settled, which means "not sent, check for manual
+        // resend" -- and it does not consume the attempt limit.
+        // The marker commit below reflects the confirmed flag,
+        // without a retry trace event for a send this batch
+        // never made.
+        if (explicit) skipped[tid] = "already_notified";
+        notifiedIds.add(tid);
+        unconfirmedIds.delete(tid);
+        settledNoChannelIds.delete(tid);
+        recoveryIds.delete(tid);
+        outcomes.push({ tid, outcome, claimedBy: t.claimed_by || "",
+                        trace: false });
         continue;
       }
       retried.push(tid);
