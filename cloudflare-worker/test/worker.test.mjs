@@ -7363,3 +7363,102 @@ test("PR5 round2: confirm-notifications registers without resending", async () =
     globalThis.fetch = origFetch;
   }
 });
+
+test("PR5 round3: records override stale settled flag; confirm atomic",
+  async () => {
+  const store = new Map([
+    ["tasks", [
+      // delivered via executor replay after a webhook appeared:
+      // confirmed record stands, snapshot flag never re-saved
+      baseTask({ id: "delivered", status: "done",
+        finished_at: 1000, claimed_by: "w", notified: true,
+        notification_settled_no_channel: true }),
+      baseTask({ id: "owed", status: "done", finished_at: 2000,
+        claimed_by: "w", notified: true,
+        notification_settled_no_channel: true }),
+      // turned pending by a failed resend: recovery record
+      // stands beside the stale settled snapshot flag
+      baseTask({ id: "recovering", status: "done",
+        finished_at: 3000, claimed_by: "w", notified: true,
+        notification_settled_no_channel: true }),
+    ]],
+    ["notified:delivered",
+      { task_id: "delivered", ts: 1500, confirmed: true }],
+    ["notified:owed", { task_id: "owed", ts: 2000,
+      confirmed: false, settled_no_channel: true }],
+    ["notified:recovering", { task_id: "recovering", ts: 3000,
+      confirmed: false, settled_no_channel: true }],
+    ["notification-recovery:recovering",
+      { task_id: "recovering", ts: 3100, attempts: 1 }],
+  ]);
+  const h = hubOfStore(store,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  let report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.deepEqual(
+    report.settled_no_channel_notification_task_ids, ["owed"]);
+  assert.deepEqual(report.pending_notification_task_ids,
+    ["owed", "recovering"]);
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    sent.push(JSON.parse(init.body).task_id);
+    return new Response("ok");
+  };
+  try {
+    // limit=1: the confirmed task (oldest) must not burn the
+    // slot; the genuinely owed one sends
+    let out = await (await post(h,
+      "/api/maintenance/retry-notifications",
+      { limit: 1 })).json();
+    assert.deepEqual(out.retried, ["owed"]);
+    assert.deepEqual(out.delivered, ["owed"]);
+    assert.deepEqual(sent, ["owed"]);
+    out = await (await post(h,
+      "/api/maintenance/retry-notifications",
+      { task_ids: ["delivered"] })).json();
+    assert.deepEqual(out.retried, []);
+    assert.deepEqual(out.skipped,
+      { delivered: "already_notified" });
+    assert.deepEqual(sent, ["owed"]);  // never resent
+  } finally { globalThis.fetch = origFetch; }
+
+  // confirm-notifications commits record + recovery delete +
+  // markers + audit event atomically: a failing delete rolls
+  // the whole confirmation back, and the retry lands it once
+  const store2 = new Map([
+    ["tasks", [baseTask({ id: "legacy", status: "done",
+      finished_at: 2000, claimed_by: "w", notified: false,
+      notification_recovery_pending: true })]],
+    ["notified:legacy", { task_id: "legacy", ts: 1500 }],
+    ["notification-recovery:legacy",
+      { task_id: "legacy", ts: 1600, attempts: 1 }],
+  ]);
+  const h2 = hubOfStore(store2,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  store2.failDeleteWhen = keys =>
+    keys.includes("notification-recovery:legacy");
+  await assert.rejects(post(h2,
+    "/api/maintenance/confirm-notifications",
+    { task_ids: ["legacy"] }));
+  assert.equal(store2.get("notified:legacy").confirmed,
+    undefined);  // no confirmation in force
+  assert.equal(store2.has("notification-recovery:legacy"), true);
+  assert.equal([...store2.values()].filter(v =>
+    v && v.type === "notification_confirmed").length, 0);
+  store2.failDeleteWhen = null;
+  const out2 = await (await post(h2,
+    "/api/maintenance/confirm-notifications",
+    { task_ids: ["legacy"] })).json();
+  assert.deepEqual(out2.confirmed, ["legacy"]);
+  assert.equal(store2.get("notified:legacy").confirmed, true);
+  assert.equal(store2.has("notification-recovery:legacy"), false);
+  assert.equal([...store2.values()].filter(v =>
+    v && v.type === "notification_confirmed").length, 1);
+  const again = await (await post(h2,
+    "/api/maintenance/confirm-notifications",
+    { task_ids: ["legacy"] })).json();
+  assert.deepEqual(again.skipped, { legacy: "already_notified" });
+  assert.equal([...store2.values()].filter(v =>
+    v && v.type === "notification_confirmed").length, 1);
+});

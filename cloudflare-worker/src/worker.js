@@ -3061,11 +3061,21 @@ export class CoordinatorHub {
             !recoveryIds.has(t.id))
           .sort(byFinished)
           .map(t => t.id) : null;
+    // The delivery/recovery records are the authority over a
+    // lagging snapshot flag: a task since confirmed delivered
+    // (executor replay after a webhook was configured writes
+    // the confirmed record without re-saving the snapshot) or
+    // since turned pending (recovery record) is no longer
+    // settled-no-channel, whatever the snapshot still says --
+    // GET /api/tasks already reads it that way, and this list
+    // must not contradict it (a delivered task is not even in
+    // the pending list this is a subset of).
     const settledNoChannelNotificationTaskIds =
       notifiedListOk && recoveryListOk && archivedListOk
         ? inventory
-          .filter(t => settledNoChannelIds.has(t.id) ||
-            t.notification_settled_no_channel)
+          .filter(t => (settledNoChannelIds.has(t.id) ||
+              t.notification_settled_no_channel) &&
+            !confirmedIds.has(t.id) && !recoveryIds.has(t.id))
           .sort(byFinished)
           .map(t => t.id) : null;
     const rollbackWarnings = [];
@@ -3645,6 +3655,13 @@ export class CoordinatorHub {
         return null;
       if (unconfirmedIds.has(t.id))
         return explicit ? null : "already_notified";
+      // A confirmed delivery record wins over a stale
+      // settled-no-channel snapshot flag (the executor's
+      // replay delivered after a webhook appeared, without
+      // re-saving the snapshot): already_notified here, so it
+      // never enters the batch or burns a limit slot that a
+      // genuinely pending task behind it needs.
+      if (confirmedNotif(t.id)) return "already_notified";
       // Settled-no-channel: known undelivered. Explicit by-id
       // always retries (settled again while no webhook); bulk
       // retries only once a webhook exists to send through.
@@ -3700,7 +3717,8 @@ export class CoordinatorHub {
         if (explicit) skipped[tid] = reason;
         // Reflect a delivery record the snapshot flag lags, in
         // the post-wait marker commit below.
-        if (reason === "already_notified" && !t.notified)
+        if (reason === "already_notified" &&
+            (!t.notified || t.notification_settled_no_channel))
           outcomes.push({ tid, outcome: "already_notified",
                           claimedBy: t.claimed_by || "", trace: false });
         continue;
@@ -3845,6 +3863,13 @@ export class CoordinatorHub {
   async confirmNotifications(tasks, events, taskIds) {
     const confirmed = [], skipped = Object.create(null);
     const byId = new Map(tasks.map(t => [t.id, t]));
+    // Confirmation records, recovery-key deletes, task markers
+    // and the notification_confirmed audit events commit in
+    // ONE persist below: writing the confirmed record first
+    // and the event later would let a failed final save leave
+    // a confirmation in force whose audit event a retry (now
+    // already_notified) never backfills.
+    const entries = {}, deletes = [];
     let changed = false;
     for (const tid of taskIds) {
       let t = byId.get(tid), archived = false;
@@ -3868,12 +3893,10 @@ export class CoordinatorHub {
       if (isConfirmedNotif(rec)) {
         skipped[tid] = "already_notified"; continue;
       }
-      await this.state.storage.put("notified:" + tid,
+      entries["notified:" + tid] =
         { task_id: tid, ts: now(), confirmed: true,
-          confirmed_via: "reconciliation" });
-      if (typeof this.state.storage.delete === "function")
-        await this.state.storage.delete(
-          "notification-recovery:" + tid);
+          confirmed_via: "reconciliation" };
+      deletes.push("notification-recovery:" + tid);
       if (!archived) {
         t.notified = true;
         t.notification_settled_no_channel = false;
@@ -3887,8 +3910,8 @@ export class CoordinatorHub {
       confirmed.push(tid);
     }
     if (changed)
-      await this.saveTasksAndEvents(tasks, events, {}, [], null,
-                                    "hard");
+      await this.saveTasksAndEvents(tasks, events, entries,
+                                    deletes, null, "hard");
     // Active pending count, retryNotifications' isPending shape:
     // settled-no-channel counts only once a webhook exists;
     // archived ids never count.

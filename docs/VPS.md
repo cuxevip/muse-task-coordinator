@@ -199,20 +199,32 @@ MUSE_HUB_URL="$HUB" COORDINATOR_TOKEN="$TOKEN" python3 orchestrator_demo.py --wa
 # systemd 版（默认备份 /opt/muse-task-coordinator/data/coordinator.db）
 sudo sh deploy/backup_sqlite.sh
 
-# Docker 版：在容器内在线备份，再把快照拷出
-docker compose -f deploy/docker-compose.yml exec -T \
+# Docker 版：在容器内在线备份，再把快照拷出。
+# 整链 && 且只处理本次快照：先捕获备份脚本打印的本次文件名
+# （备份失败整链即停，卷内旧快照不会冒充本次），只拷这一个
+# 文件，卷内源与宿主机副本 sha256 必须一致，才删卷内这一个
+# 文件——并发备份在复制后发布的新快照不在删除范围内，
+# 任一步失败都保留卷内快照，绝不先删后验。
+backup_out=$(docker compose -f deploy/docker-compose.yml exec -T \
   -e DB_PATH=/data/coordinator.db -e BACKUP_DIR=/data/backups \
-  coordinator sh -s < deploy/backup_sqlite.sh
-# 固定布局：先建宿主机目录，再拷卷内内容（/data/backups/.）进去，
-# 重复执行也不会嵌套成 muse-coordinator-backups/backups/。
-# 整链 && 连接：复制或核验（本次快照在顶层，sha256sum 覆盖它）
-# 任一步失败都停在这里、保留卷内快照，绝不先删后验。
-mkdir -p muse-coordinator-backups && chmod 700 muse-coordinator-backups && \
+  coordinator sh -s < deploy/backup_sqlite.sh) && \
+snapshot=${backup_out##*/} && \
+case "$snapshot" in coordinator-*.db) ;; *) \
+  echo "unexpected backup name: $snapshot" >&2; false;; esac && \
+case "$snapshot" in *[!A-Za-z0-9._-]*) false;; *) true;; esac && \
+mkdir -p muse-coordinator-backups && \
+chmod 700 muse-coordinator-backups && \
 docker compose -f deploy/docker-compose.yml cp \
-  coordinator:/data/backups/. ./muse-coordinator-backups/ && \
-sha256sum muse-coordinator-backups/coordinator-*.db && \
+  "coordinator:/data/backups/$snapshot" \
+  "./muse-coordinator-backups/$snapshot" && \
+src_hash=$(docker compose -f deploy/docker-compose.yml exec -T \
+  coordinator sh -c 'test ! -L /data/backups && test ! -L "$1" \
+  && sha256sum "$1"' sh "/data/backups/$snapshot") && \
+dst_hash=$(sha256sum "./muse-coordinator-backups/$snapshot") && \
+test "${src_hash%% *}" = "${dst_hash%% *}" && \
 docker compose -f deploy/docker-compose.yml exec -T coordinator \
-  sh -c 'test ! -L /data/backups && rm -f /data/backups/coordinator-*.db'
+  sh -c 'test ! -L /data/backups && rm -f "$1"' \
+  sh "/data/backups/$snapshot"
 ```
 
 脚本用 Python 标准库在线备份 API 生成一致性快照，默认保留 14 天（`BACKUP_KEEP_DAYS` 可调），备份目录与文件权限收紧。建议用 cron 或 systemd timer 每日备份，并同步到异机；只备在本机不算备份。备份含全部任务内容：拷出后立刻 `chmod 700 muse-coordinator-backups`，异机同步前用 `age`/`gpg` 加密，不要把明文备份留在服务可写的卷里。

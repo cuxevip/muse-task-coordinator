@@ -9502,3 +9502,152 @@ class TestCodeRabbitPR5Round2(unittest.TestCase):
                 ["pending_notification_task_ids"], [])
         finally:
             srv.shutdown()
+
+class TestCodeRabbitPR5Round3(unittest.TestCase):
+    OWNER = "owner-token-0123456789abcdef01234"
+    def _srv(self, q, **kw):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv = ThreadingHTTPServer(("127.0.0.1", 0),
+                                  make_handler(q, **kw))
+        threading.Thread(target=srv.serve_forever,
+                         daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def _req(self, base, path, obj=None, token=""):
+        import json, urllib.request, urllib.error
+        data = json.dumps(obj).encode() if obj is not None else None
+        req = urllib.request.Request(base + path, data=data,
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": f"Bearer {token}"}
+                        if token else {})},
+            method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = r.read()
+                return r.status, json.loads(body) if body else None
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            return e.code, json.loads(body) if body else None
+    def test_delivered_channel_never_marked_settled_no_channel(self):
+        q = TaskQueue()
+        partial = q.add("Partial", "p")
+        partial.status = TaskStatus.DONE; partial.claimed_by = "w"
+        # Bark delivered earlier, webhook failed; then every
+        # channel deconfigured and a retry settles it: the
+        # delivered record stands, it was never "never sent"
+        partial.notification_delivered_channels = ["bark"]
+        q.complete_notification(partial.id,
+                                outcome="settled_no_channel")
+        self.assertTrue(partial.notified)
+        self.assertFalse(partial.notification_settled_no_channel)
+        self.assertEqual(
+            partial.notification_delivered_channels, ["bark"])
+        report = q.rollback_create_key_report()
+        self.assertNotIn(
+            partial.id,
+            report["settled_no_channel_notification_task_ids"])
+        self.assertNotIn(partial.id,
+                         report["pending_notification_task_ids"])
+        # nothing ever delivered: the mark still applies
+        never = q.add("Never", "p")
+        never.status = TaskStatus.DONE; never.claimed_by = "w"
+        q.complete_notification(never.id,
+                                outcome="settled_no_channel")
+        self.assertTrue(never.notification_settled_no_channel)
+    def test_summary_dict_settled_no_channel_field(self):
+        from coordinator.summary import summary_dict
+        q = TaskQueue()
+        settled = q.add("Settled", "p")
+        settled.status = TaskStatus.DONE
+        settled.notification_settled_no_channel = True
+        plain = q.add("Plain", "p")
+        del plain.notification_settled_no_channel  # legacy row
+        tasks = {t["id"]: t
+                 for t in summary_dict(q)["tasks"]}
+        self.assertIs(
+            tasks[settled.id]["notification_settled_no_channel"],
+            True)
+        self.assertIs(
+            tasks[plain.id]["notification_settled_no_channel"],
+            False)
+    def test_confirm_pending_count_counts_settled_with_channel(self):
+        from coordinator import Notifier
+        q = TaskQueue()
+        settled = q.add("Settled", "p")
+        settled.status = TaskStatus.DONE; settled.claimed_by = "w"
+        settled.notified = True
+        settled.notification_settled_no_channel = True
+        delivered = q.add("Delivered", "p")
+        delivered.status = TaskStatus.DONE
+        delivered.claimed_by = "w"
+        delivered.notification_recovery_pending = True
+        sent = []
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            notifier=Notifier(
+                webhook_url="https://example.com/hook",
+                sender=lambda url, payload, headers=None:
+                    sent.append(payload)))
+        try:
+            code, out = self._req(base,
+                "/api/maintenance/confirm-notifications",
+                {"task_ids": [delivered.id]}, self.OWNER)
+            self.assertEqual(out["confirmed"], [delivered.id])
+            # channel configured: the active settled task is
+            # genuinely pending (retry route / Worker parity)
+            self.assertEqual(out["pending_count"], 1)
+            self.assertEqual(sent, [])  # confirm never resends
+            # archived settled tasks never count
+            code, out = self._req(base,
+                "/api/maintenance/archive",
+                {"task_ids": [settled.id]}, self.OWNER)
+            self.assertEqual(out["archived"], [settled.id])
+            code, out = self._req(base,
+                "/api/maintenance/confirm-notifications",
+                {"task_ids": [delivered.id]}, self.OWNER)
+            self.assertEqual(out["pending_count"], 0)
+        finally:
+            srv.shutdown()
+    def test_keyless_replay_settled_no_channel_parity(self):
+        from coordinator import Notifier
+        q = TaskQueue()
+        done = q.add("Done", "p"); done.status = TaskStatus.DONE
+        done.claimed_by = "w"; done.result = "orig"
+        done.notified = True
+        done.notification_settled_no_channel = True
+        replay = {"type": "result", "task_id": done.id,
+                  "worker": "w", "ok": True, "result": "evil"}
+        # no channel: ordinary claim_id semantics (409), no send
+        srv, base = self._srv(q, owner_token=self.OWNER)
+        try:
+            code, _ = self._req(base, "/api/message", replay,
+                                self.OWNER)
+            self.assertEqual(code, 409)
+            self.assertTrue(done.notification_settled_no_channel)
+        finally:
+            srv.shutdown()
+        # channel configured: keyless executor replay recovers
+        # delivery only -- payload never re-applied (Worker
+        # parity)
+        sent = []
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            notifier=Notifier(
+                webhook_url="https://example.com/hook",
+                sender=lambda url, payload, headers=None:
+                    sent.append(payload)))
+        try:
+            code, out = self._req(base, "/api/message", replay,
+                                  self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertTrue(out["deduplicated"])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(done.result, "orig")
+            self.assertFalse(done.notification_settled_no_channel)
+            # delivered now: a second keyless replay is a plain
+            # claim_id refusal, never a second send
+            code, _ = self._req(base, "/api/message", replay,
+                                self.OWNER)
+            self.assertEqual(code, 409)
+            self.assertEqual(len(sent), 1)
+        finally:
+            srv.shutdown()

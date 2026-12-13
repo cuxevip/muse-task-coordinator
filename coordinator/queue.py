@@ -3148,11 +3148,20 @@ class TaskQueue:
                     t, delivered_channels)
                 t.notified=True
                 t.notification_recovery_pending=False
-                # Only the explicit no-channel settle marks it;
-                # a plain "settled" (custom entry delivered, or
-                # remaining channels deconfigured) is delivery.
+                # Only the explicit no-channel settle marks it,
+                # and only when nothing was ever delivered: a
+                # task with a delivered channel on record (Bark
+                # sent, webhook failed, then every channel was
+                # deconfigured and a retry settled it) was NOT
+                # "never delivered" -- marking it would list it
+                # as settled-no-channel in the rollback report
+                # and resurrect it as pending when a channel is
+                # configured again. It still settles/archivable;
+                # the delivered record stands. A plain "settled"
+                # (custom entry delivered, or remaining channels
+                # deconfigured) is likewise delivery.
                 t.notification_settled_no_channel=(
-                    outcome=="settled_no_channel")
+                    outcome=="settled_no_channel" and not merged)
                 self._notification_unpersisted[tid]=(
                     "settled" if outcome=="settled_no_channel"
                     else outcome if outcome in ("delivered", "settled")

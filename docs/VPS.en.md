@@ -201,22 +201,35 @@ Use the online backup script; never copy the live `.db` file while the service i
 # systemd setup (defaults to /opt/muse-task-coordinator/data/coordinator.db)
 sudo sh deploy/backup_sqlite.sh
 
-# Docker setup: back up inside the container, then copy the snapshot out
-docker compose -f deploy/docker-compose.yml exec -T \
+# Docker setup: back up inside the container, then copy the
+# snapshot out. One && chain handling ONLY this run's snapshot:
+# capture the filename the backup script prints (a failed backup
+# stops the chain -- an older in-volume snapshot can never pose
+# as this run's), copy just that file, require the in-volume
+# source and host copy sha256 to match, and only then delete
+# that one in-volume file -- a snapshot a concurrent backup
+# publishes after the copy is never in the deletion set, and
+# any failure keeps the in-volume snapshot.
+backup_out=$(docker compose -f deploy/docker-compose.yml exec -T \
   -e DB_PATH=/data/coordinator.db -e BACKUP_DIR=/data/backups \
-  coordinator sh -s < deploy/backup_sqlite.sh
-# Fixed layout: create the host dir first, then copy the volume
-# contents (/data/backups/.) into it -- reruns never nest into
-# muse-coordinator-backups/backups/. One && chain: if the copy or
-# the verification (this snapshot lands at the top level, so
-# sha256sum covers it) fails, the chain stops and the in-volume
-# snapshot is kept; deletion happens only after both succeed.
-mkdir -p muse-coordinator-backups && chmod 700 muse-coordinator-backups && \
+  coordinator sh -s < deploy/backup_sqlite.sh) && \
+snapshot=${backup_out##*/} && \
+case "$snapshot" in coordinator-*.db) ;; *) \
+  echo "unexpected backup name: $snapshot" >&2; false;; esac && \
+case "$snapshot" in *[!A-Za-z0-9._-]*) false;; *) true;; esac && \
+mkdir -p muse-coordinator-backups && \
+chmod 700 muse-coordinator-backups && \
 docker compose -f deploy/docker-compose.yml cp \
-  coordinator:/data/backups/. ./muse-coordinator-backups/ && \
-sha256sum muse-coordinator-backups/coordinator-*.db && \
+  "coordinator:/data/backups/$snapshot" \
+  "./muse-coordinator-backups/$snapshot" && \
+src_hash=$(docker compose -f deploy/docker-compose.yml exec -T \
+  coordinator sh -c 'test ! -L /data/backups && test ! -L "$1" \
+  && sha256sum "$1"' sh "/data/backups/$snapshot") && \
+dst_hash=$(sha256sum "./muse-coordinator-backups/$snapshot") && \
+test "${src_hash%% *}" = "${dst_hash%% *}" && \
 docker compose -f deploy/docker-compose.yml exec -T coordinator \
-  sh -c 'test ! -L /data/backups && rm -f /data/backups/coordinator-*.db'
+  sh -c 'test ! -L /data/backups && rm -f "$1"' \
+  sh "/data/backups/$snapshot"
 ```
 
 The script uses Python's stdlib online backup API for a consistent snapshot, keeps 14 days by default (`BACKUP_KEEP_DAYS` adjusts this), and tightens backup permissions. Schedule it daily with cron or a systemd timer and copy backups off-host; a backup that only exists on the same machine is not a backup. Backups contain all task content: `chmod 700 muse-coordinator-backups` right after copying out, encrypt with `age`/`gpg` before off-host sync, and do not leave plaintext backups in the service-writable volume.

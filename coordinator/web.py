@@ -93,6 +93,23 @@ from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
                     normalize_js_number)
 from .summary import summarize, summary_dict
 
+def _notification_channel_configured(notifier):
+    """Is there a channel a notification could send through NOW?
+
+    One verdict shared by every route that depends on it --
+    retry-notifications selection/pending_count,
+    confirm-notifications pending_count, and the executor's
+    keyless settled-no-channel replay recovery -- so the three
+    can never disagree about whether a settled-no-channel task
+    is genuinely pending (Worker parity: NOTIFY_WEBHOOK_URL
+    set). A custom/legacy entry counts: it may send through
+    its own channel even with no configured_channels.
+    """
+    channels = getattr(notifier, "configured_channels", None)
+    return bool(notifier) and (
+        channels is None or bool(list(channels))
+        or notifier_has_custom_entry(notifier))
+
 TEMPLATES = {
     "roles": ["research", "implementation", "review", "synthesis", "general"],
     "role_descriptions": {
@@ -862,7 +879,10 @@ async function exportMarkdown() {{
                                      body.get("worker"),
                                      str(body.get("idempotency_key")
                                          or ""),
-                                     authorized=recovery_authorized))):
+                                     authorized=recovery_authorized,
+                                     notification_channel_configured=
+                                         _notification_channel_configured(
+                                             notifier)))):
                     # Worker names are visible to every token holder;
                     # without the per-claim nonce anyone could forge a
                     # result for another worker's running task. The
@@ -889,7 +909,9 @@ async function exportMarkdown() {{
                     return self._send(409, '{"error":"claim_id required"}')
                 try: outcome = apply_message_outcome(
                     queue, body, identity_limits=yield_identities,
-                    notification_recovery_authorized=recovery_authorized)
+                    notification_recovery_authorized=recovery_authorized,
+                    notification_channel_configured=
+                        _notification_channel_configured(notifier))
                 except UpstreamTooLarge as e:
                     # Direct claim refused before any lease was saved:
                     # task stays pending, no claim_id in the response.
@@ -1031,11 +1053,8 @@ async function exportMarkdown() {{
                 # tasks genuinely pending (bulk included); with no
                 # channel they stay settled and only an explicit
                 # by-id retry re-reports them as settled.
-                _channels = getattr(notifier, "configured_channels",
-                                    None)
-                channel_configured = bool(notifier) and (
-                    _channels is None or bool(list(_channels))
-                    or notifier_has_custom_entry(notifier))
+                channel_configured = \
+                    _notification_channel_configured(notifier)
                 try:
                     selection = queue.pending_notifications(
                         task_ids=body.get("task_ids"),
@@ -1240,8 +1259,16 @@ async function exportMarkdown() {{
                           "confirmed": outcome["confirmed"],
                           "skipped": outcome["skipped"],
                           "persistence_pending": [],
+                          # Same channel verdict as the retry
+                          # route (Worker parity): with a channel
+                          # configured, an active settled-no-
+                          # channel task is genuinely pending and
+                          # counts; without one (or archived) it
+                          # does not.
                           "pending_count":
-                              queue.notification_pending_count()}
+                              queue.notification_pending_count(
+                                  _notification_channel_configured(
+                                      notifier))}
                 if outcome["confirmed"]:
                     try:
                         persist()

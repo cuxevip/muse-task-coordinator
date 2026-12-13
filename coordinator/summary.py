@@ -93,6 +93,14 @@ def summary_dict(queue, version=""):
                                t, "quota_yield_since", 0),
                                (int, float)) else 0,
                        "input_request": getattr(t, "input_request", None),
+                       # Worker /api/summary parity (and Python
+                       # /api/tasks): settled only for lack of a
+                       # channel is not delivery; old tasks
+                       # without the attribute read false.
+                       "notification_settled_no_channel": bool(
+                           getattr(t,
+                                   "notification_settled_no_channel",
+                                   False)),
                        "created_at": t.created_at, "finished_at": t.finished_at,
                        "updated_at": getattr(t, "updated_at", t.created_at)}
                       for t in queue.all()],
