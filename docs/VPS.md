@@ -12,7 +12,7 @@ VPS 版与 Cloudflare Worker 版使用同一套 API，适合需要自托管数�
 ## 1. 准备
 
 - 一台 Debian/Ubuntu VPS，具备 `sudo` 权限。
-- systemd 方式需要 Python 3；Docker 方式需要 Docker Engine 与 Compose 插件。
+- systemd 方式需要 Python 3.12+（与 README 徽章、Docker 镜像一致；凭据扫描的占有量词本身需 3.11+）；`deploy/install.sh` 会在覆盖旧程序前检查 systemd `ExecStart` 实际使用的解释器版本，不合格直接退出、旧服务原样保留。Docker 方式需要 Docker Engine 与 Compose 插件。
 - 若对外提供服务，准备已解析到 VPS 的域名与 HTTPS 证书。
 
 ```bash
@@ -67,7 +67,7 @@ DB_PATH=/opt/muse-task-coordinator/coordinator.db
 COORDINATOR_TOKEN=<your-random-token>
 ```
 
-可选通知变量也可写入同一文件：`BARK_KEY`、`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`、`NOTIFY_WEBHOOK_URL`。它们与令牌同等敏感，不要提交。
+可选通知变量也可写入同一文件：`BARK_KEY`、`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`、`NOTIFY_WEBHOOK_URL`。它们与令牌同等敏感，不要提交。通知 webhook 不跟随重定向（3xx 不算送达、通知体不转发重定向目标）：`NOTIFY_WEBHOOK_URL` 必须是直接接受 POST 并返回 2xx 的最终地址，切换接收端时先改指向新最终地址、再用 `retry-notifications` 补发，不要靠旧地址重定向。
 
 启动并验证：
 
@@ -211,7 +211,7 @@ docker compose -f deploy/docker-compose.yml cp \
 
 恢复必须停服后进行，并恢复属主与 `600` 权限、删除旧的 `-wal`/`-shm`/`-journal` 附属文件。systemd 与 Docker 的完整恢复命令见 [DEPLOYMENT.md](DEPLOYMENT.md#备份与恢复vps-sqlite)。升级前先备份，并实际演练一次恢复。
 
-## 7. 更新与令牌轮换
+## 7. 更新、回滚与令牌轮换
 
 更新前先备份，再拉取新代码并跑测试：
 
@@ -223,6 +223,17 @@ python3 -m unittest discover -s tests
 - systemd：重新运行 `sudo sh deploy/install.sh` 覆盖程序文件（已有 `/etc/muse-coordinator.env` 不会被覆盖），然后 `sudo systemctl restart muse-coordinator` 并检查 `/health`。注意安装脚本会把程序目录属主重置为 `coordinator`，数据库文件保留在原目录。
 - Docker：在 `deploy/` 运行 `docker compose up -d --build` 重建并滚动重启，命名卷数据保留；随后检查 `/health` 与日志。
 - 轮换令牌：把 env 文件中的 `COORDINATOR_TOKEN` 改为新随机值，再逐个更新协作者，预留短暂停机窗口。systemd 版执行 `sudo systemctl restart muse-coordinator` 即生效；Docker 版必须在 `deploy/` 执行 `docker compose up -d --force-recreate coordinator` 重建容器——`docker compose restart` 不会更新容器环境变量，旧令牌会继续有效。轮换后验证：用旧令牌请求 `/api/tasks` 应返回 `401`，用新令牌应返回 `200`。
+
+### 回滚/降级前置条件：归档创建键与共享令牌轮换
+
+Python/SQLite 中枢与 Worker 中枢口径一致：不支持归档的旧代码做创建去重时只查活跃集，完全看不到已归档任务及其创建幂等键；降级后只要有人重放某个仍归档任务的创建键，旧代码就会再建一个重复任务。启用独立身份后旧共享令牌即使仍留在 env 中也会失效，但不支持独立身份的旧代码会重新接受它——保留 env 直接降级等于把已撤销协作者的权限一并恢复。回滚到这类旧版之前必须先满足下面清单，启动旧版、恢复写入之前逐项核对：
+
+1. 暂停创建方、协作者与一切写入，等待已发出的请求全部结束；按第 6 节做一次在线备份，并记录当前版本与备份位置。
+2. 用主人令牌只读盘点（`POST /api/maintenance/rollback-payloads`，`{}`；不回收租约、不发送通知，不要用会回收租约的 `GET /api/tasks` 枚举）：报告按裸创建键比对活跃集与归档集的**全部**承载任务，只记任务 ID、不要回显或外发原始键。分两类：`archived_create_key_*` 只列无活跃承载且无冲突的归档键（missing，重放会重复建任务）；`create_key_conflict_*` 列同键异任务冲突——同一裸键被不同任务承载，归档-活跃、归档-归档、**活跃-活跃**均算（即使没有归档任务也要盘点活跃-活跃冲突：旧代码只按裸键索引，重放可能返回另一任务），冲突载体只列冲突、绝不双列进归档清单，且冲突存在时 `safe_to_rollback=false`。报告另列 `pending_notification_task_ids`（活跃 `done`/`failed` 中终态通知未送达者，从旧到新）：降级前先记录此清单，再按单次调用外部子请求限额分批提交互不重叠的 `task_ids` 调 `POST /api/maintenance/retry-notifications` 补发（Workers Free 每批至多 50 个、留余量可更小；Python 中枢同样分批核对），逐批核对 `delivered`/`failed`/`skipped` 并集覆盖清单，无法清零则记录清单人工补发；补发前确认 `NOTIFY_WEBHOOK_URL` 指向直接接受 POST 并返回 2xx 的最终地址（webhook 不跟随重定向）。无法可靠盘点时按「仍有可重放归档创建键」处理。
+3. 满足回滚部署门槛（二选一，与 Worker 中枢同口径）：①无承载归档键用 `POST /api/maintenance/unarchive` 把清单中的任务全部恢复回活跃集（受活跃配额与依赖约束，装不下就先归档活跃终态任务腾位、分批恢复），冲突先解除/退役，复检确认 `safe_to_rollback=true` 且 `archived_create_key_count=0` 且 `create_key_conflict_count=0`；或②暂停重放例外——复检唯一剩余问题是创建键冲突和/或无承载归档键（`blockers` 至多 `["create_key_conflicts_present"]`、警告只含上述两类），且已确认所有创建方暂停一切创建键重放（清单键已退役或保证不重放），保持暂停直至重新升级到能读归档创建记录的版本、把清单任务恢复或解除冲突，此时冲突存在 `safe_to_rollback` 仍为 `false` 亦可降级。冲突键仅恢复归档载体不能解除（双活跃时旧裸键索引仍分不清，活跃-活跃冲突同理须暂停该键一切作用域重放或先解除/退役冲突）；冲突仍在且无法保证暂停重放的，不要降级、不要恢复该键重放。缺失/损坏/孤儿/仍未转换的拆分载荷及其他任何 blocker 不得用暂停例外。
+4. 两者都做不到就不要回滚、不要恢复创建重放。降级后仍需访问归档历史的，也须先按①恢复需要的任务：旧代码不会展示归档任务。
+5. **启动旧版前轮换共享令牌**：把 env 文件中的旧 `COORDINATOR_TOKEN` 移除或替换为一把新的随机值（与旧共享令牌、主人令牌及各独立身份令牌都不同），绝不保留旧值让旧代码重新接受；新令牌只发给仍获授权的协作者，已撤销/离队协作者不发，没有仍授权协作者时新值不分发给任何人。旧代码不认识独立身份令牌，协作者改用这把新共享令牌接入。systemd 版改 env 后 `sudo systemctl restart muse-coordinator` 生效；Docker 版必须在 `deploy/` 执行 `docker compose up -d --force-recreate coordinator` 重建容器（`docker compose restart` 不更新容器环境变量，旧令牌会继续有效）。
+6. 部署旧版后、恢复写入前逐项验证：`/health` 正常、主人令牌可读任务列表；用旧共享令牌请求协作者接口（如 `POST /api/workers` 注册）必须返回 `401`；用新令牌走一遍协作者流程——以仍授权协作者自己的名字注册成功、领取请求不返回 `401`（无可领任务返回 `204`，或领到预期任务后按正常心跳/回传处理，不要用假名字抢任务）。任一项不符就保持写入暂停、先排查，不要靠 `/health` 与主人令牌检查通过就恢复写入——这两项发现不了旧共享令牌权限恢复。恢复写入后若重新升级并再次归档带创建键的任务，下一次降级须重走本清单。
 
 ## 8. 常见问题
 
@@ -237,7 +248,7 @@ python3 -m unittest discover -s tests
 
 ## 9. 安全清单
 
-- 两把令牌都至少 32 字符随机、互不相同，只放 `600` 的 env 文件与密码管理器；install.sh 自动生成双令牌并只显示一次，占位符/弱令牌拒绝启动。协作者令牌只能注册/领取/回传；建任务、看板/汇总、approve/cancel/ledger 必须用主人令牌。程序代码归 root 只读、服务用户只写 `data/`，数据库 `600`。
+- 两把令牌都至少 32 字符随机、互不相同，只放 `600` 的 env 文件与密码管理器；install.sh 自动生成双令牌并只显示一次，占位符/弱令牌拒绝启动。协作者令牌只能注册/领取/回传；建任务、看板/汇总、approve/cancel/ledger 必须用主人令牌。程序代码归 root 只读、服务用户只写 `data/`，数据库 `600`。**独立身份（v0.7，推荐）**：在 env 文件加 `COORDINATOR_WORKER_TOKENS={"muse-2":{"token":"<>=32随机>","capabilities":["research"]}}` 并重启，每个 Muse 用自己的令牌+绑定名字接入，冒名 403、能力钳制到分配上限；配置后共享 `COORDINATOR_TOKEN` 立即失效，撤销只删一条。
 - 中枢只绑本机或内网，对外一律 HTTPS；防火墙不开放 `9529`。
 - 通知密钥与令牌同等管理；任务与结果中不放密码、私钥或长期凭据。
 - 定期备份并验证可恢复；升级前先备份。

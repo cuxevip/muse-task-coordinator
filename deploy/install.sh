@@ -5,6 +5,9 @@
 # 安全：程序代码归 root 只读，服务用户只能写 $DST/data（数据库）；
 # 协作者与主人令牌都自动生成 32 字节随机值（只显示一次），预置令牌
 # 必须 >=32 字符且两者不同，占位符/弱令牌拒绝。
+# 运行时：systemd ExecStart 的解释器必须 Python >= 3.12（README 徽章/
+# Docker 镜像同为 3.12+；凭据扫描的占有量词本身需 3.11+）。安装前先
+# 检查该解释器版本，不合格直接退出、绝不覆盖旧程序/旧服务。
 # 可选环境变量：COORDINATOR_TOKEN / COORDINATOR_OWNER_TOKEN 预置令牌；
 # MUSE_INSTALL_DIR / MUSE_ENV_FILE 覆盖路径；MUSE_SKIP_SYSTEMD=1 测试模式。
 set -eu
@@ -17,7 +20,28 @@ if [ "$SKIP_SYSTEMD" != "1" ] && [ "$(id -u)" -ne 0 ]; then
   echo "请以 root 运行：sudo sh deploy/install.sh" >&2
   exit 1
 fi
-command -v python3 >/dev/null 2>&1 || { echo "缺少 python3，请先安装" >&2; exit 1; }
+# 先查 systemd 实际要用的解释器（service 模板 ExecStart 第一个词），
+# 不是 PATH 里的 python3：两者可能不同，旧解释器会在覆盖程序后才
+# 在导入期因占有量词等新语法起不来，健康检查救不回旧服务。检查在
+# 建用户/改安装目录之前，不合格时旧程序与旧服务原样保留。
+EXEC_START="$(sed -n 's/^ExecStart=//p' deploy/muse-coordinator.service | head -n 1)"
+PYTHON_BIN="$(printf '%s' "$EXEC_START" | awk '{print $1}')"
+# 去掉 systemd ExecStart 前缀修饰符（- @ + ! !! : 等），只留命令本身
+case "$PYTHON_BIN" in
+  [-@+!:]*) PYTHON_BIN="$(printf '%s' "$PYTHON_BIN" | sed 's/^[-@+!:]*//')" ;;
+esac
+case "$PYTHON_BIN" in
+  */*) : ;;  # 绝对/相对路径：原样检查
+  *) PYTHON_BIN="$(command -v "$PYTHON_BIN" 2>/dev/null || true)" ;;
+esac
+if [ -z "$PYTHON_BIN" ] || [ ! -x "$PYTHON_BIN" ]; then
+  echo "ExecStart 解释器不存在或不可执行：${EXEC_START:-（service 模板缺 ExecStart）}，未做任何修改" >&2
+  exit 1
+fi
+if ! "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+  echo "ExecStart 解释器 $PYTHON_BIN 版本过低（$("$PYTHON_BIN" --version 2>&1 | head -n 1)），需要 Python >= 3.12；未覆盖旧程序/旧服务，请先升级 Python 再重跑" >&2
+  exit 1
+fi
 
 if [ "$SKIP_SYSTEMD" != "1" ]; then
   id coordinator >/dev/null 2>&1 || useradd --system --home "$DST/data" --shell /usr/sbin/nologin coordinator
@@ -117,7 +141,7 @@ port="$(get_env PORT)"; port="${port:-9529}"
 case "$port" in *[!0-9]*) echo "PORT 不是数字：$port" >&2; exit 1;; esac
 i=0
 while [ "$i" -lt 15 ]; do
-  if PORT="$port" python3 -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ['PORT']+'/health', timeout=2)" 2>/dev/null; then
+  if PORT="$port" "$PYTHON_BIN" -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ['PORT']+'/health', timeout=2)" 2>/dev/null; then
     echo "部署完成：muse-coordinator 已启动，http://127.0.0.1:$port/health 正常"
     echo "看板默认只监听本机；对外请按 docs/VPS.md 配 HTTPS 反向代理，不要直接开放 $port"
     echo "协作者用 COORDINATOR_TOKEN 领取/回传；建任务/看板/汇总用 COORDINATOR_OWNER_TOKEN"

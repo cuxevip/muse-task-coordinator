@@ -1,4 +1,26 @@
-from .queue import TaskStatus
+import re
+from .queue import (TaskStatus, normalize_lone_surrogates,
+                    sanitize_text_value, dumps_js_json,
+                    normalize_js_number, _js_string)
+
+_MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+|<>])")
+
+def md_escape(text):
+    """Escape worker-produced text for Markdown export: a result must not
+    inject links/images/raw HTML ([x](javascript:...) etc.) into the
+    exported report a human opens."""
+    return _MD_SPECIAL.sub(r"\\\1", _js_string(text or ""))
+
+def _artifact_line(a):
+    name = md_escape(a.get("name", ""))
+    url = _js_string(a.get("url") or "")
+    # Only http(s) becomes a link, with parens/space percent-encoded so
+    # the URL cannot break out of the link destination.
+    if url.startswith(("http://", "https://")):
+        safe = url.replace(" ", "%20").replace("(", "%28").replace(")", "%29") \
+                  .replace("<", "%3C").replace(">", "%3E")
+        return f"- 产物: [{name}]({safe})"
+    return f"- 产物: {name}" + (f" ({md_escape(url)})" if url else "")
 
 def summarize(queue):
     """Markdown summary of all task results, incl. artifact references."""
@@ -8,26 +30,45 @@ def summarize(queue):
            f"canceled={counts.get('canceled',0)}",""]
     for t in queue.all():
         mark={"done":"✅","failed":"❌","canceled":"🚫","input_required":"❓"}.get(t.status.value,"⏳")
-        lines.append(f"## {mark} {t.title} ({t.id})")
+        lines.append(f"## {mark} {md_escape(t.title)} ({t.id})")
         if t.status==TaskStatus.INPUT_REQUIRED and getattr(t,"input_request",None):
-            lines.append(f"等待输入: {t.input_request.get('question') or t.input_request}")
-        lines.append(t.result if t.status==TaskStatus.DONE else t.error or t.status.value)
+            q = t.input_request.get('question') if isinstance(t.input_request, dict) else t.input_request
+            lines.append(f"等待输入: {md_escape(q or t.input_request)}")
+        value = t.result if t.status==TaskStatus.DONE \
+            else t.error or t.status.value
+        if not isinstance(value, str):
+            value = dumps_js_json(sanitize_text_value(value),
+                                  ensure_ascii=False)
+        lines.append(md_escape(value))
         for a in getattr(t, "artifacts", []) or []:
-            lines.append(f"- 产物: [{a['name']}]({a['url']})" if a.get("url")
-                         else f"- 产物: {a['name']}")
+            lines.append(_artifact_line(a))
         lines.append("")
-    return "\n".join(lines)
+    # Encodable output even for a directly-mutated task object.
+    return normalize_lone_surrogates("\n".join(lines))
 
 def summary_dict(queue, version=""):
     """JSON summary for /api/summary (same shape on Python and Worker hubs)."""
     workers=queue.workers()
-    return {"version": version, "counts": queue.counts(),
+    return sanitize_text_value(
+        {"version": version, "counts": queue.counts(),
             "total": len(queue.all()),
             "workers": {"total": len(workers),
-                        "online": sum(1 for w in workers if w["online"])},
+                        "online": sum(1 for w in workers if w["online"]),
+                        # Dispatch order + weekly free quota, so the
+                        # lead assigns to whoever still has free quota
+                        # and asks the "unknown" ones to report.
+                        "dispatch_order": [
+                            {"name": w["name"], "quota_tier": w["quota_tier"],
+                             "weekly_free_quota_percent":
+                                 w["weekly_free_quota_percent"],
+                             "weekly_free_quota_resets_at":
+                                 w["weekly_free_quota_resets_at"],
+                             "online": w["online"]}
+                            for w in workers]},
             "tasks": [{"id": t.id, "title": t.title, "status": t.status.value,
                        "claimed_by": t.claimed_by, "priority": t.priority,
                        "retries": t.retries, "result": t.result, "error": t.error,
+                       "created_by": getattr(t, "created_by", ""),
                        "required_capabilities": list(getattr(t, "required_capabilities", []) or []),
                        "artifacts": list(getattr(t, "artifacts", []) or []),
                        "role": getattr(t, "role", "general"),
@@ -37,8 +78,13 @@ def summary_dict(queue, version=""):
                        "task_ledger": dict(getattr(t, "task_ledger", {}) or {}),
                        "progress_ledger": dict(getattr(t, "progress_ledger", {}) or {}),
                        "stall_count": getattr(t, "stall_count", 0),
+                       "quota_yield_since": normalize_js_number(
+                           getattr(t, "quota_yield_since", 0) or 0)
+                           if isinstance(getattr(
+                               t, "quota_yield_since", 0),
+                               (int, float)) else 0,
                        "input_request": getattr(t, "input_request", None),
                        "created_at": t.created_at, "finished_at": t.finished_at,
                        "updated_at": getattr(t, "updated_at", t.created_at)}
                       for t in queue.all()],
-            "markdown": summarize(queue)}
+            "markdown": summarize(queue)})

@@ -7,10 +7,16 @@
 Tasks carry idempotency_keys, so re-running the demo never duplicates the
 DAG; required_capabilities route each task to a capable collaborator
 (worker_client.py --caps research / --caps coding / --caps review).
---wait polls /api/state until all tasks finish, then prints /api/summary.
-Creating tasks / reading state are owner routes: the token is read from
-COORDINATOR_OWNER_TOKEN (falling back to COORDINATOR_TOKEN for hubs
-without a separate owner token). Hub must be https or loopback.
+--wait polls /api/state until all tasks finish, then prints a report
+for this DAG. Bounded reads are paginated (Worker hub: one page by
+count AND body bytes, next_offset at the first unreturned task), so
+--wait follows next_offset until it has found all three tasks or read
+the whole queue -- a busy queue's first page is never mistaken for
+the DAG, and neither is the /api/summary first page used as its
+report. Creating tasks / reading state are owner routes: the token
+is read from COORDINATOR_OWNER_TOKEN (falling back to
+COORDINATOR_TOKEN for hubs without a separate owner token). Hub must
+be https or loopback.
 """
 import argparse, json, os, sys, time, urllib.request
 
@@ -35,6 +41,61 @@ def post_task(key, title, prompt, context, priority, caps, depends_on=()):
         "required_capabilities": caps, "idempotency_key": f"demo:{key}"})
     return env["task"]["id"], env.get("deduplicated", False)
 
+def fetch_tasks(task_ids):
+    """Find task_ids in /api/state, following next_offset pages.
+
+    Stops as soon as every id is found or the queue is exhausted.
+    A hub without pagination (Python hub, older Worker) returns the
+    whole task map with no next_offset, which ends the walk after
+    the first response. A next_offset that does not advance is a
+    broken hub: stop instead of looping forever.
+    """
+    wanted = list(task_ids)
+    found = {}
+    offset = 0
+    while len(found) < len(wanted):
+        state = call("GET", f"/api/state?limit=200&offset={offset}")
+        tasks = state.get("tasks") or {}
+        for tid in wanted:
+            if tid in tasks:
+                found[tid] = tasks[tid]
+        nxt = state.get("next_offset")
+        if nxt is None or not isinstance(nxt, int) or nxt <= offset:
+            break
+        offset = nxt
+    return found
+
+def print_report(task_ids, found):
+    """Report for this DAG only, from the tasks actually fetched.
+
+    Never the /api/summary first page: on a busy queue that page
+    holds other tasks, and this batch may not be on it at all.
+    """
+    counts = {"done": 0, "failed": 0, "pending": 0,
+              "input_required": 0, "canceled": 0}
+    for tid in task_ids:
+        status = (found.get(tid) or {}).get("status", "")
+        if status in counts:
+            counts[status] += 1
+    print("# 任务汇总 done={done} failed={failed} pending={pending} "
+          "input_required={input_required} canceled={canceled}"
+          .format(**counts))
+    for tid in task_ids:
+        task = found.get(tid) or {}
+        status = task.get("status", "missing")
+        mark = {"done": "✅", "failed": "❌", "canceled": "🚫",
+                "input_required": "⏸"}.get(status, "⏳")
+        print(f"\n## {mark} {task.get('title', tid)} ({tid})")
+        print(task.get("result") if status == "done"
+              else task.get("error") or status)
+        for artifact in task.get("artifacts") or []:
+            if isinstance(artifact, dict):
+                name = artifact.get("name", "")
+                url = artifact.get("url", "")
+                print(f"- 产物: {name}" + (f" ({url})" if url else ""))
+            else:
+                print(f"- 产物: {artifact}")
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wait", action="store_true", help="poll until DAG finishes")
@@ -55,20 +116,20 @@ def main():
         "校验上游输出的设计与看板代码，生成最终部署验收文档。",
         "直接读取 upstream_results 中的上游产出进行审查汇总，产物以 artifacts 引用回传。",
         5, ["review"], depends_on=[arch, ui])
-    print("已下发 DAG 协作任务流:", [arch, ui, integ],
+    dag = [arch, ui, integ]
+    print("已下发 DAG 协作任务流:", dag,
           "(已存在, 去重)" if (d1 and d2 and d3) else "")
     if not a.wait:
         return 0
     deadline = time.time() + a.timeout
     while time.time() < deadline:
-        state = call("GET", "/api/state")
-        statuses = [state["tasks"][t]["status"] for t in (arch, ui, integ)
-                    if t in state["tasks"]]
+        found = fetch_tasks(dag)
+        statuses = [found[t]["status"] for t in dag if t in found]
         # canceled is terminal too: an owner-cancelled DAG must print
         # its summary and exit 1 promptly, not wait for the timeout.
         if len(statuses) == 3 and all(
                 s in ("done", "failed", "canceled") for s in statuses):
-            print(call("GET", "/api/summary")["markdown"])
+            print_report(dag, found)
             return 0 if all(s == "done" for s in statuses) else 1
         time.sleep(3)
     print("等待超时, 当前状态见 /api/state", file=sys.stderr)

@@ -7,16 +7,49 @@ WEBHOOK_URL = ""                      # generic JSON webhook, empty disables
 # ===== 配置区结束 =====
 """Completion notifications: Bark / Telegram / generic webhook (stdlib only).
 
-Failures are swallowed: notification must never break task completion.
+Delivery outcome is three-way, and callers must not conflate them
+(Worker parity): every configured channel delivered, some configured
+channel failed, or no channel is configured at all. Only the first
+and last settle a terminal task's notification (the last has nothing
+pending, so archive maintenance may retire the task); a failure
+leaves the task un-notified and recoverable, so an idempotent replay
+re-sends instead of the failure being recorded as delivered.
+
+Delivery is tracked PER CHANNEL on the task
+(notification_delivered_channels): a partial failure records the
+channels that did deliver, and a retry skips exactly those instead
+of re-sending to them, re-attempting only the channels still owed.
+`notified` settles only when every currently-configured channel is
+on the delivered record (a deconfigured channel is no longer owed).
 """
-import json, urllib.request
+import inspect, urllib.request
 from .netguard import check_url, urlopen
+from .queue import (channel_identity, normalize_lone_surrogates,
+                    dumps_js_json, sanitize_text_value, _js_string)
 
 def _post(url, payload, headers=None):
     check_url(url)  # Bark key / result text must not go plaintext
-    req=urllib.request.Request(url, data=json.dumps(payload).encode(),
+    req=urllib.request.Request(url, data=dumps_js_json(payload, separators=(", ", ": ")).encode(),
         headers={"Content-Type":"application/json", **(headers or {})})
     with urlopen(req, timeout=10) as r: r.read(65536)
+
+def _task_body_text(task):
+    """Result/error as notification text: a structured value
+    ships as its JS JSON form, never a Python repr slice."""
+    # Empty containers are a real body ("[]"/"{}"), not a missing
+    # one: JS truthiness (Worker displayText(result || error))
+    # keeps []/{} where Python's `or` would drop them for "".
+    # Scalar fallback is unchanged: "", None, 0 and False fall
+    # through to the error, then to "".
+    value = ""
+    for candidate in (task.result, task.error):
+        if isinstance(candidate, (list, dict, tuple)) or candidate:
+            value = candidate
+            break
+    if isinstance(value, str):
+        return value
+    return dumps_js_json(sanitize_text_value(value),
+                         ensure_ascii=False)
 
 class Notifier:
     def __init__(self, bark_key=BARK_KEY, bark_server=BARK_SERVER,
@@ -25,29 +58,345 @@ class Notifier:
         self.bark_key=bark_key; self.bark_server=bark_server.rstrip("/")
         self.telegram_token=telegram_token; self.telegram_chat=telegram_chat
         self.webhook_url=webhook_url; self._sender=sender or _post
+    @property
+    def configured_channels(self):
+        """Channels that will actually be attempted, in send order."""
+        channels=[]
+        if self.bark_key: channels.append("bark")
+        if self.telegram_token and self.telegram_chat:
+            channels.append("telegram")
+        if self.webhook_url: channels.append("webhook")
+        return channels
+    def notify_detailed(self, title, body, event="task", task_id="",
+                        skip_channels=()):
+        """Attempt every configured channel not in skip_channels.
+
+        {"configured": [...], "sent": [...], "failed": [...],
+        "skipped": [...]}: sent/failed cover only channels attempted
+        THIS call; skipped are configured channels already delivered
+        on an earlier attempt, not re-sent. A channel that raises
+        (network error, non-2xx via the sender) lands in "failed",
+        never silently in "sent". With nothing configured every
+        list is empty -- settled, not failed.
+        """
+        # Channel payloads ship the U+FFFD-normalized text, like
+        # the envelope/ledger: a lone surrogate must not ride to
+        # a webhook/Bark/Telegram payload as an escape.
+        title=normalize_lone_surrogates(_js_string(title))
+        body=normalize_lone_surrogates(_js_string(body))
+        event=normalize_lone_surrogates(_js_string(event))
+        task_id=normalize_lone_surrogates(_js_string(task_id))
+        # skip_channels names are identities, matched by
+        # channel_identity (valid surrogate pairs merged before
+        # the first comparison, lone surrogates kept exact),
+        # never merged into a distinct channel's U+FFFD name.
+        skip={channel_identity(c)
+              for c in (skip_channels or ()) if isinstance(c, str)}
+        attempts=[]
+        if self.bark_key:
+            attempts.append(("bark", f"{self.bark_server}/push",
+                {"device_key":self.bark_key,"title":title,"body":body,
+                 "group":"muse-coordinator"}))
+        if self.telegram_token and self.telegram_chat:
+            attempts.append(("telegram",
+                f"https://api.telegram.org/bot{self.telegram_token}/sendMessage",
+                {"chat_id":self.telegram_chat,"text":f"{title}\n{body}"}))
+        if self.webhook_url:
+            attempts.append(("webhook", self.webhook_url,
+                {"event":event,"task_id":task_id,"title":title,"body":body}))
+        sent=[]; failed=[]; skipped=[]
+        for name, url, payload in attempts:
+            if name in skip:
+                skipped.append(name); continue
+            try:
+                self._sender(url, payload); sent.append(name)
+            except Exception:
+                failed.append(name)
+        return {"configured":[name for name, _, _ in attempts],
+                "sent":sent, "failed":failed, "skipped":skipped}
     def notify(self, title, body, event="task", task_id=""):
-        sent=[]
-        try:
-            if self.bark_key:
-                self._sender(f"{self.bark_server}/push",
-                    {"device_key":self.bark_key,"title":title,"body":body,"group":"muse-coordinator"})
-                sent.append("bark")
-        except Exception: pass
-        try:
-            if self.telegram_token and self.telegram_chat:
-                self._sender(f"https://api.telegram.org/bot{self.telegram_token}/sendMessage",
-                    {"chat_id":self.telegram_chat,"text":f"{title}\n{body}"})
-                sent.append("telegram")
-        except Exception: pass
-        try:
-            if self.webhook_url:
-                self._sender(self.webhook_url,
-                    {"event":event,"task_id":task_id,"title":title,"body":body})
-                sent.append("webhook")
-        except Exception: pass
-        return sent
-    def task_finished(self, task):
+        """Sent channel names (compat); use notify_detailed to tell
+        an all-failed empty list from a nothing-configured one."""
+        return self.notify_detailed(title, body, event=event,
+                                     task_id=task_id)["sent"]
+    def task_finished_detailed(self, task):
         ok=task.status.value=="done"
-        return self.notify(f"{'✅' if ok else '❌'} {task.title}",
-            (task.result or task.error or "")[:500],
-            event="task_done" if ok else "task_failed", task_id=task.id)
+        already=_channel_list(getattr(
+            task, "notification_delivered_channels", []) or [])
+        outcome=self.notify_detailed(
+            f"{'✅' if ok else '❌'} {task.title}",
+            _task_body_text(task)[:500],
+            event="task_done" if ok else "task_failed", task_id=task.id,
+            skip_channels=already)
+        # Record this attempt's deliveries on the task handed in
+        # (the claim snapshot on the hub paths; the caller merges
+        # the same channels onto the live task under the queue lock).
+        delivered=_channel_list(
+            already + _channel_list(outcome.get("sent"))
+            + _channel_list(outcome.get("skipped")))
+        task.notification_delivered_channels=delivered
+        outcome["delivered_channels"]=delivered
+        return outcome
+    def task_finished(self, task):
+        return self.task_finished_detailed(task)["sent"]
+
+def _overridden(notifier, name):
+    """True when a Notifier subclass/instance replaces `name`."""
+    try:
+        if name in vars(notifier):
+            return True
+    except TypeError:
+        pass  # __slots__ subclass without an instance dict
+    return getattr(type(notifier), name, None) is not getattr(Notifier, name)
+
+def _custom_entry(notifier):
+    """Which custom entry point a notifier provides, if any.
+
+    "detailed" / "notify_detailed": an explicit detailed entry --
+    the per-channel contract, reporting its own configured /
+    sent / failed / skipped outcome. An explicit detailed entry
+    ALWAYS wins over a legacy one on the same notifier: routing a
+    subclass that overrides both task_finished and notify_detailed
+    through the legacy entry (which returns only the sent list)
+    discarded the detailed entry's failed channels and settled a
+    task whose custom channel never delivered. "task_finished" /
+    "notify": a legacy override from before the detailed API, used
+    only when no detailed entry is explicit; the inherited
+    detailed path would bypass it entirely (it calls
+    notify_detailed directly), so delivery must route through the
+    override instead. None: the plain built-in channels. The same
+    priority applies to duck-typed notifiers.
+    """
+    if isinstance(notifier, Notifier):
+        if _overridden(notifier, "task_finished_detailed"):
+            return "detailed"
+        if _overridden(notifier, "notify_detailed"):
+            return "notify_detailed"
+        if _overridden(notifier, "task_finished"):
+            return "task_finished"
+        if _overridden(notifier, "notify"):
+            return "notify"
+        return None
+    if callable(getattr(notifier, "task_finished_detailed", None)):
+        return "detailed"
+    if callable(getattr(notifier, "notify_detailed", None)):
+        return "notify_detailed"
+    if callable(getattr(notifier, "task_finished", None)):
+        return "task_finished"
+    if callable(getattr(notifier, "notify", None)):
+        return "notify"
+    return None
+
+def _channel_list(value):
+    """Deduped non-empty channel names from a reported list.
+
+    A bare string is one channel name, never an iterable of
+    one-character channels; non-strings and empties are dropped.
+    No length/count cap: a delivered channel the notifier reported
+    (a 65-character name, a 17th channel) stays on the record --
+    the store's save/restore contract is the same (store.py), so
+    a restart cannot drop it and re-send an acked channel.
+    Names are identities: a lone-surrogate custom channel and
+    its U+FFFD spelling are distinct entries (channel_identity
+    merges a valid surrogate pair to its astral character
+    before this first comparison -- JSON storage would merge
+    it on load anyway -- and keeps only unpaired surrogates
+    exact), JSON-escaped at encoding boundaries.
+    """
+    if isinstance(value, str):
+        value = [value]
+    channels = []
+    if isinstance(value, (list, tuple, set)):
+        for channel in value:
+            if isinstance(channel, str) and channel:
+                channel=channel_identity(channel)
+                if channel not in channels:
+                    channels.append(channel)
+    return channels
+
+def notifier_has_custom_entry(notifier):
+    """True when delivery must call into the notifier even with no
+    built-in channel configured (a legacy/custom entry may send
+    through a channel configured_channels does not list). Callers
+    must not settle such a task as "nothing configured" without
+    calling deliver_task_finished_detailed first."""
+    return _custom_entry(notifier) is not None
+
+def _task_notification_text(task):
+    """(title, body, event) the built-in path sends for a task."""
+    ok = task.status.value == "done"
+    return (normalize_lone_surrogates(
+                f"{'✅' if ok else '❌'} {task.title}"),
+            normalize_lone_surrogates(
+                _task_body_text(task)[:500]),
+            "task_done" if ok else "task_failed")
+
+def _accepted_kwargs(func, kwargs):
+    """kwargs filtered to what func accepts (all of them when it
+    takes **kwargs or its signature cannot be read)."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if params and not any(p.kind == inspect.Parameter.VAR_KEYWORD
+                          for p in params.values()):
+        return {k: v for k, v in kwargs.items() if k in params}
+    return kwargs
+
+def _call_legacy_notify(notifier, task):
+    """Route a task through a legacy notify() override, with the
+    same title/body/event the built-in path would send. Overrides
+    written against the older notify(title, body) signature keep
+    working: event/task_id are passed only when accepted."""
+    title, body, event = _task_notification_text(task)
+    kwargs = _accepted_kwargs(
+        notifier.notify, {"event": event, "task_id": task.id})
+    return notifier.notify(title, body, **kwargs)
+
+def _call_notify_detailed(notifier, task, already):
+    """Route a task through an explicit notify_detailed entry.
+
+    Same title/body/event and skip_channels (channels already
+    delivered on an earlier attempt) the inherited
+    task_finished_detailed would pass; kwargs the override does
+    not accept are dropped, so a narrower signature still works.
+    The returned outcome dict is judged by the caller.
+    """
+    title, body, event = _task_notification_text(task)
+    kwargs = _accepted_kwargs(
+        notifier.notify_detailed,
+        {"event": event, "task_id": task.id,
+         "skip_channels": list(already)})
+    return notifier.notify_detailed(title, body, **kwargs)
+
+def deliver_task_finished_detailed(notifier, task):
+    """Send task's terminal notification -> outcome dict.
+
+    {"settled": bool, "configured": [...], "sent": [newly sent],
+    "failed": [...], "skipped": [already delivered, not re-sent],
+    "delivered_channels": [cumulative record]}. Settled means
+    every configured channel is on the delivered record, or no
+    channel is configured (nothing pending -- archivable). Any
+    configured channel still owed means not settled: the caller
+    records delivered_channels on the live task and leaves it
+    un-notified/recoverable, so the next retry skips the delivered
+    channels and re-attempts only the rest. A custom notifier
+    without the detailed API is read by its return value: an empty
+    sent list is a failure (its own channel is not in
+    configured_channels, so an empty built-in list never settles
+    it sight unseen); None keeps the legacy "no exception means
+    delivered" meaning for notifiers written before the sent-list
+    contract. A Notifier subclass overriding only task_finished()
+    or only notify() keeps that legacy entry -- the inherited
+    detailed path would bypass both -- while an explicit
+    task_finished_detailed/notify_detailed override keeps the
+    per-channel contract and wins over any legacy entry on the
+    same notifier. An explicit detailed entry is never settled
+    sight unseen from the built-in configured_channels: its own
+    channel set may exceed the built-in list (a custom channel
+    beside Bark), so it is called on every attempt and settled
+    only by its outcome's configured/sent/failed/skipped. The
+    plain built-in notifier keeps the deconfigured-channel
+    settlement (every still-configured channel already delivered
+    settles without re-sending). Exceptions propagate to the
+    caller (also not delivered).
+    """
+    already=_channel_list(getattr(
+        task, "notification_delivered_channels", []) or [])
+    configured=getattr(notifier, "configured_channels", None)
+    configured=_channel_list(configured) \
+        if configured is not None else None
+    entry=_custom_entry(notifier)
+    explicit_detailed=entry in ("detailed", "notify_detailed")
+    if not explicit_detailed and configured is not None \
+            and all(c in already for c in configured) \
+            and (configured or entry is None
+                 or (already and entry in ("task_finished", "notify"))):
+        # Everything currently configured already delivered on an
+        # earlier attempt: settle without sending anything again.
+        # An empty configured list settles only the plain built-in
+        # notifier (or a legacy entry whose delivered record is
+        # already non-empty) -- a legacy entry may still have a
+        # channel of its own to send through, so it is called
+        # below. An explicit detailed entry never settles here at
+        # all, empty or not: the built-in list does not describe
+        # its channels, and pre-settling on it stranded a failed
+        # custom channel beside a delivered built-in one (the
+        # retry never called the entry again).
+        return {"settled":True, "configured":configured, "sent":[],
+                "failed":[], "skipped":list(configured),
+                "delivered_channels":list(already)}
+    detailed=getattr(notifier, "task_finished_detailed", None)
+    sent=[]; failed=[]; skipped=[]
+    if entry == "task_finished":
+        sent=notifier.task_finished(task)
+    elif entry == "notify":
+        sent=_call_legacy_notify(notifier, task)
+    elif entry == "notify_detailed" or callable(detailed):
+        outcome=_call_notify_detailed(notifier, task, already) \
+            if entry == "notify_detailed" else detailed(task)
+        if isinstance(outcome, dict):
+            sent=_channel_list(outcome.get("sent"))
+            failed=_channel_list(outcome.get("failed"))
+            skipped=_channel_list(outcome.get("skipped"))
+            if outcome.get("configured") is not None:
+                # The detailed entry's own channel set is
+                # authoritative -- including channels the
+                # built-in configured_channels does not list,
+                # and excluding built-in channels it no longer
+                # attempts (deconfigured custom-side).
+                configured=_channel_list(outcome.get("configured"))
+            elif configured is None:
+                configured=_channel_list(sent + failed + skipped)
+            # else: outcome omitted configured; fall back to the
+            # built-in list (a failed channel still blocks
+            # settlement, and an explicit entry is re-called on
+            # the next retry regardless).
+            delivered=_channel_list(
+                already
+                + _channel_list(outcome.get("delivered_channels"))
+                + sent + skipped)
+            settled=not failed and all(
+                c in delivered for c in configured)
+            task.notification_delivered_channels=delivered
+            return {"settled":settled, "configured":configured,
+                    "sent":sent, "failed":failed, "skipped":skipped,
+                    "delivered_channels":delivered}
+        sent=outcome
+    else:
+        sent=notifier.task_finished(task)
+    if sent is None:
+        return {"settled":True, "configured":configured or [],
+                "sent":[], "failed":[], "skipped":skipped,
+                "delivered_channels":list(already)}
+    if isinstance(sent, (list, tuple, set)):
+        sent=[channel_identity(channel)
+              if isinstance(channel, str) else channel
+              for channel in sent]
+        delivered=list(already)
+        for channel in sent:
+            if isinstance(channel, str) and channel \
+                    and channel not in delivered:
+                delivered.append(channel)
+        if configured:
+            settled=all(c in delivered for c in configured)
+        else:
+            # No built-in channel configured (or none declared):
+            # a legacy/custom entry settles only by reporting a
+            # send; an empty list is its failure signal, never
+            # "nothing owed" -- that case settled above without
+            # reaching here.
+            settled=bool(sent)
+        task.notification_delivered_channels=delivered
+        return {"settled":settled, "configured":configured or [],
+                "sent":sent, "failed":failed, "skipped":skipped,
+                "delivered_channels":delivered}
+    settled=bool(sent)
+    return {"settled":settled, "configured":configured or [],
+            "sent":sent if settled else [], "failed":failed,
+            "skipped":skipped, "delivered_channels":list(already)}
+
+def deliver_task_finished(notifier, task):
+    """Send task's terminal notification; True iff it is settled
+    (see deliver_task_finished_detailed for the channel record)."""
+    return deliver_task_finished_detailed(notifier, task)["settled"]
