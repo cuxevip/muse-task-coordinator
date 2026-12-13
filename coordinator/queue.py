@@ -1548,10 +1548,16 @@ def merge_artifacts(existing, new):
         raise ValueError("artifacts capped at 100 references")
     return out
 
-def _normalize_capabilities(caps, recover=False):
+def _normalize_capabilities(caps, recover=False, trusted_ceiling=False):
     """-> (deduped labels, dropped_over_cap_count). recover=True is
     the legacy-DB path: over-cap labels truncate, over-long labels
-    clip, instead of blocking startup (see _normalize_artifacts)."""
+    clip, instead of blocking startup (see _normalize_artifacts).
+    trusted_ceiling=True is only for a declaration already
+    filtered to (or stamped from) the operator's own identity
+    configuration: that ceiling is trusted config, not request
+    input, so the 64x128 card caps must not make a pre-existing
+    wider ceiling unusable at upgrade. Labels still normalize
+    and dedupe exactly as declarations do."""
     if isinstance(caps, str): caps=caps.split(",")
     if caps is not None and not isinstance(caps, (list, tuple, set)):
         if recover: return [], 0
@@ -1561,20 +1567,37 @@ def _normalize_capabilities(caps, recover=False):
         # Same FFFD rule on both sides of the gate (requirement and
         # worker declaration), so matching semantics are unchanged.
         c=normalize_lone_surrogates(_js_string(c).strip())
-        if len(c) > 128:
+        if len(c) > 128 and not trusted_ceiling:
             if not recover:
                 raise ValueError("capability label too long")
             c=c[:128]
         if c and c not in seen: seen.add(c); out.append(c)
-    if len(out) > MAX_CAPABILITIES:
+    if len(out) > MAX_CAPABILITIES and not trusted_ceiling:
         if not recover:
             raise ValueError("capabilities capped at 64 labels")
         return out[:MAX_CAPABILITIES], len(out) - MAX_CAPABILITIES
     return out, 0
 
-def normalize_capabilities(caps):
+def normalize_capabilities(caps, trusted_ceiling=False):
     """Accept list or comma string -> deduped capability labels."""
-    return _normalize_capabilities(caps)[0]
+    return _normalize_capabilities(
+        caps, trusted_ceiling=trusted_ceiling)[0]
+
+def _ceiling_bound_capabilities(caps, worker, identity_limits):
+    """True when caps are bounded by worker's configured identity
+    ceiling (identity_limits shape): every normalized label is in
+    the ceiling, so the trusted-config exemption applies. A
+    declaration carrying labels outside the ceiling -- or no
+    ceiling configured -- stays under the request-card caps."""
+    if not identity_limits or caps is None:
+        return False
+    spec=identity_limits.get(worker) or {}
+    ceiling=spec.get("capabilities")
+    if ceiling is None:
+        return False
+    declared=normalize_capabilities(caps, trusted_ceiling=True)
+    allowed=set(normalize_capabilities(ceiling, trusted_ceiling=True))
+    return set(declared) <= allowed
 
 def recover_capabilities(caps):
     """Legacy stored capability labels -> (kept, dropped_count);
@@ -1841,6 +1864,11 @@ class Task:
     # configured channel is delivered or no longer configured.
     # Cleared by a fresh claim (that attempt owes a new notice).
     notification_delivered_channels: list = field(default_factory=list)
+    # Settled only because NO notification channel was configured:
+    # `notified` is set so archiving is not blocked, but nothing was
+    # delivered. Distinct from confirmed delivery in the rollback
+    # inventory, and explicitly resendable once a channel exists.
+    notification_settled_no_channel: bool = False
     # First quota yield for the current pending round (epoch
     # seconds, 0 = not yielded): a low/unknown-quota worker
     # defers to an eligible high-quota worker only within
@@ -2382,6 +2410,7 @@ class TaskQueue:
         t.claim_id=uuid.uuid4().hex; t.notified=False
         t.notification_recovery_pending=False  # new attempt, new notice
         t.notification_delivered_channels=[]  # ...owed on every channel
+        t.notification_settled_no_channel=False
         self._notification_unpersisted.pop(t.id, None)
         self._notification_channel_unpersisted.pop(t.id, None)
         t.heartbeat_at=t.updated_at=time.time()
@@ -2539,7 +2568,10 @@ class TaskQueue:
                 card=self._workers.get(worker) or {}
                 caps=_stored_capability_set(card.get("capabilities"))
             else:
-                caps=set(normalize_capabilities(capabilities))
+                caps=set(normalize_capabilities(
+                    capabilities,
+                    trusted_ceiling=_ceiling_bound_capabilities(
+                        capabilities, worker, identity_limits)))
             required=set(getattr(t,"required_capabilities",[]) or [])
             legacy=legacy_capability_labels(t)
             if legacy:
@@ -2654,7 +2686,10 @@ class TaskQueue:
                 card=self._workers.get(worker) or {}
                 caps=_stored_capability_set(card.get("capabilities"))
             else:
-                caps=set(normalize_capabilities(capabilities))
+                caps=set(normalize_capabilities(
+                    capabilities,
+                    trusted_ceiling=_ceiling_bound_capabilities(
+                        capabilities, worker, identity_limits)))
             limit=self._max_concurrency_locked(worker)
             if max_concurrency is not None:
                 limit=min(limit, max_concurrency)
@@ -3062,10 +3097,13 @@ class TaskQueue:
         and an idempotent replay re-triggers the notification.
         """
         with self._lock:
-            t=self._tasks.get(tid)
+            t=self._tasks.get(tid) or self._archived.get(tid)
             if t is None or t.status not in (TaskStatus.DONE, TaskStatus.FAILED):
                 return None
-            if getattr(t,"notified",False) or tid in self._notification_claims:
+            if (getattr(t,"notified",False)
+                    and not getattr(
+                        t,"notification_settled_no_channel",False)) \
+                    or tid in self._notification_claims:
                 return None
             self._notification_claims.add(tid)
             return copy.deepcopy(t)
@@ -3104,14 +3142,29 @@ class TaskQueue:
         remembered so the re-save reports the same outcome.
         """
         with self._lock:
-            t=self._tasks.get(tid)
+            t=self._tasks.get(tid) or self._archived.get(tid)
             if t is not None:
-                self._record_delivered_channels_locked(
+                merged=self._record_delivered_channels_locked(
                     t, delivered_channels)
                 t.notified=True
                 t.notification_recovery_pending=False
+                # Only the explicit no-channel settle marks it,
+                # and only when nothing was ever delivered: a
+                # task with a delivered channel on record (Bark
+                # sent, webhook failed, then every channel was
+                # deconfigured and a retry settled it) was NOT
+                # "never delivered" -- marking it would list it
+                # as settled-no-channel in the rollback report
+                # and resurrect it as pending when a channel is
+                # configured again. It still settles/archivable;
+                # the delivered record stands. A plain "settled"
+                # (custom entry delivered, or remaining channels
+                # deconfigured) is likewise delivery.
+                t.notification_settled_no_channel=(
+                    outcome=="settled_no_channel" and not merged)
                 self._notification_unpersisted[tid]=(
-                    outcome if outcome in ("delivered", "settled")
+                    "settled" if outcome=="settled_no_channel"
+                    else outcome if outcome in ("delivered", "settled")
                     else "delivered")
                 # Completion tracking supersedes any partial
                 # channel tracking: the same save must confirm
@@ -3199,10 +3252,13 @@ class TaskQueue:
         that adds no new channel ack tracks nothing new.
         """
         with self._lock:
-            t=self._tasks.get(tid)
+            t=self._tasks.get(tid) or self._archived.get(tid)
             if t is not None and t.status in (TaskStatus.DONE,
                                               TaskStatus.FAILED) \
-                    and not getattr(t, "notified", False):
+                    and (not getattr(t, "notified", False)
+                         or getattr(
+                             t,"notification_settled_no_channel",
+                             False)):
                 before={channel_identity(c) for c in (getattr(
                     t, "notification_delivered_channels", [])
                     or []) if isinstance(c, str)}
@@ -3215,27 +3271,43 @@ class TaskQueue:
                     for channel in new:
                         if channel not in tracked:
                             tracked.append(channel)
+                # A send was attempted and failed: known
+                # undelivered now, no longer merely settled.
+                t.notified=False
+                t.notification_settled_no_channel=False
                 t.notification_recovery_pending=True
             self._notification_claims.discard(tid)
-    def notification_pending_count(self):
-        """Active done/failed tasks whose notification is undelivered."""
+    def notification_pending_count(self,
+                                   include_settled_no_channel=False):
+        """Active done/failed tasks whose notification is undelivered.
+
+        Settled-no-channel tasks count only when the caller knows a
+        channel is now configured (include_settled_no_channel);
+        archived unsettled tasks never count here (explicit-by-id
+        only, like the Worker hub).
+        """
         with self._lock:
             return sum(1 for t in self._tasks.values()
                        if t.status in (TaskStatus.DONE, TaskStatus.FAILED)
-                       and not getattr(t, "notified", False))
-    def pending_notifications(self, task_ids=None, limit=None):
+                       and (not getattr(t, "notified", False)
+                            or (include_settled_no_channel and getattr(
+                                t,"notification_settled_no_channel",
+                                False))))
+    def pending_notifications(self, task_ids=None, limit=None,
+                              include_settled_no_channel=False):
         """Undelivered terminal notifications, for owner retry.
 
         task_ids=None selects every active done/failed task with
-        `notified` clear, oldest finished first; an explicit list
-        keeps input order and reports a skip reason per ineligible
-        id (not_found / archived / not_terminal /
+        `notified` clear (plus settled-no-channel tasks when the
+        caller knows a channel is now configured), oldest finished
+        first; archived unsettled tasks are explicit-by-id only
+        and never bulk-selected or counted in pending_count
+        (Worker parity). An explicit list keeps input order and
+        reports a skip reason per ineligible id (not_found /
+        archived for a settled archived task / not_terminal /
         notification_not_required for canceled / already_notified
-        / in_progress / limit). At most `limit` candidates are
-        returned either way. Selection only: the caller claims
-        each candidate with claim_notification before sending, so
-        a concurrent delivery still wins exactly once, and no
-        task state changes here.
+        / in_progress / limit). Selection only: the caller claims
+        each candidate with claim_notification before sending.
         """
         if limit is None:
             limit=min(1000, MAX_TASKS)
@@ -3248,6 +3320,10 @@ class TaskQueue:
                     or any(not isinstance(t,str) or not t for t in task_ids):
                 raise ValueError("task_ids must be a list of task ids")
             task_ids=list(dict.fromkeys(task_ids))
+        def owed(t):
+            return (not getattr(t, "notified", False)
+                    or getattr(t,"notification_settled_no_channel",
+                               False))
         with self._lock:
             if explicit:
                 order=list(task_ids)
@@ -3255,20 +3331,25 @@ class TaskQueue:
                 order=[t.id for t in sorted(
                     (t for t in self._tasks.values()
                      if t.status in (TaskStatus.DONE, TaskStatus.FAILED)
-                     and not getattr(t, "notified", False)),
+                     and (not getattr(t, "notified", False)
+                          or (include_settled_no_channel and getattr(
+                              t,"notification_settled_no_channel",
+                              False)))),
                     key=lambda t:(t.finished_at or t.created_at,t.id))]
             candidates=[]; skipped={}
             for tid in order:
                 t=self._tasks.get(tid)
+                archived=False
                 if t is None:
-                    reason="archived" if tid in self._archived \
-                        else "not_found"
+                    t=self._archived.get(tid); archived=t is not None
+                if t is None:
+                    reason="not_found"
                 elif t.status==TaskStatus.CANCELED:
                     reason="notification_not_required"
                 elif t.status not in (TaskStatus.DONE, TaskStatus.FAILED):
                     reason="not_terminal"
-                elif getattr(t, "notified", False):
-                    reason="already_notified"
+                elif not owed(t):
+                    reason="archived" if archived else "already_notified"
                 elif tid in self._notification_claims:
                     reason="in_progress"
                 elif len(candidates)>=limit:
@@ -3280,7 +3361,51 @@ class TaskQueue:
                 elif reason=="limit":
                     break  # bulk excess is simply left pending
             return {"task_ids":candidates, "skipped":skipped,
-                    "pending_count":self.notification_pending_count()}
+                    "pending_count":self.notification_pending_count(
+                        include_settled_no_channel)}
+    def confirm_notifications(self, task_ids):
+        """Register receiver-reconciled delivery WITHOUT resending.
+
+        Owner maintenance for legacy unconfirmed / unsettled
+        terminal notifications the receiver confirms DID arrive:
+        marking confirmed delivery (notified set, recovery and
+        settled-no-channel markers clear) releases the task for
+        archiving without a duplicate send. Active and archived
+        done/failed tasks qualify; a completion whose save has not
+        landed re-reports as confirmed so the caller re-saves it.
+        Returns {"confirmed":[ids], "skipped":{id:reason}}.
+        """
+        if not isinstance(task_ids,(list,tuple)) \
+                or len(task_ids)>MAX_TASKS \
+                or any(not isinstance(t,str) or not t for t in task_ids):
+            raise ValueError("task_ids must be a list of task ids")
+        confirmed=[]; skipped={}
+        with self._lock:
+            for tid in dict.fromkeys(task_ids):
+                t=self._tasks.get(tid) or self._archived.get(tid)
+                if t is None:
+                    skipped[tid]="not_found"; continue
+                if t.status==TaskStatus.CANCELED:
+                    skipped[tid]="notification_not_required"; continue
+                if t.status not in (TaskStatus.DONE, TaskStatus.FAILED):
+                    skipped[tid]="not_terminal"; continue
+                if tid in self._notification_claims:
+                    skipped[tid]="in_progress"; continue
+                if getattr(t,"notified",False) and not getattr(
+                        t,"notification_settled_no_channel",False) \
+                        and tid not in self._notification_unpersisted:
+                    skipped[tid]="already_notified"; continue
+                t.notified=True
+                t.notification_recovery_pending=False
+                t.notification_settled_no_channel=False
+                self._notification_unpersisted[tid]="delivered"
+                self.record_event(
+                    "notification_confirmed", tid,
+                    worker=getattr(t,"claimed_by","") or "",
+                    detail={"trigger":"owner_maintenance",
+                            "via":"reconciliation"})
+                confirmed.append(tid)
+        return {"confirmed":confirmed, "skipped":skipped}
 
     # ---- weekly free-quota dispatch ----
     @staticmethod
@@ -3416,7 +3541,8 @@ class TaskQueue:
     def register_worker(self, name, capabilities=None, meta=None, tools=None,
                         model_tier=None, cost_level=None, max_concurrency=None,
                         weekly_free_quota_percent=None,
-                        weekly_free_quota_resets_at=None):
+                        weekly_free_quota_resets_at=None,
+                        capabilities_trusted=False):
         """Register/refresh a worker capability card.
 
         Card fields left as None keep their registered values; defaults are
@@ -3432,27 +3558,73 @@ class TaskQueue:
          weekly_free_quota_resets_at) = validate_weekly_quota(
             weekly_free_quota_percent,
             weekly_free_quota_resets_at)
+        # Validate the whole card BEFORE mutating it: an unbounded /
+        # deeply nested meta used to be stored, then every persist()
+        # deepcopy hit RecursionError -- one worker poisoned the hub
+        # for everyone until restart. Caps/tools already cap at
+        # 64 labels x 128 chars via normalize_capabilities.
+        # model_tier/cost_level are text-coerced fields (JS form:
+        # 1.0 -> "1"), so the 64-char cap applies to the coerced
+        # text; a container is not a tier and refuses outright.
+        coerced_card={}
+        for field, value in (("model_tier", model_tier),
+                             ("cost_level", cost_level)):
+            if value is None:
+                continue
+            if not isinstance(value, (str, int, float, bool)):
+                raise ValueError(f"{field} must be text <= 64 chars")
+            text=normalize_lone_surrogates(_js_string(value))
+            if len(text) > 64:
+                raise ValueError(f"{field} must be text <= 64 chars")
+            coerced_card[field]=text
         # Normalize meta before touching the card: an object-key
         # collision (or a cycle / non-JSON value) in it refuses
         # the whole registration instead of leaving a
         # half-updated card behind the 400, and its numbers
         # store in JS double form like every inbound field.
+        # The size/depth caps then measure the normalized form
+        # that would actually be stored (a 10**400 cap value
+        # normalizes to null, not a 401-digit stored integer).
+        if meta is not None and not isinstance(meta, dict):
+            raise ValueError("meta must be an object")
         clean_meta=normalize_json_value(dict(meta or {})) \
             if meta is not None else None
+        if clean_meta is not None:
+            stack=[(clean_meta, 1)]; seen=0
+            while stack:
+                node, depth = stack.pop()
+                if depth > 8:
+                    raise ValueError("meta nested too deeply (max 8)")
+                if isinstance(node, dict):
+                    seen += len(node)
+                    stack.extend((v, depth+1) for v in node.values())
+                elif isinstance(node, list):
+                    seen += len(node)
+                    stack.extend((v, depth+1) for v in node)
+                if seen > 512:
+                    raise ValueError("meta has too many entries (max 512)")
+            # Compact JS JSON bytes, the Worker's serializedBytes
+            # rule: default separators would refuse a meta at
+            # exactly 4096 compact bytes (one space over).
+            if len(dumps_js_json(clean_meta,
+                                 ensure_ascii=False).encode()) > 4096:
+                raise ValueError("meta too large (max 4096 bytes serialized)")
+        # Normalize caps/tools up front too: a bad label must not
+        # half-update the stored card.
+        norm_caps = normalize_capabilities(
+            capabilities, trusted_ceiling=capabilities_trusted) \
+            if capabilities is not None else None
+        norm_tools = normalize_capabilities(tools) \
+            if tools is not None else None
         now=time.time()
         with self._lock:
             is_new=name not in self._workers
             if is_new and len(self._workers) >= MAX_WORKERS:
                 raise ValueError("worker quota exceeded")
             w=self._workers.get(name, {"name":name,"registered_at":now,"tasks_done":0,"tasks_failed":0})
-            if capabilities is not None:
-                w["capabilities"]=normalize_capabilities(capabilities)
-            if tools is not None:
-                w["tools"]=normalize_capabilities(tools)
-            if model_tier is not None:
-                w["model_tier"]=normalize_lone_surrogates(_js_string(model_tier))
-            if cost_level is not None:
-                w["cost_level"]=normalize_lone_surrogates(_js_string(cost_level))
+            if norm_caps is not None: w["capabilities"]=norm_caps
+            if norm_tools is not None: w["tools"]=norm_tools
+            w.update(coerced_card)
             if max_concurrency is not None: w["max_concurrency"]=max_concurrency
             self._apply_quota_report_locked(
                 w, weekly_free_quota_percent,
@@ -3466,7 +3638,7 @@ class TaskQueue:
             self._workers[name]=w; self._workers_revision+=1
             out=self._worker_dict_locked(w, now)
             if is_new: self.record_event("worker_registered", worker=name,
-                                         detail={"capabilities":normalize_capabilities(capabilities)})
+                                         detail={"capabilities":norm_caps or []})
             return out
     def _worker_dict_locked(self, w, now=None, active_counts=None):
         now=now or time.time()
@@ -3933,13 +4105,33 @@ class TaskQueue:
           and safe_to_rollback is false while one stands.
 
         pending_notification_task_ids is the read-only inventory
-        of active done/failed tasks whose notification is still
-        undelivered (oldest finished first, the pending_
-        notifications order), so an operator can record or batch
-        the manual re-send list before rolling back. Enumerating
-        it changes nothing: no lease is reaped (this report is
-        the no-reap maintenance route), no notification is
-        claimed or sent.
+        of active and archived done/failed tasks whose
+        notification is still undelivered or settled only for
+        lack of a channel (oldest finished first), so an operator
+        can record or batch the manual re-send list before
+        rolling back; archived ids are explicit-by-id only and
+        never counted in retry pending_count.
+        settled_no_channel_notification_task_ids is the subset
+        settled without any delivery (no channel configured).
+        unpersisted_notification_task_ids lists completions
+        already delivered in memory whose save has not landed
+        (_notification_unpersisted): notified already reads true,
+        so the pending list excludes them, but rolling back
+        before flushing them loses the delivery record -- the
+        operator submits these ids to retry-notifications too
+        (it re-saves without resending) and confirms
+        persistence_pending is empty. Enumerating changes
+        nothing: no lease is reaped (this report is the no-reap
+        maintenance route), no notification is claimed or sent.
+        archived_dependency_parent_task_ids lists archived done
+        tasks (no same-id active copy): potential depends_on
+        parents old code cannot see, so a child created after
+        rollback referencing one would be accepted but never
+        claimable -- restore the ones creators may still
+        reference, or confirm those parent ids are retired.
+        unconfirmed_notification_task_ids is the Worker-parity
+        field for legacy attempt records; Python sets notified
+        only after confirmed delivery, so it is always empty.
         """
         with self._lock:
             # Bare key -> [(task, archived)] over both tables.
@@ -3998,20 +4190,48 @@ class TaskQueue:
                 tid for entry in conflicts
                 for tid in (entry["archived_task_ids"]
                             + entry["active_task_ids"])]
+            # Active AND archived unsettled (archived before
+            # archiving was blocked, or settled with no channel):
+            # same inventory as the Worker hub, explicit-by-id
+            # resendable. Same-id active copy wins, listed once.
+            inventory={t.id:t for t in self._archived.values()}
+            inventory.update(self._tasks)
             pending_notification_task_ids=[
                 t.id for t in sorted(
-                    (t for t in self._tasks.values()
+                    (t for t in inventory.values()
                      if t.status in (TaskStatus.DONE,
                                      TaskStatus.FAILED)
-                     and not getattr(t, "notified", False)),
+                     and (not getattr(t, "notified", False)
+                          or getattr(
+                              t,"notification_settled_no_channel",
+                              False))),
                     key=lambda t:(t.finished_at or t.created_at,
                                   t.id))]
+            settled_no_channel_notification_task_ids=[
+                t.id for t in sorted(
+                    (t for t in inventory.values()
+                     if t.status in (TaskStatus.DONE,
+                                     TaskStatus.FAILED)
+                     and getattr(
+                         t,"notification_settled_no_channel",False)),
+                    key=lambda t:(t.finished_at or t.created_at,
+                                  t.id))]
+            unpersisted_notification_task_ids=[
+                tid for tid in self._notification_unpersisted
+                if tid in inventory]
+            archived_dependency_parent_task_ids=[
+                tid for tid, t in self._archived.items()
+                if t.status==TaskStatus.DONE
+                and tid not in self._tasks]
             warnings=[]; blockers=[]
             if missing_ids:
                 warnings.append("archived_create_keys_present")
             if conflicts:
                 warnings.append("create_key_conflicts_present")
                 blockers.append("create_key_conflicts_present")
+            if archived_dependency_parent_task_ids:
+                warnings.append(
+                    "archived_dependency_parents_present")
             return {
                 "safe_to_rollback": not conflicts,
                 "convertible": True,
@@ -4032,6 +4252,13 @@ class TaskQueue:
                     conflict_active_ids,
                 "pending_notification_task_ids":
                     pending_notification_task_ids,
+                "unpersisted_notification_task_ids":
+                    unpersisted_notification_task_ids,
+                "unconfirmed_notification_task_ids": [],
+                "settled_no_channel_notification_task_ids":
+                    settled_no_channel_notification_task_ids,
+                "archived_dependency_parent_task_ids":
+                    archived_dependency_parent_task_ids,
                 "rollback_warnings": warnings,
             }
     def cascade_failed(self, parent_id, reason="failed"):
@@ -4064,6 +4291,7 @@ class TaskQueue:
                         t.input_request=None
                         t.notified=True  # no notification owed (above)
                         t.notification_recovery_pending=False
+                        t.notification_settled_no_channel=False
                         t.notification_delivered_channels=[]
                         self._notification_unpersisted.pop(t.id, None)
                         self._notification_channel_unpersisted.pop(t.id, None)

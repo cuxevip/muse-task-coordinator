@@ -43,14 +43,14 @@
 
 **方案 B：VPS 自托管**
 
-1. VPS 上 root 运行：`curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh`（自动装依赖、生成令牌只显示一次立刻存密码管理器、启 systemd、健康检查；重跑即更新不覆盖令牌与数据）。
+1. VPS 上 root 运行：`curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && cat bootstrap.sh && sudo sh bootstrap.sh`（自动装依赖、生成令牌只显示一次立刻存密码管理器、启 systemd、健康检查；重跑即更新不覆盖令牌与数据）。
 2. 中枢只监听 `127.0.0.1:9529`；协作者在外网时按 [VPS.md](VPS.md) 第 4 节配 HTTPS 反代域名作 `$HUB`，不要直连 `9529`、不要明文 HTTP 传令牌。
 
 **验收（两方案相同）**：
 
 ```bash
 export HUB='https://<你的中枢地址>'
-curl "$HUB/health"          # 期望 {"ok":true,...,"version":"0.7.0"}
+curl "$HUB/health"          # 期望 {"ok":true,...,"version":"0.7.1"}
 curl -i "$HUB/api/state"    # 期望 401（无令牌拒绝；根路径回 unauthorized 也正常，中枢是 API 不是说明页）
 ```
 

@@ -83,7 +83,13 @@ def parse_worker_tokens(raw):
                 caps = caps.split(",")
             if not isinstance(caps, (list, tuple)):
                 raise ValueError(f"worker {name}: capabilities must be a list")
-            caps = [str(c).strip() for c in caps if str(c).strip()]
+            # Trusted operator config, not a request card: the
+            # 64x128 declaration caps do not apply (a wider
+            # pre-existing ceiling must survive upgrade). Strip
+            # and dedupe like a declaration; the web hub applies
+            # the lone-surrogate rule to the parsed ceiling.
+            caps = list(dict.fromkeys(
+                str(c).strip() for c in caps if str(c).strip()))
         mc = spec.get("max_concurrency")
         if mc is not None and (type(mc) is not int or not 1 <= mc <= 32):
             raise ValueError(f"worker {name}: max_concurrency must be 1-32")

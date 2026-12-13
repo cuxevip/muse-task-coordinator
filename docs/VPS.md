@@ -30,7 +30,7 @@ python3 -m unittest discover -s tests
 在 VPS 上以 root 运行一条命令即可：自动装 git/python3、克隆源码、生成随机令牌（只显示一次，请存入密码管理器）、安装并启动 systemd 服务、做健康检查。再次运行同一条命令即更新（拉最新代码、重装、重启），已有令牌与数据库不覆盖：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh
+curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && cat bootstrap.sh && sudo sh bootstrap.sh
 ```
 
 也可运行命令时用环境变量 COORDINATOR_TOKEN 预置自己的令牌（不要写进脚本或仓库）。脚本源码在 `deploy/bootstrap.sh` + `deploy/install.sh`，介意管道执行可先下载审阅再运行。部署后按下面「启动并验证」检查，并配 HTTPS 反向代理对外。
@@ -63,7 +63,7 @@ sudo chmod 600 /etc/muse-coordinator.env
 ```ini
 HOST=127.0.0.1
 PORT=9529
-DB_PATH=/opt/muse-task-coordinator/coordinator.db
+DB_PATH=/opt/muse-task-coordinator/data/coordinator.db
 COORDINATOR_TOKEN=<your-random-token>
 ```
 
@@ -196,18 +196,38 @@ MUSE_HUB_URL="$HUB" COORDINATOR_TOKEN="$TOKEN" python3 orchestrator_demo.py --wa
 使用在线备份脚本，不要在服务运行时直接复制 `.db` 主文件：
 
 ```bash
-# systemd 版（默认备份 /opt/muse-task-coordinator/coordinator.db）
+# systemd 版（默认备份 /opt/muse-task-coordinator/data/coordinator.db）
 sudo sh deploy/backup_sqlite.sh
 
-# Docker 版：在容器内在线备份，再把快照拷出
-docker compose -f deploy/docker-compose.yml exec -T \
+# Docker 版：在容器内在线备份，再把快照拷出。
+# 整链 && 且只处理本次快照：先捕获备份脚本打印的本次文件名
+# （备份失败整链即停，卷内旧快照不会冒充本次），只拷这一个
+# 文件，卷内源与宿主机副本 sha256 必须一致，才删卷内这一个
+# 文件——并发备份在复制后发布的新快照不在删除范围内，
+# 任一步失败都保留卷内快照，绝不先删后验。
+backup_out=$(docker compose -f deploy/docker-compose.yml exec -T \
   -e DB_PATH=/data/coordinator.db -e BACKUP_DIR=/data/backups \
-  coordinator sh -s < deploy/backup_sqlite.sh
+  coordinator sh -s < deploy/backup_sqlite.sh) && \
+snapshot=${backup_out##*/} && \
+case "$snapshot" in coordinator-*.db) ;; *) \
+  echo "unexpected backup name: $snapshot" >&2; false;; esac && \
+case "$snapshot" in *[!A-Za-z0-9._-]*) false;; *) true;; esac && \
+mkdir -p muse-coordinator-backups && \
+chmod 700 muse-coordinator-backups && \
 docker compose -f deploy/docker-compose.yml cp \
-  coordinator:/data/backups ./muse-coordinator-backups
+  "coordinator:/data/backups/$snapshot" \
+  "./muse-coordinator-backups/$snapshot" && \
+src_hash=$(docker compose -f deploy/docker-compose.yml exec -T \
+  coordinator sh -c 'test ! -L /data/backups && test ! -L "$1" \
+  && sha256sum "$1"' sh "/data/backups/$snapshot") && \
+dst_hash=$(sha256sum "./muse-coordinator-backups/$snapshot") && \
+test "${src_hash%% *}" = "${dst_hash%% *}" && \
+docker compose -f deploy/docker-compose.yml exec -T coordinator \
+  sh -c 'test ! -L /data/backups && rm -f "$1"' \
+  sh "/data/backups/$snapshot"
 ```
 
-脚本用 Python 标准库在线备份 API 生成一致性快照，默认保留 14 天（`BACKUP_KEEP_DAYS` 可调），备份目录与文件权限收紧。建议用 cron 或 systemd timer 每日备份，并同步到异机；只备在本机不算备份。
+脚本用 Python 标准库在线备份 API 生成一致性快照，默认保留 14 天（`BACKUP_KEEP_DAYS` 可调），备份目录与文件权限收紧。建议用 cron 或 systemd timer 每日备份，并同步到异机；只备在本机不算备份。备份含全部任务内容：拷出后立刻 `chmod 700 muse-coordinator-backups`，异机同步前用 `age`/`gpg` 加密，不要把明文备份留在服务可写的卷里。
 
 恢复必须停服后进行，并恢复属主与 `600` 权限、删除旧的 `-wal`/`-shm`/`-journal` 附属文件。systemd 与 Docker 的完整恢复命令见 [DEPLOYMENT.md](DEPLOYMENT.md#备份与恢复vps-sqlite)。升级前先备份，并实际演练一次恢复。
 
@@ -228,9 +248,9 @@ python3 -m unittest discover -s tests
 
 Python/SQLite 中枢与 Worker 中枢口径一致：不支持归档的旧代码做创建去重时只查活跃集，完全看不到已归档任务及其创建幂等键；降级后只要有人重放某个仍归档任务的创建键，旧代码就会再建一个重复任务。启用独立身份后旧共享令牌即使仍留在 env 中也会失效，但不支持独立身份的旧代码会重新接受它——保留 env 直接降级等于把已撤销协作者的权限一并恢复。回滚到这类旧版之前必须先满足下面清单，启动旧版、恢复写入之前逐项核对：
 
-1. 暂停创建方、协作者与一切写入，等待已发出的请求全部结束；按第 6 节做一次在线备份，并记录当前版本与备份位置。
-2. 用主人令牌只读盘点（`POST /api/maintenance/rollback-payloads`，`{}`；不回收租约、不发送通知，不要用会回收租约的 `GET /api/tasks` 枚举）：报告按裸创建键比对活跃集与归档集的**全部**承载任务，只记任务 ID、不要回显或外发原始键。分两类：`archived_create_key_*` 只列无活跃承载且无冲突的归档键（missing，重放会重复建任务）；`create_key_conflict_*` 列同键异任务冲突——同一裸键被不同任务承载，归档-活跃、归档-归档、**活跃-活跃**均算（即使没有归档任务也要盘点活跃-活跃冲突：旧代码只按裸键索引，重放可能返回另一任务），冲突载体只列冲突、绝不双列进归档清单，且冲突存在时 `safe_to_rollback=false`。报告另列 `pending_notification_task_ids`（活跃 `done`/`failed` 中终态通知未送达者，从旧到新）：降级前先记录此清单，再按单次调用外部子请求限额分批提交互不重叠的 `task_ids` 调 `POST /api/maintenance/retry-notifications` 补发（Workers Free 每批至多 50 个、留余量可更小；Python 中枢同样分批核对），逐批核对 `delivered`/`failed`/`skipped` 并集覆盖清单，无法清零则记录清单人工补发；补发前确认 `NOTIFY_WEBHOOK_URL` 指向直接接受 POST 并返回 2xx 的最终地址（webhook 不跟随重定向）。无法可靠盘点时按「仍有可重放归档创建键」处理。
-3. 满足回滚部署门槛（二选一，与 Worker 中枢同口径）：①无承载归档键用 `POST /api/maintenance/unarchive` 把清单中的任务全部恢复回活跃集（受活跃配额与依赖约束，装不下就先归档活跃终态任务腾位、分批恢复），冲突先解除/退役，复检确认 `safe_to_rollback=true` 且 `archived_create_key_count=0` 且 `create_key_conflict_count=0`；或②暂停重放例外——复检唯一剩余问题是创建键冲突和/或无承载归档键（`blockers` 至多 `["create_key_conflicts_present"]`、警告只含上述两类），且已确认所有创建方暂停一切创建键重放（清单键已退役或保证不重放），保持暂停直至重新升级到能读归档创建记录的版本、把清单任务恢复或解除冲突，此时冲突存在 `safe_to_rollback` 仍为 `false` 亦可降级。冲突键仅恢复归档载体不能解除（双活跃时旧裸键索引仍分不清，活跃-活跃冲突同理须暂停该键一切作用域重放或先解除/退役冲突）；冲突仍在且无法保证暂停重放的，不要降级、不要恢复该键重放。缺失/损坏/孤儿/仍未转换的拆分载荷及其他任何 blocker 不得用暂停例外。
+1. 先确保主人令牌可用：若已配置独立身份（`COORDINATOR_WORKER_TOKENS`）却未配置 `COORDINATOR_OWNER_TOKEN`，先配置一把与共享/各协作者令牌都不同的主人令牌（>=32 字符随机）、重启服务，并确认它能通过 `POST /api/maintenance/rollback-payloads` 鉴权——否则共享令牌已失效（`401`）、协作者令牌调维护接口 `403`，第 2 步盘点无从执行。暂停创建方、协作者与一切写入，等待已发出的请求全部结束；按第 6 节做一次在线备份，并记录当前版本与备份位置。
+2. 用主人令牌只读盘点（`POST /api/maintenance/rollback-payloads`，`{}`；不回收租约、不发送通知，不要用会回收租约的 `GET /api/tasks` 枚举）：报告按裸创建键比对活跃集与归档集的**全部**承载任务，只记任务 ID、不要回显或外发原始键。分两类：`archived_create_key_*` 只列无活跃承载且无冲突的归档键（missing，重放会重复建任务）；`create_key_conflict_*` 列同键异任务冲突——同一裸键被不同任务承载，归档-活跃、归档-归档、**活跃-活跃**均算（即使没有归档任务也要盘点活跃-活跃冲突：旧代码只按裸键索引，重放可能返回另一任务），冲突载体只列冲突、绝不双列进归档清单，且冲突存在时 `safe_to_rollback=false`。报告另列 `pending_notification_task_ids`（活跃 `done`/`failed` 中终态通知未送达者，从旧到新）：降级前先记录此清单，再按单次调用外部子请求限额分批提交互不重叠的 `task_ids` 调 `POST /api/maintenance/retry-notifications` 补发（Workers Free 每批至多 50 个、留余量可更小；Python 中枢同样分批核对），逐批核对 `delivered`/`settled`/`failed`/`skipped` 并集覆盖清单（`settled` 未发送、不计送达，单独记录需人工补发的渠道，即使 `pending_count=0`），无法清零则记录清单人工补发；报告另列 `unpersisted_notification_task_ids`（已送达未落盘：一并提交补发只补存不重发，确认 `persistence_pending` 为空）、`unconfirmed_notification_task_ids`（旧版尝试记录：与接收方对账后才显式补发）与 `archived_dependency_parent_task_ids`（归档 `done` 父任务：恢复仍可能被 `depends_on` 引用的，或确认父 ID 已退役）；补发前确认 `NOTIFY_WEBHOOK_URL` 指向直接接受 POST 并返回 2xx 的最终地址（webhook 不跟随重定向）。无法可靠盘点时按「仍有可重放归档创建键」处理。
+3. 满足回滚部署门槛（二选一，与 Worker 中枢同口径）：①无承载归档键用 `POST /api/maintenance/unarchive` 把清单中的任务全部恢复回活跃集（受活跃配额与依赖约束，装不下就先归档活跃终态任务腾位、分批恢复），冲突先解除/退役，复检确认 `safe_to_rollback=true` 且 `archived_create_key_count=0` 且 `create_key_conflict_count=0`；或②暂停重放例外——复检唯一剩余问题是创建键冲突和/或无承载归档键（`blockers` 至多 `["create_key_conflicts_present"]`、警告至多含上述创建键两类与已按盘点处理/确认的 `archived_dependency_parents_present`/`unconfirmed_notifications_present`），且已确认所有创建方暂停一切创建键重放（清单键已退役或保证不重放），保持暂停直至重新升级到能读归档创建记录的版本、把清单任务恢复或解除冲突，此时冲突存在 `safe_to_rollback` 仍为 `false` 亦可降级。冲突键仅恢复归档载体不能解除（双活跃时旧裸键索引仍分不清，活跃-活跃冲突同理须暂停该键一切作用域重放或先解除/退役冲突）；冲突仍在且无法保证暂停重放的，不要降级、不要恢复该键重放。缺失/损坏/孤儿/仍未转换的拆分载荷及其他任何 blocker 不得用暂停例外。
 4. 两者都做不到就不要回滚、不要恢复创建重放。降级后仍需访问归档历史的，也须先按①恢复需要的任务：旧代码不会展示归档任务。
 5. **启动旧版前轮换共享令牌**：把 env 文件中的旧 `COORDINATOR_TOKEN` 移除或替换为一把新的随机值（与旧共享令牌、主人令牌及各独立身份令牌都不同），绝不保留旧值让旧代码重新接受；新令牌只发给仍获授权的协作者，已撤销/离队协作者不发，没有仍授权协作者时新值不分发给任何人。旧代码不认识独立身份令牌，协作者改用这把新共享令牌接入。systemd 版改 env 后 `sudo systemctl restart muse-coordinator` 生效；Docker 版必须在 `deploy/` 执行 `docker compose up -d --force-recreate coordinator` 重建容器（`docker compose restart` 不更新容器环境变量，旧令牌会继续有效）。
 6. 部署旧版后、恢复写入前逐项验证：`/health` 正常、主人令牌可读任务列表；用旧共享令牌请求协作者接口（如 `POST /api/workers` 注册）必须返回 `401`；用新令牌走一遍协作者流程——以仍授权协作者自己的名字注册成功、领取请求不返回 `401`（无可领任务返回 `204`，或领到预期任务后按正常心跳/回传处理，不要用假名字抢任务）。任一项不符就保持写入暂停、先排查，不要靠 `/health` 与主人令牌检查通过就恢复写入——这两项发现不了旧共享令牌权限恢复。恢复写入后若重新升级并再次归档带创建键的任务，下一次降级须重走本清单。

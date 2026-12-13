@@ -211,7 +211,7 @@ class TestV050(unittest.TestCase):
         q=TaskQueue(); a=q.add("A","p",idempotency_key="k9")
         srv,base=self._srv(q,token="s3cret-token-0123456789abcdef0123")
         with urllib.request.urlopen(base+"/health") as r:  # no auth needed
-            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.0")
+            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.1")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(base+"/api/summary")
         self.assertEqual(cm.exception.code,401)
@@ -8346,6 +8346,39 @@ class TestUpstreamEnvelopeCap(unittest.TestCase):
         finally:
             srv.shutdown(); srv.server_close()
 
+
+class SecurityHardeningTests(unittest.TestCase):
+    def test_deep_meta_rejected_card_unchanged(self):
+        q = TaskQueue()
+        q.register_worker("w1", ["coding"], {"ok": 1})
+        deep = cur = {}
+        for _ in range(50):
+            cur["a"] = {}; cur = cur["a"]
+        with self.assertRaises(ValueError):
+            q.register_worker("w1", ["coding"], deep)
+        self.assertEqual(q.get_worker("w1")["meta"], {"ok": 1})
+        with self.assertRaises(ValueError):
+            q.register_worker("w1", ["coding"], {"x": "y" * 5000})
+        with self.assertRaises(ValueError):
+            q.register_worker("w1", ["coding"], None, model_tier="x" * 65)
+        with self.assertRaises(ValueError):
+            q.register_worker("w1", ["coding"], None,
+                              model_tier={"tier": 1})
+        # Text-coerced fields keep JS form (1.0 -> "1"); the cap
+        # measures the coerced text, containers refuse above.
+        card = q.register_worker("w1", ["coding"], None,
+                                 model_tier=1.0, cost_level=-0.0)
+        self.assertEqual(card["model_tier"], "1")
+        self.assertEqual(card["cost_level"], "0")
+
+    def test_artifact_markdown_injection_folded(self):
+        from coordinator.summary import _artifact_line
+        line = _artifact_line({"name": "n\n# evil",
+                               "url": "https://e.com/a\n[x](javascript:1)"})
+        self.assertNotIn("\n", line)
+        self.assertIn("%0A", line)
+
+
 class TestCodeRabbitPR4Round19(unittest.TestCase):
     """Round 19 (Python): CommandAdapter locale-default encoding,
     empty-container notification bodies, empty-error default,
@@ -8566,7 +8599,15 @@ class TestCodeRabbitPR4Round19(unittest.TestCase):
             [carrier.id])
         self.assertEqual(report["rollback_warnings"],
                          ["archived_create_keys_present",
-                          "create_key_conflicts_present"])
+                          "create_key_conflicts_present",
+                          "archived_dependency_parents_present"])
+        self.assertEqual(
+            set(report["archived_dependency_parent_task_ids"]),
+            {listed.id, carried.id, plain.id})
+        self.assertEqual(
+            report["unpersisted_notification_task_ids"], [])
+        self.assertEqual(
+            report["unconfirmed_notification_task_ids"], [])
         self.assertFalse(report["safe_to_rollback"])
         owner = "owner-token-0123456789abcdef01234"
         shared = "shared-token-0123456789abcdef0123"
@@ -8939,7 +8980,11 @@ class TestCodeRabbitPR4Round21Python(unittest.TestCase):
         self.assertTrue(report["safe_to_rollback"])
         self.assertEqual(report["blockers"], [])
         self.assertEqual(report["rollback_warnings"],
-                         ["archived_create_keys_present"])
+                         ["archived_create_keys_present",
+                          "archived_dependency_parents_present"])
+        self.assertEqual(
+            report["archived_dependency_parent_task_ids"],
+            [archived.id])
         self.assertEqual(report["archived_create_key_count"], 1)
         self.assertEqual(report["archived_create_key_task_ids"],
                          [archived.id])
@@ -8969,7 +9014,8 @@ class TestCodeRabbitPR4Round21Python(unittest.TestCase):
         self.assertEqual(report["blockers"],
                          ["create_key_conflicts_present"])
         self.assertEqual(report["rollback_warnings"],
-                         ["create_key_conflicts_present"])
+                         ["create_key_conflicts_present",
+                          "archived_dependency_parents_present"])
         # Conflict carriers appear only in the conflict fields.
         self.assertEqual(report["archived_create_key_count"], 0)
         self.assertEqual(report["archived_create_key_task_ids"],
@@ -9054,14 +9100,22 @@ class TestCodeRabbitPR4Round21Python(unittest.TestCase):
                 [row[c] for c in cols])
             db.commit(); db.close()
         # Path 1: downgrade, empty-reason cancel -- only
-        # status/finished_at move, the error text is untouched.
-        # Re-upgrade keeps the structured error, and the next
-        # save does not delete its type record.
+        # status/finished_at move, the error text is untouched,
+        # and the recorded task_canceled event proves the empty
+        # reason. Re-upgrade keeps the structured error, and
+        # the next save does not delete its type record.
         path, tid = build()
         old_hub_save(path, tid, status="canceled",
                      finished_at=2000.0, updated_at=2000.0,
                      claimed_by="", claim_id="",
                      heartbeat_at=0.0)
+        db = sqlite3.connect(path)
+        db.execute(
+            "INSERT INTO events(seq,ts,type,task_id,worker,"
+            "detail) VALUES (?,?,?,?,?,?)",
+            (999000, 2000.0, "task_canceled", tid, "",
+             '{"reason": ""}'))
+        db.commit(); db.close()
         store = SQLiteStore(path); q2 = store.load()
         self.assertEqual(q2.get(tid).status,
                          TaskStatus.CANCELED)
@@ -9106,6 +9160,19 @@ class TestCodeRabbitPR4Round21Python(unittest.TestCase):
         q8 = SQLiteStore(path).load()
         self.assertEqual(q8.get(tid).error, '["e1"]')
         self.assertIsInstance(q8.get(tid).error, str)
+        # Same row with the cancel event evicted from the
+        # retained window: a missing event is not an empty
+        # reason -- the row cannot distinguish a reason cancel
+        # that rewrote the error as this string, so the string
+        # is kept and the old type does not resurrect.
+        path, tid = build()
+        old_hub_save(path, tid, status="canceled",
+                     finished_at=2000.0, updated_at=2000.0,
+                     claimed_by="", claim_id="",
+                     heartbeat_at=0.0)
+        q9 = SQLiteStore(path).load()
+        self.assertEqual(q9.get(tid).error, '["e1"]')
+        self.assertIsInstance(q9.get(tid).error, str)
         # Result side of the same distinction: a failure keeps
         # the structured result (retries/finished_at move, the
         # field does not), while a done submission of the same
@@ -9122,3 +9189,465 @@ class TestCodeRabbitPR4Round21Python(unittest.TestCase):
         q7 = SQLiteStore(path).load()
         self.assertEqual(q7.get(tid).result, '["e1"]')
         self.assertIsInstance(q7.get(tid).result, str)
+
+
+class TestCodeRabbitPR4Round22Python(unittest.TestCase):
+    """Round 22 (Python): rollback inventory lists delivered-
+    but-unpersisted notifications, and notification retry does
+    not reap leases (Worker parity)."""
+
+    def test_rollback_report_lists_unpersisted_notifications(self):
+        q = TaskQueue()
+        delivered = q.add("delivered", "p")
+        delivered.status = TaskStatus.DONE
+        delivered.finished_at = 100.0
+        pending = q.add("pending", "p")
+        pending.status = TaskStatus.FAILED
+        pending.finished_at = 200.0
+        # Delivery confirmed in memory, save not yet landed.
+        q.complete_notification(delivered.id)
+        report = q.rollback_create_key_report()
+        self.assertEqual(report["pending_notification_task_ids"],
+                         [pending.id])
+        self.assertEqual(
+            report["unpersisted_notification_task_ids"],
+            [delivered.id])
+
+    def test_retry_notifications_does_not_reap_lease(self):
+        import json, threading, urllib.request
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        q = TaskQueue()
+        pending = q.add("pending", "p")
+        pending.status = TaskStatus.DONE
+        pending.finished_at = 100.0
+        running = q.add("running", "p")
+        running.status = TaskStatus.RUNNING
+        running.claimed_by = "w"
+        running.claim_id = "lease-nonce"
+        running.heartbeat_at = time.time() - 10000
+        owner = "owner-token-0123456789abcdef01234"
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(q, token="shared-token-0123456789abcdef0123",
+                         owner_token=owner))
+        threading.Thread(target=srv.serve_forever,
+                         daemon=True).start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{srv.server_address[1]}"
+                "/api/maintenance/retry-notifications",
+                data=json.dumps(
+                    {"task_ids": [pending.id]}).encode(),
+                method="POST",
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {owner}"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                out = json.loads(r.read())
+            self.assertEqual(out["settled"], [pending.id])
+            # The expired lease was not reaped by the retry.
+            self.assertEqual(running.status, TaskStatus.RUNNING)
+            self.assertEqual(running.claim_id, "lease-nonce")
+        finally:
+            srv.shutdown(); srv.server_close()
+
+class TestCodeRabbitPR5Round1(unittest.TestCase):
+    OWNER = "owner-token-0123456789abcdef01234"
+    WIDE = "wide-token-0123456789abcdef012345"
+    def _srv(self, q, **kw):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv = ThreadingHTTPServer(("127.0.0.1", 0),
+                                  make_handler(q, **kw))
+        threading.Thread(target=srv.serve_forever,
+                         daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def _req(self, base, path, obj=None, token=""):
+        import json, urllib.request, urllib.error
+        data = json.dumps(obj).encode() if obj is not None else None
+        req = urllib.request.Request(base + path, data=data,
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": f"Bearer {token}"}
+                        if token else {})},
+            method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = r.read()
+                return r.status, json.loads(body) if body else None
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            return e.code, json.loads(body) if body else None
+    def test_meta_compact_json_byte_boundary(self):
+        # {"k":"a"*4088} is exactly 4096 compact bytes (Worker
+        # serializedBytes); default separators made it 4097.
+        q = TaskQueue()
+        w = q.register_worker("w", meta={"k": "a" * 4088})
+        self.assertEqual(w["meta"], {"k": "a" * 4088})
+        with self.assertRaises(ValueError):
+            q.register_worker("w", meta={"k": "a" * 4089})
+    def test_identity_ceiling_wider_than_card_caps(self):
+        caps = [f"cap-{i}" for i in range(70)] + ["x" * 200]
+        q = TaskQueue()
+        q.add("T", "p", required_capabilities=["cap-69"])
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            worker_tokens={"wide": {"token": self.WIDE,
+                                    "capabilities": caps}})
+        try:
+            # maintenance reachable, absent declaration claims
+            self.assertEqual(self._req(base,
+                "/api/maintenance/rollback-payloads", {},
+                self.OWNER)[0], 200)
+            code, env = self._req(base, "/api/claim", {}, self.WIDE)
+            self.assertEqual(code, 200)
+            self.assertEqual(env["task"]["title"], "T")
+            self.assertEqual(self._req(base, "/api/workers",
+                {"capabilities": caps}, self.WIDE)[0], 201)
+            # owner registering an over-cap card still refused
+            self.assertEqual(self._req(base, "/api/workers",
+                {"worker": "other", "capabilities": caps},
+                self.OWNER)[0], 400)
+        finally:
+            srv.shutdown()
+    def test_rate_limit_role_name_isolation(self):
+        import coordinator.web as web
+        q = TaskQueue()
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            worker_tokens={"owner": self.WIDE,
+                           "unauth": "unauth-token-0123456789abcdef012"})
+        old = web.RATE_LIMIT_PER_MIN
+        web.RATE_LIMIT_PER_MIN = 3
+        try:
+            for _ in range(3):
+                self.assertEqual(self._req(base, "/api/tasks",
+                    None, self.OWNER)[0], 200)
+            self.assertEqual(self._req(base, "/api/tasks",
+                None, self.OWNER)[0], 429)
+            # worker named "owner" keeps its own quota
+            self.assertEqual(self._req(base, "/api/workers",
+                {}, self.WIDE)[0], 201)
+            # exhaust the unauthenticated IP bucket
+            for _ in range(4):
+                self._req(base, "/api/tasks", None, "bad-token")
+            self.assertEqual(self._req(base, "/api/workers", {},
+                "unauth-token-0123456789abcdef012")[0], 201)
+        finally:
+            web.RATE_LIMIT_PER_MIN = old
+            srv.shutdown()
+
+class TestCodeRabbitPR5Round2(unittest.TestCase):
+    OWNER = "owner-token-0123456789abcdef01234"
+    W2 = "worker2-token-0123456789abcdef012"
+    def _srv(self, q, **kw):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv = ThreadingHTTPServer(("127.0.0.1", 0),
+                                  make_handler(q, **kw))
+        threading.Thread(target=srv.serve_forever,
+                         daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def _req(self, base, path, obj=None, token=""):
+        import json, urllib.request, urllib.error
+        data = json.dumps(obj).encode() if obj is not None else None
+        req = urllib.request.Request(base + path, data=data,
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": f"Bearer {token}"}
+                        if token else {})},
+            method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = r.read()
+                return r.status, json.loads(body) if body else None
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            return e.code, json.loads(body) if body else None
+    def test_card_secret_scan_claim_and_message_register(self):
+        secret = "Bearer " + "a" * 32
+        q = TaskQueue()
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            worker_tokens={"muse-2": self.W2})
+        try:
+            for path, obj in (
+                    ("/api/workers", {"model_tier": secret}),
+                    ("/api/claim", {"model_tier": secret}),
+                    ("/api/message", {"type": "register",
+                                      "model_tier": secret})):
+                code, _ = self._req(base, path, obj, self.W2)
+                self.assertEqual(code, 422, path)
+            self.assertIsNone(q.get_worker("muse-2"))
+            # clean card still registers and claims (204: empty)
+            # register message writes the card (no task: 404 ok:false)
+            self.assertEqual(self._req(base, "/api/message",
+                {"type": "register", "model_tier": "high"},
+                self.W2)[0], 404)
+            self.assertEqual(q.get_worker("muse-2")["model_tier"],
+                             "high")
+            self.assertEqual(self._req(base, "/api/claim",
+                {"model_tier": "high"}, self.W2)[0], 204)
+        finally:
+            srv.shutdown()
+    def test_archived_unsettled_inventory_retry_and_confirm(self):
+        from coordinator import Notifier
+        sent = []
+        q = TaskQueue()
+        arch = q.add("Arch", "p"); arch.status = TaskStatus.DONE
+        arch.claimed_by = "w"; arch.finished_at = 100.0
+        q._archived[arch.id] = q._tasks.pop(arch.id)
+        legacy = q.add("Legacy", "p")
+        legacy.status = TaskStatus.DONE; legacy.claimed_by = "w"
+        report = q.rollback_create_key_report()
+        self.assertEqual(report["pending_notification_task_ids"],
+                         [arch.id, legacy.id])
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            worker_tokens={"muse-2": self.W2},
+            notifier=Notifier(
+                webhook_url="https://example.com/hook",
+                sender=lambda url, payload, headers=None:
+                    sent.append(payload)))
+        try:
+            # bulk retry never touches archived; pending_count
+            # counts active only
+            code, out = self._req(base,
+                "/api/maintenance/retry-notifications", {},
+                self.OWNER)
+            self.assertEqual(out["delivered"], [legacy.id])
+            self.assertEqual(out["pending_count"], 0)
+            self.assertEqual(len(sent), 1)
+            # archived still inventoried, explicit by-id resends
+            report = q.rollback_create_key_report()
+            self.assertEqual(report["pending_notification_task_ids"],
+                             [arch.id])
+            code, out = self._req(base,
+                "/api/maintenance/retry-notifications",
+                {"task_ids": [arch.id]}, self.OWNER)
+            self.assertEqual(out["delivered"], [arch.id])
+            self.assertEqual(out["pending_count"], 0)
+            self.assertTrue(q.get_archived(arch.id).notified)
+            # confirm-notifications: no resend, releases archive
+            owed = q.add("Owed", "p")
+            owed.status = TaskStatus.FAILED; owed.claimed_by = "w"
+            owed.notification_recovery_pending = True
+            code, _ = self._req(base,
+                "/api/maintenance/confirm-notifications",
+                {"task_ids": [owed.id]}, self.W2)
+            self.assertEqual(code, 403)
+            self.assertEqual(self._req(base,
+                "/api/maintenance/confirm-notifications", {},
+                self.OWNER)[0], 400)
+            attempts = len(sent)
+            code, out = self._req(base,
+                "/api/maintenance/confirm-notifications",
+                {"task_ids": [owed.id, "missing"]}, self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertEqual(out["confirmed"], [owed.id])
+            self.assertEqual(out["skipped"], {"missing": "not_found"})
+            self.assertEqual(len(sent), attempts)  # nothing resent
+            code, out = self._req(base, "/api/maintenance/archive",
+                {"task_ids": [owed.id]}, self.OWNER)
+            self.assertEqual(out["archived"], [owed.id])
+        finally:
+            srv.shutdown()
+    def test_settled_no_channel_distinct_and_resendable(self):
+        import os, tempfile
+        from coordinator import Notifier, SQLiteStore
+        q = TaskQueue()
+        done = q.add("Done", "p"); done.status = TaskStatus.DONE
+        done.claimed_by = "w"
+        srv, base = self._srv(q, owner_token=self.OWNER)
+        try:
+            code, out = self._req(base,
+                "/api/maintenance/retry-notifications", {},
+                self.OWNER)
+            self.assertEqual(out["settled"], [done.id])
+            self.assertEqual(out["delivered"], [])
+            self.assertEqual(out["pending_count"], 0)
+            self.assertTrue(done.notification_settled_no_channel)
+            report = q.rollback_create_key_report()
+            self.assertEqual(report["pending_notification_task_ids"],
+                             [done.id])
+            self.assertEqual(
+                report["settled_no_channel_notification_task_ids"],
+                [done.id])
+            # archivable while settled, marker persists
+            code, out = self._req(base, "/api/maintenance/archive",
+                {"task_ids": [done.id]}, self.OWNER)
+            self.assertEqual(out["archived"], [done.id])
+        finally:
+            srv.shutdown()
+        path = tempfile.mktemp(suffix=".db")
+        store = SQLiteStore(path); store.save(q); store.close()
+        q2 = SQLiteStore(path).load()
+        self.assertTrue(
+            q2.get_archived(done.id).notification_settled_no_channel)
+        os.unlink(path)
+        # channel configured later: explicit resend delivers
+        sent = []
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            notifier=Notifier(
+                webhook_url="https://example.com/hook",
+                sender=lambda url, payload, headers=None:
+                    sent.append(payload)))
+        try:
+            code, out = self._req(base,
+                "/api/maintenance/retry-notifications",
+                {"task_ids": [done.id]}, self.OWNER)
+            self.assertEqual(out["delivered"], [done.id])
+            self.assertEqual(len(sent), 1)
+            self.assertFalse(
+                q.get_archived(done.id)
+                .notification_settled_no_channel)
+            self.assertEqual(
+                q.rollback_create_key_report()
+                ["pending_notification_task_ids"], [])
+        finally:
+            srv.shutdown()
+
+class TestCodeRabbitPR5Round3(unittest.TestCase):
+    OWNER = "owner-token-0123456789abcdef01234"
+    def _srv(self, q, **kw):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv = ThreadingHTTPServer(("127.0.0.1", 0),
+                                  make_handler(q, **kw))
+        threading.Thread(target=srv.serve_forever,
+                         daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def _req(self, base, path, obj=None, token=""):
+        import json, urllib.request, urllib.error
+        data = json.dumps(obj).encode() if obj is not None else None
+        req = urllib.request.Request(base + path, data=data,
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": f"Bearer {token}"}
+                        if token else {})},
+            method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = r.read()
+                return r.status, json.loads(body) if body else None
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            return e.code, json.loads(body) if body else None
+    def test_delivered_channel_never_marked_settled_no_channel(self):
+        q = TaskQueue()
+        partial = q.add("Partial", "p")
+        partial.status = TaskStatus.DONE; partial.claimed_by = "w"
+        # Bark delivered earlier, webhook failed; then every
+        # channel deconfigured and a retry settles it: the
+        # delivered record stands, it was never "never sent"
+        partial.notification_delivered_channels = ["bark"]
+        q.complete_notification(partial.id,
+                                outcome="settled_no_channel")
+        self.assertTrue(partial.notified)
+        self.assertFalse(partial.notification_settled_no_channel)
+        self.assertEqual(
+            partial.notification_delivered_channels, ["bark"])
+        report = q.rollback_create_key_report()
+        self.assertNotIn(
+            partial.id,
+            report["settled_no_channel_notification_task_ids"])
+        self.assertNotIn(partial.id,
+                         report["pending_notification_task_ids"])
+        # nothing ever delivered: the mark still applies
+        never = q.add("Never", "p")
+        never.status = TaskStatus.DONE; never.claimed_by = "w"
+        q.complete_notification(never.id,
+                                outcome="settled_no_channel")
+        self.assertTrue(never.notification_settled_no_channel)
+    def test_summary_dict_settled_no_channel_field(self):
+        from coordinator.summary import summary_dict
+        q = TaskQueue()
+        settled = q.add("Settled", "p")
+        settled.status = TaskStatus.DONE
+        settled.notification_settled_no_channel = True
+        plain = q.add("Plain", "p")
+        del plain.notification_settled_no_channel  # legacy row
+        tasks = {t["id"]: t
+                 for t in summary_dict(q)["tasks"]}
+        self.assertIs(
+            tasks[settled.id]["notification_settled_no_channel"],
+            True)
+        self.assertIs(
+            tasks[plain.id]["notification_settled_no_channel"],
+            False)
+    def test_confirm_pending_count_counts_settled_with_channel(self):
+        from coordinator import Notifier
+        q = TaskQueue()
+        settled = q.add("Settled", "p")
+        settled.status = TaskStatus.DONE; settled.claimed_by = "w"
+        settled.notified = True
+        settled.notification_settled_no_channel = True
+        delivered = q.add("Delivered", "p")
+        delivered.status = TaskStatus.DONE
+        delivered.claimed_by = "w"
+        delivered.notification_recovery_pending = True
+        sent = []
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            notifier=Notifier(
+                webhook_url="https://example.com/hook",
+                sender=lambda url, payload, headers=None:
+                    sent.append(payload)))
+        try:
+            code, out = self._req(base,
+                "/api/maintenance/confirm-notifications",
+                {"task_ids": [delivered.id]}, self.OWNER)
+            self.assertEqual(out["confirmed"], [delivered.id])
+            # channel configured: the active settled task is
+            # genuinely pending (retry route / Worker parity)
+            self.assertEqual(out["pending_count"], 1)
+            self.assertEqual(sent, [])  # confirm never resends
+            # archived settled tasks never count
+            code, out = self._req(base,
+                "/api/maintenance/archive",
+                {"task_ids": [settled.id]}, self.OWNER)
+            self.assertEqual(out["archived"], [settled.id])
+            code, out = self._req(base,
+                "/api/maintenance/confirm-notifications",
+                {"task_ids": [delivered.id]}, self.OWNER)
+            self.assertEqual(out["pending_count"], 0)
+        finally:
+            srv.shutdown()
+    def test_keyless_replay_settled_no_channel_parity(self):
+        from coordinator import Notifier
+        q = TaskQueue()
+        done = q.add("Done", "p"); done.status = TaskStatus.DONE
+        done.claimed_by = "w"; done.result = "orig"
+        done.notified = True
+        done.notification_settled_no_channel = True
+        replay = {"type": "result", "task_id": done.id,
+                  "worker": "w", "ok": True, "result": "evil"}
+        # no channel: ordinary claim_id semantics (409), no send
+        srv, base = self._srv(q, owner_token=self.OWNER)
+        try:
+            code, _ = self._req(base, "/api/message", replay,
+                                self.OWNER)
+            self.assertEqual(code, 409)
+            self.assertTrue(done.notification_settled_no_channel)
+        finally:
+            srv.shutdown()
+        # channel configured: keyless executor replay recovers
+        # delivery only -- payload never re-applied (Worker
+        # parity)
+        sent = []
+        srv, base = self._srv(q, owner_token=self.OWNER,
+            notifier=Notifier(
+                webhook_url="https://example.com/hook",
+                sender=lambda url, payload, headers=None:
+                    sent.append(payload)))
+        try:
+            code, out = self._req(base, "/api/message", replay,
+                                  self.OWNER)
+            self.assertEqual(code, 200)
+            self.assertTrue(out["deduplicated"])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(done.result, "orig")
+            self.assertFalse(done.notification_settled_no_channel)
+            # delivered now: a second keyless replay is a plain
+            # claim_id refusal, never a second send
+            code, _ = self._req(base, "/api/message", replay,
+                                self.OWNER)
+            self.assertEqual(code, 409)
+            self.assertEqual(len(sent), 1)
+        finally:
+            srv.shutdown()

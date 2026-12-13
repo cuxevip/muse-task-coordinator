@@ -9,7 +9,7 @@
 [![Discussions](https://img.shields.io/github/discussions/jimu2000/muse-task-coordinator?label=discussions&color=purple)](https://github.com/jimu2000/muse-task-coordinator/discussions)
 [![Last commit](https://img.shields.io/github/last-commit/jimu2000/muse-task-coordinator?label=last%20commit)](https://github.com/jimu2000/muse-task-coordinator/commits/main)
 
-Current version v0.7.0 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Deploy prompts for Muse](docs/DEPLOY-PROMPT.en.md) · [Multi-Muse guide](docs/MULTI-CLAUDE.en.md) · [Patterns](docs/PATTERNS.en.md) · [Examples](docs/EXAMPLES.md) · [Discussions](https://github.com/jimu2000/muse-task-coordinator/discussions) · Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
+Current version v0.7.1 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Deploy prompts for Muse](docs/DEPLOY-PROMPT.en.md) · [Multi-Muse guide](docs/MULTI-CLAUDE.en.md) · [Patterns](docs/PATTERNS.en.md) · [Examples](docs/EXAMPLES.md) · [Discussions](https://github.com/jimu2000/muse-task-coordinator/discussions) · Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
 Automated multi-Muse task dispatch and collaboration: queue + parallel sub-agents + protocol + web board.
 
@@ -39,7 +39,7 @@ Deploy exactly one hub (Worker or VPS); every Muse connects to the same hub URL,
 
 ## Deploy a hub
 - Cloudflare Worker one-click: [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker) (fill in `COORDINATOR_TOKEN` on the setup page; the Durable Object is provisioned automatically. GitHub Actions auto-deploy is also supported, see [docs/WORKER.en.md](docs/WORKER.en.md))
-- VPS one-click: `curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh` (installs deps, generates a token, starts the service, health-checks; rerun to update, see [docs/VPS.en.md](docs/VPS.en.md))
+- VPS one-click: `curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && cat bootstrap.sh && sudo sh bootstrap.sh` (installs deps, generates a token, starts the service, health-checks; rerun to update, see [docs/VPS.en.md](docs/VPS.en.md))
 - Cloudflare Worker manual: `cloudflare-worker/` (wrangler deploy + secret token; full guide in [docs/WORKER.en.md](docs/WORKER.en.md))
 - VPS: `sudo sh deploy/install.sh` (systemd; full guide in [docs/VPS.en.md](docs/VPS.en.md)); or Docker: `cd deploy && cp muse-coordinator.env.example .env && chmod 600 .env` (chmod before writing the token; then edit `.env` and run `docker compose up -d --build`; stdlib-only image, SQLite named volume)
 - Backup: `sh deploy/backup_sqlite.sh` (SQLite online backup, 14-day retention); full deployment/backup/security guide in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)

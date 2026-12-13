@@ -30,7 +30,7 @@ Prefer not to run commands yourself? Copy a [one-click deploy prompt for Muse](D
 One command as root on the VPS: installs git/python3, clones the source, generates a random token (shown once; save it in your password manager), installs and starts the systemd service, and health-checks it. Rerunning the same command updates in place; the existing token and database are kept:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh | sudo sh
+curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/deploy/bootstrap.sh && cat bootstrap.sh && sudo sh bootstrap.sh
 ```
 
 
@@ -65,7 +65,7 @@ Example config (replace the placeholder with your token):
 ```ini
 HOST=127.0.0.1
 PORT=9529
-DB_PATH=/opt/muse-task-coordinator/coordinator.db
+DB_PATH=/opt/muse-task-coordinator/data/coordinator.db
 COORDINATOR_TOKEN=<your-random-token>
 ```
 
@@ -198,18 +198,41 @@ MUSE_HUB_URL="$HUB" COORDINATOR_TOKEN="$TOKEN" python3 orchestrator_demo.py --wa
 Use the online backup script; never copy the live `.db` file while the service is running:
 
 ```bash
-# systemd setup (defaults to /opt/muse-task-coordinator/coordinator.db)
+# systemd setup (defaults to /opt/muse-task-coordinator/data/coordinator.db)
 sudo sh deploy/backup_sqlite.sh
 
-# Docker setup: back up inside the container, then copy the snapshot out
-docker compose -f deploy/docker-compose.yml exec -T \
+# Docker setup: back up inside the container, then copy the
+# snapshot out. One && chain handling ONLY this run's snapshot:
+# capture the filename the backup script prints (a failed backup
+# stops the chain -- an older in-volume snapshot can never pose
+# as this run's), copy just that file, require the in-volume
+# source and host copy sha256 to match, and only then delete
+# that one in-volume file -- a snapshot a concurrent backup
+# publishes after the copy is never in the deletion set, and
+# any failure keeps the in-volume snapshot.
+backup_out=$(docker compose -f deploy/docker-compose.yml exec -T \
   -e DB_PATH=/data/coordinator.db -e BACKUP_DIR=/data/backups \
-  coordinator sh -s < deploy/backup_sqlite.sh
+  coordinator sh -s < deploy/backup_sqlite.sh) && \
+snapshot=${backup_out##*/} && \
+case "$snapshot" in coordinator-*.db) ;; *) \
+  echo "unexpected backup name: $snapshot" >&2; false;; esac && \
+case "$snapshot" in *[!A-Za-z0-9._-]*) false;; *) true;; esac && \
+mkdir -p muse-coordinator-backups && \
+chmod 700 muse-coordinator-backups && \
 docker compose -f deploy/docker-compose.yml cp \
-  coordinator:/data/backups ./muse-coordinator-backups
+  "coordinator:/data/backups/$snapshot" \
+  "./muse-coordinator-backups/$snapshot" && \
+src_hash=$(docker compose -f deploy/docker-compose.yml exec -T \
+  coordinator sh -c 'test ! -L /data/backups && test ! -L "$1" \
+  && sha256sum "$1"' sh "/data/backups/$snapshot") && \
+dst_hash=$(sha256sum "./muse-coordinator-backups/$snapshot") && \
+test "${src_hash%% *}" = "${dst_hash%% *}" && \
+docker compose -f deploy/docker-compose.yml exec -T coordinator \
+  sh -c 'test ! -L /data/backups && rm -f "$1"' \
+  sh "/data/backups/$snapshot"
 ```
 
-The script uses Python's stdlib online backup API for a consistent snapshot, keeps 14 days by default (`BACKUP_KEEP_DAYS` adjusts this), and tightens backup permissions. Schedule it daily with cron or a systemd timer and copy backups off-host; a backup that only exists on the same machine is not a backup.
+The script uses Python's stdlib online backup API for a consistent snapshot, keeps 14 days by default (`BACKUP_KEEP_DAYS` adjusts this), and tightens backup permissions. Schedule it daily with cron or a systemd timer and copy backups off-host; a backup that only exists on the same machine is not a backup. Backups contain all task content: `chmod 700 muse-coordinator-backups` right after copying out, encrypt with `age`/`gpg` before off-host sync, and do not leave plaintext backups in the service-writable volume.
 
 Restore only while stopped, then restore ownership and mode `600` and remove stale `-wal`/`-shm`/`-journal` sidecars. Full systemd and Docker restore commands are in [DEPLOYMENT.md](DEPLOYMENT.md). Back up before upgrades and rehearse a restore at least once.
 
@@ -230,9 +253,9 @@ python3 -m unittest discover -s tests
 
 The Python/SQLite hub follows the same rule as the Worker hub: code predating archive deduplicates creation against the active set alone and cannot see archived tasks or their creation idempotency keys; after a downgrade, replaying the creation key of a still-archived task makes the old code create a duplicate. And once independent identities are enabled, the old shared token is invalid even while it remains in the env file — but code predating independent identities accepts it again, so downgrading with the env preserved silently restores a revoked collaborator's access. Before rolling back to such a version, satisfy this checklist and re-verify every item before starting the old code or resuming writes:
 
-1. Pause creators, workers, and all writes, and wait for every already-issued request to finish; take an online backup per section 6 and record the current version and backup location.
-2. Inventory read-only with the owner token (`POST /api/maintenance/rollback-payloads`, `{}`; it reaps no lease and sends nothing -- never enumerate through the lease-reaping `GET /api/tasks`): the report compares **every** carrier in the active and archived sets grouped by bare creation key, listing task ids only -- never echo or distribute the raw keys. Two classes: `archived_create_key_*` lists ONLY carrier-less, conflict-free archived keys (missing; a replay duplicates the task), and `create_key_conflict_*` lists same-key different-task conflicts -- one bare key carried by different tasks, archived/active, archived/archived, and **active/active** all count (inventory active/active conflicts even when nothing is archived: old code indexes by bare key alone, so a replay may return the other task); conflict carriers are listed only as conflicts, never double-listed as archived keys, and a standing conflict keeps `safe_to_rollback=false`. The report also lists `pending_notification_task_ids` (active `done`/`failed` tasks whose terminal notification is still undelivered, oldest first): record this list before downgrading, then resend via `POST /api/maintenance/retry-notifications` in non-overlapping `task_ids` batches sized to the per-invocation external-subrequest limit (Workers Free: at most 50 per batch, smaller for headroom; batch and verify the same way on the Python hub), verify the `delivered`/`failed`/`skipped` union covers the list, and record the list for manual resend if it cannot reach zero; before resending, confirm `NOTIFY_WEBHOOK_URL` points at the final address that directly accepts the POST and answers 2xx (the webhook never follows redirects). If the inventory cannot be made reliably, treat replayable archived creation keys as present.
-3. Satisfy the rollback deployment gate (one of two, the same rule as the Worker hub): (1) restore every carrier-less listed task to the active set with `POST /api/maintenance/unarchive` (subject to the active quota and dependencies -- archive active terminal tasks to make room and restore in batches if needed) and resolve/retire every conflict, then re-check `safe_to_rollback=true` with `archived_create_key_count=0` and `create_key_conflict_count=0`; or (2) the paused-replay exception -- the re-check's only remaining issue is a creation-key conflict and/or carrier-less archived keys (`blockers` at most `["create_key_conflicts_present"]`, warnings only those two classes) and every creator is confirmed to have paused all creation-key replays (listed keys retired or guaranteed not replayed), keeping that pause until you re-upgrade to a version that reads archived creation records, restore the listed tasks, or resolve the conflict; a standing conflict then still reports `safe_to_rollback=false` yet the downgrade may proceed. Restoring an archived carrier alone does not resolve a conflict (with both carriers active the old bare-key index still cannot distinguish them; an active/active conflict likewise needs that key's replays paused in every scope or the conflict resolved/retired first); if a conflict remains and paused replays cannot be guaranteed, do not downgrade and do not resume replays of that key. Missing, corrupt, orphan, or still-unconverted split payloads -- or any other blocker -- never qualify for the paused exception.
+1. Make sure an owner token works first: if independent identities (`COORDINATOR_WORKER_TOKENS`) are configured but `COORDINATOR_OWNER_TOKEN` is not, set an owner token different from the shared and every worker token (>=32 random chars), restart the service, and confirm it passes `POST /api/maintenance/rollback-payloads` authorization -- otherwise the shared token is already dead (`401`) and worker tokens get `403` on maintenance routes, so the step-2 inventory cannot run. Pause creators, workers, and all writes, and wait for every already-issued request to finish; take an online backup per section 6 and record the current version and backup location.
+2. Inventory read-only with the owner token (`POST /api/maintenance/rollback-payloads`, `{}`; it reaps no lease and sends nothing -- never enumerate through the lease-reaping `GET /api/tasks`): the report compares **every** carrier in the active and archived sets grouped by bare creation key, listing task ids only -- never echo or distribute the raw keys. Two classes: `archived_create_key_*` lists ONLY carrier-less, conflict-free archived keys (missing; a replay duplicates the task), and `create_key_conflict_*` lists same-key different-task conflicts -- one bare key carried by different tasks, archived/active, archived/archived, and **active/active** all count (inventory active/active conflicts even when nothing is archived: old code indexes by bare key alone, so a replay may return the other task); conflict carriers are listed only as conflicts, never double-listed as archived keys, and a standing conflict keeps `safe_to_rollback=false`. The report also lists `pending_notification_task_ids` (active `done`/`failed` tasks whose terminal notification is still undelivered, oldest first): record this list before downgrading, then resend via `POST /api/maintenance/retry-notifications` in non-overlapping `task_ids` batches sized to the per-invocation external-subrequest limit (Workers Free: at most 50 per batch, smaller for headroom; batch and verify the same way on the Python hub), verify the `delivered`/`settled`/`failed`/`skipped` union covers the list (`settled` is not sent and never counts as delivered -- record channels still needing a manual resend separately, even when `pending_count=0`), and record the list for manual resend if it cannot reach zero; the report also lists `unpersisted_notification_task_ids` (delivered but not yet persisted: submit them too, re-save only, and confirm `persistence_pending` is empty), `unconfirmed_notification_task_ids` (legacy attempt records: reconcile with the receiver before any explicit resend), and `archived_dependency_parent_task_ids` (archived `done` parents: restore those a `depends_on` may still reference, or confirm the parent ids are retired); before resending, confirm `NOTIFY_WEBHOOK_URL` points at the final address that directly accepts the POST and answers 2xx (the webhook never follows redirects). If the inventory cannot be made reliably, treat replayable archived creation keys as present.
+3. Satisfy the rollback deployment gate (one of two, the same rule as the Worker hub): (1) restore every carrier-less listed task to the active set with `POST /api/maintenance/unarchive` (subject to the active quota and dependencies -- archive active terminal tasks to make room and restore in batches if needed) and resolve/retire every conflict, then re-check `safe_to_rollback=true` with `archived_create_key_count=0` and `create_key_conflict_count=0`; or (2) the paused-replay exception -- the re-check's only remaining issue is a creation-key conflict and/or carrier-less archived keys (`blockers` at most `["create_key_conflicts_present"]`, warnings at most those two creation-key classes plus the inventoried-and-handled `archived_dependency_parents_present`/`unconfirmed_notifications_present`) and every creator is confirmed to have paused all creation-key replays (listed keys retired or guaranteed not replayed), keeping that pause until you re-upgrade to a version that reads archived creation records, restore the listed tasks, or resolve the conflict; a standing conflict then still reports `safe_to_rollback=false` yet the downgrade may proceed. Restoring an archived carrier alone does not resolve a conflict (with both carriers active the old bare-key index still cannot distinguish them; an active/active conflict likewise needs that key's replays paused in every scope or the conflict resolved/retired first); if a conflict remains and paused replays cannot be guaranteed, do not downgrade and do not resume replays of that key. Missing, corrupt, orphan, or still-unconverted split payloads -- or any other blocker -- never qualify for the paused exception.
 4. If neither holds, do not roll back and do not resume creation replays. Archived history that must stay accessible after the downgrade likewise has to be restored first per (1): old code will not surface archived tasks.
 5. **Rotate the shared token before starting the old version**: remove the old `COORDINATOR_TOKEN` from the env file or replace it with a fresh random value (different from the old shared token, the owner token, and every independent-identity token) — never leave the old value in place for the old code to accept again. Issue the new token only to collaborators who are still authorized; revoked or departed collaborators do not get it, and if nobody remains authorized, distribute it to no one. Old code does not recognise independent-identity tokens, so collaborators switch to this new shared token. For systemd, apply the env change with `sudo systemctl restart muse-coordinator`; for Docker you must recreate the container from `deploy/` with `docker compose up -d --force-recreate coordinator` (`docker compose restart` does not refresh the container environment, so the old token would keep working).
 6. After deploying the old version and before resuming writes, verify every item: `/health` is up and the owner token can read the task list; the old shared token gets `401` on a worker route (e.g. registering via `POST /api/workers`); and the new token completes the collaborator flow — registration under a still-authorized collaborator's own name succeeds and a claim request does not return `401` (`204` when nothing is claimable, or the expected task claimed and then handled with normal heartbeat/result — never claim under a fake name just to test). If any check fails, keep writes paused and investigate; do not resume writes just because `/health` and the owner-token checks pass — neither can detect the old shared token's access coming back. If you later re-upgrade and archive keyed tasks again, run this checklist again before the next downgrade.

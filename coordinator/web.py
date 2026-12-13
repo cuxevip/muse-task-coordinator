@@ -41,6 +41,9 @@ POST /api/maintenance/rollback-payloads owner-only: rollback
 POST /api/maintenance/unarchive owner-only: restore archived tasks
                     ({"task_ids":[..]}), quota- and dependency-bound;
                     an archived cycle restores whole in one batch
+POST /api/maintenance/confirm-notifications owner-only: register
+                    receiver-reconciled delivery without resending
+                    ({"task_ids":[..]}), releasing archive
 POST /api/maintenance/retry-notifications owner-only: resend
                     undelivered terminal notifications ({} = all
                     pending oldest first, {"task_ids":[..]} and/or
@@ -89,6 +92,23 @@ from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
                     normalize_lone_surrogates, dumps_js_json,
                     normalize_js_number)
 from .summary import summarize, summary_dict
+
+def _notification_channel_configured(notifier):
+    """Is there a channel a notification could send through NOW?
+
+    One verdict shared by every route that depends on it --
+    retry-notifications selection/pending_count,
+    confirm-notifications pending_count, and the executor's
+    keyless settled-no-channel replay recovery -- so the three
+    can never disagree about whether a settled-no-channel task
+    is genuinely pending (Worker parity: NOTIFY_WEBHOOK_URL
+    set). A custom/legacy entry counts: it may send through
+    its own channel even with no configured_channels.
+    """
+    channels = getattr(notifier, "configured_channels", None)
+    return bool(notifier) and (
+        channels is None or bool(list(channels))
+        or notifier_has_custom_entry(notifier))
 
 TEMPLATES = {
     "roles": ["research", "implementation", "review", "synthesis", "general"],
@@ -145,6 +165,8 @@ def _task_dict(t):
                 getattr(t, "notification_recovery_pending", False)),
             "notification_delivered_channels": list(getattr(
                 t, "notification_delivered_channels", []) or []),
+            "notification_settled_no_channel": bool(getattr(
+                t, "notification_settled_no_channel", False)),
             "updated_at": getattr(t, "updated_at", t.created_at)})
     raw_channels = getattr(
         t, "notification_delivered_channels", []) or []
@@ -314,11 +336,35 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             return not owner_token
         def _rate_limited(self, principal, create=False):
             ip = self.client_address[0] if self.client_address else ""
-            who = principal[1] or principal[0]
+            # Role AND bound name: a worker literally named
+            # "owner" (or "shared"/"unauth") must not share the
+            # owner/shared/unauthenticated bucket (Worker parity).
+            who = f"{principal[0]}|{principal[1]}"
+            # Principal bucket is the binding one: rotating egress IPs
+            # must not mint fresh allowance. IP bucket stays as aux.
+            if not rate_ok(f"principal|{who}", RATE_LIMIT_PER_MIN):
+                return True
             if not rate_ok(f"{who}|{ip}", RATE_LIMIT_PER_MIN):
+                return True
+            if create and not rate_ok(f"create|principal|{who}",
+                                       RATE_LIMIT_CREATE_PER_MIN):
                 return True
             return create and not rate_ok(f"create|{who}|{ip}",
                                            RATE_LIMIT_CREATE_PER_MIN)
+        def _unauth_rate_limited(self):
+            ip = self.client_address[0] if self.client_address else ""
+            return not rate_ok(f"unauth|{ip}", RATE_LIMIT_PER_MIN)
+        def _anon_host_ok(self, principal):
+            # DNS rebinding: anon (ALLOW_NO_AUTH) is owner-equivalent,
+            # so its Host must literally be loopback -- a rebound
+            # attacker domain fails here even though Origin==Host.
+            if principal[0] != "anon":
+                return True
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host.startswith("["):
+                name = host[1:].split("]", 1)[0]
+                return name == "::1"
+            return host.rsplit(":", 1)[0] in ("localhost", "127.0.0.1")
         def _identity_gate(self, principal, body):
             # Worker identity: body may omit worker (filled from token)
             # but never name someone else; declared caps/concurrency are
@@ -374,7 +420,13 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._send(200, dumps_js_json(
                     {"ok": True, "status": "ok", "version": __version__, "ts": time.time()}))
             principal = self._principal()
-            if principal is None: return self._send(401, '{"error":"unauthorized"}')
+            if principal is None:
+                if self._unauth_rate_limited():
+                    return self._send(429, '{"error":"rate limited"}',
+                                      headers={"Retry-After": "60"})
+                return self._send(401, '{"error":"unauthorized"}')
+            if not self._anon_host_ok(principal):
+                return self._send(403, '{"error":"anon mode is loopback-only (Host check)"}')
             if self._rate_limited(principal):
                 return self._send(429, '{"error":"rate limited"}',
                                   headers={"Retry-After": "60"})
@@ -450,7 +502,13 @@ async function exportMarkdown() {{
         def do_POST(self):
             path = urlparse(self.path).path
             principal = self._principal()
-            if principal is None: return self._send(401, '{"error":"unauthorized"}')
+            if principal is None:
+                if self._unauth_rate_limited():
+                    return self._send(429, '{"error":"rate limited"}',
+                                      headers={"Retry-After": "60"})
+                return self._send(401, '{"error":"unauthorized"}')
+            if not self._anon_host_ok(principal):
+                return self._send(403, '{"error":"anon mode is loopback-only (Host check)"}')
             # CSRF / DNS-rebinding: a cross-site simple request cannot set
             # application/json, and a browser Origin must match our Host.
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -505,11 +563,24 @@ async function exportMarkdown() {{
             # cleared, event recorded -- by a check, least of
             # all by a non-owner request that ends in 403
             # (Worker parity: that route skips reap there too).
+            # Notification retry skips it too (Worker parity):
+            # it selects only terminal done/failed tasks, and a
+            # reap would requeue an expired running lease and
+            # persist that move with the retry's save, inside a
+            # rollback procedure that paused lease-reaping reads.
             # Every other route keeps the existing reap.
             if path not in ("/api/maintenance/stalls",
-                            "/api/maintenance/rollback-payloads"):
+                            "/api/maintenance/rollback-payloads",
+                            "/api/maintenance/retry-notifications",
+                            "/api/maintenance/confirm-notifications"):
                 queue.reap_stale(heartbeat_timeout)
             if path == "/api/workers":
+                rejection = secret_rejection(
+                    {k: body.get(k) for k in
+                     ("capabilities", "caps", "tools", "meta", "metadata",
+                      "model_tier", "cost_level")}, "worker card")
+                if rejection:
+                    return self._send(422, json.dumps({"error": rejection}))
                 try:
                     w = queue.register_worker(
                         body.get("worker", "anon"), body.get("capabilities"),
@@ -520,7 +591,11 @@ async function exportMarkdown() {{
                         weekly_free_quota_percent=body.get(
                             "weekly_free_quota_percent"),
                         weekly_free_quota_resets_at=body.get(
-                            "weekly_free_quota_resets_at"))
+                            "weekly_free_quota_resets_at"),
+                        capabilities_trusted=(
+                            principal[0] == "worker" and
+                            identities[principal[1]].get(
+                                "capabilities") is not None))
                 except (ValueError, TypeError) as e:
                     return self._send(400, dumps_js_json({"error": str(e)}))
                 persist(); self._send(201, dumps_js_json(w, ensure_ascii=False))
@@ -605,6 +680,13 @@ async function exportMarkdown() {{
                 # to the registered card first would let any claim
                 # request raise its own limit. Validate it before
                 # touching the card so a bad value changes nothing.
+                rejection = secret_rejection(
+                    {k: body.get(k) for k in
+                     ("capabilities", "caps", "tools", "meta", "metadata",
+                      "model_tier", "cost_level")}, "worker card")
+                if rejection:
+                    return self._send(422, dumps_js_json(
+                        {"error": rejection}))
                 requested_mc = body.get("max_concurrency")
                 if requested_mc is not None and (
                         type(requested_mc) is not int
@@ -620,7 +702,11 @@ async function exportMarkdown() {{
                         weekly_free_quota_percent=body.get(
                             "weekly_free_quota_percent"),
                         weekly_free_quota_resets_at=body.get(
-                            "weekly_free_quota_resets_at"))
+                            "weekly_free_quota_resets_at"),
+                        capabilities_trusted=(
+                            principal[0] == "worker" and
+                            identities[principal[1]].get(
+                                "capabilities") is not None))
                 except (ValueError, TypeError) as e:
                     return self._send(400, dumps_js_json({"error": str(e)}))
                 # Capacity check + selection + claim are one atomic
@@ -667,6 +753,26 @@ async function exportMarkdown() {{
                 persist()
                 self._send(200, payload)
             elif path == "/api/message":
+                if body.get("type") == "register":
+                    rejection = secret_rejection(
+                        {k: body.get(k) for k in
+                         ("capabilities", "caps", "tools", "meta",
+                          "metadata", "model_tier", "cost_level")},
+                        "worker card")
+                    if rejection:
+                        return self._send(422, dumps_js_json(
+                            {"error": rejection}))
+                if body.get("type") == "heartbeat":
+                    # next_action is stored and rebroadcast in the next
+                    # claim envelope: scan like result/ledger.
+                    prog = body.get("progress")
+                    nxt = prog.get("next_action") \
+                        if isinstance(prog, dict) else None
+                    rejection = secret_rejection(
+                        {"next_action": nxt}, "heartbeat")
+                    if rejection:
+                        return self._send(
+                            422, json.dumps({"error": rejection}))
                 if body.get("type") in ("result", "input_required"):
                     # Exact hub-token check on what will actually be
                     # stored; pattern scan stays in the protocol layer
@@ -773,7 +879,10 @@ async function exportMarkdown() {{
                                      body.get("worker"),
                                      str(body.get("idempotency_key")
                                          or ""),
-                                     authorized=recovery_authorized))):
+                                     authorized=recovery_authorized,
+                                     notification_channel_configured=
+                                         _notification_channel_configured(
+                                             notifier)))):
                     # Worker names are visible to every token holder;
                     # without the per-claim nonce anyone could forge a
                     # result for another worker's running task. The
@@ -800,7 +909,9 @@ async function exportMarkdown() {{
                     return self._send(409, '{"error":"claim_id required"}')
                 try: outcome = apply_message_outcome(
                     queue, body, identity_limits=yield_identities,
-                    notification_recovery_authorized=recovery_authorized)
+                    notification_recovery_authorized=recovery_authorized,
+                    notification_channel_configured=
+                        _notification_channel_configured(notifier))
                 except UpstreamTooLarge as e:
                     # Direct claim refused before any lease was saved:
                     # task stays pending, no claim_id in the response.
@@ -851,7 +962,7 @@ async function exportMarkdown() {{
                             # settle so archiving is not blocked
                             # forever (Worker parity).
                             queue.complete_notification(
-                                t.id, outcome="settled")
+                                t.id, outcome="settled_no_channel")
                         else:
                             try:
                                 delivery = \
@@ -870,7 +981,14 @@ async function exportMarkdown() {{
                                     t.id,
                                     delivery["delivered_channels"],
                                     outcome="delivered"
-                                    if delivery["sent"] else "settled")
+                                    if delivery["sent"] else
+                                    "settled_no_channel"
+                                    if not delivery.get("configured")
+                                    and not notifier_has_custom_entry(
+                                        notifier)
+                                    and not delivery[
+                                        "delivered_channels"]
+                                    else "settled")
                             else:
                                 # Some configured channel still
                                 # owed: record the delivered ones
@@ -931,10 +1049,17 @@ async function exportMarkdown() {{
                 # that commit succeeds.
                 if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
+                # A channel configured NOW makes settled-no-channel
+                # tasks genuinely pending (bulk included); with no
+                # channel they stay settled and only an explicit
+                # by-id retry re-reports them as settled.
+                channel_configured = \
+                    _notification_channel_configured(notifier)
                 try:
                     selection = queue.pending_notifications(
                         task_ids=body.get("task_ids"),
-                        limit=body.get("limit"))
+                        limit=body.get("limit"),
+                        include_settled_no_channel=channel_configured)
                 except (ValueError, TypeError) as e:
                     return self._send(400, dumps_js_json({"error": str(e)}))
                 # Completions from an earlier attempt whose save
@@ -980,7 +1105,7 @@ async function exportMarkdown() {{
                         # as settled, never as delivered. A custom
                         # entry is called below instead.
                         queue.complete_notification(
-                            tid, outcome="settled")
+                            tid, outcome="settled_no_channel")
                         settled.append(tid); outcome="settled"
                         delivery=None
                     else:
@@ -999,7 +1124,14 @@ async function exportMarkdown() {{
                             queue.complete_notification(
                                 tid, delivery["delivered_channels"],
                                 outcome="delivered"
-                                if delivery["sent"] else "settled")
+                                if delivery["sent"] else
+                                    "settled_no_channel"
+                                    if not delivery.get("configured")
+                                    and not notifier_has_custom_entry(
+                                        notifier)
+                                    and not delivery[
+                                        "delivered_channels"]
+                                    else "settled")
                             if delivery["sent"]:
                                 delivered.append(tid)
                                 outcome="delivered"
@@ -1050,7 +1182,8 @@ async function exportMarkdown() {{
                           "failed": failed, "skipped": skipped,
                           "persistence_pending": [],
                           "pending_count":
-                              queue.notification_pending_count()}
+                              queue.notification_pending_count(
+                                  channel_configured)}
                 # Persist when anything was attempted/re-saved, or
                 # when an earlier partial channel ack in scope is
                 # still unconfirmed (this retry is the flush even
@@ -1104,6 +1237,56 @@ async function exportMarkdown() {{
                     result["delivered"] = delivered
                     result["settled"] = settled
                 self._send(200, dumps_js_json(result, ensure_ascii=False))
+            elif path == "/api/maintenance/confirm-notifications":
+                # Owner-only reconciliation registration: the
+                # receiver confirms a legacy unconfirmed / unsettled
+                # notification DID arrive, so record confirmed
+                # delivery WITHOUT resending (a forced resend could
+                # duplicate receiver processing) and release the
+                # task for archiving. Explicit task_ids only.
+                if not self._owner_authorized(principal):
+                    return self._send(403, '{"error":"owner token required"}')
+                if body.get("task_ids") is None:
+                    return self._send(400, dumps_js_json(
+                        {"error": "task_ids is required"}))
+                try:
+                    outcome = queue.confirm_notifications(
+                        body.get("task_ids"))
+                except (ValueError, TypeError) as e:
+                    return self._send(400, dumps_js_json(
+                        {"error": str(e)}))
+                result = {"ok": True,
+                          "confirmed": outcome["confirmed"],
+                          "skipped": outcome["skipped"],
+                          "persistence_pending": [],
+                          # Same channel verdict as the retry
+                          # route (Worker parity): with a channel
+                          # configured, an active settled-no-
+                          # channel task is genuinely pending and
+                          # counts; without one (or archived) it
+                          # does not.
+                          "pending_count":
+                              queue.notification_pending_count(
+                                  _notification_channel_configured(
+                                      notifier))}
+                if outcome["confirmed"]:
+                    try:
+                        persist()
+                    except Exception:
+                        # Still tracked unpersisted: re-submitting
+                        # the same ids re-saves without resending.
+                        result["ok"] = False
+                        result["persistence_pending"] = [
+                            tid for tid in outcome["confirmed"]
+                            if tid in queue.notification_unpersisted()]
+                        result["error"] = (
+                            "persistence failed; re-submit the same "
+                            "task_ids to flush")
+                        return self._send(
+                            500, dumps_js_json(result,
+                                               ensure_ascii=False))
+                self._send(200, dumps_js_json(result,
+                                              ensure_ascii=False))
             elif path == "/api/maintenance/rollback-payloads":
                 # Owner-only rollback precheck (Worker parity):
                 # Python has no spilled payloads to convert, so
@@ -1196,8 +1379,10 @@ async function exportMarkdown() {{
                 if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
                 tid, action = parts[2], parts[3]
-                if action == "ledger":
-                    rejection = secret_rejection(body, "ledger")
+                if action in ("ledger", "approve"):
+                    # approve response is appended to task context and
+                    # rebroadcast to the next claimer: scan it too.
+                    rejection = secret_rejection(body, action)
                     if rejection:
                         return self._send(422,
                                           dumps_js_json({"error": rejection}))
@@ -1226,7 +1411,40 @@ async function exportMarkdown() {{
 
 def serve(queue, host="127.0.0.1", port=9529, store=None, token="", notifier=None, allow_no_auth=False,
           owner_token="", worker_tokens=None):
-    httpd = ThreadingHTTPServer((host, port), make_handler(
+    class _BoundedServer(ThreadingHTTPServer):
+        # Slow-loris bound: ThreadingHTTPServer spawns a thread per
+        # connection with no cap; unauthenticated slow connections
+        # could exhaust threads before rate limiting ever runs.
+        daemon_threads = True
+        _global_sem = threading.BoundedSemaphore(128)
+        _per_ip = {}
+        _per_ip_lock = threading.Lock()
+        def process_request(self, request, client_address):
+            ip = client_address[0] if client_address else ""
+            if not self._global_sem.acquire(blocking=False):
+                request.close(); return
+            with self._per_ip_lock:
+                n = self._per_ip.get(ip, 0)
+                if n >= 32:
+                    self._global_sem.release(); request.close(); return
+                self._per_ip[ip] = n + 1
+            try:
+                super().process_request(request, client_address)
+            except Exception:
+                self._release(ip); raise
+        def process_request_thread(self, request, client_address):
+            ip = client_address[0] if client_address else ""
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self._release(ip)
+        def _release(self, ip):
+            with self._per_ip_lock:
+                n = self._per_ip.get(ip, 1) - 1
+                if n <= 0: self._per_ip.pop(ip, None)
+                else: self._per_ip[ip] = n
+            self._global_sem.release()
+    httpd = _BoundedServer((host, port), make_handler(
         queue, store, token, notifier=notifier, allow_no_auth=allow_no_auth,
         owner_token=owner_token, worker_tokens=worker_tokens))
     httpd.daemon_threads = True

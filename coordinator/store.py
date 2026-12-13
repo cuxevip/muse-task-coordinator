@@ -31,7 +31,8 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
  notification_recovery_pending INTEGER DEFAULT 0,
  notification_delivered_channels TEXT DEFAULT '[]',
  quota_yield_since REAL DEFAULT 0,
- result_json TEXT, error_json TEXT)"""
+ result_json TEXT, error_json TEXT,
+ notification_settled_no_channel INTEGER DEFAULT 0)"""
 # Archived terminal tasks: same columns, own table, out of the
 # active quota but retained complete and restorable (queue.
 # archive_terminal). Create-idempotency records are rebuilt from
@@ -105,7 +106,8 @@ COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
         "required_capabilities,role,expected_output,acceptance,budget,task_ledger,"
         "progress_ledger,stall_count,input_request,updated_at,claim_id,notified,created_by,"
         "notification_recovery_pending,notification_delivered_channels,"
-        "quota_yield_since,result_json,error_json")
+        "quota_yield_since,result_json,error_json,"
+        "notification_settled_no_channel")
 NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT ''"),
             ("artifacts","TEXT DEFAULT '[]'"), ("required_capabilities","TEXT DEFAULT '[]'"),
             ("role","TEXT DEFAULT 'general'"), ("expected_output","TEXT DEFAULT ''"),
@@ -135,7 +137,12 @@ NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT '
             # value, so an older hub still sees the content).
             # NULL means the TEXT column is the value itself.
             ("result_json","TEXT"),
-            ("error_json","TEXT"))
+            ("error_json","TEXT"),
+            # Settled only for lack of a notification channel
+            # (queue.Task.notification_settled_no_channel): not
+            # delivery, resendable once a channel is configured.
+            ("notification_settled_no_channel",
+             "INTEGER DEFAULT 0"))
 
 def _row_hash(row):
     """Content hash of one stored task row (tuple in COLS order).
@@ -218,7 +225,7 @@ def _value_version(task_id, field, text, retries, finished_at):
 
 def _value_version_matches(side_version, task_id, field, text,
                            retries, finished_at, status,
-                           cancel_reason=""):
+                           cancel_reason=None):
     """Does a side record's version prove this row's value?
 
     Exact candidate: retries+finished_at unchanged since the
@@ -232,9 +239,14 @@ def _value_version_matches(side_version, task_id, field, text,
     finished_at into done status. A cancel WITH a reason is a
     field update, not a retained transition: its row is
     identical to an empty-reason cancel when the reason equals
-    the old JSON text, so the retained candidate is vetoed
-    when the task_canceled event the old hub recorded carries
-    a non-empty reason (cancel_reason). The exact candidate is
+    the old JSON text, so the retained candidate requires
+    positive evidence: the task_canceled event the old hub
+    recorded must be present with an empty reason
+    (cancel_reason == ""). A missing event -- evicted from the
+    retained window, or never recorded -- is NOT an empty
+    reason: the row cannot distinguish the two cancels, so
+    the string the old hub may have written is kept rather
+    than resurrecting the old type. The exact candidate is
     not vetoed: a structured value saved on an already-
     canceled task and merely re-saved by the old hub is exact.
     """
@@ -251,7 +263,7 @@ def _value_version_matches(side_version, task_id, field, text,
         if parts[2]!=current.split(":")[2]:
             return False
         if field=="error":
-            return status=="canceled" and not cancel_reason
+            return status=="canceled" and cancel_reason==""
         return status!="done"
     # Pre-v2 bare exact hash (retries+finished_at, v1 domain).
     return side_version==_value_version_hash(
@@ -725,7 +737,10 @@ class SQLiteStore:
                          # current pending round never yielded).
                          max(0.0, _float_col(getattr(
                              t, "quota_yield_since", 0.0))),
-                         result_json, error_json)
+                         result_json, error_json,
+                         1 if getattr(
+                             t,"notification_settled_no_channel",
+                             False) else 0)
                 # Active and archived sets sync EXACTLY, deletions
                 # included, in this transaction: an insert-only sync
                 # would resurrect an archived task as active on
@@ -1021,8 +1036,9 @@ class SQLiteStore:
         # trace both hubs append to: the evidence distinguishing
         # an empty-reason cancel (error retained) from a cancel
         # whose reason rewrote the error field (see
-        # _value_version_matches). A missing/corrupt event reads
-        # as no reason -- the row alone then decides.
+        # _value_version_matches). A missing/corrupt/evicted
+        # event is no evidence at all (None below), never an
+        # empty reason.
         cancel_reasons = {}
         for r in ev_rows:
             if r[2] != "task_canceled":
@@ -1159,7 +1175,7 @@ class SQLiteStore:
                         and _value_version_matches(
                             side_version, r[0], field, text,
                             r[6], r[8], r[3],
-                            cancel_reasons.get(r[0], "")):
+                            cancel_reasons.get(r[0])):
                     # Old-hub rollback: its INSERT OR REPLACE
                     # cleared the JSON column but kept the TEXT
                     # column, which for a structured value holds
@@ -1247,7 +1263,12 @@ class SQLiteStore:
                      created_by_legacy=created_by_legacy,
                      notification_recovery_pending=recovery_pending,
                      notification_delivered_channels=delivered_channels,
-                     quota_yield_since=float(quota_yield_since))
+                     quota_yield_since=float(quota_yield_since),
+                     notification_settled_no_channel=bool(
+                         len(r) > 34 and r[34]
+                         and notified
+                         and status in (TaskStatus.DONE,
+                                        TaskStatus.FAILED)))
             return t
         for r in rows:
             t = build(r)

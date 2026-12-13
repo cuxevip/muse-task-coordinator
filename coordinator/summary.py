@@ -12,13 +12,22 @@ def md_escape(text):
     return _MD_SPECIAL.sub(r"\\\1", _js_string(text or ""))
 
 def _artifact_line(a):
-    name = md_escape(a.get("name", ""))
+    # Artifact name sits inside [..](..) on one line: fold control
+    # chars (incl. newlines) so it cannot break out and inject fresh
+    # Markdown into the export. Result text keeps its line breaks.
+    name = md_escape(re.sub(r"[\x00-\x1f\x7f]+", " ",
+                            _js_string(a.get("name", "") or "")))
     url = _js_string(a.get("url") or "")
     # Only http(s) becomes a link, with parens/space percent-encoded so
     # the URL cannot break out of the link destination.
     if url.startswith(("http://", "https://")):
-        safe = url.replace(" ", "%20").replace("(", "%28").replace(")", "%29") \
-                  .replace("<", "%3C").replace(">", "%3E")
+        safe = url
+        for ch, enc in ((" ", "%20"), ("(", "%28"), (")", "%29"),
+                        ("<", "%3C"), (">", "%3E"), ("[", "%5B"),
+                        ("]", "%5D"), ("\\", "%5C"), ("\r", "%0D"),
+                        ("\n", "%0A"), ("\t", "%09")):
+            safe = safe.replace(ch, enc)
+        safe = re.sub(r"[\x00-\x1f\x7f]", lambda m: "%%%02X" % ord(m.group()), safe)
         return f"- 产物: [{name}]({safe})"
     return f"- 产物: {name}" + (f" ({md_escape(url)})" if url else "")
 
@@ -84,6 +93,14 @@ def summary_dict(queue, version=""):
                                t, "quota_yield_since", 0),
                                (int, float)) else 0,
                        "input_request": getattr(t, "input_request", None),
+                       # Worker /api/summary parity (and Python
+                       # /api/tasks): settled only for lack of a
+                       # channel is not delivery; old tasks
+                       # without the attribute read false.
+                       "notification_settled_no_channel": bool(
+                           getattr(t,
+                                   "notification_settled_no_channel",
+                                   False)),
                        "created_at": t.created_at, "finished_at": t.finished_at,
                        "updated_at": getattr(t, "updated_at", t.created_at)}
                       for t in queue.all()],

@@ -25,7 +25,8 @@ from .queue import (Task, TaskStatus, MAX_RETRIES, MAX_WORKERS,
                     validate_idempotency_key, _metered_json_bytes,
                     normalize_lone_surrogates, sanitize_text_value,
                     normalize_json_value, normalize_js_number,
-                    dumps_js_json, _deepcopy_value)
+                    dumps_js_json, _deepcopy_value,
+                    _ceiling_bound_capabilities)
 
 PROTOCOL_VERSION = 1
 MAX_RESULT_BYTES = 50000  # 50 KB; larger output travels as artifact reference
@@ -416,7 +417,8 @@ def result_msg(task_id, worker, ok, result="", error="", artifacts=None,
     return msg
 
 def apply_message(queue, msg, identity_limits=None,
-                  notification_recovery_authorized=True):
+                  notification_recovery_authorized=True,
+                  notification_channel_configured=False):
     """Apply a worker message to the queue. Returns affected task or None.
 
     A result carrying an already-seen idempotency_key is a no-op (trace
@@ -437,11 +439,14 @@ def apply_message(queue, msg, identity_limits=None,
     """
     task, _deduplicated = apply_message_detailed(
         queue, msg, identity_limits=identity_limits,
-        notification_recovery_authorized=notification_recovery_authorized)
+        notification_recovery_authorized=notification_recovery_authorized,
+        notification_channel_configured=
+            notification_channel_configured)
     return task
 
 def apply_message_detailed(queue, msg, identity_limits=None,
-                           notification_recovery_authorized=True):
+                           notification_recovery_authorized=True,
+                           notification_channel_configured=False):
     """apply_message plus the actual deduplication outcome.
 
     Returns (task|None, deduplicated). Callers that report or notify on
@@ -450,11 +455,14 @@ def apply_message_detailed(queue, msg, identity_limits=None,
     """
     outcome = apply_message_outcome(
         queue, msg, identity_limits=identity_limits,
-        notification_recovery_authorized=notification_recovery_authorized)
+        notification_recovery_authorized=notification_recovery_authorized,
+        notification_channel_configured=
+            notification_channel_configured)
     return outcome["task"], outcome["deduplicated"]
 
 def apply_message_outcome(queue, msg, identity_limits=None,
-                          notification_recovery_authorized=True):
+                          notification_recovery_authorized=True,
+                          notification_channel_configured=False):
     """Apply a message; return {task, deduplicated, snapshot,
     claim_authorized}.
 
@@ -473,7 +481,9 @@ def apply_message_outcome(queue, msg, identity_limits=None,
         task, deduplicated, claim_authorized = _apply_message_locked(
             queue, msg, identity_limits=identity_limits,
             notification_recovery_authorized=
-                notification_recovery_authorized)
+                notification_recovery_authorized,
+            notification_channel_configured=
+                notification_channel_configured)
         snapshot = copy.deepcopy(task) if task is not None else None
     return {"task": task, "deduplicated": deduplicated,
             "snapshot": snapshot, "claim_authorized": claim_authorized}
@@ -578,7 +588,8 @@ def is_legacy_result_replay(queue, task_id, worker, raw_key):
                                    worker, raw_key)
 
 def _terminal_notification_recovery(queue, t, worker, raw_key="",
-                                    authorized=True):
+                                    authorized=True,
+                                    notification_channel_configured=False):
     """True for an un-notified OLD terminal task replayed by its
     executor.
 
@@ -627,8 +638,21 @@ def _terminal_notification_recovery(queue, t, worker, raw_key="",
         return False
     if t is None or not isinstance(worker, str) or not worker \
             or t.status not in (TaskStatus.DONE, TaskStatus.FAILED) \
-            or t.claimed_by != worker \
-            or getattr(t, "notified", False):
+            or t.claimed_by != worker:
+        return False
+    if getattr(t, "notification_settled_no_channel", False):
+        # Settled only because no channel was configured:
+        # known-undelivered, `notified` notwithstanding. Once a
+        # channel exists, the executor's keyless replay recovers
+        # delivery exactly like the Worker hub (payload never
+        # re-applied); with no channel it keeps ordinary
+        # key/lease semantics, and only the owner's explicit
+        # retry re-reports it settled. A recovery-pending
+        # marker beside it is known-undelivered evidence either
+        # way.
+        return bool(notification_channel_configured) or bool(
+            getattr(t, "notification_recovery_pending", False))
+    if getattr(t, "notified", False):
         return False
     if getattr(t, "notification_recovery_pending", False):
         return True
@@ -637,7 +661,8 @@ def _terminal_notification_recovery(queue, t, worker, raw_key="",
         and queue.was_processed(raw_key)
 
 def is_terminal_notification_recovery(queue, task_id, worker, raw_key="",
-                                      authorized=True):
+                                      authorized=True,
+                                      notification_channel_configured=False):
     """Web pre-check twin of _terminal_notification_recovery: may a
     claim_id-less result replay proceed to apply_message purely to
     recover the undelivered terminal notification?
@@ -646,7 +671,9 @@ def is_terminal_notification_recovery(queue, task_id, worker, raw_key="",
         return False
     return _terminal_notification_recovery(
         queue, queue.get(task_id), worker, raw_key,
-        authorized=authorized)
+        authorized=authorized,
+        notification_channel_configured=
+            notification_channel_configured)
 
 def normalize_input_request(msg):
     """The input_request dict a message will actually store.
@@ -696,7 +723,8 @@ def _require_claim(t, worker, typ, msg=None):
             + f", not running under {worker or 'anon'}")
 
 def _apply_message_locked(queue, msg, identity_limits=None,
-                          notification_recovery_authorized=True):
+                          notification_recovery_authorized=True,
+                          notification_channel_configured=False):
     claim_authorized=False
     if msg.get("type") == "register":
         queue.register_worker(msg.get("worker","anon"), msg.get("capabilities"),
@@ -706,7 +734,12 @@ def _apply_message_locked(queue, msg, identity_limits=None,
                               weekly_free_quota_percent=msg.get(
                                   "weekly_free_quota_percent"),
                               weekly_free_quota_resets_at=msg.get(
-                                  "weekly_free_quota_resets_at"))
+                                  "weekly_free_quota_resets_at"),
+                              capabilities_trusted=
+                              _ceiling_bound_capabilities(
+                                  msg.get("capabilities"),
+                                  msg.get("worker","anon"),
+                                  identity_limits))
         return None, False, False
     t = queue.get(msg.get("task_id", ""))
     if t is None:
@@ -859,7 +892,9 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             return t, True, False
         if _terminal_notification_recovery(
                 queue, t, worker, raw_key,
-                authorized=notification_recovery_authorized):
+                authorized=notification_recovery_authorized,
+                notification_channel_configured=
+                    notification_channel_configured):
             # Unattributed legacy terminal state: recover the
             # undelivered notification independently -- no global
             # bare key is borrowed for dedup, no other task's key is
