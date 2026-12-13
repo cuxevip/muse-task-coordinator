@@ -235,6 +235,41 @@ class PatternsTest(unittest.TestCase):
         self.assertLessEqual(len(keys[0]), 256)
 
 
+    def test_enqueue_idempotency_key_surrogate_spellings(self):
+        # Round 14 #4: with a lone surrogate in run_id, the digest
+        # used to fall back to ASCII-escaped JSON, which spells an
+        # astral name and its surrogate-pair spelling identically
+        # -- the second spec deduplicated into the first task and
+        # was never created. ensure_ascii=False + surrogatepass
+        # keeps the two identities distinct (and a lone surrogate
+        # distinct from U+FFFD), while valid text keeps its
+        # existing digest byte for byte.
+        import hashlib, json
+        from coordinator.patterns import _idempotency_key
+        legal = hashlib.sha256(json.dumps(
+            ["run", "n"], ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8")).hexdigest()
+        self.assertEqual(_idempotency_key("run", "n"),
+                         "pattern-sha256:" + legal)
+        self.assertNotEqual(
+            _idempotency_key("run\ud800", "\U0001f600"),
+            _idempotency_key("run\ud800", "\ud83d\ude00"))
+        self.assertNotEqual(_idempotency_key("run\ud800", "n"),
+                            _idempotency_key("run\ufffd", "n"))
+        self.assertNotEqual(_idempotency_key("run", "n\ud800"),
+                            _idempotency_key("run", "n\ufffd"))
+        q = TaskQueue()
+        specs = [{"name": "\U0001f600", "title": "t1", "prompt": "p"},
+                 {"name": "\ud83d\ude00", "title": "t2", "prompt": "p"}]
+        ids = enqueue(q, specs, run_id="run\ud800")
+        self.assertEqual(len(q.all()), 2)
+        self.assertNotEqual(ids["\U0001f600"], ids["\ud83d\ude00"])
+        # Re-running the same plan still deduplicates each spec to
+        # its own task (the generated hex keys are unaffected by
+        # the queue's lone-surrogate key refusal).
+        self.assertEqual(enqueue(q, specs, run_id="run\ud800"), ids)
+        self.assertEqual(len(q.all()), 2)
+
     def test_input_validation(self):
         with self.assertRaises(ValueError):
             sequential([{"title": 123}])
@@ -253,6 +288,35 @@ class PatternsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             enqueue(q, [{"name": "a", "title": "a", "depends_on": ["b"]}])
         self.assertEqual(q.all(), [])
+
+
+    def test_merged_context_over_cap_fails_at_spec_build(self):
+        # Individually legal context + acceptance merge past the
+        # queue's 500000-char context cap on the non-final checker
+        # (criteria preserved in its context): the spec builder
+        # must refuse before enqueue() creates the maker and
+        # strands it without a checker or an id mapping.
+        maker = step("make")
+        checker = step("check", context="x" * 495000,
+                       acceptance="y" * 9000)
+        with self.assertRaises(ValueError) as cm:
+            maker_checker(maker, checker, max_iterations=2)
+        self.assertIn("context exceeds 500000", str(cm.exception))
+        q = TaskQueue()
+        with self.assertRaises(ValueError):
+            enqueue(q, maker_checker(maker, checker,
+                                     max_iterations=2))
+        self.assertEqual(q.all(), [])  # no half-created pair
+        # Under the cap the full criteria and the final-round
+        # guardrail survive intact.
+        checker = step("check", context="x" * 1000,
+                       acceptance="y" * 9000)
+        specs = maker_checker(maker, checker, max_iterations=2)
+        self.assertIn("y" * 9000, specs[1]["context"])
+        self.assertIn("末轮", specs[3]["context"])
+        ids = enqueue(q, specs)
+        self.assertEqual(len(ids), 4)
+        self.assertEqual(len(q.all()), 4)
 
 
 class RunCappedTest(unittest.TestCase):

@@ -3577,6 +3577,397 @@ test("quota yield only to a currently eligible high-quota worker", async () => {
   assert.equal(h.store.get("tasks")[0].claimed_by, "low");
 });
 
+test("quota yield window: 60s from first yield, then low/unknown may claim",
+  async () => {
+  // Anti-starvation: yielding is bounded by the FIRST yield
+  // (persisted quota_yield_since), not by how fresh the
+  // high-quota worker keeps its registration/polls.
+  const realNow = Date.now;
+  let fakeMs = Math.floor(realNow() / 1000) * 1000;
+  Date.now = () => fakeMs;
+  try {
+    const fakeSec = () => fakeMs / 1000;
+    const card = (name, pct) => ({ name, capabilities: ["coding"],
+      tools: [], model_tier: "unknown", cost_level: "unknown",
+      max_concurrency: 1, tasks_done: 0, tasks_failed: 0,
+      registered_at: fakeSec(), last_seen: fakeSec(),
+      weekly_free_quota_percent: pct,
+      quota_reported_at: pct == null ? null : fakeSec(),
+      weekly_free_quota_resets_at: null });
+    const scenario = (stampAgeSec, claimant, pct, taskOver = {}) => {
+      const store = new Map([
+        ["tasks", [baseTask({ id: "target",
+          required_capabilities: ["coding"],
+          quota_yield_since: stampAgeSec == null
+            ? 0 : fakeSec() - stampAgeSec, ...taskOver })]],
+        ["workers", { [claimant]: card(claimant, pct),
+                      high: card("high", 90) }],
+      ]);
+      return { store, h: hubOfStore(store) };
+    };
+    const claim = (h, worker) => post(h, "/api/claim",
+      { worker, capabilities: ["coding"] });
+
+    // first yield stamps the task and persists across the 204;
+    // a repeat poll inside the window keeps the original stamp
+    let { store, h } = scenario(null, "low", 10);
+    assert.equal((await claim(h, "low")).status, 204);
+    const firstStamp = store.get("tasks")[0].quota_yield_since;
+    assert.equal(firstStamp, fakeSec());
+    assert.equal(store.get("tasks")[0].status, "pending");
+    fakeMs += 30000;
+    // refreshing the high worker's registration (fresh
+    // last_seen/quota) does not extend the window
+    assert.equal((await post(h, "/api/workers",
+      { worker: "high", capabilities: ["coding"],
+        weekly_free_quota_percent: 90 })).status, 201);
+    assert.equal(store.get("workers").high.last_seen, fakeSec());
+    assert.equal((await claim(h, "low")).status, 204);
+    assert.equal(store.get("tasks")[0].quota_yield_since, firstStamp);
+    // at first-yield + 60s the low worker may claim despite
+    // the fresh high card; claiming clears the stamp
+    fakeMs += 30000;
+    assert.equal((await post(h, "/api/workers",
+      { worker: "high", capabilities: ["coding"],
+        weekly_free_quota_percent: 90 })).status, 201);
+    const won = await claim(h, "low");
+    assert.equal(won.status, 200);
+    assert.equal((await won.json()).task.id, "target");
+    assert.equal(store.get("tasks")[0].claimed_by, "low");
+    assert.equal(store.get("tasks")[0].quota_yield_since, 0);
+
+    // unknown tier: yields inside the window (stamp kept),
+    // claims once it has passed
+    ({ store, h } = scenario(59, "unknown", null));
+    assert.equal((await claim(h, "unknown")).status, 204);
+    assert.equal(store.get("tasks")[0].quota_yield_since,
+      fakeSec() - 59);
+    ({ store, h } = scenario(61, "unknown", null));
+    assert.equal((await claim(h, "unknown")).status, 200);
+    assert.equal(store.get("tasks")[0].quota_yield_since, 0);
+
+    // exhausted still claims nothing non-urgent after the
+    // window, and its attempt does not restamp the task
+    ({ store, h } = scenario(3600, "empty", 0));
+    assert.equal((await claim(h, "empty")).status, 204);
+    assert.equal(store.get("tasks")[0].quota_yield_since,
+      fakeSec() - 3600);
+
+    // urgent bypasses yielding entirely, window or not
+    ({ store, h } = scenario(0, "low", 10, { priority: 900 }));
+    assert.equal((await claim(h, "low")).status, 200);
+    assert.equal(store.get("tasks")[0].quota_yield_since, 0);
+
+    // direct claim by id: first yield stamps, window expiry
+    // lets the same low worker take it and clears the stamp
+    ({ store, h } = scenario(null, "low", 10));
+    let direct = await (await post(h, "/api/message",
+      { type: "claim", task_id: "target", worker: "low",
+        capabilities: ["coding"] })).json();
+    assert.equal(direct.status, "pending");
+    assert.equal(store.get("tasks")[0].quota_yield_since, fakeSec());
+    fakeMs += 61000;
+    direct = await (await post(h, "/api/message",
+      { type: "claim", task_id: "target", worker: "low",
+        capabilities: ["coding"] })).json();
+    assert.equal(direct.status, "running");
+    assert.ok(direct.claim_id);
+    assert.equal(store.get("tasks")[0].quota_yield_since, 0);
+
+    // a yielded task's first stamp persists even when every
+    // claimable candidate is blocked (here: own payload
+    // missing -> 409), without storing this request's card
+    // update or pruning the existing trace
+    {
+      const oldSeen = fakeSec() - 100;
+      const store2 = new Map([
+        ["tasks", [
+          baseTask({ id: "yielded", priority: 10,
+            required_capabilities: ["coding"] }),
+          baseTask({ id: "blocked", priority: 9,
+            required_capabilities: ["blockedcap"],
+            _spilled_payload_v1: true }),
+        ]],
+        ["workers", {
+          low: { ...card("low", 10), last_seen: oldSeen,
+            capabilities: ["coding", "blockedcap"] },
+          high: card("high", 90),
+        }],
+        ["event:000000000001", { seq: 1, ts: oldSeen,
+          type: "task_created", task_id: "yielded", worker: "",
+          detail: {} }],
+      ]);
+      const h2 = hubOfStore(store2);
+      assert.equal((await post(h2, "/api/claim",
+        { worker: "low",
+          capabilities: ["coding", "blockedcap"] })).status, 409);
+      assert.equal(store2.get("tasks")[0].quota_yield_since,
+        fakeSec());
+      assert.equal(store2.get("tasks")[1].status, "pending");
+      assert.equal(store2.has("event:000000000001"), true);
+      assert.equal(store2.get("workers").low.last_seen, oldSeen);
+    }
+
+    // terminal transition clears a live stamp
+    ({ store, h } = scenario(10, "low", 10));
+    assert.equal((await post(h, "/api/tasks/target/cancel", {}))
+      .status, 200);
+    assert.equal(store.get("tasks")[0].status, "canceled");
+    assert.equal(store.get("tasks")[0].quota_yield_since, 0);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("quota yield stamps only candidates actually skipped", async () => {
+  // Priority scan (Python parity): selecting a claimable
+  // candidate stops the scan, so a normal task behind it does
+  // not start its 60s yield window; a normal task ahead of the
+  // selected candidate that really yielded keeps its stamp.
+  const nowSec = Date.now() / 1000;
+  const card = (name, pct, caps) => ({ name, capabilities: caps,
+    tools: [], model_tier: "unknown", cost_level: "unknown",
+    max_concurrency: 2, tasks_done: 0, tasks_failed: 0,
+    registered_at: nowSec, last_seen: nowSec,
+    weekly_free_quota_percent: pct, quota_reported_at: nowSec,
+    weekly_free_quota_resets_at: null });
+  const scenario = (tasks) => {
+    const store = new Map([
+      ["tasks", tasks],
+      ["workers", { low: card("low", 10, ["coding", "review"]),
+                    high: card("high", 90, ["coding"]) }],
+    ]);
+    return { store, h: hubOfStore(store) };
+  };
+  const byId = (store, id) =>
+    store.get("tasks").find(t => t.id === id);
+
+  // urgent A ahead of normal B: low claims A, B is not stamped;
+  // B's window starts only at the later poll that yields it
+  let { store, h } = scenario([
+    baseTask({ id: "urgent", priority: 950,
+               required_capabilities: ["coding"] }),
+    baseTask({ id: "normal", priority: 10,
+               required_capabilities: ["coding"] }),
+  ]);
+  let res = await post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding", "review"] });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "urgent");
+  assert.equal(byId(store, "normal").quota_yield_since || 0, 0);
+  await post(h, "/api/message", { type: "result",
+    task_id: "urgent", worker: "low", ok: true, result: "done" });
+  assert.equal((await post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding", "review"] })).status,
+    204);
+  assert.ok(byId(store, "normal").quota_yield_since > 0);
+
+  // normal B ahead of C, which only low can take (high lacks
+  // review): B really yielded, so its first stamp persists
+  // with C's claim commit
+  ({ store, h } = scenario([
+    baseTask({ id: "yielded", priority: 10,
+               required_capabilities: ["coding"] }),
+    baseTask({ id: "only-low", priority: 9,
+               required_capabilities: ["review"] }),
+  ]));
+  res = await post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding", "review"] });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "only-low");
+  assert.ok(byId(store, "yielded").quota_yield_since > 0);
+  assert.equal(byId(store, "yielded").status, "pending");
+});
+
+test("quota yield over the soft budget: no stamp, no silent yield",
+  async () => {
+  // Legacy active set over the soft byte budget (under the
+  // hard ceiling) with nothing spillable: the first-yield
+  // stamp itself cannot be stored, so the low worker must not
+  // yield -- it goes through the normal claim capacity check
+  // and gets the explicit 507 instead of a 204 whose 60s
+  // window restarts on every poll.
+  const nowSec = Date.now() / 1000;
+  const card = (name, pct) => ({ name, capabilities: ["coding"],
+    tools: [], model_tier: "unknown", cost_level: "unknown",
+    max_concurrency: 1, tasks_done: 0, tasks_failed: 0,
+    registered_at: nowSec, last_seen: nowSec,
+    weekly_free_quota_percent: pct, quota_reported_at: nowSec,
+    weekly_free_quota_resets_at: null });
+  const scenario = (over = {}) => {
+    const store = new Map([
+      ["tasks", seedNearBudget([baseTask({ id: "target",
+        required_capabilities: ["coding"], ...over })], -10000)],
+      ["workers", { low: card("low", 10), high: card("high", 90) }],
+    ]);
+    return { store, h: hubOfStore(store) };
+  };
+
+  // ordinary claim: 507 with recovery, task untouched, and a
+  // repeat poll is the same explicit refusal, never a 204 loop
+  let { store, h } = scenario();
+  for (let i = 0; i < 2; i++) {
+    const res = await post(h, "/api/claim",
+      { worker: "low", capabilities: ["coding"] });
+    assert.equal(res.status, 507);
+    const body = await res.json();
+    assert.equal(body.code, "tasks_storage_limit");
+    assert.equal(body.recovery, "archive_terminal_tasks_then_retry");
+  }
+  assert.equal(store.get("tasks")[0].status, "pending");
+  assert.equal(store.get("tasks")[0].quota_yield_since || 0, 0);
+
+  // direct claim by id: same no-yield capacity refusal
+  ({ store, h } = scenario());
+  const direct = await post(h, "/api/message",
+    { type: "claim", task_id: "target", worker: "low",
+      capabilities: ["coding"] });
+  assert.equal(direct.status, 507);
+  assert.equal((await direct.json()).code, "tasks_storage_limit");
+  assert.equal(store.get("tasks")[0].status, "pending");
+  assert.equal(store.get("tasks")[0].quota_yield_since || 0, 0);
+
+  // an already-persisted stamp inside its window still yields
+  // over budget (the window ends on schedule); once it has
+  // passed, the claim attempt meets the capacity check
+  const stamp = nowSec - 10;
+  ({ store, h } = scenario({ quota_yield_since: stamp }));
+  assert.equal((await post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding"] })).status, 204);
+  assert.equal(store.get("tasks")[0].quota_yield_since, stamp);
+  ({ store, h } = scenario({ quota_yield_since: nowSec - 61 }));
+  assert.equal((await post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding"] })).status, 507);
+});
+
+test("quota yield stamp persists when spill reaches the baseline",
+  async () => {
+  // Legacy active set over the soft budget by ~10 KB, with one
+  // spillable payload (~5 KB) that covers the stamp growth but
+  // cannot bring the set under the soft budget. persist()
+  // accepts the stamp commit because the spilled set is no
+  // larger than the loaded baseline, so the yield predictor
+  // must accept it too: the low worker yields (204, stamp
+  // persisted, payload spilled intact) instead of claiming
+  // the task ahead of the high-quota worker.
+  const nowSec = Date.now() / 1000;
+  const card = (name, pct) => ({ name, capabilities: ["coding"],
+    tools: [], model_tier: "unknown", cost_level: "unknown",
+    max_concurrency: 1, tasks_done: 0, tasks_failed: 0,
+    registered_at: nowSec, last_seen: nowSec,
+    weekly_free_quota_percent: pct, quota_reported_at: nowSec,
+    weekly_free_quota_resets_at: null });
+  const store = new Map([
+    ["tasks", seedNearBudget([
+      baseTask({ id: "old", status: "done", finished_at: 2000,
+                 result: "r".repeat(5000) }),
+      baseTask({ id: "target",
+                 required_capabilities: ["coding"] }),
+    ], -10000)],
+    ["workers", { low: card("low", 10), high: card("high", 90) }],
+  ]);
+  const h = hubOfStore(store);
+  const res = await post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding"] });
+  assert.equal(res.status, 204);
+  const stored = store.get("tasks");
+  const target = stored.find(t => t.id === "target");
+  assert.equal(target.status, "pending");
+  assert.ok(target.quota_yield_since > 0);
+  // the stamp commit spilled the done payload, still over the
+  // soft budget but no larger than the loaded baseline
+  assert.ok(bytesOf(stored) > BUDGET_BYTES);
+  assert.equal(stored.find(t => t.id === "old")
+    ._spilled_payload_v1, true);
+  assert.equal(store.get("task-payload:old").result.length, 5000);
+});
+
+test("quota yield prediction charges the lease granted after it",
+  async () => {
+  // Ordinary claim: yielded A (coding, high can take it) ahead
+  // of only-low B (review). The first-yield stamp and B's lease
+  // commit together, so approving the stamp alone is not
+  // enough: when stamp+lease exceeds the byte budget the
+  // combined commit would refuse both and every poll would
+  // repeat 507 with the 60s window never starting. The stamp
+  // prediction must charge the subsequent lease; when the
+  // combination cannot persist A does not yield and the low
+  // worker claims through the normal capacity check instead.
+  const nowSec = Date.now() / 1000;
+  const card = (name, pct, caps) => ({ name, capabilities: caps,
+    tools: [], model_tier: "unknown", cost_level: "unknown",
+    max_concurrency: 2, tasks_done: 0, tasks_failed: 0,
+    registered_at: nowSec, last_seen: nowSec,
+    weekly_free_quota_percent: pct, quota_reported_at: nowSec,
+    weekly_free_quota_resets_at: null });
+  // Fully-normalized shape: normalizeTask backfill adds nothing,
+  // so the seeded margin is the exact headroom under the budget.
+  const full = (over = {}) => baseTask({
+    role: "general", expected_output: "", acceptance: "",
+    budget: {}, task_ledger: { known_facts: [], unknowns: [],
+      assumptions: [], plan: [] },
+    progress_ledger: { completion: 0, stalled: false,
+      next_action: "" },
+    stall_count: 0, input_request: null, approved_at: null,
+    updated_at: 1000, claim_id: "", quota_yield_since: 0,
+    notification_recovery_pending: false,
+    cascade_failed: false, ...over });
+  const scenario = (margin) => {
+    const store = new Map([
+      ["tasks", seedNearBudget([
+        full({ id: "yielded", priority: 10,
+               required_capabilities: ["coding"] }),
+        full({ id: "only-low", priority: 9,
+               required_capabilities: ["review"] }),
+      ], margin)],
+      ["workers", { low: card("low", 10, ["coding", "review"]),
+                    high: card("high", 90, ["coding"]) }],
+    ]);
+    return { store, h: hubOfStore(store) };
+  };
+  const byId = (store, id) =>
+    store.get("tasks").find(t => t.id === id);
+  const claimLow = (h) => post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding", "review"] });
+
+  // Headroom fits the stamp alone and either lease alone, but
+  // not stamp+lease: A must not yield into a doomed combined
+  // commit -- low claims A itself, no stamp is left behind,
+  // and no poll repeats 507.
+  let { store, h } = scenario(65);
+  let res = await claimLow(h);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "yielded");
+  assert.equal(byId(store, "yielded").status, "running");
+  assert.equal(byId(store, "yielded").quota_yield_since, 0);
+  assert.equal(byId(store, "only-low").status, "pending");
+  assert.equal(byId(store, "only-low").quota_yield_since, 0);
+
+  // Headroom fits stamp+lease together: A yields, its stamp
+  // persists with B's lease commit, and the window has begun.
+  ({ store, h } = scenario(500));
+  res = await claimLow(h);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "only-low");
+  assert.ok(byId(store, "yielded").quota_yield_since > 0);
+  assert.equal(byId(store, "yielded").status, "pending");
+  assert.equal(byId(store, "only-low").status, "running");
+
+  // Headroom fits neither lease alone: the explicit capacity
+  // refusal stands (same 507 on a repeat poll, never a 204
+  // yield whose window restarts), and no stamp is persisted.
+  ({ store, h } = scenario(30));
+  for (let i = 0; i < 2; i++) {
+    res = await claimLow(h);
+    assert.equal(res.status, 507);
+    assert.equal((await res.json()).code,
+      "tasks_storage_limit");
+  }
+  assert.equal(byId(store, "yielded").status, "pending");
+  assert.equal(byId(store, "yielded").quota_yield_since, 0);
+  assert.equal(byId(store, "only-low").status, "pending");
+});
+
 test("notification retry never writes back the pre-wait snapshot", async () => {
   const store = new Map([["tasks", [
     baseTask({ id: "a", status: "done", finished_at: 2000,
@@ -3938,9 +4329,10 @@ test("128/129 spilled payloads: claim, heartbeat, archive, full read", async () 
     assert.equal(store.get("task-payload:p-1").result, "result-p-1");
 
     // a paged read covering the whole queue hydrates every
-    // payload on the page, batched at <=128 keys per get (the
-    // stub enforces the real DO cap); the default page is
-    // bounded (see the bounded-reads test below)
+    // payload on the page, in small render-and-release batches
+    // (<=4 keys per get, well under the 128-key DO cap the stub
+    // enforces); the default page is bounded (see the
+    // bounded-reads test below)
     store = new Map([
       ["tasks", ids.map(id => spilledDone(id))],
       ...ids.map(id => ["task-payload:" + id, payloadOf(id)]),
@@ -3953,9 +4345,9 @@ test("128/129 spilled payloads: claim, heartbeat, archive, full read", async () 
     assert.equal(listed.has_more, false);
     assert.equal(listed.tasks[n - 1].result, `result-p-${n - 1}`);
     assert.equal(counter.keys, n, `n=${n} paged-read payload reads`);
-    assert.ok(counter.batches.every(b => b <= 128),
+    assert.ok(counter.batches.every(b => b <= 4),
       `n=${n} batches ${counter.batches}`);
-    assert.equal(counter.batches.length, n === 128 ? 1 : 2);
+    assert.equal(counter.batches.length, Math.ceil(n / 4));
   }
 });
 
@@ -4013,6 +4405,11 @@ test("heartbeat next_action: 500 code points, then JSON <=512 bytes", async () =
     ["\u{1F600}".repeat(200), "\u{1F600}".repeat(127)],
     ["\u0001".repeat(500), "\u0001".repeat(85)],
     ["汉".repeat(499) + "a", "汉".repeat(170)],
+    // lone surrogates normalize to U+FFFD before truncation
+    // (valid pairs above stay intact)
+    ["\uD800x\uDC00", "\uFFFDx\uFFFD"],
+    ["a".repeat(499) + "\uD800" + "b", "a".repeat(499) + "\uFFFD"],
+    ["\uDC00".repeat(600), "\uFFFD".repeat(170)],
   ];
   for (const [input, expected] of cases) {
     const res = await post(h, "/api/message", { type: "heartbeat",
@@ -4220,6 +4617,28 @@ test("bounded reads: default page hydrates one page, export streams", async () =
                      "/api/summary?offset=x", "/api/state?limit="])
     assert.equal((await get(h, bad)).status, 400, bad);
   assert.equal(counter.keys, 0);
+  // offset past the safe-integer range (309 digits parse to
+  // Infinity) is a 400 on every paged route, never a 200 with
+  // unparseable JSON; the largest safe offset is a valid empty
+  // page whose metadata round-trips through JSON
+  const hugeOffset = "9".repeat(309);
+  for (const route of ["/api/tasks", "/api/summary", "/api/state", "/"])
+    assert.equal((await get(h, `${route}?offset=${hugeOffset}`)).status,
+                 400, route);
+  assert.equal((await get(h,
+    "/api/tasks?offset=9007199254740992")).status, 400);
+  listed = await (await get(h,
+    "/api/tasks?offset=9007199254740991")).json();
+  assert.deepEqual(listed.tasks, []);
+  assert.equal(listed.offset, 9007199254740991);
+  assert.equal(listed.has_more, false);
+  assert.equal(listed.next_offset, null);
+  // board: no JSON fields, but a next-page link generated from
+  // next_offset; the last page has no such link
+  let boardHtml = await (await get(h, "/?limit=2")).text();
+  assert.match(boardHtml, /href="\/\?limit=2&amp;offset=2">下一页<\/a>/);
+  boardHtml = await (await get(h, "/?limit=200&offset=299")).text();
+  assert.doesNotMatch(boardHtml, />下一页<\/a>/);
 
   // summary: whole-queue counts/total, one page of tasks and
   // markdown, one page of payloads hydrated
@@ -4257,7 +4676,7 @@ test("bounded reads: default page hydrates one page, export streams", async () =
   assert.match(exp, /result-p-0/);
   assert.match(exp, /result-p-299/);
   assert.equal(counter.keys, n);
-  assert.ok(counter.batches.every(b => b <= 16),
+  assert.ok(counter.batches.every(b => b <= 4),
     `export batches ${counter.batches}`);
 
   // a small queue still reads complete results by default
@@ -4367,8 +4786,8 @@ test("claim upstream cap 4 MiB and depends_on cap 8192", async () => {
 
 test("rollback check observes original state before heartbeat reap", async () => {
   // running task, heartbeat long expired, split payload missing:
-  // the check must report the missing record, not reap first
-  // (which would clear the marker and hide the evidence)
+  // the check must report the missing record against the
+  // original state, not reap first and change what it observes
   const store = new Map([["tasks", [
     spilledDone("run", { status: "running", claimed_by: "w",
       claim_id: "c1", finished_at: 0, notified: false,
@@ -4396,11 +4815,16 @@ test("rollback check observes original state before heartbeat reap", async () =>
   stored = store.get("tasks")[0];
   assert.equal(stored.status, "running");
   assert.equal(stored._spilled_payload_v1, true);
-  // other routes still reap the expired lease
+  // other routes still reap the expired lease, but hydration
+  // failure retains the split marker: the missing record stays
+  // referenced and the rollback precheck still reports it
   const listed = await (await get(h, "/api/tasks")).json();
   assert.equal(listed.tasks[0].status, "pending");
   assert.equal(store.get("tasks")[0].status, "pending");
-  assert.equal("_spilled_payload_v1" in store.get("tasks")[0], false);
+  assert.equal(store.get("tasks")[0]._spilled_payload_v1, true);
+  report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.deepEqual(report.missing_payload_ids, ["run"]);
 });
 
 test("rollback conversion failure retries to safe_to_rollback", async () => {
@@ -4508,4 +4932,1986 @@ test("rollback conversion failure retries to safe_to_rollback", async () => {
   assert.equal(report.safe_to_rollback, true);
   assert.equal(store.get("tasks")[0].result, "same-result");
   assert.equal(store.has("task-payload:same"), false);
+});
+
+test("byte-budgeted pages: count and cumulative body bytes", async () => {
+  const BUDGET = 4 * 1024 * 1024;
+  // 10 spilled bodies of ~900 KB: a count-only page of 200 would
+  // hydrate ~9 MB here (and ~166 MiB at the review's scale); the
+  // byte budget must cut the page at 4 tasks (4 x ~900 KB fits,
+  // a 5th crosses 4 MiB) with next_offset on the unreturned task
+  const ids = Array.from({ length: 10 }, (_, i) => `big-${i}`);
+  const body = "x".repeat(900000);
+  const store = new Map([
+    ["tasks", ids.map((id, i) =>
+      spilledDone(id, { title: `title-${i}` }))],
+    ...ids.map(id => ["task-payload:" + id,
+      { result: body, error: "", artifacts: [] }]),
+  ]);
+  const h = hubOfStore(store);
+  const counter = countPayloadGets(h);
+  let listed = await (await get(h, "/api/tasks?limit=200")).json();
+  assert.equal(listed.tasks.length, 4);
+  assert.equal(listed.total, 10);
+  assert.equal(listed.has_more, true);
+  assert.equal(listed.next_offset, 4);
+  assert.equal(listed.page_byte_budget, BUDGET);
+  assert.ok(listed.page_bytes <= BUDGET, `page_bytes ${listed.page_bytes}`);
+  assert.ok(listed.tasks.every(t => t.result.length === 900000),
+    "bodies are never truncated");
+  // rendered batch by batch: at most one extra batch hydrated
+  // past the cut, each get <= 4 payload keys
+  assert.ok(counter.keys <= 8, `payload reads ${counter.keys}`);
+  assert.ok(counter.batches.every(b => b <= 4),
+    `batches ${counter.batches}`);
+
+  // following next_offset walks the whole queue, no task lost
+  // or repeated, every page within budget
+  const seen = [...listed.tasks.map(t => t.id)];
+  let offset = listed.next_offset;
+  while (offset !== null) {
+    listed = await (await get(h,
+      `/api/tasks?limit=200&offset=${offset}`)).json();
+    assert.ok(listed.page_bytes <= BUDGET);
+    seen.push(...listed.tasks.map(t => t.id));
+    offset = listed.next_offset;
+  }
+  assert.deepEqual(seen, ids);
+
+  // summary, state and board cut the identical page
+  const summary = await (await get(h, "/api/summary?limit=200")).json();
+  assert.equal(summary.tasks.length, 4);
+  assert.equal(summary.next_offset, 4);
+  assert.equal(summary.page_byte_budget, BUDGET);
+  assert.match(summary.markdown, /title-3/);
+  assert.doesNotMatch(summary.markdown, /title-4/);
+  assert.match(summary.markdown, /next_offset/);
+  const state = await (await get(h, "/api/state?limit=200")).json();
+  assert.deepEqual(Object.keys(state.tasks), ids.slice(0, 4));
+  assert.equal(state.next_offset, 4);
+  assert.equal(state.page_byte_budget, BUDGET);
+  const board = await (await get(h, "/?limit=200")).text();
+  assert.match(board, /title-3/);
+  assert.doesNotMatch(board, /title-4/);
+  assert.match(board, /共 10 条/);
+
+  // a single task larger than the whole budget is returned
+  // alone and untruncated; the next page continues after it
+  const huge = "y".repeat(BUDGET + 100000);
+  const store2 = new Map([
+    ["tasks", [spilledDone("huge"), spilledDone("small")]],
+    ["task-payload:huge", { result: huge, error: "", artifacts: [] }],
+    ["task-payload:small", { result: "small-result", error: "",
+      artifacts: [] }],
+  ]);
+  const h2 = hubOfStore(store2);
+  listed = await (await get(h2, "/api/tasks?limit=200")).json();
+  assert.equal(listed.tasks.length, 1);
+  assert.equal(listed.tasks[0].id, "huge");
+  assert.equal(listed.tasks[0].result.length, huge.length);
+  assert.ok(listed.page_bytes > BUDGET);
+  assert.equal(listed.next_offset, 1);
+  listed = await (await get(h2,
+    `/api/tasks?limit=200&offset=${listed.next_offset}`)).json();
+  assert.deepEqual(listed.tasks.map(t => t.id), ["small"]);
+  assert.equal(listed.tasks[0].result, "small-result");
+  assert.equal(listed.has_more, false);
+  assert.equal(listed.next_offset, null);
+
+  // inline (unspilled) bodies count against the budget too
+  const store3 = new Map([["tasks", [
+    baseTask({ id: "inline-huge", status: "done", finished_at: 2000,
+               result: huge }),
+    baseTask({ id: "inline-small", status: "done", finished_at: 2000,
+               result: "ok" }),
+  ]]]);
+  listed = await (await get(hubOfStore(store3),
+    "/api/tasks?limit=200")).json();
+  assert.deepEqual(listed.tasks.map(t => t.id), ["inline-huge"]);
+  assert.equal(listed.next_offset, 1);
+});
+
+test("ordinary claim skips upstream-over-cap candidates", async () => {
+  const CAP = 4 * 1024 * 1024;
+  // two over-cap dependents outrank one claimable task: the
+  // ordinary claim must skip both (they stay pending, in place)
+  // and lease the claimable one instead of returning 413
+  const overA = "a".repeat(CAP + 100);
+  const overB = "b".repeat(CAP + 200);
+  const store = new Map([["tasks", [
+    baseTask({ id: "parent-a", status: "done", finished_at: 2000,
+               result: overA }),
+    baseTask({ id: "parent-b", status: "done", finished_at: 2000,
+               result: overB }),
+    baseTask({ id: "blocked-a", priority: 10,
+               depends_on: ["parent-a"] }),
+    baseTask({ id: "blocked-b", priority: 9,
+               depends_on: ["parent-b"] }),
+    baseTask({ id: "free", priority: 1 }),
+  ]]]);
+  const h = hubOfStore(store);
+  let res = await post(h, "/api/claim", { worker: "w" });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "free");
+  for (const id of ["blocked-a", "blocked-b"]) {
+    const t = store.get("tasks").find(x => x.id === id);
+    assert.equal(t.status, "pending", id);
+    assert.equal(t.claimed_by, "", id);
+    assert.equal(t.claim_id || "", "", id);
+  }
+
+  // now every eligible candidate is over cap: explicit 413
+  // reporting the first (highest-priority) candidate's size,
+  // still no lease saved
+  res = await post(h, "/api/claim", { worker: "w2" });
+  assert.equal(res.status, 413);
+  const body = await res.json();
+  assert.equal(body.code, "upstream_too_large");
+  assert.equal(body.upstream_bytes, bytesOf({ "parent-a":
+    { title: "t", result: overA, artifacts: [] } }));
+  assert.equal(body.upstream_limit_bytes, CAP);
+  assert.equal(store.get("tasks").find(x => x.id === "blocked-a").status,
+    "pending");
+
+  // direct claim by id still refuses its named over-cap task
+  res = await post(h, "/api/message",
+    { type: "claim", task_id: "blocked-b", worker: "w3" });
+  assert.equal(res.status, 413);
+  assert.match((await res.json()).error, /upstream_too_large/);
+  assert.equal(store.get("tasks").find(x => x.id === "blocked-b").status,
+    "pending");
+});
+
+test("export.md aborts on missing/corrupt spilled payload", async () => {
+  // record already missing when the export reaches it: the body
+  // read fails instead of delivering an empty body as success
+  let store = new Map([
+    ["tasks", [spilledDone("a"), spilledDone("b")]],
+    ["task-payload:a", { result: "result-a", error: "", artifacts: [] }],
+    // task-payload:b deliberately absent
+  ]);
+  let res = await get(hubOfStore(store), "/api/export.md");
+  await assert.rejects(res.text(), /payload record for task b is missing/);
+
+  // corrupt (non-object) record: same abort, never empty success
+  store = new Map([
+    ["tasks", [spilledDone("a")]],
+    ["task-payload:a", "junk"],
+  ]);
+  res = await get(hubOfStore(store), "/api/export.md");
+  await assert.rejects(res.text(), /missing or corrupt/);
+
+  // rollback conversion deletes a not-yet-read payload while
+  // the export is streaming: the stream errors mid-report
+  // instead of completing with an empty body for that task
+  const ids = Array.from({ length: 12 }, (_, i) => `p-${i}`);
+  store = new Map([
+    ["tasks", ids.map(id => spilledDone(id))],
+    ...ids.map(id => ["task-payload:" + id,
+      { result: `result-${id}`, error: "", artifacts: [] }]),
+  ]);
+  res = await get(hubOfStore(store), "/api/export.md");
+  assert.equal(res.status, 200);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let received = "";
+  // read the header and first batch, then simulate the
+  // conversion deleting a later batch's payload record
+  for (let i = 0; i < 2; i++) {
+    const { value, done } = await reader.read();
+    assert.equal(done, false);
+    received += decoder.decode(value, { stream: true });
+  }
+  assert.match(received, /result-p-0/);
+  store.delete("task-payload:p-11");
+  await assert.rejects(async () => {
+    for (;;) {
+      const { done } = await reader.read();
+      if (done) return;
+    }
+  }, /payload record for task p-11 is missing/);
+
+  // field-missing / malformed-shape records are corrupt too:
+  // {} must not backfill to an empty body and finish cleanly
+  for (const rec of [{}, { result: "", error: "" },
+                     { result: "r", artifacts: [] },
+                     { error: "e", artifacts: [] },
+                     { result: null, error: "", artifacts: [] },
+                     { result: "", error: null, artifacts: [] },
+                     { result: "", error: "", artifacts: null },
+                     { result: "", error: "", artifacts: "nope" }]) {
+    const badStore = new Map([
+      ["tasks", [spilledDone("a")]],
+      ["task-payload:a", rec],
+    ]);
+    const badRes = await get(hubOfStore(badStore), "/api/export.md");
+    await assert.rejects(badRes.text(),
+      /payload record for task a is missing/,
+      JSON.stringify(rec));
+  }
+  // a complete record with an empty body is valid and exports
+  const emptyStore = new Map([
+    ["tasks", [spilledDone("a")]],
+    ["task-payload:a", { result: "", error: "", artifacts: [] }],
+  ]);
+  const emptyText = await (await get(hubOfStore(emptyStore),
+    "/api/export.md")).text();
+  assert.match(emptyText, /\(a\)/);
+});
+
+test("claim scan reuses parent byte counts, assembles only selected", async () => {
+  // 90 spilled parents x ~49 KB: a dependent on all of them is
+  // over the 4 MiB upstream cap. Three such candidates sharing
+  // the same parents must hydrate/serialize each parent once
+  // per claim, not once per candidate.
+  const parentIds = Array.from({ length: 90 }, (_, i) => `par-${i}`);
+  const payloadOf = (id) => ({ result: "r".repeat(49000),
+    error: "", artifacts: [] });
+  const seed = (extra) => new Map([
+    ["tasks", [...parentIds.map(id => spilledDone(id)), ...extra]],
+    ...parentIds.map(id => ["task-payload:" + id, payloadOf(id)]),
+  ]);
+  // all candidates over cap: 413 with the FIRST candidate's
+  // exact bytes, each parent payload read exactly once
+  let store = seed([0, 1, 2].map(i => baseTask({
+    id: `blocked-${i}`, priority: 10 - i, depends_on: parentIds })));
+  let h = hubOfStore(store);
+  let counter = countPayloadGets(h);
+  let res = await post(h, "/api/claim", { worker: "w" });
+  assert.equal(res.status, 413);
+  const body = await res.json();
+  assert.equal(body.code, "upstream_too_large");
+  assert.equal(body.upstream_bytes, bytesOf(Object.fromEntries(
+    parentIds.map(id => [id, { title: "t",
+      result: "r".repeat(49000), artifacts: [] }]))));
+  assert.equal(counter.keys, 90);
+  for (let i = 0; i < 3; i++)
+    assert.equal(store.get("tasks")
+      .find(x => x.id === `blocked-${i}`).status, "pending");
+  // over-cap candidates skipped in order; only the selected
+  // task's upstream is assembled, from the retained entries,
+  // and the shared measurement is not repeated per candidate
+  store = seed([
+    baseTask({ id: "blocked-a", priority: 10, depends_on: parentIds }),
+    baseTask({ id: "blocked-b", priority: 9, depends_on: parentIds }),
+    baseTask({ id: "child", priority: 1,
+               depends_on: ["par-0", "par-1"] }),
+  ]);
+  h = hubOfStore(store);
+  counter = countPayloadGets(h);
+  res = await post(h, "/api/claim", { worker: "w" });
+  assert.equal(res.status, 200);
+  const claim = await res.json();
+  assert.equal(claim.task.id, "child");
+  assert.deepEqual(Object.keys(claim.upstream_results).sort(),
+    ["par-0", "par-1"]);
+  assert.equal(claim.upstream_results["par-0"].result.length, 49000);
+  assert.equal(counter.keys, 90);  // measured once, entries reused
+});
+
+test("terminal notification resend requires an authorized principal", async () => {
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const SHARED = "shared-token-0123456789abcdef012";
+  const TOK_A = "worker-a-token-0123456789abcdef0";
+  const TOK_B = "worker-b-token-0123456789abcdef0";
+  const bearer = (tok) => ({ authorization: `Bearer ${tok}` });
+  const origFetch = globalThis.fetch;
+  let attempts = 0;
+  // first send of each scenario fails, later sends succeed
+  const failFirst = () => {
+    attempts = 0;
+    globalThis.fetch = async () => {
+      attempts++;
+      return attempts === 1
+        ? new Response("busy", { status: 503 })
+        : new Response("ok");
+    };
+  };
+  try {
+    // shared collaborator + separate owner token: the fresh
+    // result's first notification still fires, but naming the
+    // executor proves nothing -- neither a keyed dedup replay
+    // nor a no-key recovery replay may resend; the owner can
+    failFirst();
+    let h = hub({ COORDINATOR_TOKEN: SHARED,
+      COORDINATOR_OWNER_TOKEN: OWNER,
+      NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    let a = await (await post(h, "/api/tasks",
+      { title: "A", prompt: "p" }, bearer(OWNER))).json();
+    await post(h, "/api/claim", { worker: "w" }, bearer(SHARED));
+    const msg = { type: "result", task_id: a.task.id, worker: "w",
+      ok: true, result: "done", idempotency_key: "authz-1" };
+    assert.equal((await post(h, "/api/message", msg,
+      bearer(SHARED))).status, 200);
+    assert.equal(attempts, 1);  // first notification retained
+    let replay = await post(h, "/api/message",
+      { ...msg, claim_id: "stale" }, bearer(SHARED));
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).deduplicated, true);
+    assert.equal(attempts, 1);  // dedup response, no resend
+    replay = await post(h, "/api/message",
+      { type: "result", task_id: a.task.id, worker: "w",
+        claim_id: "stale", ok: true, result: "done" },
+      bearer(SHARED));
+    assert.equal(replay.status, 409);  // no-key recovery refused
+    assert.equal(attempts, 1);
+    replay = await post(h, "/api/message",
+      { type: "result", task_id: a.task.id, worker: "w",
+        claim_id: "stale", ok: true, result: "done" },
+      bearer(OWNER));
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).deduplicated, true);
+    assert.equal(attempts, 2);  // owner triggers the resend
+    assert.equal(h.store.has("notified:" + a.task.id), true);
+
+    // identity-bound: A's keyed failure retries, B reclaims and
+    // completes; A replaying its old key gets the dedup
+    // response but must not trigger B's pending delivery --
+    // only B (terminal executor) can
+    failFirst();
+    h = hub({ COORDINATOR_OWNER_TOKEN: OWNER,
+      COORDINATOR_WORKER_TOKENS: JSON.stringify(
+        { "worker-a": TOK_A, "worker-b": TOK_B }),
+      NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    a = await (await post(h, "/api/tasks",
+      { title: "B", prompt: "p" }, bearer(OWNER))).json();
+    await post(h, "/api/claim", { worker: "worker-a" }, bearer(TOK_A));
+    await post(h, "/api/message",
+      { type: "result", task_id: a.task.id, worker: "worker-a",
+        ok: false, error: "boom", idempotency_key: "authz-a" },
+      bearer(TOK_A));
+    await post(h, "/api/claim", { worker: "worker-b" }, bearer(TOK_B));
+    const msgB = { type: "result", task_id: a.task.id,
+      worker: "worker-b", ok: true, result: "done",
+      idempotency_key: "authz-b" };
+    assert.equal((await post(h, "/api/message", msgB,
+      bearer(TOK_B))).status, 200);
+    assert.equal(attempts, 1);
+    replay = await post(h, "/api/message",
+      { type: "result", task_id: a.task.id, worker: "worker-a",
+        claim_id: "stale", ok: false, error: "boom",
+        idempotency_key: "authz-a" }, bearer(TOK_A));
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).deduplicated, true);
+    assert.equal(attempts, 1);  // not the terminal executor
+    replay = await post(h, "/api/message",
+      { ...msgB, claim_id: "stale" }, bearer(TOK_B));
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).deduplicated, true);
+    assert.equal(attempts, 2);  // terminal executor resends
+
+    // trusted shared mode (no owner token): the shared
+    // principal is owner-equivalent and may resend, keyed or not
+    failFirst();
+    h = hub({ COORDINATOR_TOKEN: SHARED,
+      NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    a = await (await post(h, "/api/tasks",
+      { title: "C", prompt: "p" }, bearer(SHARED))).json();
+    await post(h, "/api/claim", { worker: "w" }, bearer(SHARED));
+    const msgC = { type: "result", task_id: a.task.id, worker: "w",
+      ok: true, result: "done", idempotency_key: "authz-c" };
+    await post(h, "/api/message", msgC, bearer(SHARED));
+    assert.equal(attempts, 1);
+    replay = await post(h, "/api/message",
+      { type: "result", task_id: a.task.id, worker: "w",
+        claim_id: "stale", ok: true, result: "done" },
+      bearer(SHARED));
+    assert.equal(replay.status, 200);
+    assert.equal(attempts, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("rollback: corrupt payload records block conversion, preserved", async () => {
+  // every field-missing / malformed shape the strict export
+  // rejects must also block the precheck and the conversion,
+  // with the original record left exactly as found
+  for (const rec of [{}, { result: "r", error: "" },
+                     { result: "r", artifacts: [] },
+                     { error: "e", artifacts: [] },
+                     // null is corrupt, not a legal empty body:
+                     // result submission rewrites null to "", so a
+                     // stored null was never written by the hub
+                     { result: null, error: "", artifacts: [] },
+                     { result: "", error: null, artifacts: [] },
+                     // non-string result/error are NOT corrupt:
+                     // submission accepts any JSON value (see the
+                     // arbitrary-JSON payload test below)
+                     { result: "", error: "", artifacts: null },
+                     { result: "", error: "", artifacts: "nope" },
+                     "junk"]) {
+    const store = new Map([
+      ["tasks", [spilledDone("a")]],
+      ["task-payload:a", rec],
+    ]);
+    const h = hubOfStore(store);
+    let report = await (await post(h,
+      "/api/maintenance/rollback-payloads", {})).json();
+    assert.equal(report.safe_to_rollback, false, JSON.stringify(rec));
+    assert.equal(report.convertible, false, JSON.stringify(rec));
+    assert.deepEqual(report.missing_payload_ids, ["a"]);
+    assert.deepEqual(report.corrupt_payload_ids, ["a"]);
+    assert.ok(report.blockers.includes("corrupt_payload_record"));
+    const res = await post(h, "/api/maintenance/rollback-payloads",
+      { convert: true });
+    assert.equal(res.status, 409, JSON.stringify(rec));
+    assert.equal((await res.json()).converted, false);
+    // nothing backfilled, nothing deleted: marker and the
+    // corrupt record survive for investigation
+    assert.equal(store.get("tasks")[0]._spilled_payload_v1, true);
+    assert.deepEqual(store.get("task-payload:a"), rec);
+  }
+  // archived corrupt record: same refusal, body untouched
+  const archivedBody = spilledDone("old");
+  let store = new Map([
+    ["archived:old", archivedBody],
+    ["archived-meta:old", { task_id: "old", status: "done",
+      depends_on: [], bytes: bytesOf(archivedBody) }],
+    ["task-payload:old", { error: "e", artifacts: [] }],
+    ["archived_count", 1],
+  ]);
+  let h = hubOfStore(store);
+  let report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.convertible, false);
+  assert.deepEqual(report.corrupt_payload_ids, ["old"]);
+  assert.equal((await post(h, "/api/maintenance/rollback-payloads",
+    { convert: true })).status, 409);
+  assert.equal(store.get("archived:old")._spilled_payload_v1, true);
+  assert.deepEqual(store.get("task-payload:old"),
+    { error: "e", artifacts: [] });
+
+  // a complete payload that is intentionally empty converts
+  const emptyBody = spilledDone("old");
+  store = new Map([
+    ["tasks", [spilledDone("a")]],
+    ["task-payload:a", { result: "", error: "", artifacts: [] }],
+    ["archived:old", emptyBody],
+    ["archived-meta:old", { task_id: "old", status: "done",
+      depends_on: [], bytes: bytesOf(emptyBody) }],
+    ["task-payload:old", { result: "", error: "", artifacts: [] }],
+    ["archived_count", 1],
+  ]);
+  h = hubOfStore(store);
+  report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.convertible, true);
+  assert.deepEqual(report.corrupt_payload_ids, []);
+  const res = await post(h, "/api/maintenance/rollback-payloads",
+    { convert: true });
+  assert.equal(res.status, 200);
+  report = await res.json();
+  assert.equal(report.converted, true);
+  assert.equal(report.safe_to_rollback, true);
+  assert.equal(store.has("task-payload:a"), false);
+  assert.equal(store.has("task-payload:old"), false);
+  assert.equal(store.get("tasks")[0].result, "");
+  assert.equal("_spilled_payload_v1" in store.get("tasks")[0], false);
+});
+
+test("retry-notifications skips lease reap, keeps rollback evidence",
+  async () => {
+  // expired running lease whose split payload is missing, plus
+  // a terminal task owed a notification: the retry must deliver
+  // the notification without reaping the lease (which would
+  // clear the split marker and hide the missing record from
+  // the rollback check that follows)
+  const store = new Map([["tasks", [
+    spilledDone("run", { status: "running", claimed_by: "w",
+      claim_id: "c1", finished_at: 0, notified: false,
+      heartbeat_at: Date.now() / 1000 - 10000 }),
+    baseTask({ id: "done1", status: "done", finished_at: 2000,
+      claimed_by: "w", result: "ok", notified: false }),
+  ]]]);
+  const h = hubOfStore(store,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  const origFetch = globalThis.fetch;
+  let sent = 0;
+  globalThis.fetch = async () => { sent++; return new Response("ok"); };
+  try {
+    const retry = await (await post(h,
+      "/api/maintenance/retry-notifications", {})).json();
+    assert.deepEqual(retry.delivered, ["done1"]);
+    assert.equal(sent, 1);
+    const run = store.get("tasks").find(t => t.id === "run");
+    assert.equal(run.status, "running");  // not reaped
+    assert.equal(run._spilled_payload_v1, true);
+    assert.equal(run.claimed_by, "w");
+    const report = await (await post(h,
+      "/api/maintenance/rollback-payloads", {})).json();
+    assert.equal(report.safe_to_rollback, false);
+    assert.deepEqual(report.missing_payload_ids, ["run"]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("lone surrogates: text normalized, keys refused, conflicts 400",
+  async () => {
+  const h = hub({ NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    sent.push(init.body);
+    return new Response("ok");
+  };
+  try {
+    // create: FFFD key and ordinary/valid-pair keys work and
+    // replay; the distinct lone-surrogate key is refused 400
+    // instead of merging into the FFFD key's task
+    let res = await post(h, "/api/tasks", { title: "A", prompt: "p",
+      idempotency_key: "k\uFFFD" });
+    assert.equal(res.status, 201);
+    const a = await res.json();
+    res = await post(h, "/api/tasks", { title: "B", prompt: "p",
+      idempotency_key: "k\uD800" });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /lone surrogates/);
+    res = await post(h, "/api/tasks", { title: "A", prompt: "p",
+      idempotency_key: "k\uFFFD" });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).task.id, a.task.id);
+    res = await post(h, "/api/tasks", { title: "C", prompt: "p",
+      idempotency_key: "k\u{1F600}é" });
+    assert.equal(res.status, 201);
+    const c = await res.json();
+    res = await post(h, "/api/tasks", { title: "C", prompt: "p",
+      idempotency_key: "k\u{1F600}é" });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).task.id, c.task.id);
+    assert.equal((await (await get(h, "/api/tasks")).json()).total, 2);
+
+    // object-key collision after normalization (create budget):
+    // 400, nothing stored, key not consumed; a lone key with no
+    // collision normalizes and stores
+    res = await post(h, "/api/tasks", { title: "D", prompt: "p",
+      budget: { "\uFFFD": 1, "\uD800": 2 },
+      idempotency_key: "conflict-1" });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /collide/);
+    assert.equal((await (await get(h, "/api/tasks")).json()).total, 2);
+    res = await post(h, "/api/tasks",
+      { title: "D\uD800x\u{1F600}", prompt: "p\uDC00",
+        budget: { "a\uD800": "v\uD800", plain: 1 },
+        idempotency_key: "conflict-1" });
+    assert.equal(res.status, 201);
+    const d = await res.json();
+    assert.equal(d.task.title, "D\uFFFDx\u{1F600}");
+    assert.deepEqual(d.task.budget, { "a\uFFFD": "v\uFFFD", plain: 1 });
+
+    // ledger endpoint: collision 400 and unchanged, then a
+    // no-collision lone key/value normalizes into storage
+    res = await post(h, `/api/tasks/${d.task.id}/ledger`,
+      { task_ledger: { "\uFFFD": 1, "\uD800": 2 } });
+    assert.equal(res.status, 400);
+    res = await post(h, `/api/tasks/${d.task.id}/ledger`,
+      { task_ledger: { "b\uD800": "w\uDC00" } });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).task_ledger["b\uFFFD"], "w\uFFFD");
+
+    // result key: FFFD-keyed failure retries, re-claim, then the
+    // distinct lone key must 400 -- not deduplicate against the
+    // FFFD key and swallow the success
+    await post(h, "/api/claim", { worker: "w" });  // claims A
+    res = await post(h, "/api/message", { type: "result",
+      task_id: a.task.id, worker: "w", ok: false, error: "boom",
+      idempotency_key: "r\uFFFD" });
+    assert.equal(res.status, 200);
+    await post(h, "/api/claim", { worker: "w" });  // re-claims A
+    res = await post(h, "/api/message", { type: "result",
+      task_id: a.task.id, worker: "w", ok: true, result: "done",
+      idempotency_key: "r\uD800" });
+    assert.equal(res.status, 400);
+    let listed = await (await get(h, "/api/tasks?limit=200")).json();
+    assert.equal(listed.tasks.find(t => t.id === a.task.id).status,
+      "running");
+    // input_request key collision: 400, lease kept; corrected
+    // question normalizes
+    res = await post(h, "/api/message", { type: "input_required",
+      task_id: a.task.id, worker: "w",
+      input_request: { question: "q", "\uFFFD": 1, "\uD800": 2 } });
+    assert.equal(res.status, 400);
+    res = await post(h, "/api/message", { type: "result",
+      task_id: a.task.id, worker: "w", ok: true,
+      result: "ok\uD800\u{1F600}",
+      artifacts: [{ name: "r", url: "https://example.com/r",
+                    "\uFFFD": 1, "\uD800": 2 }],
+      idempotency_key: "r-final" });
+    assert.equal(res.status, 400);  // artifacts object collision
+    res = await post(h, "/api/message", { type: "result",
+      task_id: a.task.id, worker: "w", ok: true,
+      result: "ok\uD800\u{1F600}", idempotency_key: "r-final" });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).status, "done");
+    listed = await (await get(h, "/api/tasks?limit=200")).json();
+    assert.equal(listed.tasks.find(t => t.id === a.task.id).result,
+      "ok\uFFFD\u{1F600}");
+    // notification carried the normalized text, valid pair
+    // intact, no lone-surrogate JSON escape on the wire
+    assert.equal(sent.length, 1);
+    assert.equal(JSON.parse(sent[0]).body, "ok\uFFFD\u{1F600}");
+    assert.ok(!sent[0].includes("\\ud800"));
+    // same ordinary result key still replays as deduplicated
+    res = await post(h, "/api/message", { type: "result",
+      task_id: a.task.id, worker: "w", ok: true, result: "again",
+      idempotency_key: "r-final" });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).deduplicated, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("9000 lone surrogates meter as U+FFFD; over-limit still 422",
+  async () => {
+  const h = hub();
+  const mk = async (title) => {
+    const t = await (await post(h, "/api/tasks",
+      { title, prompt: "p" })).json();
+    await post(h, "/api/claim", { worker: "w" });
+    return t.task.id;
+  };
+  // 9000 replacement characters serialize to ~27 KB, under the
+  // 50 KB cap on both hubs (raw \udXXX escapes would be ~54 KB)
+  const id1 = await mk("big-ok");
+  let res = await post(h, "/api/message", { type: "result",
+    task_id: id1, worker: "w", ok: true,
+    result: "\uD800".repeat(9000), idempotency_key: "big-1" });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).status, "done");
+  const listed = await (await get(h, "/api/tasks")).json();
+  assert.equal(listed.tasks.find(t => t.id === id1).result,
+    "\uFFFD".repeat(9000));
+  // genuinely over the cap after normalization: still refused,
+  // lease and key retained for a corrected resubmission
+  const id2 = await mk("big-over");
+  res = await post(h, "/api/message", { type: "result",
+    task_id: id2, worker: "w", ok: true,
+    result: "\uD800".repeat(17000), idempotency_key: "big-2" });
+  assert.equal(res.status, 422);
+  res = await post(h, "/api/message", { type: "result",
+    task_id: id2, worker: "w", ok: true, result: "small",
+    idempotency_key: "big-2" });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).status, "done");
+});
+
+test("legacy stored lone surrogates notify as U+FFFD", async () => {
+  const store = new Map([["tasks", [
+    baseTask({ id: "old", status: "done", finished_at: 2000,
+      title: "t\uDC00", claimed_by: "w", result: "ok\uD800",
+      notified: false }),
+  ]]]);
+  const h = hubOfStore(store,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  const origFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push(init.body);
+    return new Response("ok");
+  };
+  try {
+    const retry = await (await post(h,
+      "/api/maintenance/retry-notifications", {})).json();
+    assert.deepEqual(retry.delivered, ["old"]);
+    assert.equal(sent.length, 1);
+    const payload = JSON.parse(sent[0]);
+    assert.equal(payload.title, "t\uFFFD");
+    assert.equal(payload.body, "ok\uFFFD");
+    assert.ok(!sent[0].includes("\\ud800"));
+    assert.ok(!sent[0].includes("\\udc00"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("non-string idempotency_key: 400 before normalization", async () => {
+  const h = hub();
+  // create: array/object/number/boolean refused, nothing stored
+  for (const bad of [["k\uD800"], { k: 1 }, 42, true]) {
+    const res = await post(h, "/api/tasks",
+      { title: "X", prompt: "p", idempotency_key: bad });
+    assert.equal(res.status, 400, JSON.stringify(bad));
+    assert.match((await res.json()).error, /must be a string/);
+  }
+  assert.equal((await (await get(h, "/api/tasks")).json()).total, 0);
+  // missing / null / valid string keep working
+  const a = await (await post(h, "/api/tasks",
+    { title: "A", prompt: "p", idempotency_key: null })).json();
+  assert.equal((await post(h, "/api/tasks",
+    { title: "B", prompt: "p" })).status, 201);
+  // result: a failed result under the U+FFFD key, re-claim, then
+  // the array spelling must 400 -- never normalize+coerce into
+  // the FFFD key and deduplicate the success away
+  await post(h, "/api/claim", { worker: "w" });  // claims A
+  let res = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: false, error: "boom",
+    idempotency_key: "res\uFFFD" });
+  assert.equal(res.status, 200);
+  await post(h, "/api/claim", { worker: "w" });  // re-claims A
+  for (const bad of [["res\uD800"], { k: "res" }, 7, false]) {
+    res = await post(h, "/api/message", { type: "result",
+      task_id: a.task.id, worker: "w", ok: true, result: "done",
+      idempotency_key: bad });
+    assert.equal(res.status, 400, JSON.stringify(bad));
+    assert.equal(h.store.get("tasks")
+      .find(t => t.id === a.task.id).status, "running");
+  }
+  res = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "done",
+    idempotency_key: "res-final" });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).status, "done");
+  // null / missing result keys: no dedup, result applies
+  const b = (await (await get(h, "/api/tasks?limit=200")).json())
+    .tasks.find(t => t.title === "B");
+  await post(h, "/api/claim", { worker: "w" });
+  res = await post(h, "/api/message", { type: "result",
+    task_id: b.id, worker: "w", ok: true, result: "ok",
+    idempotency_key: null });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).status, "done");
+});
+
+test("result idempotency_key cap counts code points", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks",
+    { title: "A", prompt: "p" })).json();
+  await post(h, "/api/claim", { worker: "w" });
+  // 257 code points: refused, lease kept
+  let res = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "done",
+    idempotency_key: "\u{1F600}".repeat(257) });
+  assert.equal(res.status, 400);
+  assert.equal(h.store.get("tasks")[0].status, "running");
+  // 129 non-BMP characters = 258 UTF-16 units, 129 code points: ok
+  const key = "\u{1F600}".repeat(129);
+  res = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "done",
+    idempotency_key: key });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).status, "done");
+  res = await post(h, "/api/message", { type: "result",
+    task_id: a.task.id, worker: "w", ok: true, result: "again",
+    idempotency_key: key });
+  assert.equal((await res.json()).deduplicated, true);
+});
+
+test("claim metering is read-only: missing/corrupt parent payload",
+  async () => {
+  // missing, corrupt-object and null-typed parent records: the
+  // dependent is skipped, the unrelated task claims, and the
+  // parent's split marker (and corrupt record) survives the
+  // claim commit for the rollback precheck to still report
+  for (const rec of [undefined, {}, { result: null, error: "",
+                       artifacts: [] }, "junk"]) {
+    const store = new Map([["tasks", [
+      spilledDone("parent"),
+      baseTask({ id: "child", depends_on: ["parent"],
+        priority: 10 }),
+      baseTask({ id: "solo", priority: 1 }),
+    ]]]);
+    if (rec !== undefined) store.set("task-payload:parent", rec);
+    const h = hubOfStore(store);
+    const claim = await post(h, "/api/claim", { worker: "w" });
+    assert.equal(claim.status, 200, JSON.stringify(rec));
+    assert.equal((await claim.json()).task.id, "solo");
+    const tasks = store.get("tasks");
+    assert.equal(tasks.find(t => t.id === "child").status,
+      "pending");
+    assert.equal(tasks.find(t => t.id === "parent")
+      ._spilled_payload_v1, true);
+    if (rec !== undefined)
+      assert.deepEqual(store.get("task-payload:parent"), rec);
+    // direct claim of the blocked child: explicit 409, no lease,
+    // marker still preserved
+    const direct = await post(h, "/api/message", { type: "claim",
+      task_id: "child", worker: "w2" });
+    assert.equal(direct.status, 409, JSON.stringify(rec));
+    const directBody = await direct.json();
+    assert.equal(directBody.code, "payload_missing");
+    assert.equal(directBody.upstream_task_id, "parent");
+    assert.equal("claim_id" in directBody, false);
+    assert.equal(store.get("tasks")
+      .find(t => t.id === "child").status, "pending");
+    assert.equal(store.get("tasks").find(t => t.id === "parent")
+      ._spilled_payload_v1, true);
+    // rollback precheck still sees the missing/corrupt record
+    const report = await (await post(h,
+      "/api/maintenance/rollback-payloads", {})).json();
+    assert.deepEqual(report.missing_payload_ids, ["parent"]);
+  }
+  // only the blocked candidate exists: ordinary claim is the
+  // explicit 409, not a silent 204, and stores no lease
+  let store = new Map([["tasks", [
+    spilledDone("parent"),
+    baseTask({ id: "child", depends_on: ["parent"] }),
+  ]]]);
+  let h = hubOfStore(store);
+  let res = await post(h, "/api/claim", { worker: "w" });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).code, "payload_missing");
+  assert.equal(store.get("tasks")
+    .find(t => t.id === "child").status, "pending");
+  assert.equal(store.get("tasks").find(t => t.id === "parent")
+    ._spilled_payload_v1, true);
+  // a complete EMPTY parent payload claims normally
+  store = new Map([
+    ["tasks", [spilledDone("parent"),
+      baseTask({ id: "child", depends_on: ["parent"] })]],
+    ["task-payload:parent", { result: "", error: "",
+      artifacts: [] }],
+  ]);
+  h = hubOfStore(store);
+  res = await post(h, "/api/claim", { worker: "w" });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.task.id, "child");
+  assert.equal(body.upstream_results.parent.result, "");
+  assert.deepEqual(body.upstream_results.parent.artifacts, []);
+  assert.equal(store.get("tasks").find(t => t.id === "parent")
+    ._spilled_payload_v1, true);
+});
+
+test("split payload result/error may be any JSON value", async () => {
+  // submission accepts any JSON result/error and stores it
+  // verbatim, so a split record holding one is legitimate:
+  // readable, exportable, claimable as upstream and
+  // convertible -- never reclassified corrupt by the read rule
+  for (const rec of [
+      { result: { answer: "ok" }, error: "",
+        artifacts: [{ name: "r", url: "https://example.com/r" }] },
+      { result: 0, error: false, artifacts: [] },
+      { result: ["a", 1], error: { code: "x" }, artifacts: [] },
+      { result: true, error: 42, artifacts: [] }]) {
+    const store = new Map([
+      ["tasks", [spilledDone("parent"),
+        baseTask({ id: "child", depends_on: ["parent"] })]],
+      ["task-payload:parent", rec],
+    ]);
+    const h = hubOfStore(store);
+    const exported = await (await get(h, "/api/export.md")).text();
+    assert.match(exported, /\(parent\)/, JSON.stringify(rec));
+    const claim = await post(h, "/api/claim", { worker: "w" });
+    assert.equal(claim.status, 200, JSON.stringify(rec));
+    const claimBody = await claim.json();
+    assert.equal(claimBody.task.id, "child");
+    assert.deepEqual(claimBody.upstream_results.parent.result,
+      rec.result);
+    assert.deepEqual(claimBody.upstream_results.parent.artifacts,
+      rec.artifacts);
+    const listed = await (await get(h, "/api/tasks")).json();
+    assert.deepEqual(
+      listed.tasks.find(t => t.id === "parent").result, rec.result);
+    assert.deepEqual(
+      listed.tasks.find(t => t.id === "parent").error, rec.error);
+    let report = await (await post(h,
+      "/api/maintenance/rollback-payloads", {})).json();
+    assert.equal(report.convertible, true, JSON.stringify(rec));
+    assert.deepEqual(report.corrupt_payload_ids, []);
+    assert.deepEqual(report.missing_payload_ids, []);
+    const converted = await post(h,
+      "/api/maintenance/rollback-payloads", { convert: true });
+    assert.equal(converted.status, 200, JSON.stringify(rec));
+    report = await converted.json();
+    assert.equal(report.safe_to_rollback, true);
+    const parent = store.get("tasks").find(t => t.id === "parent");
+    assert.deepEqual(parent.result, rec.result);
+    assert.deepEqual(parent.error, rec.error);
+    assert.equal("_spilled_payload_v1" in parent, false);
+    assert.equal(store.has("task-payload:parent"), false);
+  }
+  // new submissions are not tightened either: object result
+  // and object error are accepted and stored verbatim
+  const h = hub();
+  let task = await (await post(h, "/api/tasks",
+    { title: "A", prompt: "p" })).json();
+  let claim = await (await post(h, "/api/claim",
+    { worker: "w" })).json();
+  let res = await post(h, "/api/message", { type: "result",
+    task_id: task.task.id, worker: "w",
+    claim_id: claim.task.claim_id, ok: true,
+    result: { answer: "ok" } });
+  assert.equal(res.status, 200);
+  assert.deepEqual(h.store.get("tasks")[0].result,
+    { answer: "ok" });
+  task = await (await post(h, "/api/tasks",
+    { title: "B", prompt: "p" })).json();
+  claim = await (await post(h, "/api/claim",
+    { worker: "w" })).json();
+  res = await post(h, "/api/message", { type: "result",
+    task_id: task.task.id, worker: "w",
+    claim_id: claim.task.claim_id, ok: false,
+    error: { code: "boom" } });
+  assert.equal(res.status, 200);
+  assert.deepEqual(
+    h.store.get("tasks").find(t => t.id === task.task.id).error,
+    { code: "boom" });
+  // notification summary renders an object result as JSON,
+  // not as an empty body
+  const store = new Map([
+    ["tasks", [spilledDone("done1", { notified: false,
+      claimed_by: "w" })]],
+    ["task-payload:done1", { result: { answer: "ok" }, error: "",
+      artifacts: [] }],
+  ]);
+  const h2 = hubOfStore(store,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  const origFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response("ok");
+  };
+  try {
+    const retry = await (await post(h2,
+      "/api/maintenance/retry-notifications", {})).json();
+    assert.deepEqual(retry.delivered, ["done1"]);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].body, '{"answer":"ok"}');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("failure error: non-finite number defaults, structured kept",
+  async () => {
+  // Python parity: JSON 1e400 is a non-finite float there and
+  // normalizes to None before the "worker failed" default is
+  // chosen; here it parses to Infinity and must take the same
+  // default instead of storing Infinity (which task lists
+  // would encode as null). Finite non-zero numbers and the
+  // structured [] / {} are kept verbatim; 0 defaults.
+  const seed = () => {
+    const store = new Map([["tasks", [
+      baseTask({ id: "run", status: "running", claimed_by: "w",
+                 claim_id: "c1",
+                 heartbeat_at: Date.now() / 1000 })]]]);
+    return { store, h: hubOfStore(store) };
+  };
+  for (const raw of ["1e400", "-1e400"]) {
+    const { store, h } = seed();
+    const res = await h.fetch(new Request(
+      "https://localhost/api/message", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: `{"type":"result","task_id":"run","worker":"w",` +
+          `"claim_id":"c1","ok":false,"error":${raw}}` }));
+    assert.equal(res.status, 200, raw);
+    assert.equal(store.get("tasks")[0].error, "worker failed");
+    const listed = await (await get(h, "/api/tasks")).json();
+    assert.equal(listed.tasks[0].error, "worker failed");
+  }
+  for (const [error, stored] of [
+      [0, "worker failed"], [42, 42], [[], []], [{}, {}]]) {
+    const { store, h } = seed();
+    const res = await post(h, "/api/message", { type: "result",
+      task_id: "run", worker: "w", claim_id: "c1", ok: false,
+      error });
+    assert.equal(res.status, 200, JSON.stringify(error));
+    assert.deepEqual(store.get("tasks")[0].error, stored);
+  }
+});
+
+test("own corrupt split payload: claim skips/refuses, no lease",
+  async () => {
+  // the pending candidate's OWN record is missing/corrupt:
+  // ordinary claim skips it for an unrelated task, direct
+  // claim refuses it outright, and the marker + record survive
+  // for the rollback precheck either way
+  for (const rec of [undefined, {},
+      { result: null, error: "", artifacts: [] },
+      { result: "r", error: "", artifacts: "nope" }]) {
+    const store = new Map([["tasks", [
+      baseTask({ id: "bad", priority: 10,
+        _spilled_payload_v1: true }),
+      baseTask({ id: "solo", priority: 1 }),
+    ]]]);
+    if (rec !== undefined) store.set("task-payload:bad", rec);
+    const h = hubOfStore(store);
+    const claim = await post(h, "/api/claim", { worker: "w" });
+    assert.equal(claim.status, 200, JSON.stringify(rec));
+    assert.equal((await claim.json()).task.id, "solo");
+    let bad = store.get("tasks").find(t => t.id === "bad");
+    assert.equal(bad.status, "pending");
+    assert.equal(bad.claimed_by, "");
+    assert.equal(bad.claim_id, "");
+    assert.equal(bad._spilled_payload_v1, true);
+    if (rec !== undefined)
+      assert.deepEqual(store.get("task-payload:bad"), rec);
+    const direct = await post(h, "/api/message", { type: "claim",
+      task_id: "bad", worker: "w2" });
+    assert.equal(direct.status, 409, JSON.stringify(rec));
+    const directBody = await direct.json();
+    assert.equal(directBody.code, "payload_missing");
+    assert.equal(directBody.task_id, "bad");
+    assert.equal("claim_id" in directBody, false);
+    assert.equal("upstream_task_id" in directBody, false);
+    bad = store.get("tasks").find(t => t.id === "bad");
+    assert.equal(bad.status, "pending");
+    assert.equal(bad.claimed_by, "");
+    assert.equal(bad._spilled_payload_v1, true);
+    if (rec !== undefined)
+      assert.deepEqual(store.get("task-payload:bad"), rec);
+    const report = await (await post(h,
+      "/api/maintenance/rollback-payloads", {})).json();
+    assert.deepEqual(report.missing_payload_ids, ["bad"]);
+    assert.deepEqual(report.corrupt_payload_ids,
+      rec === undefined ? [] : ["bad"]);
+  }
+  // every candidate blocked by its own payload: explicit 409,
+  // not a silent 204, and no lease/card is stored
+  let store = new Map([
+    ["tasks", [baseTask({ id: "bad", _spilled_payload_v1: true })]],
+    ["task-payload:bad", {}],
+  ]);
+  let h = hubOfStore(store);
+  let res = await post(h, "/api/claim", { worker: "w" });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).code, "payload_missing");
+  assert.equal(store.get("tasks")[0].status, "pending");
+  assert.equal(store.get("tasks")[0].claimed_by, "");
+  assert.equal(store.get("tasks")[0]._spilled_payload_v1, true);
+  assert.deepEqual(store.get("task-payload:bad"), {});
+  // a complete EMPTY own payload claims normally, both ways
+  for (const direct of [false, true]) {
+    store = new Map([
+      ["tasks", [baseTask({ id: "empty",
+        _spilled_payload_v1: true })]],
+      ["task-payload:empty", { result: "", error: "",
+        artifacts: [{ name: "r", url: "https://example.com/r" }] }],
+    ]);
+    h = hubOfStore(store);
+    res = direct
+      ? await post(h, "/api/message", { type: "claim",
+          task_id: "empty", worker: "w" })
+      : await post(h, "/api/claim", { worker: "w" });
+    assert.equal(res.status, 200, `direct=${direct}`);
+    const body = await res.json();
+    if (direct) assert.ok(body.claim_id);
+    else {
+      assert.equal(body.task.id, "empty");
+      assert.deepEqual(body.task.artifacts,
+        [{ name: "r", url: "https://example.com/r" }]);
+    }
+    const stored = store.get("tasks")[0];
+    assert.equal(stored.status, "running");
+    assert.equal(stored._spilled_payload_v1, true);
+    assert.deepEqual(store.get("task-payload:empty").artifacts,
+      [{ name: "r", url: "https://example.com/r" }]);
+  }
+  // a fresh result on a running task whose own payload is
+  // corrupt is refused before it can be stripped away by the
+  // commit: lease kept, idempotency key not consumed
+  store = new Map([
+    ["tasks", [baseTask({ id: "run", status: "running",
+      claimed_by: "w", claim_id: "c1",
+      heartbeat_at: Date.now() / 1000,
+      _spilled_payload_v1: true })]],
+    ["task-payload:run", {}],
+  ]);
+  h = hubOfStore(store);
+  res = await post(h, "/api/message", { type: "result",
+    task_id: "run", worker: "w", claim_id: "c1", ok: true,
+    result: "done", idempotency_key: "own-corrupt-1" });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).code, "payload_missing");
+  assert.equal(store.get("tasks")[0].status, "running");
+  assert.equal(store.get("tasks")[0]._spilled_payload_v1, true);
+  assert.deepEqual(store.get("task-payload:run"), {});
+  assert.deepEqual([...store.keys()].filter(k =>
+    k.startsWith("processed")), []);
+});
+
+test("notification retry skips corrupt split payload, stays pending",
+  async () => {
+  // daily resend over a missing/corrupt split body: no empty
+  // summary is sent, nothing is recorded delivered, the task
+  // stays pending with marker + record preserved, and an
+  // unrelated pending notification still delivers
+  for (const rec of [undefined, {}]) {
+    const store = new Map([["tasks", [
+      spilledDone("bad", { notified: false, claimed_by: "w",
+        finished_at: 1000 }),
+      baseTask({ id: "ok", status: "done", result: "ok",
+        notified: false, claimed_by: "w", finished_at: 2000 }),
+    ]]]);
+    if (rec !== undefined) store.set("task-payload:bad", rec);
+    const h = hubOfStore(store,
+      { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    const origFetch = globalThis.fetch;
+    const sent = [];
+    globalThis.fetch = async (url, init) => {
+      sent.push(JSON.parse(init.body).task_id);
+      return new Response("ok");
+    };
+    try {
+      let retry = await (await post(h,
+        "/api/maintenance/retry-notifications", {})).json();
+      assert.deepEqual(retry.delivered, ["ok"]);
+      assert.deepEqual(retry.retried, ["ok"]);
+      assert.deepEqual(retry.failed, []);
+      assert.deepEqual(retry.skipped, { bad: "payload_missing" });
+      assert.equal(retry.pending_count, 1);
+      assert.deepEqual(sent, ["ok"]);
+      assert.equal(store.has("notified:bad"), false);
+      const bad = store.get("tasks").find(t => t.id === "bad");
+      assert.equal(bad.notified, false);
+      assert.equal(bad._spilled_payload_v1, true);
+      if (rec !== undefined)
+        assert.deepEqual(store.get("task-payload:bad"), rec);
+      // explicit retry reports the same skip, still no send
+      retry = await (await post(h,
+        "/api/maintenance/retry-notifications",
+        { task_ids: ["bad"] })).json();
+      assert.deepEqual(retry.delivered, []);
+      assert.deepEqual(retry.skipped, { bad: "payload_missing" });
+      assert.equal(retry.pending_count, 1);
+      assert.deepEqual(sent, ["ok"]);
+      const report = await (await post(h,
+        "/api/maintenance/rollback-payloads", {})).json();
+      assert.deepEqual(report.missing_payload_ids, ["bad"]);
+      assert.deepEqual(report.corrupt_payload_ids,
+        rec === undefined ? [] : ["bad"]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+  // a complete EMPTY payload is a legitimately empty summary:
+  // it sends and settles delivered
+  let store = new Map([
+    ["tasks", [spilledDone("empty", { notified: false,
+      claimed_by: "w" })]],
+    ["task-payload:empty", { result: "", error: "",
+      artifacts: [] }],
+  ]);
+  let h = hubOfStore(store,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  const origFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response("ok");
+  };
+  try {
+    const retry = await (await post(h,
+      "/api/maintenance/retry-notifications", {})).json();
+    assert.deepEqual(retry.delivered, ["empty"]);
+    assert.equal(retry.pending_count, 0);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].body, "");
+    assert.equal(store.has("notified:empty"), true);
+    // executor replay resend is guarded the same way: corrupt
+    // split body, no empty summary, no delivered record
+    store = new Map([
+      ["tasks", [spilledDone("term", { notified: false,
+        claimed_by: "w", notification_recovery_pending: true })]],
+      ["task-payload:term", {}],
+    ]);
+    h = hubOfStore(store,
+      { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    const replay = await post(h, "/api/message", { type: "result",
+      task_id: "term", worker: "w", ok: true, result: "x" });
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).deduplicated, true);
+    assert.equal(sent.length, 1);  // nothing more was sent
+    assert.equal(store.has("notified:term"), false);
+    assert.equal(store.get("tasks")[0]._spilled_payload_v1, true);
+    assert.deepEqual(store.get("task-payload:term"), {});
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("capability labels normalize before the identity ceiling",
+  async () => {
+  const OWNER = "owner-token-0123456789abcdef012345";
+  const TOK = "worker-token-0123456789abcdef01234";
+  const bearer = (tok) => ({ authorization: `Bearer ${tok}` });
+  // ceiling U+FFFD, declaration lone surrogate: same label
+  let h = hub({ COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({ "muse-2":
+      { token: TOK, capabilities: ["cap\uFFFD"] } }) });
+  let task = await (await post(h, "/api/tasks",
+    { title: "A", prompt: "p",
+      required_capabilities: ["cap\uFFFD"] },
+    bearer(OWNER))).json();
+  // explicit empty declaration: real declaration, no fallback
+  let res = await post(h, "/api/claim",
+    { worker: "muse-2", capabilities: [] }, bearer(TOK));
+  assert.equal(res.status, 204);
+  res = await post(h, "/api/claim",
+    { worker: "muse-2", capabilities: ["cap\uD800"] },
+    bearer(TOK));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, task.task.id);
+  // ceiling lone surrogate in config, declaration U+FFFD
+  h = hub({ COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({ "muse-2":
+      { token: TOK, capabilities: ["cap\uD800"] } }) });
+  task = await (await post(h, "/api/tasks",
+    { title: "B", prompt: "p",
+      required_capabilities: ["cap\uD800"] },
+    bearer(OWNER))).json();
+  // registration declaration normalizes onto the card too
+  res = await post(h, "/api/workers",
+    { worker: "muse-2", capabilities: ["cap\uD800"] },
+    bearer(TOK));
+  assert.equal(res.status, 201);
+  assert.deepEqual((await res.json()).capabilities, ["cap\uFFFD"]);
+  res = await post(h, "/api/claim",
+    { worker: "muse-2", capabilities: ["cap\uFFFD"] },
+    bearer(TOK));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, task.task.id);
+});
+
+test("direct claim refusal never returns the existing claim_id",
+  async () => {
+  const OWNER = "owner-token-0123456789abcdef012345";
+  const TOK = "worker-token-0123456789abcdef01234";
+  const bearer = (tok) => ({ authorization: `Bearer ${tok}` });
+  // same-name current holder, but the ceiling does not cover
+  // the task's required capability: refused, no claim_id
+  const store = new Map([["tasks", [
+    baseTask({ id: "run", status: "running", claimed_by: "muse-2",
+      claim_id: "existing-claim-id", heartbeat_at: Date.now() / 1000,
+      required_capabilities: ["coding"] }),
+  ]]]);
+  const h = hubOfStore(store, { COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({ "muse-2":
+      { token: TOK, capabilities: ["review"] } }) });
+  let res = await post(h, "/api/message", { type: "claim",
+    task_id: "run", worker: "muse-2",
+    capabilities: ["coding"] }, bearer(TOK));
+  assert.equal(res.status, 200);
+  let body = await res.json();
+  assert.equal(body.status, "running");
+  assert.equal("claim_id" in body, false);
+  // live lease, declaration emptied by the ceiling filter:
+  // also refused without the claim_id; a covering declaration
+  // re-claims and returns the SAME claim_id (lease continues)
+  const h2 = hub({ COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({ "muse-2":
+      { token: TOK, capabilities: ["coding"] } }) });
+  const task = await (await post(h2, "/api/tasks",
+    { title: "A", prompt: "p", required_capabilities: ["coding"] },
+    bearer(OWNER))).json();
+  const claim = await (await post(h2, "/api/claim",
+    { worker: "muse-2", capabilities: ["coding"] },
+    bearer(TOK))).json();
+  const cid = claim.task.claim_id;
+  assert.ok(cid);
+  for (const caps of [[], ["other"]]) {
+    res = await post(h2, "/api/message", { type: "claim",
+      task_id: task.task.id, worker: "muse-2",
+      capabilities: caps }, bearer(TOK));
+    body = await res.json();
+    assert.equal(body.status, "running");
+    assert.equal("claim_id" in body, false, JSON.stringify(caps));
+  }
+  res = await post(h2, "/api/message", { type: "claim",
+    task_id: task.task.id, worker: "muse-2",
+    capabilities: ["coding"] }, bearer(TOK));
+  body = await res.json();
+  assert.equal(body.claim_id, cid);
+});
+
+test("legacy lone-surrogate required label blocks claiming",
+  async () => {
+  const OWNER = "owner-token-0123456789abcdef012345";
+  const TOK = "worker-token-0123456789abcdef01234";
+  const bearer = (tok) => ({ authorization: `Bearer ${tok}` });
+  // stored legacy task requires cap\uD800; the U+FFFD ceiling /
+  // declaration must not merge into it -- the normal U+FFFD
+  // task claims instead, the legacy label stays untouched
+  const store = new Map([["tasks", [
+    baseTask({ id: "legacy", priority: 10,
+      required_capabilities: ["cap\uD800"] }),
+    baseTask({ id: "normal", priority: 1,
+      required_capabilities: ["cap\uFFFD"] }),
+  ]]]);
+  const h = hubOfStore(store, { COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({ "muse-2":
+      { token: TOK, capabilities: ["cap\uFFFD"] } }) });
+  let res = await post(h, "/api/claim",
+    { worker: "muse-2", capabilities: ["cap\uD800"] },
+    bearer(TOK));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "normal");
+  assert.equal(store.get("tasks")
+    .find(t => t.id === "legacy").status, "pending");
+  assert.deepEqual(store.get("tasks")
+    .find(t => t.id === "legacy").required_capabilities,
+    ["cap\uD800"]);
+  // direct claim: refused, no claim_id, label preserved
+  res = await post(h, "/api/message", { type: "claim",
+    task_id: "legacy", worker: "muse-2",
+    capabilities: ["cap\uFFFD"] }, bearer(TOK));
+  const body = await res.json();
+  assert.equal(body.status, "pending");
+  assert.equal("claim_id" in body, false);
+  assert.deepEqual(store.get("tasks")
+    .find(t => t.id === "legacy").required_capabilities,
+    ["cap\uD800"]);
+  // shared mode, legacy card label: still unclaimable (204)
+  const store2 = new Map([
+    ["tasks", [baseTask({ id: "legacy",
+      required_capabilities: ["cap\uD800"] })]],
+    ["workers", { w: { name: "w",
+      capabilities: ["cap\uD800"], tools: [],
+      model_tier: "unknown", cost_level: "unknown",
+      max_concurrency: 1, last_seen: Date.now() / 1000,
+      tasks_done: 0, tasks_failed: 0 } }],
+  ]);
+  const h2 = hubOfStore(store2);
+  res = await post(h2, "/api/claim", { worker: "w" });
+  assert.equal(res.status, 204);
+  assert.equal(store2.get("tasks")[0].status, "pending");
+});
+
+test("stored legacy card label stays exact, never claims U+FFFD",
+  async () => {
+  // Python parity: a recovered worker card's lone-surrogate
+  // label is a distinct old identity. Loading, a caps-less
+  // refresh and both claim paths preserve it exactly -- it
+  // does not merge into (or match) the U+FFFD spelling -- while
+  // ordinary stored labels still match and a FRESH declaration
+  // of the lone spelling normalizes to U+FFFD and claims.
+  const nowSec = Date.now() / 1000;
+  const card = (name, capabilities) => ({ name, capabilities,
+    tools: [], model_tier: "unknown", cost_level: "unknown",
+    max_concurrency: 2, last_seen: nowSec,
+    tasks_done: 0, tasks_failed: 0 });
+  const store = new Map([
+    ["tasks", [
+      baseTask({ id: "fffd", priority: 10,
+        required_capabilities: ["cap\uFFFD"] }),
+      baseTask({ id: "coding", priority: 1,
+        required_capabilities: ["coding"] }),
+    ]],
+    ["workers", {
+      w: card("w", ["cap\uD800", " coding ", "coding"]),
+      // both spellings on one card stay two distinct labels
+      both: card("both",
+        ["cap\uD800", "cap\uFFFD", "cap\uD800"]),
+    }],
+  ]);
+  const h = hubOfStore(store);
+  // load: exact lone label, ordinary label stripped/deduped
+  let workers = (await (await get(h, "/api/workers")).json()).workers;
+  assert.deepEqual(workers.find(x => x.name === "w").capabilities,
+    ["cap\uD800", "coding"]);
+  assert.deepEqual(workers.find(x => x.name === "both").capabilities,
+    ["cap\uD800", "cap\uFFFD"]);
+  // caps-less refresh (new tools declaration normalizes) keeps
+  // the stored capability identity, in the reply and in storage
+  let res = await post(h, "/api/workers",
+    { worker: "w", tools: ["tool\uD800"] });
+  assert.equal(res.status, 201);
+  let body = await res.json();
+  assert.deepEqual(body.capabilities, ["cap\uD800", "coding"]);
+  assert.deepEqual(body.tools, ["tool\uFFFD"]);
+  assert.deepEqual(store.get("workers").w.capabilities,
+    ["cap\uD800", "coding"]);
+  assert.deepEqual(store.get("workers").both.capabilities,
+    ["cap\uD800", "cap\uFFFD"]);
+  // claim-next on the stored card: skips the U+FFFD task (the
+  // lone label does not match it), claims the ordinary one
+  res = await post(h, "/api/claim", { worker: "w" });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "coding");
+  assert.equal(store.get("tasks")
+    .find(t => t.id === "fffd").status, "pending");
+  assert.deepEqual(store.get("workers").w.capabilities,
+    ["cap\uD800", "coding"]);
+  // direct claim on the stored card: refused, no claim_id,
+  // exact label still stored afterwards
+  res = await post(h, "/api/message",
+    { type: "claim", task_id: "fffd", worker: "w" });
+  body = await res.json();
+  assert.equal(body.status, "pending");
+  assert.equal("claim_id" in body, false);
+  assert.deepEqual(store.get("workers").w.capabilities,
+    ["cap\uD800", "coding"]);
+  // fresh declaration of the lone spelling is new: it
+  // normalizes to U+FFFD, rewrites the card, and claims
+  res = await post(h, "/api/claim",
+    { worker: "w", capabilities: ["cap\uD800"] });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "fffd");
+  assert.deepEqual(store.get("workers").w.capabilities,
+    ["cap\uFFFD"]);
+});
+
+test("identity ceiling still claims U+FFFD over a legacy card",
+  async () => {
+  // The ceiling is configuration, not stored card state: it
+  // normalizes first, and an absent declaration takes the
+  // ceiling list -- the old lone-surrogate card underneath
+  // does not block the U+FFFD task the ceiling grants.
+  const OWNER = "owner-token-0123456789abcdef012345";
+  const TOK = "worker-token-0123456789abcdef01234";
+  const bearer = (tok) => ({ authorization: `Bearer ${tok}` });
+  const store = new Map([
+    ["tasks", [baseTask({ id: "fffd",
+      required_capabilities: ["cap\uFFFD"] })]],
+    ["workers", { "muse-2": { name: "muse-2",
+      capabilities: ["cap\uD800"], tools: [],
+      model_tier: "unknown", cost_level: "unknown",
+      max_concurrency: 1, last_seen: Date.now() / 1000,
+      tasks_done: 0, tasks_failed: 0 } }],
+  ]);
+  const h = hubOfStore(store, { COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({ "muse-2":
+      { token: TOK, capabilities: ["cap\uD800"] } }) });
+  const res = await post(h, "/api/claim", {}, bearer(TOK));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "fffd");
+});
+
+test("quota yield ignores a legacy lone-surrogate card label",
+  async () => {
+  // A fresh high-quota worker whose STORED card holds only the
+  // lone spelling cannot claim the U+FFFD task, even under a
+  // U+FFFD identity ceiling (exact card ∩ normalized ceiling
+  // is empty) -- the low-quota worker must not yield to it.
+  const OWNER = "owner-token-0123456789abcdef012345";
+  const LOW = "low-token-0123456789abcdef0123456";
+  const HIGH = "high-token-0123456789abcdef012345";
+  const bearer = (tok) => ({ authorization: `Bearer ${tok}` });
+  const nowSec = Date.now() / 1000;
+  const card = (name, capabilities, pct) => ({ name, capabilities,
+    tools: [], model_tier: "unknown", cost_level: "unknown",
+    max_concurrency: 1, last_seen: nowSec,
+    tasks_done: 0, tasks_failed: 0,
+    weekly_free_quota_percent: pct, quota_reported_at: nowSec,
+    weekly_free_quota_resets_at: null });
+  const store = new Map([
+    ["tasks", [baseTask({ id: "fffd",
+      required_capabilities: ["cap\uFFFD"] })]],
+    ["workers", {
+      low: card("low", ["cap\uFFFD"], 10),
+      high: card("high", ["cap\uD800"], 90),
+    }],
+  ]);
+  const h = hubOfStore(store, { COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({
+      low: { token: LOW, capabilities: ["cap\uFFFD"] },
+      high: { token: HIGH, capabilities: ["cap\uFFFD"] } }) });
+  const res = await post(h, "/api/claim", {}, bearer(LOW));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "fffd");
+  assert.equal(store.get("tasks")[0].claimed_by, "low");
+  // the high worker's stored label was not merged by the scan
+  assert.deepEqual(store.get("workers").high.capabilities,
+    ["cap\uD800"]);
+});
+
+test("transition error kept in metadata when split payload is damaged",
+  async () => {
+  // Lease expiry (reap) and cancel cascade both rewrite `error`.
+  // With a missing/corrupt spilled record the split marker and
+  // the original record must survive, and the new error must
+  // still read back on later requests -- from task metadata,
+  // since persist strips a spilled task to inline empties and
+  // never rewrites the damaged record.
+  for (const rec of [undefined, {}]) {
+    const store = new Map([["tasks", [
+      baseTask({ id: "run", status: "running", claimed_by: "w",
+        claim_id: "c1", heartbeat_at: Date.now() / 1000 - 10000,
+        _spilled_payload_v1: true }),
+      baseTask({ id: "parent" }),
+      baseTask({ id: "child", depends_on: ["parent"],
+        _spilled_payload_v1: true }),
+      baseTask({ id: "grandchild", depends_on: ["child"],
+        _spilled_payload_v1: true }),
+    ]]]);
+    if (rec !== undefined) {
+      store.set("task-payload:run", rec);
+      store.set("task-payload:child", rec);
+    }
+    store.set("task-payload:grandchild", {});
+    const h = hubOfStore(store);
+    let listed = await (await get(h, "/api/tasks")).json();
+    let byId = Object.fromEntries(listed.tasks.map(t => [t.id, t]));
+    assert.equal(byId.run.status, "pending");
+    assert.equal(byId.run.error, "heartbeat expired, requeued");
+    let stored = Object.fromEntries(
+      store.get("tasks").map(t => [t.id, t]));
+    assert.equal(stored.run._spilled_payload_v1, true);
+    assert.equal(stored.run._transition_error_v1,
+      "heartbeat expired, requeued");
+    assert.equal(stored.run.error, "");  // storage form
+    if (rec === undefined)
+      assert.equal(store.has("task-payload:run"), false);
+    else assert.deepEqual(store.get("task-payload:run"), rec);
+    // a later read (fresh load from storage) still shows it,
+    // in the JSON tasks and the summary Markdown alike
+    const summary = await (await get(h, "/api/summary")).json();
+    assert.equal(summary.tasks.find(t => t.id === "run").error,
+      "heartbeat expired, requeued");
+    assert.match(summary.markdown, /heartbeat expired, requeued/);
+    // cancel cascades transitively over damaged payloads
+    assert.equal((await post(h, "/api/tasks/parent/cancel", {}))
+      .status, 200);
+    listed = await (await get(h, "/api/tasks")).json();
+    byId = Object.fromEntries(listed.tasks.map(t => [t.id, t]));
+    assert.equal(byId.child.status, "failed");
+    assert.equal(byId.child.error, "dependency parent failed");
+    assert.equal(byId.grandchild.status, "failed");
+    assert.equal(byId.grandchild.error, "dependency child failed");
+    stored = Object.fromEntries(store.get("tasks").map(t => [t.id, t]));
+    for (const [id, error] of [["child", "dependency parent failed"],
+        ["grandchild", "dependency child failed"]]) {
+      assert.equal(stored[id]._spilled_payload_v1, true);
+      assert.equal(stored[id]._transition_error_v1, error);
+      assert.equal(stored[id].cascade_failed, true);
+    }
+    if (rec === undefined)
+      assert.equal(store.has("task-payload:child"), false);
+    else assert.deepEqual(store.get("task-payload:child"), rec);
+    assert.deepEqual(store.get("task-payload:grandchild"), {});
+    // the rollback precheck still sees every damaged record
+    const report = await (await post(h,
+      "/api/maintenance/rollback-payloads", {})).json();
+    assert.deepEqual(report.missing_payload_ids,
+      ["run", "child", "grandchild"]);
+    assert.deepEqual(report.corrupt_payload_ids,
+      rec === undefined ? ["grandchild"]
+        : ["run", "child", "grandchild"]);
+    // archive + restore carry the metadata with the task
+    const archived = await (await post(h,
+      "/api/maintenance/archive",
+      { task_ids: ["child", "grandchild"] })).json();
+    assert.deepEqual([...archived.archived].sort(),
+      ["child", "grandchild"]);
+    assert.equal(store.get("archived:child")._transition_error_v1,
+      "dependency parent failed");
+    assert.equal(store.get("archived:child")._spilled_payload_v1,
+      true);
+    const restored = await (await post(h,
+      "/api/maintenance/unarchive",
+      { task_ids: ["child", "grandchild"] })).json();
+    assert.deepEqual([...restored.restored].sort(),
+      ["child", "grandchild"]);
+    listed = await (await get(h, "/api/tasks")).json();
+    byId = Object.fromEntries(listed.tasks.map(t => [t.id, t]));
+    assert.equal(byId.child.error, "dependency parent failed");
+    assert.equal(byId.grandchild.error, "dependency child failed");
+  }
+  // complete payload control: the error lands in the payload
+  // record itself, result/artifacts preserved, no metadata left
+  let store = new Map([
+    ["tasks", [
+      baseTask({ id: "run", status: "running", claimed_by: "w",
+        claim_id: "c1", heartbeat_at: Date.now() / 1000 - 10000,
+        _spilled_payload_v1: true }),
+      baseTask({ id: "parent" }),
+      baseTask({ id: "child", depends_on: ["parent"],
+        _spilled_payload_v1: true }),
+    ]],
+    ["task-payload:run", { result: "old-result", error: "older",
+      artifacts: [{ name: "r", url: "https://example.com/r" }] }],
+    ["task-payload:child", { result: "", error: "older",
+      artifacts: [] }],
+  ]);
+  let h = hubOfStore(store);
+  await get(h, "/api/tasks");  // reap
+  assert.equal(store.get("task-payload:run").error,
+    "heartbeat expired, requeued");
+  assert.equal(store.get("task-payload:run").result, "old-result");
+  assert.equal("_transition_error_v1" in
+    store.get("tasks").find(t => t.id === "run"), false);
+  await post(h, "/api/tasks/parent/cancel", {});
+  assert.equal(store.get("task-payload:child").error,
+    "dependency parent failed");
+  assert.equal("_transition_error_v1" in
+    store.get("tasks").find(t => t.id === "child"), false);
+  // payload repaired after the transition: claiming and then
+  // submitting a result supersedes and clears the metadata
+  store = new Map([
+    ["tasks", [baseTask({ id: "run", _spilled_payload_v1: true,
+      _transition_error_v1: "heartbeat expired, requeued" })]],
+    ["task-payload:run", {}],
+  ]);
+  h = hubOfStore(store);
+  store.set("task-payload:run",
+    { result: "", error: "older", artifacts: [] });
+  const claim = await (await post(h, "/api/claim",
+    { worker: "w" })).json();
+  assert.equal(claim.task.id, "run");
+  const done = await post(h, "/api/message", { type: "result",
+    task_id: "run", worker: "w", claim_id: claim.task.claim_id,
+    ok: true, result: "fresh" });
+  assert.equal(done.status, 200);
+  const listed = await (await get(h, "/api/tasks")).json();
+  assert.equal(listed.tasks[0].status, "done");
+  assert.equal(listed.tasks[0].result, "fresh");
+  assert.equal(listed.tasks[0].error, "");
+  assert.equal("_transition_error_v1" in store.get("tasks")[0],
+    false);
+});
+
+test("bare key spelling a scoped result key needs attribution",
+  async () => {
+  // Storage slot of a processed record (mirrors the worker's
+  // processedEntryKey derivation) so a legacy record can be
+  // seeded exactly where the scoped lookup will find it.
+  const processedSlot = (key) => {
+    if (/^[A-Za-z0-9._~-]{1,256}$/.test(key))
+      return "processed:" + key;
+    const bytes = new TextEncoder().encode(key);
+    const fnv = (seed) => {
+      let hash = seed;
+      for (const b of bytes) {
+        hash ^= BigInt(b);
+        hash = (hash * 1099511628211n) & ((1n << 64n) - 1n);
+      }
+      return hash.toString(16).padStart(16, "0");
+    };
+    return "processed:hash:" + fnv(14695981039346656037n) +
+      fnv(14695981039346656037n ^ 0x9e3779b97f4a7c15n);
+  };
+  const spelled = "run\0b\0k1";  // scoped internal key of k1
+  const running = () => baseTask({ id: "run", status: "running",
+    claimed_by: "b", claim_id: "claim-b",
+    heartbeat_at: Date.now() / 1000 });
+  // Old bare-key records in the scoped slot: unattributed, or
+  // attributed to another task/worker. None may deduplicate
+  // before the lease check -- the true holder's valid result
+  // applies normally and writes its own scoped record.
+  for (const legacy of [
+      { key: spelled, task_id: "run", ts: 1500 },
+      { key: spelled, task_id: "other", worker: "a", ts: 1500 },
+      { key: spelled, task_id: "run", worker: "a", ts: 1500 },
+      { key: spelled, task_id: "other", worker: "b", ts: 1500 }]) {
+    const store = new Map([["tasks", [running()]],
+      [processedSlot(spelled), legacy]]);
+    const h = hubOfStore(store);
+    const res = await post(h, "/api/message", { type: "result",
+      task_id: "run", worker: "b", claim_id: "claim-b",
+      ok: true, result: "b-result", idempotency_key: "k1" });
+    assert.equal(res.status, 200, JSON.stringify(legacy));
+    const out = await res.json();
+    assert.equal(out.deduplicated, false);
+    assert.equal(out.status, "done");
+    const listed = await (await get(h, "/api/tasks")).json();
+    assert.equal(listed.tasks[0].result, "b-result");
+    const record = store.get(processedSlot(spelled));
+    assert.equal(record.key, spelled);
+    assert.equal(record.task_id, "run");
+    assert.equal(record.worker, "b");
+    // replaying k1 now deduplicates through b's scoped record
+    const replay = await (await post(h, "/api/message",
+      { type: "result", task_id: "run", worker: "b", ok: true,
+        result: "b-result", idempotency_key: "k1" })).json();
+    assert.equal(replay.deduplicated, true);
+  }
+  // The lease holder's own name with a wrong or missing
+  // claim_id hits the seeded scoped slot (run\0b\0k1) and
+  // still gets the usual 409, never a deduplicated replay:
+  // the ambiguous old record must not bypass the lease check,
+  // and neither task nor record changes.
+  let legacy = { key: spelled, task_id: "run", ts: 1500 };
+  for (const claimId of ["wrong-claim", undefined]) {
+    const store0 = new Map([["tasks", [running()]],
+      [processedSlot(spelled), legacy]]);
+    const h0 = hubOfStore(store0);
+    const body = { type: "result", task_id: "run", worker: "b",
+      ok: true, result: "b-result", idempotency_key: "k1" };
+    if (claimId !== undefined) body.claim_id = claimId;
+    const res0 = await post(h0, "/api/message", body);
+    assert.equal(res0.status, 409, String(claimId));
+    assert.equal(store0.get("tasks")[0].status, "running");
+    assert.equal(store0.get("tasks")[0].claimed_by, "b");
+    assert.equal(store0.get("tasks")[0].claim_id, "claim-b");
+    assert.deepEqual(store0.get(processedSlot(spelled)), legacy);
+  }
+  // Control: the same slot with the correct claim_id applies
+  // the holder's result normally (not a deduplicated replay).
+  let store = new Map([["tasks", [running()]],
+    [processedSlot(spelled), legacy]]);
+  let h = hubOfStore(store);
+  let res = await post(h, "/api/message", { type: "result",
+    task_id: "run", worker: "b", claim_id: "claim-b", ok: true,
+    result: "b-result", idempotency_key: "k1" });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).deduplicated, false);
+  assert.equal(store.get("tasks")[0].status, "done");
+  assert.equal(store.get(processedSlot(spelled)).worker, "b");
+  // a record whose attribution matches this task+worker is
+  // indistinguishable from a genuine scoped record: attribution
+  // decides and the replay deduplicates, terminal or running
+  for (const task of [
+      baseTask({ id: "run", status: "done", result: "done",
+        claimed_by: "b", finished_at: 2000 }),
+      running()]) {
+    store = new Map([["tasks", [task]],
+      [processedSlot(spelled),
+       { key: spelled, task_id: "run", worker: "b", ts: 1500 }]]);
+    h = hubOfStore(store);
+    res = await post(h, "/api/message", { type: "result",
+      task_id: "run", worker: "b", claim_id: "claim-b",
+      ok: true, result: "again", idempotency_key: "k1" });
+    assert.equal(res.status, 200, task.status);
+    assert.equal((await res.json()).deduplicated, true);
+    assert.equal(store.get("tasks")[0].status, task.status);
+  }
+  // a verified legacy record for the inner key still migrates
+  // even when an ambiguous record occupies the scoped slot
+  store = new Map([
+    ["tasks", [baseTask({ id: "run", status: "done",
+      result: "done", claimed_by: "b", finished_at: 2000 })]],
+    [processedSlot(spelled), legacy],
+    ["processed:k1",
+     { key: "k1", task_id: "run", worker: "b", ts: 1500 }],
+  ]);
+  h = hubOfStore(store);
+  res = await post(h, "/api/message", { type: "result",
+    task_id: "run", worker: "b", ok: true, result: "done",
+    idempotency_key: "k1" });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).deduplicated, true);
+  assert.equal(store.get(processedSlot(spelled)).migrated_from,
+    "legacy_record");
+});
+
+test("rollback report inventories archived creation keys",
+  async () => {
+  // Pre-archive code deduplicates creation against the active
+  // set alone, so an archived task's creation key would
+  // duplicate on replay after rollback. The check/conversion
+  // report lists those tasks (never the raw keys) as a warning
+  // precondition; safe_to_rollback speaks to payloads and
+  // creation-key conflicts (none here), and conversion does
+  // not clear the warning -- restoring the listed task does.
+  const store = new Map([
+    ["tasks", [baseTask({ id: "active", status: "done",
+      finished_at: 2000, idempotency_key: "active-key" })]],
+    ["archived:old", spilledDone("old", { status: "failed",
+      idempotency_key: "create-old",
+      _transition_error_v1: "dependency parent failed" })],
+    ["task-payload:old", { result: "", error: "older",
+      artifacts: [] }],
+    ["archived:nokey", baseTask({ id: "nokey", status: "done",
+      finished_at: 2000 })],
+    ["archived_count", 2],
+  ]);
+  const h = hubOfStore(store);
+  let report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.archived_create_key_count, 1);
+  assert.deepEqual(report.archived_create_key_task_ids, ["old"]);
+  assert.equal(report.create_key_conflict_count, 0);
+  assert.deepEqual(report.create_key_conflicts, []);
+  assert.deepEqual(report.rollback_warnings,
+    ["archived_create_keys_present"]);
+  assert.equal(JSON.stringify(report).includes("create-old"),
+    false);
+  // conversion inlines the payload (materialising the
+  // transition error) and reaches payload-safe, but the
+  // archived creation key warning stands
+  report = await (await post(h,
+    "/api/maintenance/rollback-payloads",
+    { convert: true })).json();
+  assert.equal(report.converted, true);
+  assert.equal(report.safe_to_rollback, true);
+  assert.equal(report.archived_create_key_count, 1);
+  assert.deepEqual(report.archived_create_key_task_ids, ["old"]);
+  assert.deepEqual(report.rollback_warnings,
+    ["archived_create_keys_present"]);
+  assert.equal(store.get("archived:old").error,
+    "dependency parent failed");
+  assert.equal("_transition_error_v1" in store.get("archived:old"),
+    false);
+  assert.equal("_spilled_payload_v1" in store.get("archived:old"),
+    false);
+  assert.equal(store.get("archived:old").idempotency_key,
+    "create-old");
+  // restoring the listed task clears the precondition, and a
+  // creation replay then deduplicates against the active set
+  const restored = await (await post(h,
+    "/api/maintenance/unarchive", { task_ids: ["old"] })).json();
+  assert.deepEqual(restored.restored, ["old"]);
+  report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.archived_create_key_count, 0);
+  assert.deepEqual(report.archived_create_key_task_ids, []);
+  assert.deepEqual(report.rollback_warnings, []);
+  const replay = await post(h, "/api/tasks",
+    { title: "again", prompt: "p",
+      idempotency_key: "create-old" });
+  assert.equal(replay.status, 200);
+  const replayBody = await replay.json();
+  assert.equal(replayBody.deduplicated, true);
+  assert.equal(replayBody.task.id, "old");
+});
+
+test("rollback report flags same-key different-task conflicts",
+  async () => {
+  // Archived A (owner scope) and active B (another scope)
+  // carry the same bare creation key: pre-archive code builds
+  // its bare-key index from the active set alone, so the
+  // owner's replay would return B, not A. The other task is
+  // not an equivalent record -- the report names the conflict
+  // (ids only), holds safe_to_rollback=false, and conversion
+  // does not clear it. A merely-missing archived key is
+  // reported alongside, in its own list.
+  const store = new Map([
+    ["tasks", [baseTask({ id: "active-b", status: "done",
+      finished_at: 2000, created_by: "other-scope",
+      idempotency_key: "shared-create-key" })]],
+    ["archived:archived-a", spilledDone("archived-a", {
+      created_by: "owner",
+      idempotency_key: "shared-create-key" })],
+    ["task-payload:archived-a", { result: "a-result",
+      error: "", artifacts: [] }],
+    ["archived:missing-c", baseTask({ id: "missing-c",
+      status: "done", finished_at: 2000, created_by: "owner",
+      idempotency_key: "missing-create-key" })],
+    ["archived_count", 2],
+  ]);
+  const h = hubOfStore(store);
+  let report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.safe_to_rollback, false);
+  assert.equal(report.convertible, true);
+  assert.deepEqual(report.archived_create_key_task_ids,
+    ["missing-c"]);
+  assert.equal(report.create_key_conflict_count, 1);
+  assert.deepEqual(report.create_key_conflicts,
+    [{ archived_task_ids: ["archived-a"],
+       active_task_ids: ["active-b"] }]);
+  assert.deepEqual(report.create_key_conflict_task_ids,
+    ["archived-a", "active-b"]);
+  assert.deepEqual(report.rollback_warnings,
+    ["archived_create_keys_present",
+     "create_key_conflicts_present"]);
+  assert.ok(report.blockers
+    .includes("create_key_conflicts_present"));
+  assert.equal(JSON.stringify(report)
+    .includes("shared-create-key"), false);
+  assert.equal(JSON.stringify(report)
+    .includes("missing-create-key"), false);
+  // conversion inlines the payload but the conflict stands:
+  // still not safe to roll back until replays are paused or
+  // the conflict is resolved
+  report = await (await post(h,
+    "/api/maintenance/rollback-payloads",
+    { convert: true })).json();
+  assert.equal(report.converted, true);
+  assert.equal(report.safe_to_rollback, false);
+  assert.equal(report.create_key_conflict_count, 1);
+  assert.deepEqual(report.blockers,
+    ["create_key_conflicts_present"]);
+  assert.equal(store.get("archived:archived-a").result,
+    "a-result");
+  // restoring A alone does not resolve it: both carriers sit
+  // in the active set under the same bare key, still flagged
+  const restored = await (await post(h,
+    "/api/maintenance/unarchive",
+    { task_ids: ["archived-a"] })).json();
+  assert.deepEqual(restored.restored, ["archived-a"]);
+  report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.equal(report.safe_to_rollback, false);
+  assert.equal(report.create_key_conflict_count, 1);
+  assert.deepEqual(report.create_key_conflicts,
+    [{ archived_task_ids: [],
+       active_task_ids: ["active-b", "archived-a"] }]);
+});
+
+test("rollback report: conflict classes and pending notifications",
+  async () => {
+  // Unified classification (Python parity): archived_create_key_*
+  // is ONLY the conflict-free missing set (archived key, no
+  // active carrier); every distinct-carrier key -- archived/
+  // archived and active/active included -- is listed solely
+  // under create_key_conflict_* with safe_to_rollback=false.
+  // The same report enumerates pending_notification_task_ids
+  // read-only (owner-only, no lease reap), oldest first, so an
+  // operator can batch retry-notifications by explicit ids.
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const WORKER = "worker-token-0123456789abcdef0123";
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const worker = { authorization: `Bearer ${WORKER}` };
+  const done = (id, over = {}) => baseTask({ id, status: "done",
+    finished_at: 2000, notified: true, ...over });
+  const store = new Map([
+    ["tasks", [
+      // active/active conflict, no archived carrier at all
+      done("active-1", { idempotency_key: "active-pair-key" }),
+      done("active-2", { idempotency_key: "active-pair-key" }),
+      // pending notifications, oldest first
+      done("pending-new", { status: "failed",
+        finished_at: 2500, notified: false }),
+      done("pending-old", { finished_at: 1500,
+        notified: false }),
+      // cascade-settled owes nothing; with a recovery marker
+      // a notification really is owed and it is listed
+      done("cascade-settled", { status: "failed",
+        cascade_failed: true, notified: false }),
+      done("cascade-owed", { status: "failed",
+        finished_at: 1800, cascade_failed: true,
+        notified: false, notification_recovery_pending: true }),
+      // delivery record wins over a lagging snapshot flag
+      done("delivered-record", { notified: false }),
+      // not terminal / canceled: never pending
+      baseTask({ id: "still-running", status: "running",
+        claimed_by: "w", claim_id: "claim-w",
+        heartbeat_at: 1000, notified: false }),
+      done("canceled-one", { status: "canceled",
+        notified: false }),
+    ]],
+    ["notified:delivered-record",
+      { task_id: "delivered-record", ts: 2000 }],
+    // archived/archived conflict plus one missing archived key
+    ["archived:arch-1", done("arch-1",
+      { idempotency_key: "archived-pair-key" })],
+    ["archived:arch-2", done("arch-2",
+      { idempotency_key: "archived-pair-key" })],
+    ["archived:missing-1", done("missing-1",
+      { idempotency_key: "missing-only-key" })],
+    ["archived_count", 3],
+  ]);
+  const h = hubOfStore(store, { COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS:
+      JSON.stringify({ "muse-2": WORKER }) });
+  // owner-only: a worker identity cannot enumerate the list
+  assert.equal((await post(h,
+    "/api/maintenance/rollback-payloads", {}, worker)).status,
+    403);
+  const tasksBefore = JSON.stringify(store.get("tasks"));
+  const report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {}, owner)).json();
+  assert.equal(report.safe_to_rollback, false);
+  assert.deepEqual(report.blockers,
+    ["create_key_conflicts_present"]);
+  assert.deepEqual(report.archived_create_key_task_ids,
+    ["missing-1"]);
+  assert.equal(report.archived_create_key_count, 1);
+  assert.equal(report.create_key_conflict_count, 2);
+  assert.deepEqual(report.create_key_conflicts, [
+    { archived_task_ids: [],
+      active_task_ids: ["active-1", "active-2"] },
+    { archived_task_ids: ["arch-1", "arch-2"],
+      active_task_ids: [] },
+  ]);
+  assert.deepEqual(report.create_key_conflict_task_ids,
+    ["active-1", "active-2", "arch-1", "arch-2"]);
+  assert.deepEqual(report.rollback_warnings,
+    ["archived_create_keys_present",
+     "create_key_conflicts_present"]);
+  assert.deepEqual(report.pending_notification_task_ids,
+    ["pending-old", "cascade-owed", "pending-new"]);
+  for (const raw of ["active-pair-key", "archived-pair-key",
+                     "missing-only-key"])
+    assert.equal(JSON.stringify(report).includes(raw), false);
+  // read-only enumeration: the expired running lease was not
+  // reaped and nothing was written back
+  assert.equal(JSON.stringify(store.get("tasks")), tasksBefore);
+  assert.equal(store.get("tasks")
+    .find(t => t.id === "still-running").status, "running");
 });

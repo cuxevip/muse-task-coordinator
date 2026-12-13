@@ -34,6 +34,8 @@ import hashlib
 import json
 import math
 import re
+from .queue import (MAX_CONTEXT_CHARS, _js_string,
+                    normalize_lone_surrogates)
 
 # Keys a spec may carry that TaskQueue.add accepts directly.
 _TASK_KEYS = ("title", "prompt", "context", "priority", "artifacts",
@@ -47,7 +49,7 @@ def _spec(step, *, name, pattern, depends_on=(), extra_context=""):
         raise ValueError("each step needs a non-empty title")
     spec = {k: step[k] for k in _TASK_KEYS if k in step}
     spec.setdefault("prompt", step.get("prompt", ""))
-    ctx = str(spec.get("context") or "")
+    ctx = _js_string(spec.get("context") or "")
     note = f"[pattern:{pattern} step:{name}]"
     if step.get("output_key"):
         # Text convention only: no state slot is stored anywhere; the
@@ -58,6 +60,20 @@ def _spec(step, *, name, pattern, depends_on=(), extra_context=""):
     if extra_context:
         note += " " + extra_context
     spec["context"] = (ctx + "\n" + note).strip()
+    # The merged context (caller's context + pattern note, and for
+    # non-final maker-checker rounds the preserved acceptance
+    # criteria riding in the note) is judged by the queue's own
+    # creation cap HERE, at spec-build time: individually legal
+    # context/acceptance values can merge past it, and finding
+    # that out in enqueue() would leave the earlier specs (the
+    # maker) created with no checker and no id mapping returned.
+    # Length is judged on the stored form, as queue.add does
+    # (lone-surrogate normalization first: a valid pair is one
+    # character stored, however many code points it arrived as).
+    if len(normalize_lone_surrogates(spec["context"])) \
+            > MAX_CONTEXT_CHARS:
+        raise ValueError(
+            f"context exceeds {MAX_CONTEXT_CHARS} characters")
     spec["name"] = name
     spec["depends_on"] = list(depends_on)
     if step.get("output_key"):
@@ -162,11 +178,11 @@ def maker_checker(maker, checker, *, max_iterations=3, prefix="loop"):
                        "下一轮 maker 的依赖；不要用 ok=false 或 "
                        "acceptance_passed=false 表示否决。若裁决为通过，"
                        "编排者须及时取消尾部轮次。")
-            if criteria is not None and str(criteria).strip():
+            if criteria is not None and _js_string(criteria).strip():
                 verdict += ("\n原审查标准（acceptance，本轮仅作审查依据、"
-                            f"不作护栏）：{criteria}")
+                            f"不作护栏）：{_js_string(criteria)}")
         else:
-            if not str(c.get("acceptance") or "").strip():
+            if not _js_string(c.get("acceptance") or "").strip():
                 c["acceptance"] = ("逐条核对验收标准；通过才回 "
                                    "acceptance_passed=true（escalate 退出"
                                    "循环），不通过列明缺陷。")
@@ -281,8 +297,11 @@ def retry_delay(attempt, *, base=5.0, cap=300.0, retry_after=None, seed=""):
         return max(0.0, min(retry_after, cap))
     delay = min(cap, base * (2 ** min(attempt, 62)))
     if seed:
-        frac = int(hashlib.sha256(f"{seed}:{attempt}".encode()).hexdigest()[:8],
-                   16) / 0xFFFFFFFF
+        # surrogatepass: a seed carrying a lone surrogate hashes
+        # deterministically instead of raising UnicodeEncodeError.
+        frac = int(hashlib.sha256(
+            f"{seed}:{attempt}".encode("utf-8", "surrogatepass"))
+            .hexdigest()[:8], 16) / 0xFFFFFFFF
         delay *= 0.5 + frac  # 0.5x..1.5x, stable per task+attempt
     # Cap again after jitter: 1.5x of an already-capped delay would
     # otherwise exceed cap. min() after round() so rounding up cannot
@@ -374,8 +393,19 @@ def _idempotency_key(run_id, name):
     (and any separator/unicode inside either part) unambiguous, and
     the fixed-length hex digest stays within key length limits
     however long run_id/name are."""
-    payload = json.dumps([str(run_id), str(name)], ensure_ascii=False,
-                         separators=(",", ":")).encode("utf-8")
+    # ensure_ascii=False + surrogatepass: valid text keeps its
+    # existing UTF-8 digest, while a lone surrogate (or a valid
+    # pair spelled as two surrogate code points) encodes as its
+    # own bytes instead of crashing -- and instead of the
+    # ASCII-escaped form, which spelled an astral character and
+    # its surrogate-pair name identically, merging two distinct
+    # specs into one task whenever run_id carried a lone
+    # surrogate. The generated key is plain hex, so it never
+    # trips the queue's lone-surrogate key refusal.
+    payload = json.dumps([str(run_id), str(name)],
+                         ensure_ascii=False,
+                         separators=(",", ":")).encode(
+                             "utf-8", "surrogatepass")
     return "pattern-sha256:" + hashlib.sha256(payload).hexdigest()
 
 

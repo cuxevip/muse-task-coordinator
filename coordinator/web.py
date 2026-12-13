@@ -12,12 +12,16 @@ GET  /api/export.md Markdown summary download (board export button)
 POST /api/claim     {"worker":"name","capabilities":[..]} -> next ready task
                     whose required_capabilities the worker holds (or 204;
                     also 204 when the worker is at max_concurrency;
-                    upstream results over the 4 MiB envelope cap -> 413
-                    upstream_too_large, no lease saved)
+                    ready candidates whose upstream results exceed the
+                    4 MiB envelope cap are skipped in order, and only
+                    when every candidate this worker could take is
+                    oversize -> structured 413 {code,upstream_bytes
+                    (exact total),upstream_limit_bytes}, no lease saved)
 POST /api/message   protocol message (heartbeat/result/input_required,
                     artifacts, idempotency_key); guarded result -> 422,
                     result/input not from the claiming worker -> 409,
-                    direct claim over the upstream cap -> 413
+                    direct claim over the upstream cap -> same
+                    structured 413, no lease saved
 POST /api/tasks/{id}/approve  input_required -> pending, owner response
                     ({"response":..} or the body itself) appended to context
 POST /api/tasks/{id}/cancel   non-terminal -> canceled, dependents fail
@@ -29,6 +33,11 @@ POST /api/maintenance/archive   owner-only: archive terminal tasks out of
                     or {"task_ids":[..]}); depended-on and
                     notification-pending tasks are never archived,
                     idempotency records stay live, creation works again
+POST /api/maintenance/rollback-payloads owner-only: rollback
+                    precheck (Worker route/report shape): archived
+                    tasks still carrying a creation idempotency key
+                    no active task carries would duplicate on replay
+                    under pre-archive code; ids+count only, no keys
 POST /api/maintenance/unarchive owner-only: restore archived tasks
                     ({"task_ids":[..]}), quota- and dependency-bound;
                     an archived cycle restores whole in one batch
@@ -67,13 +76,18 @@ from . import __version__
 from .protocol import (task_envelope, apply_message_outcome,
                        ResultRejected, InvalidTransition, contains_secret,
                        normalize_input_request, is_legacy_result_replay,
+                       is_scoped_result_replay,
                        is_terminal_notification_recovery)
 from .identity import parse_worker_tokens, check_token_strength, valid_worker_name
 from .notify import (deliver_task_finished_detailed,
                      notifier_has_custom_entry)
 
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
-from .queue import STALL_TIMEOUT_SEC, UpstreamTooLarge
+from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
+                    MAX_UPSTREAM_ENVELOPE_BYTES, sanitize_text_value,
+                    channel_identity, has_lone_surrogate,
+                    normalize_lone_surrogates, dumps_js_json,
+                    normalize_js_number)
 from .summary import summarize, summary_dict
 
 TEMPLATES = {
@@ -96,7 +110,15 @@ TEMPLATES = {
 }
 
 def _task_dict(t):
-    return {"id": t.id, "title": t.title, "status": t.status.value,
+    # Sanitized output: read routes ship the same U+FFFD-normalized
+    # text the envelope does, never an unencodable lone surrogate.
+    # The delivered-channel record is the exception: channel
+    # names are identities, so a lone-surrogate custom channel
+    # keeps its exact spelling here (distinct from its U+FFFD
+    # namesake) and the JSON encoding escapes it -- callers of
+    # this dict must dump with ensure_ascii, not raw UTF-8.
+    out = sanitize_text_value(
+        {"id": t.id, "title": t.title, "status": t.status.value,
             "claimed_by": t.claimed_by,
             # Legacy-marker tasks output "" until migrated (Worker parity)
             "created_by": getattr(t, "created_by", "") or "",
@@ -112,6 +134,10 @@ def _task_dict(t):
             "task_ledger": dict(getattr(t, "task_ledger", {}) or {}),
             "progress_ledger": dict(getattr(t, "progress_ledger", {}) or {}),
             "stall_count": getattr(t, "stall_count", 0),
+            "quota_yield_since": normalize_js_number(
+                getattr(t, "quota_yield_since", 0) or 0)
+                if isinstance(getattr(t, "quota_yield_since", 0),
+                              (int, float)) else 0,
             "input_request": getattr(t, "input_request", None),
             "created_at": t.created_at, "finished_at": t.finished_at,
             "notified": bool(getattr(t, "notified", False)),
@@ -119,7 +145,20 @@ def _task_dict(t):
                 getattr(t, "notification_recovery_pending", False)),
             "notification_delivered_channels": list(getattr(
                 t, "notification_delivered_channels", []) or []),
-            "updated_at": getattr(t, "updated_at", t.created_at)}
+            "updated_at": getattr(t, "updated_at", t.created_at)})
+    raw_channels = getattr(
+        t, "notification_delivered_channels", []) or []
+    if isinstance(raw_channels, str):
+        raw_channels = [raw_channels]
+    channels = []
+    if isinstance(raw_channels, (list, tuple)):
+        for c in raw_channels:
+            if isinstance(c, str) and c:
+                c = channel_identity(c)
+                if c not in channels:
+                    channels.append(c)
+    out["notification_delivered_channels"] = channels
+    return out
 
 RATE_LIMIT_PER_MIN = 1200       # per principal+IP; worker poll is ~12/min
 RATE_LIMIT_CREATE_PER_MIN = 600  # task creation, per principal+IP
@@ -133,6 +172,13 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
     # absent) leaves the legacy shared-token mode available.
     identities_configured = worker_tokens is not None and worker_tokens != ""
     identities = parse_worker_tokens(worker_tokens)
+    # Ceiling labels take the same U+FFFD rule as required/
+    # declared capabilities, so all sides of the gate match.
+    for _spec in identities.values():
+        if _spec.get("capabilities") is not None:
+            _spec["capabilities"] = [
+                normalize_lone_surrogates(c)
+                for c in _spec["capabilities"]]
     check_token_strength("COORDINATOR_TOKEN", token)
     check_token_strength("COORDINATOR_OWNER_TOKEN", owner_token)
     all_tokens = [t for t in (token, owner_token) if t] + \
@@ -180,6 +226,23 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         store.save(queue)
         queue.mark_notifications_persisted(pending)
         queue.mark_notification_channels_persisted(channel_pending)
+    def upstream_too_large_body(e):
+        # The one structured 413 both claim paths share (ordinary
+        # /api/claim, its envelope-encode fallback, and the direct
+        # {"type":"claim"} message), Worker parity: code identifies
+        # the refusal, upstream_bytes is the EXACT compact-JSON
+        # total of upstream_results (metered in full before the
+        # error was raised -- never an early-stopped lower bound;
+        # null only if an error was constructed without a measured
+        # size), upstream_limit_bytes is the 4 MiB cap.
+        return dumps_js_json(
+            {"error": str(e),
+             "code": getattr(e, "code", "upstream_too_large"),
+             "upstream_bytes": getattr(e, "upstream_bytes", None),
+             "upstream_limit_bytes": getattr(
+                 e, "upstream_limit_bytes",
+                 MAX_UPSTREAM_ENVELOPE_BYTES)},
+            ensure_ascii=False, separators=(",", ":"))
     def secret_rejection(value, noun, patterns=True):
         """422 error text if value holds a credential / hub token, or
         nests too deeply to scan completely; None when clean. Deep
@@ -310,7 +373,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         declared = declared.split(",")
                     if isinstance(declared, (list, tuple)):
                         declared = [c for c in
-                                    (str(x).strip() for x in declared)
+                                    (normalize_lone_surrogates(
+                                        str(x).strip())
+                                     for x in declared)
                                     if c in ceiling]
                     # A non-list declaration is left as-is for the
                     # claim/register validation to refuse (400),
@@ -327,7 +392,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             parsed = urlparse(self.path); path = parsed.path
             qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
             if path == "/health":  # unauthenticated liveness, no task data
-                return self._send(200, json.dumps(
+                return self._send(200, dumps_js_json(
                     {"ok": True, "status": "ok", "version": __version__, "ts": time.time()}))
             principal = self._principal()
             if principal is None:
@@ -344,20 +409,20 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._send(403, '{"error":"owner token required"}')
             queue.reap_stale(heartbeat_timeout)
             if path == "/api/workers":
-                self._send(200, json.dumps({"workers": queue.workers()}, ensure_ascii=False))
+                self._send(200, dumps_js_json({"workers": queue.workers()}, ensure_ascii=False))
             elif path == "/api/tasks":
-                self._send(200, json.dumps({"counts": queue.counts(),
-                    "tasks": [_task_dict(t) for t in queue.all()]}, ensure_ascii=False))
+                self._send(200, dumps_js_json({"counts": queue.counts(),
+                    "tasks": [_task_dict(t) for t in queue.all()]}))
             elif path == "/api/templates":
-                self._send(200, json.dumps(TEMPLATES, ensure_ascii=False))
+                self._send(200, dumps_js_json(TEMPLATES, ensure_ascii=False))
             elif path == "/api/summary":
-                self._send(200, json.dumps(summary_dict(queue, __version__), ensure_ascii=False))
+                self._send(200, dumps_js_json(summary_dict(queue, __version__), ensure_ascii=False))
             elif path == "/api/state":
-                self._send(200, json.dumps({
+                self._send(200, dumps_js_json({
                     "version": __version__, "counts": queue.counts(),
                     "tasks": {t.id: _task_dict(t) for t in queue.all()},
                     "workers": {w["name"]: w for w in queue.workers()},
-                    "events": queue.events(limit=100)}, ensure_ascii=False))
+                    "events": queue.events(limit=100)}))
             elif path == "/api/export.md":
                 self._send(200, summarize(queue), "text/markdown; charset=utf-8",
                     headers={"Content-Disposition":
@@ -369,7 +434,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                                        limit=int(qs.get("limit", 100)))
                 except ValueError:
                     return self._send(400, '{"error":"bad query"}')
-                self._send(200, json.dumps({"events": evs}, ensure_ascii=False))
+                self._send(200, dumps_js_json({"events": evs}, ensure_ascii=False))
             elif path == "/":
                 def art(t):
                     return " ".join(
@@ -377,13 +442,21 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         if a.get("url", "").startswith(("http://", "https://"))
                         else html.escape(a["name"])
                         for a in getattr(t, "artifacts", []) or [])
+                def result_text(t):
+                    value = t.result or t.error or ""
+                    if not isinstance(value, str):
+                        value = dumps_js_json(
+                            sanitize_text_value(value),
+                            ensure_ascii=False)
+                    return value[:120]
                 rows = "".join(f"<tr><td>{html.escape(t.title)}</td><td>{t.status.value}</td>"
                                f"<td>{html.escape(t.claimed_by)}</td>"
-                               f"<td>{html.escape((t.result or t.error)[:120])} {art(t)}</td></tr>"
+                               f"<td>{html.escape(result_text(t))} {art(t)}</td></tr>"
                                for t in queue.all())
                 evs = "\n".join(f"#{e['seq']} {e['type']} task={e['task_id']} worker={e['worker']}"
                                 for e in queue.events(limit=30))
-                self._send(200, f"""<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5>
+                self._send(200, normalize_lone_surrogates(
+                    f"""<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5>
 <title>Muse Task Coordinator</title><h1>任务看板 {queue.counts()}</h1>
 <p>协作者: {html.escape(", ".join(w["name"]+("●" if w["online"] else "○")+"["+",".join(w.get("capabilities") or [])+"]" for w in queue.workers()) or "无")}
 <button onclick="exportMarkdown()">导出汇总报告</button></p>
@@ -398,7 +471,8 @@ async function exportMarkdown() {{
 }}
 </script><table border=1 cellspacing=0 cellpadding=6><tr><th>任务<th>状态<th>执行者<th>结果/产物{rows}</table>
 <h2>事件 Trace</h2><pre>{html.escape(evs)}</pre>
-<pre id="summary">{html.escape(summarize(queue))}</pre>""", "text/html; charset=utf-8")
+<pre id="summary">{html.escape(summarize(queue))}</pre>"""),
+                    "text/html; charset=utf-8")
             else: self._send(404, "{}")
         def do_POST(self):
             path = urlparse(self.path).path
@@ -433,8 +507,40 @@ async function exportMarkdown() {{
             if not isinstance(body, dict): body = {"value": body}
             if path in ("/api/workers", "/api/claim", "/api/message"):
                 err = self._identity_gate(principal, body)
-                if err: return self._send(403, json.dumps({"error": err}))
-            if path != "/api/maintenance/stalls":
+                if err: return self._send(403, dumps_js_json({"error": err}))
+            # Idempotency-key type check before body scan, reap,
+            # dedup and every gate below (Worker parity): only a
+            # missing/null key (no dedup) or a string key may
+            # proceed on create/result. An array/object/number/
+            # boolean key must never be coerced into a dedup
+            # identity -- ["res\ud800"] would merge with a stored
+            # "res\ufffd" string key and swallow the submission.
+            # A lone-surrogate result key is likewise refused
+            # before the credential precheck.
+            if path == "/api/tasks" or (
+                    path == "/api/message"
+                    and body.get("type") == "result"):
+                raw_key = body.get("idempotency_key")
+                if raw_key is not None \
+                        and not isinstance(raw_key, str):
+                    return self._send(400, dumps_js_json(
+                        {"error":
+                         "idempotency_key must be a string"}))
+                if path == "/api/message" \
+                        and isinstance(raw_key, str) \
+                        and has_lone_surrogate(raw_key):
+                    return self._send(400, dumps_js_json(
+                        {"error": "idempotency_key must not contain "
+                                  "lone surrogates"}))
+            # The rollback precheck is read-only and dispatched
+            # (with its owner authorization) without reaping:
+            # an expired lease must not be requeued -- claim_id
+            # cleared, event recorded -- by a check, least of
+            # all by a non-owner request that ends in 403
+            # (Worker parity: that route skips reap there too).
+            # Every other route keeps the existing reap.
+            if path not in ("/api/maintenance/stalls",
+                            "/api/maintenance/rollback-payloads"):
                 queue.reap_stale(heartbeat_timeout)
             if path == "/api/workers":
                 rejection = secret_rejection(
@@ -455,12 +561,23 @@ async function exportMarkdown() {{
                         weekly_free_quota_resets_at=body.get(
                             "weekly_free_quota_resets_at"))
                 except (ValueError, TypeError) as e:
-                    return self._send(400, json.dumps({"error": str(e)}))
-                persist(); self._send(201, json.dumps(w, ensure_ascii=False))
+                    return self._send(400, dumps_js_json({"error": str(e)}))
+                persist(); self._send(201, dumps_js_json(w, ensure_ascii=False))
             elif path == "/api/tasks":
                 if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
-                key = str(body.get("idempotency_key") or "")
+                # Key type first, before body scan/dedup: a
+                # non-string key (array/object/number/boolean) is
+                # refused, never coerced into a string identity
+                # that could merge with a stored U+FFFD key.
+                # Missing/null is no key; a valid string is kept.
+                raw_key = body.get("idempotency_key")
+                if raw_key is not None \
+                        and not isinstance(raw_key, str):
+                    return self._send(400, dumps_js_json(
+                        {"error":
+                         "idempotency_key must be a string"}))
+                key = raw_key or ""
                 # Scan the WHOLE create payload before anything is
                 # stored: every text field that can reach the task
                 # envelope broadcast to collaborators (title, prompt,
@@ -470,7 +587,7 @@ async function exportMarkdown() {{
                 # list here would silently miss the next field added.
                 rejection = secret_rejection(body, "task")
                 if rejection:
-                    return self._send(422, json.dumps({"error": rejection}))
+                    return self._send(422, dumps_js_json({"error": rejection}))
                 creator = principal[1] or principal[0]
                 try:
                     # Dedup flag read in the same critical section as the
@@ -500,14 +617,14 @@ async function exportMarkdown() {{
                         dedup = t.id in before_ids
                 except (ValueError, TypeError) as e:
                     code = 429 if "quota" in str(e) else 400
-                    return self._send(code, json.dumps({"error": str(e)}))
+                    return self._send(code, dumps_js_json({"error": str(e)}))
                 persist()
                 env = task_envelope(t); env["deduplicated"] = dedup
                 env["archived"] = queue.get_archived(t.id) is not None
                 # The claim nonce belongs only to the claiming worker;
                 # a deduplicated create must not leak a live claim_id.
                 env["task"]["claim_id"] = ""
-                self._send(200 if dedup else 201, json.dumps(env, ensure_ascii=False))
+                self._send(200 if dedup else 201, dumps_js_json(env, ensure_ascii=False))
             elif path == "/api/claim":
                 worker = body.get("worker", "anon")
                 # capabilities/caps unified, same precedence as the
@@ -531,7 +648,7 @@ async function exportMarkdown() {{
                 if requested_mc is not None and (
                         type(requested_mc) is not int
                         or not 1 <= requested_mc <= 32):
-                    return self._send(400, json.dumps(
+                    return self._send(400, dumps_js_json(
                         {"error": "max_concurrency must be between 1 and 32"}))
                 try:
                     queue.register_worker(  # None keeps registered card fields
@@ -544,7 +661,7 @@ async function exportMarkdown() {{
                         weekly_free_quota_resets_at=body.get(
                             "weekly_free_quota_resets_at"))
                 except (ValueError, TypeError) as e:
-                    return self._send(400, json.dumps({"error": str(e)}))
+                    return self._send(400, dumps_js_json({"error": str(e)}))
                 # Capacity check + selection + claim are one atomic
                 # queue operation at min(requested, registered card):
                 # concurrent claims by this worker can never both pass
@@ -552,31 +669,40 @@ async function exportMarkdown() {{
                 # inside claim_next falls back to the registered card;
                 # no requested ceiling uses the card limit alone. The
                 # upstream-envelope cap is checked inside that same
-                # critical section, before the lease: oversize raises
-                # UpstreamTooLarge with the task still pending and no
-                # claim_id minted (413, never a saved lease the client
-                # cannot receive).
+                # critical section, before the lease: oversize
+                # candidates are skipped in ready order (no lease,
+                # no per-poll event) and only when every candidate
+                # this worker could take is oversize does
+                # UpstreamTooLarge raise, with those tasks still
+                # pending and no claim_id minted (structured 413,
+                # never a saved lease the client cannot receive).
                 try:
                     t = queue.claim_next(worker, caps,
                                          max_concurrency=requested_mc,
                                          identity_limits=yield_identities)
                 except UpstreamTooLarge as e:
                     persist()  # rejection event / card, never a lease
-                    return self._send(413, json.dumps({"error": str(e)}))
+                    return self._send(413, upstream_too_large_body(e))
                 if t is None:
                     persist()
                     return self._send(204, b"")  # at capacity / none ready
                 # Encode the envelope BEFORE persisting the lease, so
                 # an encoding failure can roll the lease back instead
                 # of stranding the task running under a claim_id the
-                # client never received.
+                # client never received. Compact separators, the
+                # same encoding the 4 MiB upstream check meters: an
+                # upstream_results object exactly at the cap must
+                # not grow past it from default-separator spaces in
+                # the body actually sent (Worker JSON.stringify
+                # parity).
                 try:
-                    payload = json.dumps(task_envelope(t, queue),
-                                         ensure_ascii=False).encode("utf-8")
+                    payload = dumps_js_json(
+                        task_envelope(t, queue), ensure_ascii=False,
+                        separators=(",", ":")).encode("utf-8")
                 except UpstreamTooLarge as e:
                     queue.rollback_claim(t.id, worker, t.claim_id)
                     persist()
-                    return self._send(413, json.dumps({"error": str(e)}))
+                    return self._send(413, upstream_too_large_body(e))
                 persist()
                 self._send(200, payload)
             elif path == "/api/message":
@@ -610,7 +736,7 @@ async function exportMarkdown() {{
                                       normalize_input_request(body)}
                         except ValueError as e:
                             return self._send(
-                                400, json.dumps({"error": str(e)}))
+                                400, dumps_js_json({"error": str(e)}))
                     else:
                         stored = {k: body.get(k) for k in
                                   ("result", "error", "artifacts")}
@@ -618,14 +744,76 @@ async function exportMarkdown() {{
                         stored, "result", patterns=False)
                     if rejection:
                         return self._send(422,
-                                          json.dumps({"error": rejection}))
+                                          dumps_js_json({"error": rejection}))
+                # Who may trigger an undelivered terminal
+                # notification without a lease (recovery replay, or
+                # a deduplicated replay re-notifying below): the
+                # owner, an identity-bound worker (the gate above
+                # already forced body worker to its bound name, and
+                # the protocol still requires claimed_by to match,
+                # so only the executor itself qualifies), or a
+                # shared/anon principal in trusted mode with no
+                # separate owner token (owner-equivalent there).
+                # A shared collaborator token WITH a separate owner
+                # token proves no executor identity -- worker names
+                # are visible to every token holder -- so it must
+                # not trigger another executor's pending delivery
+                # by naming them; the owner retry-notifications
+                # route (which already refuses that principal) and
+                # the executor's own identity remain the paths.
+                recovery_authorized = principal[0] in ("owner", "worker") \
+                    or self._owner_authorized(principal)
+                def resend_authorized(claimed_by):
+                    # The deduplicated-replay resend gate, judged
+                    # against the TERMINAL executor: a bound worker
+                    # identity may trigger only its own terminal
+                    # notification. Worker A replaying its old
+                    # (retry) key after B re-claimed and finished
+                    # the task keeps its idempotent response, but
+                    # must not trigger B's pending delivery --
+                    # having *a* bound identity is not enough.
+                    # The owner and trusted-mode shared/anon (no
+                    # separate owner token) remain authorized, as
+                    # before; an untrusted shared collaborator
+                    # never is.
+                    if principal[0] == "owner":
+                        return True
+                    if principal[0] == "worker":
+                        return bool(claimed_by) \
+                            and principal[1] == claimed_by
+                    return self._owner_authorized(principal)
+                if body.get("type") == "result" \
+                        and body.get("idempotency_key") is not None \
+                        and not isinstance(
+                            body.get("idempotency_key"), str):
+                    # Refused before the claim_id gate below: a
+                    # non-string key is a 400 on both hubs, never
+                    # coerced into a dedup/recovery identity and
+                    # never the gate's 409. Missing/null is no key.
+                    return self._send(400, dumps_js_json(
+                        {"error":
+                         "idempotency_key must be a string"}))
+                if body.get("type") == "result" and has_lone_surrogate(
+                        body.get("idempotency_key") or ""):
+                    # Refused before the claim_id gate below: a
+                    # lone-surrogate key is a 400 on both hubs,
+                    # never a dedup/recovery replay and never the
+                    # gate's 409. The protocol layer raises the
+                    # same refusal for direct callers; this check
+                    # only fixes the web status. (Create keys get
+                    # the identical refusal from queue.add, mapped
+                    # to 400 in the create route.)
+                    return self._send(400, dumps_js_json(
+                        {"error": "idempotency_key must not contain "
+                                  "lone surrogates"}))
                 if body.get("type") in ("result", "input_required", "heartbeat") \
                         and not body.get("claim_id") and not (
                             body.get("type") == "result"
                             and ((body.get("idempotency_key")
-                                  and (queue.was_processed(
-                                      f"{body.get('task_id','')}\0{body.get('worker','')}"
-                                      f"\0{body['idempotency_key']}")
+                                  and (is_scoped_result_replay(
+                                      queue, body.get("task_id"),
+                                      body.get("worker"),
+                                      str(body["idempotency_key"]))
                                       or is_legacy_result_replay(
                                           queue, body.get("task_id"),
                                           body.get("worker"),
@@ -634,12 +822,19 @@ async function exportMarkdown() {{
                                      queue, body.get("task_id"),
                                      body.get("worker"),
                                      str(body.get("idempotency_key")
-                                         or "")))):
+                                         or ""),
+                                     authorized=recovery_authorized))):
                     # Worker names are visible to every token holder;
                     # without the per-claim nonce anyone could forge a
                     # result for another worker's running task. The
                     # only claim_id-less replays allowed are dedups
-                    # and notification recovery: the scoped record, a
+                    # and notification recovery: a scoped record
+                    # whose own attribution binds this task and
+                    # executor (a baseline bare key that merely has
+                    # the scoped shape binds neither and never
+                    # qualifies -- shape alone must not dedup
+                    # before the lease check, or it swallows the
+                    # genuine holder's first result), a
                     # pre-upgrade bare record whose own attribution
                     # binds this task and executor (protocol migrates
                     # it to scoped form under the lock; a bare global
@@ -648,22 +843,26 @@ async function exportMarkdown() {{
                     # executor, which recovers the undelivered
                     # notification independently of any key -- the
                     # payload is never applied and no other task's
-                    # key is migrated away.
+                    # key is migrated away. That recovery additionally
+                    # requires an authorized principal (above): a
+                    # shared collaborator naming the executor is not
+                    # the executor.
                     return self._send(409, '{"error":"claim_id required"}')
                 try: outcome = apply_message_outcome(
-                    queue, body, identity_limits=yield_identities)
+                    queue, body, identity_limits=yield_identities,
+                    notification_recovery_authorized=recovery_authorized)
                 except UpstreamTooLarge as e:
                     # Direct claim refused before any lease was saved:
                     # task stays pending, no claim_id in the response.
                     persist()
-                    return self._send(413, json.dumps({"error": str(e)}))
+                    return self._send(413, upstream_too_large_body(e))
                 except ResultRejected as e:  # acceptance/size/secret guard
                     persist()
-                    return self._send(422, json.dumps({"error": str(e)}))
+                    return self._send(422, dumps_js_json({"error": str(e)}))
                 except InvalidTransition as e:  # late / wrong-worker result
-                    return self._send(409, json.dumps({"error": str(e)}))
+                    return self._send(409, dumps_js_json({"error": str(e)}))
                 except ValueError as e:
-                    return self._send(400, json.dumps({"error": str(e)}))
+                    return self._send(400, dumps_js_json({"error": str(e)}))
                 t, dedup, snap = (outcome["task"], outcome["deduplicated"],
                                   outcome["snapshot"])
                 persist()
@@ -673,9 +872,29 @@ async function exportMarkdown() {{
                 # deduplicated replay also notifies when the terminal
                 # notification was never delivered (crash before notify);
                 # claim_notification keeps concurrent copies to one send.
+                # A replay-triggered resend is notification recovery,
+                # so it needs an authorized principal judged against
+                # the terminal executor (resend_authorized above): a
+                # shared collaborator (owner token separate) -- or
+                # worker A replaying its old key after B finished
+                # the task -- presenting even a matching scoped/
+                # legacy key gets its deduplicated response but
+                # does not trigger another executor's pending
+                # delivery. A fresh result applying now is the
+                # original delivery and is never gated here.
                 if t and body.get("type") == "result" and snap \
-                        and snap.status.value in ("done", "failed"):
+                        and snap.status.value in ("done", "failed") \
+                        and (not dedup
+                             or resend_authorized(snap.claimed_by)):
                     notify_snap = queue.claim_notification(t.id)
+                    if notify_snap is not None and dedup \
+                            and not resend_authorized(
+                                notify_snap.claimed_by):
+                        # Re-judged at the moment the notification
+                        # is actually claimed, against that
+                        # snapshot's terminal executor.
+                        queue.release_notification(t.id)
+                        notify_snap = None
                     if notify_snap is not None:
                         if not notifier:
                             # No channel configured: nothing pending,
@@ -716,11 +935,16 @@ async function exportMarkdown() {{
                 out = {"ok": bool(t), "deduplicated": dedup,
                        "status": snap.status.value if snap else None}
                 if body.get("type") == "claim" and snap is not None and \
+                        outcome.get("claim_authorized") and \
                         snap.status.value == "running" and \
                         valid_worker_name(body.get("worker")) and \
                         snap.claimed_by == body.get("worker"):
-                    out["claim_id"] = snap.claim_id  # only to the claimer
-                self._send(200 if t else 404, json.dumps(out))
+                    # Only to a claim this request was authorized
+                    # to take/continue: a refused claim (ceiling,
+                    # legacy label, quota) never hands the existing
+                    # lease nonce back, even to the same-name holder.
+                    out["claim_id"] = snap.claim_id
+                self._send(200 if t else 404, dumps_js_json(out))
             elif path == "/api/maintenance/stalls":
                 if not self._owner_authorized(principal):
                     return self._send(403, '{"error":"owner token required"}')
@@ -730,11 +954,11 @@ async function exportMarkdown() {{
                     timeout = float(timeout)
                     if not 0 <= timeout <= 86400:
                         raise ValueError
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     return self._send(400, '{"error":"bad timeout"}')
                 detected = queue.detect_stalls(timeout)
                 persist()
-                self._send(200, json.dumps({"ok": True, "detected": detected}))
+                self._send(200, dumps_js_json({"ok": True, "detected": detected}))
             elif path == "/api/maintenance/retry-notifications":
                 # Owner-only notification resend: a failed terminal
                 # notification used to recover only when the
@@ -762,7 +986,7 @@ async function exportMarkdown() {{
                         task_ids=body.get("task_ids"),
                         limit=body.get("limit"))
                 except (ValueError, TypeError) as e:
-                    return self._send(400, json.dumps({"error": str(e)}))
+                    return self._send(400, dumps_js_json({"error": str(e)}))
                 # Completions from an earlier attempt whose save
                 # failed are still tracked: this retry re-saves
                 # them (补存) instead of skipping them as
@@ -918,7 +1142,7 @@ async function exportMarkdown() {{
                             "persistence failed; delivered "
                             "notifications may be resent after restart")
                         return self._send(
-                            500, json.dumps(result, ensure_ascii=False))
+                            500, dumps_js_json(result, ensure_ascii=False))
                     # Commit landed: only now report the re-saved
                     # completions as recovered, under the outcome
                     # their original send earned.
@@ -929,7 +1153,33 @@ async function exportMarkdown() {{
                             delivered.append(tid)
                     result["delivered"] = delivered
                     result["settled"] = settled
-                self._send(200, json.dumps(result, ensure_ascii=False))
+                self._send(200, dumps_js_json(result, ensure_ascii=False))
+            elif path == "/api/maintenance/rollback-payloads":
+                # Owner-only rollback precheck (Worker parity):
+                # Python has no spilled payloads to convert, so
+                # this reports the one rollback precondition that
+                # applies here -- archived creation keys pre-archive
+                # code cannot dedup against (see queue.
+                # rollback_create_key_report). Read-only: nothing
+                # is moved, converted, or persisted, whatever
+                # "convert" the body asks for; converted stays
+                # false because there is nothing to convert.
+                if not self._owner_authorized(principal):
+                    return self._send(403, '{"error":"owner token required"}')
+                # Worker parity: convert is a boolean or absent/
+                # null (check only); "false"/0/[] are refused,
+                # never truthiness-coerced into a conversion.
+                convert = body.get("convert")
+                if convert is not None \
+                        and not isinstance(convert, bool):
+                    return self._send(400, dumps_js_json(
+                        {"error": "convert must be a boolean"}))
+                report = queue.rollback_create_key_report()
+                self._send(200, dumps_js_json(
+                    {"ok": True,
+                     "convert_requested": convert is True,
+                     "converted": False, **report},
+                    ensure_ascii=False))
             elif path in ("/api/maintenance/archive",
                           "/api/maintenance/unarchive"):
                 # Owner-only maintenance: archiving retires terminal
@@ -976,7 +1226,7 @@ async function exportMarkdown() {{
                                 body.get("task_ids"))
                     except (ValueError, TypeError) as e:
                         return self._send(400,
-                                          json.dumps({"error": str(e)}))
+                                          dumps_js_json({"error": str(e)}))
                     try:
                         persist()
                     except Exception:
@@ -987,7 +1237,7 @@ async function exportMarkdown() {{
                         return self._send(
                             500, '{"error":"persistence failed; '
                                  'no tasks were moved"}')
-                self._send(200, json.dumps(
+                self._send(200, dumps_js_json(
                     {"ok": True, **result}, ensure_ascii=False))
             elif path.startswith("/api/tasks/") and path.rsplit("/", 1)[-1] in \
                     ("approve", "cancel", "ledger"):
@@ -1002,7 +1252,7 @@ async function exportMarkdown() {{
                     rejection = secret_rejection(body, action)
                     if rejection:
                         return self._send(422,
-                                          json.dumps({"error": rejection}))
+                                          dumps_js_json({"error": rejection}))
                 try:
                     if action == "approve":
                         response = body.get("response", body)
@@ -1015,14 +1265,14 @@ async function exportMarkdown() {{
                 except ValueError as e:
                     # wrong state -> 409, malformed ledger -> 400
                     code = 400 if "object" in str(e) else 409
-                    return self._send(code, json.dumps({"error": str(e)}))
+                    return self._send(code, dumps_js_json({"error": str(e)}))
                 if t is None: return self._send(404, '{"error":"task not found"}')
                 persist()
                 out = {"ok": True, "status": t.status.value, "task": _task_dict(t)}
                 if action == "ledger":
                     out["task_ledger"] = t.task_ledger
                     out["progress_ledger"] = t.progress_ledger
-                self._send(200, json.dumps(out, ensure_ascii=False))
+                self._send(200, dumps_js_json(out))
             else: self._send(404, "{}")
     return H
 

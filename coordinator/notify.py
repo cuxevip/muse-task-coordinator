@@ -22,14 +22,34 @@ of re-sending to them, re-attempting only the channels still owed.
 `notified` settles only when every currently-configured channel is
 on the delivered record (a deconfigured channel is no longer owed).
 """
-import inspect, json, urllib.request
+import inspect, urllib.request
 from .netguard import check_url, urlopen
+from .queue import (channel_identity, normalize_lone_surrogates,
+                    dumps_js_json, sanitize_text_value, _js_string)
 
 def _post(url, payload, headers=None):
     check_url(url)  # Bark key / result text must not go plaintext
-    req=urllib.request.Request(url, data=json.dumps(payload).encode(),
+    req=urllib.request.Request(url, data=dumps_js_json(payload, separators=(", ", ": ")).encode(),
         headers={"Content-Type":"application/json", **(headers or {})})
     with urlopen(req, timeout=10) as r: r.read(65536)
+
+def _task_body_text(task):
+    """Result/error as notification text: a structured value
+    ships as its JS JSON form, never a Python repr slice."""
+    # Empty containers are a real body ("[]"/"{}"), not a missing
+    # one: JS truthiness (Worker displayText(result || error))
+    # keeps []/{} where Python's `or` would drop them for "".
+    # Scalar fallback is unchanged: "", None, 0 and False fall
+    # through to the error, then to "".
+    value = ""
+    for candidate in (task.result, task.error):
+        if isinstance(candidate, (list, dict, tuple)) or candidate:
+            value = candidate
+            break
+    if isinstance(value, str):
+        return value
+    return dumps_js_json(sanitize_text_value(value),
+                         ensure_ascii=False)
 
 class Notifier:
     def __init__(self, bark_key=BARK_KEY, bark_server=BARK_SERVER,
@@ -59,7 +79,19 @@ class Notifier:
         never silently in "sent". With nothing configured every
         list is empty -- settled, not failed.
         """
-        skip=set(skip_channels or ())
+        # Channel payloads ship the U+FFFD-normalized text, like
+        # the envelope/ledger: a lone surrogate must not ride to
+        # a webhook/Bark/Telegram payload as an escape.
+        title=normalize_lone_surrogates(_js_string(title))
+        body=normalize_lone_surrogates(_js_string(body))
+        event=normalize_lone_surrogates(_js_string(event))
+        task_id=normalize_lone_surrogates(_js_string(task_id))
+        # skip_channels names are identities, matched by
+        # channel_identity (valid surrogate pairs merged before
+        # the first comparison, lone surrogates kept exact),
+        # never merged into a distinct channel's U+FFFD name.
+        skip={channel_identity(c)
+              for c in (skip_channels or ()) if isinstance(c, str)}
         attempts=[]
         if self.bark_key:
             attempts.append(("bark", f"{self.bark_server}/push",
@@ -93,7 +125,7 @@ class Notifier:
             task, "notification_delivered_channels", []) or [])
         outcome=self.notify_detailed(
             f"{'✅' if ok else '❌'} {task.title}",
-            (task.result or task.error or "")[:500],
+            _task_body_text(task)[:500],
             event="task_done" if ok else "task_failed", task_id=task.id,
             skip_channels=already)
         # Record this attempt's deliveries on the task handed in
@@ -164,15 +196,22 @@ def _channel_list(value):
     (a 65-character name, a 17th channel) stays on the record --
     the store's save/restore contract is the same (store.py), so
     a restart cannot drop it and re-send an acked channel.
+    Names are identities: a lone-surrogate custom channel and
+    its U+FFFD spelling are distinct entries (channel_identity
+    merges a valid surrogate pair to its astral character
+    before this first comparison -- JSON storage would merge
+    it on load anyway -- and keeps only unpaired surrogates
+    exact), JSON-escaped at encoding boundaries.
     """
     if isinstance(value, str):
         value = [value]
     channels = []
     if isinstance(value, (list, tuple, set)):
         for channel in value:
-            if isinstance(channel, str) and channel \
-                    and channel not in channels:
-                channels.append(channel)
+            if isinstance(channel, str) and channel:
+                channel=channel_identity(channel)
+                if channel not in channels:
+                    channels.append(channel)
     return channels
 
 def notifier_has_custom_entry(notifier):
@@ -186,8 +225,10 @@ def notifier_has_custom_entry(notifier):
 def _task_notification_text(task):
     """(title, body, event) the built-in path sends for a task."""
     ok = task.status.value == "done"
-    return (f"{'✅' if ok else '❌'} {task.title}",
-            (task.result or task.error or "")[:500],
+    return (normalize_lone_surrogates(
+                f"{'✅' if ok else '❌'} {task.title}"),
+            normalize_lone_surrogates(
+                _task_body_text(task)[:500]),
             "task_done" if ok else "task_failed")
 
 def _accepted_kwargs(func, kwargs):
@@ -329,7 +370,9 @@ def deliver_task_finished_detailed(notifier, task):
                 "sent":[], "failed":[], "skipped":skipped,
                 "delivered_channels":list(already)}
     if isinstance(sent, (list, tuple, set)):
-        sent=list(sent)
+        sent=[channel_identity(channel)
+              if isinstance(channel, str) else channel
+              for channel in sent]
         delivered=list(already)
         for channel in sent:
             if isinstance(channel, str) and channel \

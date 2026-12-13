@@ -29,7 +29,7 @@ def safe_env(env=None):
     return env
 
 
-def _spawn(command, env):
+def _spawn(command, env, encoding="utf-8"):
     # Own session/process group (POSIX) so a failure path can terminate
     # background grandchildren that inherited the pipes even after the
     # shell itself has exited: the group id is the shell's pid and
@@ -43,7 +43,8 @@ def _spawn(command, env):
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     return subprocess.Popen(command, shell=True, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, encoding="utf-8", errors="strict",
+                            text=True, encoding=encoding,
+                            errors="strict",
                             env=env, **kwargs)
 
 
@@ -99,7 +100,8 @@ def _signal_tree(p, force):
     return False
 
 
-def run_capped(command, input_text, timeout=3600, cap=OUTPUT_CAP_BYTES):
+def run_capped(command, input_text, timeout=3600, cap=OUTPUT_CAP_BYTES,
+               encoding="utf-8"):
     """shell command, stdin=input_text -> (returncode, stdout, stderr).
 
     stdout is read up to cap characters; stderr retains only its last
@@ -107,6 +109,9 @@ def run_capped(command, input_text, timeout=3600, cap=OUTPUT_CAP_BYTES):
     Beyond that each stream is drained and discarded (the hub rejects
     >50KB results anyway) so the child never blocks on a full pipe.
     Raises subprocess.TimeoutExpired like subprocess.run.
+    ``encoding`` (default UTF-8, this reader's contract) applies
+    to stdin/stdout/stderr with strict decoding; CommandAdapter
+    passes the stdlib locale default instead (see adapters.py).
 
     Failure is never reported as success:
     - stdout beyond ``cap`` is recorded while draining; after the
@@ -148,7 +153,7 @@ def run_capped(command, input_text, timeout=3600, cap=OUTPUT_CAP_BYTES):
       stays bounded and the failure is still raised.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
-    p = _spawn(command, safe_env())
+    p = _spawn(command, safe_env(), encoding=encoding)
     out, err, errors, overflow = [], collections.deque(), [], []
 
     def drain(stream, sink, is_stdout, done):
