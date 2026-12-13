@@ -218,7 +218,7 @@ def _value_version(task_id, field, text, retries, finished_at):
 
 def _value_version_matches(side_version, task_id, field, text,
                            retries, finished_at, status,
-                           cancel_reason=""):
+                           cancel_reason=None):
     """Does a side record's version prove this row's value?
 
     Exact candidate: retries+finished_at unchanged since the
@@ -232,9 +232,14 @@ def _value_version_matches(side_version, task_id, field, text,
     finished_at into done status. A cancel WITH a reason is a
     field update, not a retained transition: its row is
     identical to an empty-reason cancel when the reason equals
-    the old JSON text, so the retained candidate is vetoed
-    when the task_canceled event the old hub recorded carries
-    a non-empty reason (cancel_reason). The exact candidate is
+    the old JSON text, so the retained candidate requires
+    positive evidence: the task_canceled event the old hub
+    recorded must be present with an empty reason
+    (cancel_reason == ""). A missing event -- evicted from the
+    retained window, or never recorded -- is NOT an empty
+    reason: the row cannot distinguish the two cancels, so
+    the string the old hub may have written is kept rather
+    than resurrecting the old type. The exact candidate is
     not vetoed: a structured value saved on an already-
     canceled task and merely re-saved by the old hub is exact.
     """
@@ -251,7 +256,7 @@ def _value_version_matches(side_version, task_id, field, text,
         if parts[2]!=current.split(":")[2]:
             return False
         if field=="error":
-            return status=="canceled" and not cancel_reason
+            return status=="canceled" and cancel_reason==""
         return status!="done"
     # Pre-v2 bare exact hash (retries+finished_at, v1 domain).
     return side_version==_value_version_hash(
@@ -1021,8 +1026,9 @@ class SQLiteStore:
         # trace both hubs append to: the evidence distinguishing
         # an empty-reason cancel (error retained) from a cancel
         # whose reason rewrote the error field (see
-        # _value_version_matches). A missing/corrupt event reads
-        # as no reason -- the row alone then decides.
+        # _value_version_matches). A missing/corrupt/evicted
+        # event is no evidence at all (None below), never an
+        # empty reason.
         cancel_reasons = {}
         for r in ev_rows:
             if r[2] != "task_canceled":
@@ -1159,7 +1165,7 @@ class SQLiteStore:
                         and _value_version_matches(
                             side_version, r[0], field, text,
                             r[6], r[8], r[3],
-                            cancel_reasons.get(r[0], "")):
+                            cancel_reasons.get(r[0])):
                     # Old-hub rollback: its INSERT OR REPLACE
                     # cleared the JSON column but kept the TEXT
                     # column, which for a structured value holds

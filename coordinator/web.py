@@ -538,9 +538,15 @@ async function exportMarkdown() {{
             # cleared, event recorded -- by a check, least of
             # all by a non-owner request that ends in 403
             # (Worker parity: that route skips reap there too).
+            # Notification retry skips it too (Worker parity):
+            # it selects only terminal done/failed tasks, and a
+            # reap would requeue an expired running lease and
+            # persist that move with the retry's save, inside a
+            # rollback procedure that paused lease-reaping reads.
             # Every other route keeps the existing reap.
             if path not in ("/api/maintenance/stalls",
-                            "/api/maintenance/rollback-payloads"):
+                            "/api/maintenance/rollback-payloads",
+                            "/api/maintenance/retry-notifications"):
                 queue.reap_stale(heartbeat_timeout)
             if path == "/api/workers":
                 rejection = secret_rejection(

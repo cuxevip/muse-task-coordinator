@@ -8599,7 +8599,15 @@ class TestCodeRabbitPR4Round19(unittest.TestCase):
             [carrier.id])
         self.assertEqual(report["rollback_warnings"],
                          ["archived_create_keys_present",
-                          "create_key_conflicts_present"])
+                          "create_key_conflicts_present",
+                          "archived_dependency_parents_present"])
+        self.assertEqual(
+            set(report["archived_dependency_parent_task_ids"]),
+            {listed.id, carried.id, plain.id})
+        self.assertEqual(
+            report["unpersisted_notification_task_ids"], [])
+        self.assertEqual(
+            report["unconfirmed_notification_task_ids"], [])
         self.assertFalse(report["safe_to_rollback"])
         owner = "owner-token-0123456789abcdef01234"
         shared = "shared-token-0123456789abcdef0123"
@@ -8972,7 +8980,11 @@ class TestCodeRabbitPR4Round21Python(unittest.TestCase):
         self.assertTrue(report["safe_to_rollback"])
         self.assertEqual(report["blockers"], [])
         self.assertEqual(report["rollback_warnings"],
-                         ["archived_create_keys_present"])
+                         ["archived_create_keys_present",
+                          "archived_dependency_parents_present"])
+        self.assertEqual(
+            report["archived_dependency_parent_task_ids"],
+            [archived.id])
         self.assertEqual(report["archived_create_key_count"], 1)
         self.assertEqual(report["archived_create_key_task_ids"],
                          [archived.id])
@@ -9002,7 +9014,8 @@ class TestCodeRabbitPR4Round21Python(unittest.TestCase):
         self.assertEqual(report["blockers"],
                          ["create_key_conflicts_present"])
         self.assertEqual(report["rollback_warnings"],
-                         ["create_key_conflicts_present"])
+                         ["create_key_conflicts_present",
+                          "archived_dependency_parents_present"])
         # Conflict carriers appear only in the conflict fields.
         self.assertEqual(report["archived_create_key_count"], 0)
         self.assertEqual(report["archived_create_key_task_ids"],
@@ -9087,14 +9100,22 @@ class TestCodeRabbitPR4Round21Python(unittest.TestCase):
                 [row[c] for c in cols])
             db.commit(); db.close()
         # Path 1: downgrade, empty-reason cancel -- only
-        # status/finished_at move, the error text is untouched.
-        # Re-upgrade keeps the structured error, and the next
-        # save does not delete its type record.
+        # status/finished_at move, the error text is untouched,
+        # and the recorded task_canceled event proves the empty
+        # reason. Re-upgrade keeps the structured error, and
+        # the next save does not delete its type record.
         path, tid = build()
         old_hub_save(path, tid, status="canceled",
                      finished_at=2000.0, updated_at=2000.0,
                      claimed_by="", claim_id="",
                      heartbeat_at=0.0)
+        db = sqlite3.connect(path)
+        db.execute(
+            "INSERT INTO events(seq,ts,type,task_id,worker,"
+            "detail) VALUES (?,?,?,?,?,?)",
+            (999000, 2000.0, "task_canceled", tid, "",
+             '{"reason": ""}'))
+        db.commit(); db.close()
         store = SQLiteStore(path); q2 = store.load()
         self.assertEqual(q2.get(tid).status,
                          TaskStatus.CANCELED)
@@ -9139,6 +9160,19 @@ class TestCodeRabbitPR4Round21Python(unittest.TestCase):
         q8 = SQLiteStore(path).load()
         self.assertEqual(q8.get(tid).error, '["e1"]')
         self.assertIsInstance(q8.get(tid).error, str)
+        # Same row with the cancel event evicted from the
+        # retained window: a missing event is not an empty
+        # reason -- the row cannot distinguish a reason cancel
+        # that rewrote the error as this string, so the string
+        # is kept and the old type does not resurrect.
+        path, tid = build()
+        old_hub_save(path, tid, status="canceled",
+                     finished_at=2000.0, updated_at=2000.0,
+                     claimed_by="", claim_id="",
+                     heartbeat_at=0.0)
+        q9 = SQLiteStore(path).load()
+        self.assertEqual(q9.get(tid).error, '["e1"]')
+        self.assertIsInstance(q9.get(tid).error, str)
         # Result side of the same distinction: a failure keeps
         # the structured result (retries/finished_at move, the
         # field does not), while a done submission of the same
@@ -9155,3 +9189,64 @@ class TestCodeRabbitPR4Round21Python(unittest.TestCase):
         q7 = SQLiteStore(path).load()
         self.assertEqual(q7.get(tid).result, '["e1"]')
         self.assertIsInstance(q7.get(tid).result, str)
+
+
+class TestCodeRabbitPR4Round22Python(unittest.TestCase):
+    """Round 22 (Python): rollback inventory lists delivered-
+    but-unpersisted notifications, and notification retry does
+    not reap leases (Worker parity)."""
+
+    def test_rollback_report_lists_unpersisted_notifications(self):
+        q = TaskQueue()
+        delivered = q.add("delivered", "p")
+        delivered.status = TaskStatus.DONE
+        delivered.finished_at = 100.0
+        pending = q.add("pending", "p")
+        pending.status = TaskStatus.FAILED
+        pending.finished_at = 200.0
+        # Delivery confirmed in memory, save not yet landed.
+        q.complete_notification(delivered.id)
+        report = q.rollback_create_key_report()
+        self.assertEqual(report["pending_notification_task_ids"],
+                         [pending.id])
+        self.assertEqual(
+            report["unpersisted_notification_task_ids"],
+            [delivered.id])
+
+    def test_retry_notifications_does_not_reap_lease(self):
+        import json, threading, urllib.request
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        q = TaskQueue()
+        pending = q.add("pending", "p")
+        pending.status = TaskStatus.DONE
+        pending.finished_at = 100.0
+        running = q.add("running", "p")
+        running.status = TaskStatus.RUNNING
+        running.claimed_by = "w"
+        running.claim_id = "lease-nonce"
+        running.heartbeat_at = time.time() - 10000
+        owner = "owner-token-0123456789abcdef01234"
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(q, token="shared-token-0123456789abcdef0123",
+                         owner_token=owner))
+        threading.Thread(target=srv.serve_forever,
+                         daemon=True).start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{srv.server_address[1]}"
+                "/api/maintenance/retry-notifications",
+                data=json.dumps(
+                    {"task_ids": [pending.id]}).encode(),
+                method="POST",
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {owner}"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                out = json.loads(r.read())
+            self.assertEqual(out["settled"], [pending.id])
+            # The expired lease was not reaped by the retry.
+            self.assertEqual(running.status, TaskStatus.RUNNING)
+            self.assertEqual(running.claim_id, "lease-nonce")
+        finally:
+            srv.shutdown(); srv.server_close()

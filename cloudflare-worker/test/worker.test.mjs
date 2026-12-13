@@ -6707,7 +6707,10 @@ test("rollback report inventories archived creation keys",
   assert.equal(report.create_key_conflict_count, 0);
   assert.deepEqual(report.create_key_conflicts, []);
   assert.deepEqual(report.rollback_warnings,
-    ["archived_create_keys_present"]);
+    ["archived_create_keys_present",
+     "archived_dependency_parents_present"]);
+  assert.deepEqual(
+    report.archived_dependency_parent_task_ids, ["nokey"]);
   assert.equal(JSON.stringify(report).includes("create-old"),
     false);
   // conversion inlines the payload (materialising the
@@ -6721,7 +6724,8 @@ test("rollback report inventories archived creation keys",
   assert.equal(report.archived_create_key_count, 1);
   assert.deepEqual(report.archived_create_key_task_ids, ["old"]);
   assert.deepEqual(report.rollback_warnings,
-    ["archived_create_keys_present"]);
+    ["archived_create_keys_present",
+     "archived_dependency_parents_present"]);
   assert.equal(store.get("archived:old").error,
     "dependency parent failed");
   assert.equal("_transition_error_v1" in store.get("archived:old"),
@@ -6739,7 +6743,10 @@ test("rollback report inventories archived creation keys",
     "/api/maintenance/rollback-payloads", {})).json();
   assert.equal(report.archived_create_key_count, 0);
   assert.deepEqual(report.archived_create_key_task_ids, []);
-  assert.deepEqual(report.rollback_warnings, []);
+  // nokey stays archived: still a dependency parent old code
+  // cannot see, so that warning stands alone
+  assert.deepEqual(report.rollback_warnings,
+    ["archived_dependency_parents_present"]);
   const replay = await post(h, "/api/tasks",
     { title: "again", prompt: "p",
       idempotency_key: "create-old" });
@@ -6788,7 +6795,8 @@ test("rollback report flags same-key different-task conflicts",
     ["archived-a", "active-b"]);
   assert.deepEqual(report.rollback_warnings,
     ["archived_create_keys_present",
-     "create_key_conflicts_present"]);
+     "create_key_conflicts_present",
+     "archived_dependency_parents_present"]);
   assert.ok(report.blockers
     .includes("create_key_conflicts_present"));
   assert.equal(JSON.stringify(report)
@@ -6903,7 +6911,18 @@ test("rollback report: conflict classes and pending notifications",
     ["active-1", "active-2", "arch-1", "arch-2"]);
   assert.deepEqual(report.rollback_warnings,
     ["archived_create_keys_present",
-     "create_key_conflicts_present"]);
+     "create_key_conflicts_present",
+     "archived_dependency_parents_present",
+     "unconfirmed_notifications_present"]);
+  assert.deepEqual(
+    report.archived_dependency_parent_task_ids,
+    ["arch-1", "arch-2", "missing-1"]);
+  // the legacy-shaped notified record is an unconfirmed
+  // attempt, listed for reconciliation -- not pending
+  assert.deepEqual(report.unconfirmed_notification_task_ids,
+    ["delivered-record"]);
+  assert.deepEqual(report.unpersisted_notification_task_ids,
+    []);
   assert.deepEqual(report.pending_notification_task_ids,
     ["pending-old", "cascade-owed", "pending-new"]);
   for (const raw of ["active-pair-key", "archived-pair-key",
@@ -6914,4 +6933,119 @@ test("rollback report: conflict classes and pending notifications",
   assert.equal(JSON.stringify(store.get("tasks")), tasksBefore);
   assert.equal(store.get("tasks")
     .find(t => t.id === "still-running").status, "running");
+});
+
+test("rollback report: same-id active copy carries the key",
+  async () => {
+  // Active and archived copies of task A share its creation
+  // key: old code replays against the active copy, so A is
+  // neither a conflict nor a missing archived key (Python
+  // parity). A carrier-less archived key still lists.
+  const done = (id, over = {}) => baseTask({ id,
+    status: "done", finished_at: 2000, notified: true,
+    ...over });
+  const store = new Map([
+    ["tasks", [done("a", { idempotency_key: "key-a" })]],
+    ["archived:a", done("a", { idempotency_key: "key-a" })],
+    ["archived:b", done("b", { idempotency_key: "key-b" })],
+    ["archived_count", 2],
+  ]);
+  const h = hubOfStore(store);
+  const report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.deepEqual(report.archived_create_key_task_ids, ["b"]);
+  assert.equal(report.create_key_conflict_count, 0);
+  // a's active copy is a visible dependency parent; b is not
+  assert.deepEqual(
+    report.archived_dependency_parent_task_ids, ["b"]);
+});
+
+test("unconfirmed legacy notified record: explicit resend only",
+  async () => {
+  // Pre-confirmation code wrote notified:<id> after any
+  // attempt, non-2xx included. The record is listed for
+  // receiver reconciliation, a bulk retry never resends it,
+  // and an explicit owner retry resends and confirms it.
+  const store = new Map([
+    ["tasks", [baseTask({ id: "legacy", status: "done",
+      finished_at: 2000, notified: true })]],
+    ["notified:legacy", { task_id: "legacy", ts: 2000 }],
+  ]);
+  const h = hubOfStore(store,
+    { NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+  const report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {})).json();
+  assert.deepEqual(report.unconfirmed_notification_task_ids,
+    ["legacy"]);
+  assert.deepEqual(report.pending_notification_task_ids, []);
+  let sends = 0, status = 500;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    sends++;
+    return new Response("x", { status });
+  };
+  try {
+    let out = await (await post(h,
+      "/api/maintenance/retry-notifications", {})).json();
+    assert.equal(sends, 0);
+    assert.deepEqual(out.delivered, []);
+    assert.equal(out.pending_count, 0);
+    // a failed explicit resend is known-undelivered: pending
+    // again despite the legacy attempt record
+    out = await (await post(h,
+      "/api/maintenance/retry-notifications",
+      { task_ids: ["legacy"] })).json();
+    assert.equal(sends, 1);
+    assert.deepEqual(out.failed, ["legacy"]);
+    assert.equal(out.pending_count, 1);
+    status = 200;
+    out = await (await post(h,
+      "/api/maintenance/retry-notifications",
+      { task_ids: ["legacy"] })).json();
+    assert.equal(sends, 2);
+    assert.deepEqual(out.delivered, ["legacy"]);
+    assert.equal(store.get("notified:legacy").confirmed, true);
+  } finally { globalThis.fetch = origFetch; }
+});
+
+test("quota yield: last candidate reserves no hypothetical lease",
+  async () => {
+  // One ready candidate both workers can take, headroom fits
+  // the first-yield stamp alone but not stamp+lease: there is
+  // no later candidate to lease in the same commit, so the
+  // stamp stands and the low worker yields (204) instead of
+  // reverting the stamp and meeting a 507.
+  const nowSec = Date.now() / 1000;
+  const card = (name, pct) => ({ name,
+    capabilities: ["coding"], tools: [],
+    model_tier: "unknown", cost_level: "unknown",
+    max_concurrency: 1, tasks_done: 0, tasks_failed: 0,
+    registered_at: nowSec, last_seen: nowSec,
+    weekly_free_quota_percent: pct,
+    quota_reported_at: nowSec,
+    weekly_free_quota_resets_at: null });
+  const full = baseTask({
+    id: "only", role: "general", expected_output: "",
+    acceptance: "", budget: {},
+    task_ledger: { known_facts: [], unknowns: [],
+      assumptions: [], plan: [] },
+    progress_ledger: { completion: 0, stalled: false,
+      next_action: "" },
+    stall_count: 0, input_request: null, approved_at: null,
+    updated_at: 1000, claim_id: "", quota_yield_since: 0,
+    notification_recovery_pending: false,
+    cascade_failed: false,
+    required_capabilities: ["coding"] });
+  const store = new Map([
+    ["tasks", seedNearBudget([full], 30)],
+    ["workers", { low: card("low", 10),
+                  high: card("high", 90) }],
+  ]);
+  const h = hubOfStore(store);
+  const res = await post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding"] });
+  assert.equal(res.status, 204);
+  const stored = store.get("tasks")[0];
+  assert.equal(stored.status, "pending");
+  assert.ok(stored.quota_yield_since > 0);
 });

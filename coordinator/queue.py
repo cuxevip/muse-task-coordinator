@@ -3978,10 +3978,26 @@ class TaskQueue:
         of active done/failed tasks whose notification is still
         undelivered (oldest finished first, the pending_
         notifications order), so an operator can record or batch
-        the manual re-send list before rolling back. Enumerating
-        it changes nothing: no lease is reaped (this report is
-        the no-reap maintenance route), no notification is
-        claimed or sent.
+        the manual re-send list before rolling back.
+        unpersisted_notification_task_ids lists completions
+        already delivered in memory whose save has not landed
+        (_notification_unpersisted): notified already reads true,
+        so the pending list excludes them, but rolling back
+        before flushing them loses the delivery record -- the
+        operator submits these ids to retry-notifications too
+        (it re-saves without resending) and confirms
+        persistence_pending is empty. Enumerating changes
+        nothing: no lease is reaped (this report is the no-reap
+        maintenance route), no notification is claimed or sent.
+        archived_dependency_parent_task_ids lists archived done
+        tasks (no same-id active copy): potential depends_on
+        parents old code cannot see, so a child created after
+        rollback referencing one would be accepted but never
+        claimable -- restore the ones creators may still
+        reference, or confirm those parent ids are retired.
+        unconfirmed_notification_task_ids is the Worker-parity
+        field for legacy attempt records; Python sets notified
+        only after confirmed delivery, so it is always empty.
         """
         with self._lock:
             # Bare key -> [(task, archived)] over both tables.
@@ -4048,12 +4064,22 @@ class TaskQueue:
                      and not getattr(t, "notified", False)),
                     key=lambda t:(t.finished_at or t.created_at,
                                   t.id))]
+            unpersisted_notification_task_ids=[
+                tid for tid in self._notification_unpersisted
+                if tid in self._tasks]
+            archived_dependency_parent_task_ids=[
+                tid for tid, t in self._archived.items()
+                if t.status==TaskStatus.DONE
+                and tid not in self._tasks]
             warnings=[]; blockers=[]
             if missing_ids:
                 warnings.append("archived_create_keys_present")
             if conflicts:
                 warnings.append("create_key_conflicts_present")
                 blockers.append("create_key_conflicts_present")
+            if archived_dependency_parent_task_ids:
+                warnings.append(
+                    "archived_dependency_parents_present")
             return {
                 "safe_to_rollback": not conflicts,
                 "convertible": True,
@@ -4074,6 +4100,11 @@ class TaskQueue:
                     conflict_active_ids,
                 "pending_notification_task_ids":
                     pending_notification_task_ids,
+                "unpersisted_notification_task_ids":
+                    unpersisted_notification_task_ids,
+                "unconfirmed_notification_task_ids": [],
+                "archived_dependency_parent_task_ids":
+                    archived_dependency_parent_task_ids,
                 "rollback_warnings": warnings,
             }
     def cascade_failed(self, parent_id, reason="failed"):

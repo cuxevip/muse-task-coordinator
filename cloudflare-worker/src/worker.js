@@ -2794,6 +2794,7 @@ export class CoordinatorHub {
           t.idempotency_key)
         carriersOf(t.idempotency_key).active.push(t.id);
     const archivedKeyed = [];  // {id, key}, scan order
+    const archivedDoneIds = [];  // potential dependency parents
     const archivedListOk = await this.scanStoragePrefix(
       "archived:", 1, async (key, body) => {
         if (!body || body.id !== key.slice("archived:".length))
@@ -2802,6 +2803,7 @@ export class CoordinatorHub {
           refOf(body.id).archived = true;
           spilledArchived++;
         }
+        if (body.status === "done") archivedDoneIds.push(body.id);
         if (typeof body.idempotency_key === "string" &&
             body.idempotency_key) {
           carriersOf(body.idempotency_key).archived.push(body.id);
@@ -2831,15 +2833,16 @@ export class CoordinatorHub {
     const createKeyConflictTaskIds = createKeyConflicts
       .flatMap(c => [...c.archived_task_ids, ...c.active_task_ids]);
     // Missing from the old code's view: an archived key with
-    // no active carrier and no conflict -- no DIFFERENT active
-    // task carries it (a same-id active copy is the same task,
-    // not a carrier that makes the key visible), and no other
-    // archived task carries it either (that is the conflict
-    // above). Restoring exactly these tasks clears the list.
+    // no active carrier and no conflict. A same-id active copy
+    // IS a carrier the old code can replay against (Python
+    // parity), so it is not listed -- restoring it would only
+    // answer not_archived and the count would never clear. No
+    // other archived task carries the key either (that is the
+    // conflict above). Restoring exactly these tasks clears
+    // the list.
     const archivedCreateKeyTaskIds = archivedKeyed
-      .filter(({ id, key }) => !conflictKeys.has(key) &&
-        !createKeyCarriers.get(key).active
-          .some(activeId => activeId !== id))
+      .filter(({ key }) => !conflictKeys.has(key) &&
+        !createKeyCarriers.get(key).active.length)
       .map(({ id }) => id);
     const payloadIds = new Set();
     const payloadListOk = await this.scanStoragePrefix(
@@ -2857,9 +2860,19 @@ export class CoordinatorHub {
     // finished first, the retry bulk order. Nothing here
     // reaps a lease, claims a send, or writes a marker.
     const notifiedIds = new Set(), recoveryIds = new Set();
+    const unconfirmedIds = new Set();
     const notifiedListOk = await this.scanStoragePrefix(
-      "notified:", 100, async (key) => {
-        notifiedIds.add(key.slice("notified:".length));
+      "notified:", 100, async (key, rec) => {
+        const id = key.slice("notified:".length);
+        notifiedIds.add(id);
+        // Pre-confirmation code wrote this same record after
+        // ANY attempt (non-2xx and swallowed network errors
+        // included); only records carrying confirmed:true
+        // prove delivery. The rest are listed separately for
+        // receiver reconciliation, never as pending (no
+        // indiscriminate resend) and never as delivered.
+        if (!rec || rec.confirmed !== true)
+          unconfirmedIds.add(id);
       });
     const recoveryListOk = await this.scanStoragePrefix(
       "notification-recovery:", 100, async (key) => {
@@ -2930,11 +2943,35 @@ export class CoordinatorHub {
     const convertible = listOk && !missing.length &&
       inlinedActiveBytes <= ACTIVE_TASKS_MAX_BYTES &&
       !archivedOverLimit.length;
+    // Archived done tasks are dependency parents old code
+    // cannot see: a child created after rollback referencing
+    // one is accepted (format-only check) but never claimable.
+    // A same-id active copy is visible, so it is not listed.
+    const activeIds = new Set(tasks.filter(t => t).map(t => t.id));
+    const archivedDependencyParentTaskIds = archivedListOk
+      ? [...new Set(archivedDoneIds)]
+          .filter(id => !activeIds.has(id)) : null;
+    const unconfirmedNotificationTaskIds =
+      notifiedListOk ? tasks
+        .filter(t => t &&
+          (t.status === "done" || t.status === "failed") &&
+          unconfirmedIds.has(t.id))
+        .sort((a, b) =>
+          ((a.finished_at || a.created_at) -
+           (b.finished_at || b.created_at)) ||
+          (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .map(t => t.id) : null;
     const rollbackWarnings = [];
     if (archivedListOk && archivedCreateKeyTaskIds.length)
       rollbackWarnings.push("archived_create_keys_present");
     if (archivedListOk && createKeyConflicts.length)
       rollbackWarnings.push("create_key_conflicts_present");
+    if (archivedDependencyParentTaskIds?.length)
+      rollbackWarnings.push(
+        "archived_dependency_parents_present");
+    if (unconfirmedNotificationTaskIds?.length)
+      rollbackWarnings.push(
+        "unconfirmed_notifications_present");
     const report = {
       safe_to_rollback: listOk && !referenced.size &&
         !orphans.length && !createKeyConflicts.length,
@@ -2965,6 +3002,14 @@ export class CoordinatorHub {
       pending_notification_task_ids:
         notifiedListOk && recoveryListOk
           ? pendingNotificationTaskIds : null,
+      // Python parity field: delivery here is recorded in the
+      // notified:<id> record itself, so there is no delivered-
+      // but-unsaved completion to flush.
+      unpersisted_notification_task_ids: [],
+      unconfirmed_notification_task_ids:
+        unconfirmedNotificationTaskIds,
+      archived_dependency_parent_task_ids:
+        archivedDependencyParentTaskIds,
       rollback_warnings: rollbackWarnings,
     };
     return { report, referenced };
@@ -3275,10 +3320,10 @@ export class CoordinatorHub {
       // terminal notification is settled (Python hub marks notified
       // the same way when its notifier has no channels) -- archive
       // maintenance must not retain the task forever.
-      if (!task.notified &&
-          !await this.state.storage.get(key))
+      const existing = await this.state.storage.get(key);
+      if (!existing || (force && existing.confirmed !== true))
         await this.state.storage.put(key,
-          { task_id: task.id, ts: now() });
+          { task_id: task.id, ts: now(), confirmed: true });
       task.notified = true;
       task.notification_recovery_pending = false;
       if (typeof this.state.storage.delete === "function")
@@ -3286,13 +3331,22 @@ export class CoordinatorHub {
           "notification-recovery:" + task.id);
       return "settled";
     }
-    if (task.notified) return "settled";
-    if (this._notifyClaims.has(task.id)) return "in_flight";
-    if (await this.state.storage.get(key)) {
+    const existing = await this.state.storage.get(key);
+    if (existing && existing.confirmed === true) {
       task.notified = true;
       task.notification_recovery_pending = false;
       return "settled";
     }
+    if (existing && !force) {
+      // Legacy attempt record (see rollbackPayloadCheck): not
+      // proof of delivery, but a replay must not resend it
+      // indiscriminately either -- only an explicit owner
+      // retry (force, after receiver reconciliation) does.
+      task.notified = true;
+      task.notification_recovery_pending = false;
+      return "settled";
+    }
+    if (task.notified && !existing) return "settled";
     if (this._notifyClaims.has(task.id)) return "in_flight";
     // Replay cooldown: a failing webhook must not be re-POSTed on
     // every executor replay (amplification). Owner retry passes
@@ -3348,7 +3402,8 @@ export class CoordinatorHub {
       }
       task.notified = true;
       task.notification_recovery_pending = false;
-      await this.state.storage.put(key, { task_id: task.id, ts: now() });
+      await this.state.storage.put(key,
+        { task_id: task.id, ts: now(), confirmed: true });
       if (typeof this.state.storage.delete === "function")
         await this.state.storage.delete(
           "notification-recovery:" + task.id);
@@ -3390,10 +3445,15 @@ export class CoordinatorHub {
   async retryNotifications(tasks, _events, limit, taskIds) {
     const explicit = taskIds != null;
     let notifiedIds = new Set(), recoveryIds = new Set();
+    let unconfirmedIds = new Set();
     if (typeof this.state.storage.list === "function") {
-      notifiedIds = new Set(
-        [...(await this.state.storage.list({ prefix: "notified:" })).keys()]
-          .map(k => k.slice("notified:".length)));
+      const notified = await this.state.storage.list(
+        { prefix: "notified:" });
+      notifiedIds = new Set([...notified.keys()]
+        .map(k => k.slice("notified:".length)));
+      unconfirmedIds = new Set([...notified]
+        .filter(([, rec]) => !rec || rec.confirmed !== true)
+        .map(([k]) => k.slice("notified:".length)));
       recoveryIds = new Set(
         [...(await this.state.storage.list(
           { prefix: "notification-recovery:" })).keys()]
@@ -3404,11 +3464,17 @@ export class CoordinatorHub {
       if (t.status !== "done" && t.status !== "failed")
         return TERMINAL_STATUSES.has(t.status)
           ? "notification_not_required" : "not_terminal";
-      if (t.notified || notifiedIds.has(t.id)) return "already_notified";
+      // A legacy unconfirmed attempt record is resendable only
+      // when the owner names the task explicitly (after
+      // receiver reconciliation); a bulk retry never resends
+      // it indiscriminately and pending_count excludes it.
       if (t.cascade_failed && !t.notification_recovery_pending &&
-          !recoveryIds.has(t.id))
+          !recoveryIds.has(t.id) && !unconfirmedIds.has(t.id))
         return "notification_not_required";
       if (this._notifyClaims.has(t.id)) return "in_progress";
+      if (unconfirmedIds.has(t.id))
+        return explicit ? null : "already_notified";
+      if (t.notified || notifiedIds.has(t.id)) return "already_notified";
       return null;
     };
     const candidateIds = explicit ? [...taskIds]
@@ -3485,6 +3551,11 @@ export class CoordinatorHub {
       } else {
         failed.push(tid);
         recoveryIds.add(tid);
+        // A failed explicit resend of a legacy unconfirmed
+        // record is now known-undelivered: it counts pending
+        // again, the attempt record notwithstanding.
+        notifiedIds.delete(tid);
+        unconfirmedIds.delete(tid);
       }
       outcomes.push({ tid, outcome, claimedBy: t.claimed_by || "",
                       trace: true });
@@ -3510,9 +3581,13 @@ export class CoordinatorHub {
     this.setTasksBaseline(freshTasks);
     const freshEvents = await this.loadEvents();
     if (typeof this.state.storage.list === "function") {
-      notifiedIds = new Set(
-        [...(await this.state.storage.list({ prefix: "notified:" })).keys()]
-          .map(k => k.slice("notified:".length)));
+      const notified = await this.state.storage.list(
+        { prefix: "notified:" });
+      notifiedIds = new Set([...notified.keys()]
+        .map(k => k.slice("notified:".length)));
+      unconfirmedIds = new Set([...notified]
+        .filter(([, rec]) => !rec || rec.confirmed !== true)
+        .map(([k]) => k.slice("notified:".length)));
       recoveryIds = new Set(
         [...(await this.state.storage.list(
           { prefix: "notification-recovery:" })).keys()]
@@ -3524,9 +3599,14 @@ export class CoordinatorHub {
       if (t && (t.status === "done" || t.status === "failed")) {
         if (outcome === "failed") {
           // A concurrent delivery during our failed send wins:
-          // never unset a confirmed notification.
-          if (!t.notified && !notifiedIds.has(tid)) {
+          // never unset a confirmed notification. A legacy
+          // unconfirmed record is not that delivery: our
+          // failed explicit resend makes it known-undelivered.
+          if (unconfirmedIds.has(tid) ||
+              (!t.notified && !notifiedIds.has(tid))) {
+            t.notified = false;
             t.notification_recovery_pending = true;
+            notifiedIds.delete(tid);
             recoveryIds.add(tid);
           }
         } else {
@@ -4280,8 +4360,9 @@ export class CoordinatorHub {
       // the yield window never starting. Computed lazily on
       // the first yield: a scan that yields nothing never
       // meters the candidates' lease fields.
-      let leaseReserve = null;
-      for (const candidate of candidates) {
+      let leaseReserves = null;
+      for (let ci = 0; ci < candidates.length; ci++) {
+        const candidate = candidates[ci];
         const reason = quotaYieldReason(worker, candidate,
                                         allWorkers, counts,
                                         identities);
@@ -4294,11 +4375,21 @@ export class CoordinatorHub {
           // through to the normal claimability/capacity checks
           // below instead of restarting its window every poll
           // behind a repeated combined-commit 507.
-          leaseReserve ??=
-            this.claimLeaseGrowthUpperBound(candidates, worker);
+          // Reserve only for a lease a LATER candidate may
+          // still take in this commit. The last candidate has
+          // no successor: charging its own hypothetical lease
+          // would revert a stamp that fits alone and turn the
+          // yield into a 507 that never starts the window
+          // (direct claim by id saves the same stamp).
+          if (!leaseReserves) {
+            const bounds = candidates.map(c =>
+              this.claimLeaseGrowthUpperBound([c], worker));
+            leaseReserves = bounds.map((_, i) =>
+              Math.max(0, ...bounds.slice(i + 1)));
+          }
           const applied = this.applyQuotaYield(
             tasks, candidate, yieldStampBytes, yieldCapacity,
-            leaseReserve);
+            leaseReserves[ci]);
           if (applied.yielded) {
             if (applied.delta) {
               quotaYieldStamped = true;
