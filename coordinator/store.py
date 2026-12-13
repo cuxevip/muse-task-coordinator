@@ -155,33 +155,109 @@ def _row_hash(row):
             h.update(b"v%r;" % (value,))
     return h.digest()
 
-def _value_version(task_id, field, text, retries, finished_at):
-    """Verifiable version of one structured result/error value.
-
-    Binds the side-table type record to the submission that
-    produced the value, not to its display text: every result
-    submission stamps finished_at (and a failure also increments
-    retries), on both hubs, so an old hub that merely re-saves
-    the row unchanged keeps this version -- the type restores --
-    while an old hub that claims the task again and submits a
-    NEW plain string with identical content ('["e1"]') moves
-    retries/finished_at and the version no longer matches, so
-    load() keeps the string the old hub actually wrote. Fields
-    an unrelated touch moves (heartbeat/ledger updated_at,
-    claim fields, notified) are deliberately excluded, so a
-    claim or heartbeat under the old hub does not by itself
-    forfeit a retained value's type. Computed from the stored
-    row values on both sides (save row tuple, load DB row), so
-    the two agree exactly.
-    """
+def _value_version_hash(parts):
     h=hashlib.sha256()
-    for part in ("task-value-version-v1", field, task_id, text,
-                 f"{type(retries).__name__}:{retries!r}",
-                 f"{type(finished_at).__name__}:{finished_at!r}"):
+    for part in parts:
         data=part.encode("utf-8", "surrogatepass") \
             if isinstance(part, str) else repr(part).encode()
         h.update(b"%d:" % len(data)); h.update(data); h.update(b";")
     return h.hexdigest()
+
+def _value_version(task_id, field, text, retries, finished_at):
+    """Verifiable version of one structured result/error value.
+
+    Binds the side-table type record to the submission that
+    produced the value, not to its display text, and
+    distinguishes a FIELD update from a mere termination-time
+    update. Two candidate hashes are stored ("v2:<exact>:
+    <retained>"):
+
+    - exact binds retries+finished_at: an old hub that merely
+      re-saves the row (claim, heartbeat, ledger, notify -- none
+      of which move retries/finished_at) keeps it, so the type
+      restores.
+    - retained covers the old-hub transitions that move
+      finished_at WITHOUT writing this field. For error that is
+      an empty-reason cancel: status becomes canceled and
+      finished_at moves, but retries and the error text do not
+      -- so the retained hash binds retries (and the canceled
+      transition) and deliberately not finished_at. A failure
+      submission writing a NEW plain string with identical
+      content ('["e1"]') increments retries, so neither
+      candidate matches and load() keeps the string; a later
+      empty cancel of that new string still mismatches on
+      retries. For result the retained transitions are failure
+      (retries/finished_at move, result kept) and cancel: the
+      only old-hub path that WRITES result is a done submission,
+      so the retained hash binds the text to a non-done status;
+      a new plain-string result lands done with a moved
+      finished_at and matches neither candidate.
+
+    Display-text equality alone never restores a type, and an
+    unversioned side record proves nothing. Computed from the
+    stored row values on both sides (save row tuple, load DB
+    row), so the two agree exactly. Pre-v2 versions (a bare
+    exact hash) still verify on the exact candidate only; the
+    open-time backfill / next save restamps them to v2 while
+    the JSON column is present to prove the value.
+    """
+    exact=_value_version_hash(
+        ("task-value-version-v2-exact", field, task_id, text,
+         f"{type(retries).__name__}:{retries!r}",
+         f"{type(finished_at).__name__}:{finished_at!r}"))
+    if field=="error":
+        retained=_value_version_hash(
+            ("task-value-version-v2-retained", field, task_id,
+             text, f"{type(retries).__name__}:{retries!r}",
+             "canceled-without-error-update"))
+    else:
+        retained=_value_version_hash(
+            ("task-value-version-v2-retained", field, task_id,
+             text, "retained-without-result-update"))
+    return f"v2:{exact}:{retained}"
+
+def _value_version_matches(side_version, task_id, field, text,
+                           retries, finished_at, status,
+                           cancel_reason=""):
+    """Does a side record's version prove this row's value?
+
+    Exact candidate: retries+finished_at unchanged since the
+    structured value was saved. Retained candidate: the row
+    moved only through a transition that does not write this
+    field (see _value_version) -- error via an empty-reason
+    cancel (canceled, retries unchanged, finished_at free to
+    move), result via failure/cancel (any non-done status).
+    A same-text new submission matches neither: a failure
+    increments retries, a done result submission moves
+    finished_at into done status. A cancel WITH a reason is a
+    field update, not a retained transition: its row is
+    identical to an empty-reason cancel when the reason equals
+    the old JSON text, so the retained candidate is vetoed
+    when the task_canceled event the old hub recorded carries
+    a non-empty reason (cancel_reason). The exact candidate is
+    not vetoed: a structured value saved on an already-
+    canceled task and merely re-saved by the old hub is exact.
+    """
+    if not isinstance(side_version, str) or not side_version:
+        return False
+    current=_value_version(task_id, field, text, retries,
+                           finished_at)
+    if side_version==current:
+        return True
+    parts=side_version.split(":")
+    if len(parts)==3 and parts[0]=="v2":
+        if parts[1]==current.split(":")[1]:
+            return True
+        if parts[2]!=current.split(":")[2]:
+            return False
+        if field=="error":
+            return status=="canceled" and not cancel_reason
+        return status!="done"
+    # Pre-v2 bare exact hash (retries+finished_at, v1 domain).
+    return side_version==_value_version_hash(
+        ("task-value-version-v1", field, task_id, text,
+         f"{type(retries).__name__}:{retries!r}",
+         f"{type(finished_at).__name__}:{finished_at!r}"))
 
 def _delivered_channels(value):
     """Per-channel delivery record under ONE save/restore contract.
@@ -401,9 +477,12 @@ class SQLiteStore:
                     "OR m.result_json IS NOT t.result_json "
                     "OR m.error_json IS NOT t.error_json "
                     "OR (t.result_json IS NOT NULL "
-                    "AND m.result_version IS NULL) "
+                    "AND (m.result_version IS NULL "
+                    "OR m.result_version NOT LIKE 'v2:%')) "
                     "OR (t.error_json IS NOT NULL "
-                    "AND m.error_version IS NULL))").fetchall()
+                    "AND (m.error_version IS NULL "
+                    "OR m.error_version NOT LIKE 'v2:%')))"
+                    ).fetchall()
                 self._db.executemany(
                     "INSERT OR REPLACE INTO task_value_meta"
                     "(task_id, result_json, error_json, "
@@ -938,6 +1017,23 @@ class SQLiteStore:
                 "result_version, error_version FROM "
                 "task_value_meta").fetchall()
         repairs = []
+        # Latest task_canceled reason per task, from the event
+        # trace both hubs append to: the evidence distinguishing
+        # an empty-reason cancel (error retained) from a cancel
+        # whose reason rewrote the error field (see
+        # _value_version_matches). A missing/corrupt event reads
+        # as no reason -- the row alone then decides.
+        cancel_reasons = {}
+        for r in ev_rows:
+            if r[2] != "task_canceled":
+                continue
+            try:
+                detail = json.loads(r[5] or "{}")
+            except Exception:
+                continue
+            if isinstance(detail, dict) and isinstance(
+                    detail.get("reason"), str):
+                cancel_reasons[r[3]] = detail["reason"]
         truncations = []  # (task_id, worker, detail) legacy-limit repairs
         side_values = {
             task_id: (result_json, error_json,
@@ -1060,21 +1156,27 @@ class SQLiteStore:
                     except Exception:
                         pass
                 elif side_json is not None and text == side_json \
-                        and side_version is not None \
-                        and side_version == _value_version(
-                            r[0], field, text, r[6], r[8]):
+                        and _value_version_matches(
+                            side_version, r[0], field, text,
+                            r[6], r[8], r[3],
+                            cancel_reasons.get(r[0], "")):
                     # Old-hub rollback: its INSERT OR REPLACE
                     # cleared the JSON column but kept the TEXT
                     # column, which for a structured value holds
                     # exactly this JSON text. The type restores
                     # only when the side record's value VERSION
-                    # still matches this row -- proof the old
-                    # hub re-saved the value as-is. Identical
+                    # still matches this row -- proof the old hub
+                    # re-saved the value as-is, or moved the row
+                    # only through a transition that does not
+                    # write this field (an empty-reason cancel
+                    # moves finished_at/status, not the error;
+                    # a failure keeps the result). Identical
                     # display text alone is not proof: a new
                     # submission of a plain string with that
-                    # same content moved retries/finished_at,
-                    # the version mismatches, and the string
-                    # the old hub wrote is kept below. An
+                    # same content increments retries (error) or
+                    # lands done with a moved finished_at
+                    # (result), the version mismatches, and the
+                    # string the old hub wrote is kept below. An
                     # unversioned side record likewise cannot
                     # prove anything and never restores. (The
                     # primed row hash still describes the

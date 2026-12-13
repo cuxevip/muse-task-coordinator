@@ -1897,11 +1897,52 @@ export class CoordinatorHub {
     return this.persist(events, { tasks, ...extra }, deletes, verify,
                         capacityMode);
   }
+  // Upper bound on the active-set growth of the lease an
+  // ordinary claim scan may grant after yielding earlier
+  // candidates: the stamp(s) and that lease commit together,
+  // so the yield prediction must charge both (see
+  // applyQuotaYield). Charged per candidate from the lease
+  // fields alone (every other field, spilled payload included,
+  // is byte-identical in storage form before and after), with
+  // a full-length claim_id and maximum-digit timestamps (plus
+  // slack for a digit-boundary crossing between the prediction
+  // and the commit), so the bound covers whichever candidate
+  // the scan goes on to select -- including a yielded
+  // candidate itself when a later stamp does not stand. Never
+  // negative: a shrinking lease must not license a stamp whose
+  // own commit (no candidate selected) could not persist.
+  claimLeaseGrowthUpperBound(candidates, worker) {
+    const stamp = Math.floor(now()) + 0.999;
+    const fieldDelta = (obj, name, value) => name in obj
+      ? serializedBytes(value) - serializedBytes(obj[name])
+      : serializedBytes(name) + 1 + serializedBytes(value) + 1;
+    let bound = 0;
+    for (const t of candidates) {
+      let delta = 2;  // timestamp digit-boundary slack
+      delta += fieldDelta(t, "status", "running");
+      delta += fieldDelta(t, "claimed_by", worker);
+      delta += fieldDelta(t, "claim_id", "x".repeat(36));
+      delta += fieldDelta(t, "notified", false);
+      delta += fieldDelta(t, "quota_yield_since", 0);
+      delta += fieldDelta(t, "cascade_failed", false);
+      delta += fieldDelta(t, "heartbeat_at", stamp);
+      delta += fieldDelta(t, "updated_at", stamp);
+      delta += isObj(t.progress_ledger)
+        ? fieldDelta(t.progress_ledger, "stalled", false)
+        : fieldDelta(t, "progress_ledger",
+            { ...t.progress_ledger, stalled: false });
+      bound = Math.max(bound, delta);
+    }
+    return bound;
+  }
   // Would first-yield stamps adding `addedBytes` to the active
   // set survive persist()'s budget check ("budget" mode, payload
   // spill included)? The baseline is the set as loaded for this
-  // request; a claim scan mutates nothing but the stamps, so
-  // baseline + addedBytes is the exact pre-spill size. The
+  // request; a claim scan mutates nothing but the stamps and
+  // the one lease it may grant, and `addedBytes` charges both
+  // (cumulative stamp growth plus the lease-growth bound), so
+  // baseline + addedBytes bounds the combined commit's
+  // pre-spill size. The
   // verdict is persist()'s own withinTasksBudget: after
   // spilling, at or under the soft budget OR no larger than
   // the loaded baseline both fit -- a legacy over-budget set
@@ -1946,21 +1987,32 @@ export class CoordinatorHub {
   // the soft budget (still under the hard ceiling, nothing
   // spillable) would refuse the stamp commit: yielding anyway
   // would restart the 60s window on every poll and starve the
-  // task behind a high-quota worker who never claims it. In
-  // that case the stamp is reverted and the caller treats the
+  // task behind a high-quota worker who never claims it. The
+  // prediction charges the COMBINED commit: an ordinary claim
+  // that yields this candidate may go on to lease a later one
+  // in the same commit, so `leaseReserve` (the scan's
+  // claimLeaseGrowthUpperBound) is charged beside the stamps --
+  // approving the stamp alone would let stamp+lease exceed the
+  // budget, refuse both, and repeat 507 on every poll with the
+  // 60s window never starting. When the combined commit cannot
+  // persist, the stamp is reverted and the caller treats the
   // task as not yielding, so it goes through the normal claim
-  // capacity check (an explicit 507 with its recovery, never a
-  // silent 204 loop). An existing stamp inside its window
-  // always yields -- it is already persisted and the window
-  // still ends on schedule. `addedBytes` is the stamp growth
-  // already accepted earlier in the same scan; the returned
-  // delta is this stamp's growth when it stands.
-  applyQuotaYield(tasks, task, addedBytes, state) {
+  // capacity check (claiming it, or an explicit 507 with its
+  // recovery, never a silent 204/507 yield loop). A direct
+  // claim grants no lease in the same commit and passes no
+  // reserve. An existing stamp inside its window always
+  // yields -- it is already persisted and the window still
+  // ends on schedule. `addedBytes` is the stamp growth already
+  // accepted earlier in the same scan; the returned delta is
+  // this stamp's growth when it stands.
+  applyQuotaYield(tasks, task, addedBytes, state,
+                  leaseReserve = 0) {
     const prev = validQuotaValue(task.quota_yield_since, null) || 0;
     if (!stampQuotaYield(task)) return { yielded: true, delta: 0 };
     const delta = JSON.stringify(task.quota_yield_since).length -
       JSON.stringify(prev).length;
-    if (this.canPersistYieldStamps(tasks, addedBytes + delta, state))
+    if (this.canPersistYieldStamps(
+          tasks, addedBytes + delta + leaseReserve, state))
       return { yielded: true, delta };
     task.quota_yield_since = prev;
     return { yielded: false, delta: 0 };
@@ -2638,16 +2690,34 @@ export class CoordinatorHub {
   // listed tasks, or pause creation-key replays until they are
   // restored or the keys are retired), surfaced as a warning --
   // conversion inlines payloads and never clears it. A key
-  // carried by DIFFERENT tasks (an archived task A and an
-  // active task B under different creator scopes, or any two
-  // distinct carriers) is not that safe case: the old code's
+  // carried by DIFFERENT tasks (archived-vs-active under
+  // different creator scopes, archived-vs-archived, or
+  // active-vs-active) is not that safe case: the old code's
   // bare-key index cannot distinguish the carriers, so a
-  // replay meant for A returns B. Such conflicts are reported
-  // as create_key_conflict_* with safe_to_rollback=false --
-  // restoring A alone does not resolve one (both carriers then
-  // sit in the active set under the same bare key, which this
-  // check still flags); creation-key replays must stay paused,
-  // or the conflict itself resolved/retired, before rollback.
+  // replay meant for one returns another. Such conflicts are
+  // reported ONLY as create_key_conflict_* (never also under
+  // archived_create_key_*, which is exactly the conflict-free
+  // missing set) with safe_to_rollback=false -- restoring an
+  // archived carrier alone does not resolve one (both carriers
+  // then sit in the active set under the same bare key, which
+  // this check still flags); creation-key replays must stay
+  // paused, or the conflict itself resolved/retired, before
+  // rollback. The one operator exception (docs/API.md): when
+  // the ONLY remaining issue is a creation-key conflict and/or
+  // missing archived keys and every creator's replays are
+  // confirmed paused, rollback may proceed despite
+  // safe_to_rollback=false / the archived-key warning; a
+  // missing/corrupt/orphan or still-unconverted payload (or
+  // any other blocker) never qualifies for that exception.
+  // The report also inventories pending_notification_task_ids:
+  // active done/failed tasks whose terminal notification is
+  // still undelivered, oldest first -- the same set
+  // retry-notifications counts as pending, in-progress sends
+  // included. Enumerating it is read-only: this route runs
+  // before the generic lease reap, claims/sends nothing, and
+  // exists so the operator can record the list and re-send in
+  // subrequest-limit batches of explicit task_ids instead of
+  // enumerating through a lease-reaping read.
   async rollbackPayloadCheck(tasks) {
     const referenced = new Map();  // id -> {active: [t], archived}
     const refOf = (id) => {
@@ -2695,33 +2765,75 @@ export class CoordinatorHub {
                                key: body.idempotency_key });
         }
       });
-    // Missing from the old code's view: no DIFFERENT active
-    // task carries the key (a same-id active copy is the same
-    // task, not a carrier that makes the key visible).
-    const archivedCreateKeyTaskIds = archivedKeyed
-      .filter(({ id, key }) => !createKeyCarriers.get(key).active
-        .some(activeId => activeId !== id))
-      .map(({ id }) => id);
-    // Conflicts: one bare key, distinct task ids among its
-    // carriers -- archived-vs-active, archived-vs-archived, or
-    // active-vs-active (the state restoring A alone leaves
-    // behind). The old bare-key index returns one carrier for
-    // every scope's replay, so none of these is safe.
+    // Conflicts first: one bare key, distinct task ids among
+    // its carriers -- archived-vs-active, archived-vs-archived,
+    // or active-vs-active (the state restoring an archived
+    // carrier alone leaves behind). The old bare-key index
+    // returns one carrier for every scope's replay, so none of
+    // these is safe, and conflict carriers are listed only
+    // here, never double-listed as missing archived keys.
     const createKeyConflicts = [];
-    for (const { active, archived } of createKeyCarriers.values()) {
+    const conflictKeys = new Set();
+    for (const [key, { active, archived }] of
+         createKeyCarriers) {
       const distinct = new Set([...active, ...archived]);
-      if (distinct.size > 1)
+      if (distinct.size > 1) {
+        conflictKeys.add(key);
         createKeyConflicts.push({
           archived_task_ids: [...new Set(archived)],
           active_task_ids: [...new Set(active)] });
+      }
     }
     const createKeyConflictTaskIds = createKeyConflicts
       .flatMap(c => [...c.archived_task_ids, ...c.active_task_ids]);
+    // Missing from the old code's view: an archived key with
+    // no active carrier and no conflict -- no DIFFERENT active
+    // task carries it (a same-id active copy is the same task,
+    // not a carrier that makes the key visible), and no other
+    // archived task carries it either (that is the conflict
+    // above). Restoring exactly these tasks clears the list.
+    const archivedCreateKeyTaskIds = archivedKeyed
+      .filter(({ id, key }) => !conflictKeys.has(key) &&
+        !createKeyCarriers.get(key).active
+          .some(activeId => activeId !== id))
+      .map(({ id }) => id);
     const payloadIds = new Set();
     const payloadListOk = await this.scanStoragePrefix(
       "task-payload:", 8, async (key) => {
         payloadIds.add(key.slice("task-payload:".length));
       });
+    // Pending terminal notifications, read-only: the delivery
+    // record (notified:<id>) is the authority over a lagging
+    // snapshot flag, and a cascade-settled task owes nothing
+    // unless a recovery marker/record says a notification
+    // really is owed -- exactly retryNotifications' pending
+    // set, in-progress sends included (still undelivered until
+    // confirmed; an explicit retry batch skips them
+    // in_progress and the operator re-enumerates). Oldest
+    // finished first, the retry bulk order. Nothing here
+    // reaps a lease, claims a send, or writes a marker.
+    const notifiedIds = new Set(), recoveryIds = new Set();
+    const notifiedListOk = await this.scanStoragePrefix(
+      "notified:", 100, async (key) => {
+        notifiedIds.add(key.slice("notified:".length));
+      });
+    const recoveryListOk = await this.scanStoragePrefix(
+      "notification-recovery:", 100, async (key) => {
+        recoveryIds.add(
+          key.slice("notification-recovery:".length));
+      });
+    const pendingNotificationTaskIds = tasks
+      .filter(t => t &&
+        (t.status === "done" || t.status === "failed") &&
+        !t.notified && !notifiedIds.has(t.id) &&
+        !(t.cascade_failed &&
+          !t.notification_recovery_pending &&
+          !recoveryIds.has(t.id)))
+      .sort((a, b) =>
+        ((a.finished_at || a.created_at) -
+         (b.finished_at || b.created_at)) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .map(t => t.id);
     const missing = [], corrupt = [], archivedOverLimit = [];
     let inlinedActiveBytes = storageTasksBytes(tasks);
     for (const [id, ref] of referenced) {
@@ -2757,7 +2869,8 @@ export class CoordinatorHub {
     }
     const orphans = [...payloadIds]
       .filter(id => !referenced.has(id));
-    const listOk = archivedListOk && payloadListOk;
+    const listOk = archivedListOk && payloadListOk &&
+      notifiedListOk && recoveryListOk;
     const blockers = [];
     if (!listOk) blockers.push("storage_list_unavailable");
     if (referenced.size) blockers.push("spilled_payloads_present");
@@ -2802,6 +2915,12 @@ export class CoordinatorHub {
         ? createKeyConflictTaskIds : null,
       create_key_conflicts: archivedListOk
         ? createKeyConflicts : null,
+      // Null when the delivery/recovery records cannot be
+      // enumerated: a partial list must never pose as the
+      // complete manual re-send inventory.
+      pending_notification_task_ids:
+        notifiedListOk && recoveryListOk
+          ? pendingNotificationTaskIds : null,
       rollback_warnings: rollbackWarnings,
     };
     return { report, referenced };
@@ -4016,19 +4135,34 @@ export class CoordinatorHub {
       let next = null, firstBlocker = null;
       let quotaYieldStamped = false, yieldStampBytes = 0;
       const yieldCapacity = {};
-      for (const candidate of ready(tasks, capsSet)) {
+      const candidates = ready(tasks, capsSet);
+      // The lease this scan may grant commits together with
+      // any first-yield stamps it accepts: charge its growth
+      // bound in every stamp prediction, so an accepted stamp
+      // can never combine with the selected lease into a
+      // budget refusal that loses both and repeats 507 with
+      // the yield window never starting. Computed lazily on
+      // the first yield: a scan that yields nothing never
+      // meters the candidates' lease fields.
+      let leaseReserve = null;
+      for (const candidate of candidates) {
         const reason = quotaYieldReason(worker, candidate,
                                         allWorkers, counts,
                                         identities);
         if (reason === "quota_exhausted") continue;
         if (reason === "quota_priority") {
           // Stamp only this actually-skipped candidate; when
-          // the stamp cannot be persisted (over-budget legacy
-          // set) the candidate does not yield at all and falls
+          // the stamp plus the lease this scan may still grant
+          // cannot persist together (over-budget legacy set)
+          // the candidate does not yield at all and falls
           // through to the normal claimability/capacity checks
-          // below instead of restarting its window every poll.
+          // below instead of restarting its window every poll
+          // behind a repeated combined-commit 507.
+          leaseReserve ??=
+            this.claimLeaseGrowthUpperBound(candidates, worker);
           const applied = this.applyQuotaYield(
-            tasks, candidate, yieldStampBytes, yieldCapacity);
+            tasks, candidate, yieldStampBytes, yieldCapacity,
+            leaseReserve);
           if (applied.yielded) {
             if (applied.delta) {
               quotaYieldStamped = true;

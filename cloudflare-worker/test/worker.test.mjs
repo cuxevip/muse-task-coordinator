@@ -3878,6 +3878,92 @@ test("quota yield stamp persists when spill reaches the baseline",
   assert.equal(store.get("task-payload:old").result.length, 5000);
 });
 
+test("quota yield prediction charges the lease granted after it",
+  async () => {
+  // Ordinary claim: yielded A (coding, high can take it) ahead
+  // of only-low B (review). The first-yield stamp and B's lease
+  // commit together, so approving the stamp alone is not
+  // enough: when stamp+lease exceeds the byte budget the
+  // combined commit would refuse both and every poll would
+  // repeat 507 with the 60s window never starting. The stamp
+  // prediction must charge the subsequent lease; when the
+  // combination cannot persist A does not yield and the low
+  // worker claims through the normal capacity check instead.
+  const nowSec = Date.now() / 1000;
+  const card = (name, pct, caps) => ({ name, capabilities: caps,
+    tools: [], model_tier: "unknown", cost_level: "unknown",
+    max_concurrency: 2, tasks_done: 0, tasks_failed: 0,
+    registered_at: nowSec, last_seen: nowSec,
+    weekly_free_quota_percent: pct, quota_reported_at: nowSec,
+    weekly_free_quota_resets_at: null });
+  // Fully-normalized shape: normalizeTask backfill adds nothing,
+  // so the seeded margin is the exact headroom under the budget.
+  const full = (over = {}) => baseTask({
+    role: "general", expected_output: "", acceptance: "",
+    budget: {}, task_ledger: { known_facts: [], unknowns: [],
+      assumptions: [], plan: [] },
+    progress_ledger: { completion: 0, stalled: false,
+      next_action: "" },
+    stall_count: 0, input_request: null, approved_at: null,
+    updated_at: 1000, claim_id: "", quota_yield_since: 0,
+    notification_recovery_pending: false,
+    cascade_failed: false, ...over });
+  const scenario = (margin) => {
+    const store = new Map([
+      ["tasks", seedNearBudget([
+        full({ id: "yielded", priority: 10,
+               required_capabilities: ["coding"] }),
+        full({ id: "only-low", priority: 9,
+               required_capabilities: ["review"] }),
+      ], margin)],
+      ["workers", { low: card("low", 10, ["coding", "review"]),
+                    high: card("high", 90, ["coding"]) }],
+    ]);
+    return { store, h: hubOfStore(store) };
+  };
+  const byId = (store, id) =>
+    store.get("tasks").find(t => t.id === id);
+  const claimLow = (h) => post(h, "/api/claim",
+    { worker: "low", capabilities: ["coding", "review"] });
+
+  // Headroom fits the stamp alone and either lease alone, but
+  // not stamp+lease: A must not yield into a doomed combined
+  // commit -- low claims A itself, no stamp is left behind,
+  // and no poll repeats 507.
+  let { store, h } = scenario(65);
+  let res = await claimLow(h);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "yielded");
+  assert.equal(byId(store, "yielded").status, "running");
+  assert.equal(byId(store, "yielded").quota_yield_since, 0);
+  assert.equal(byId(store, "only-low").status, "pending");
+  assert.equal(byId(store, "only-low").quota_yield_since, 0);
+
+  // Headroom fits stamp+lease together: A yields, its stamp
+  // persists with B's lease commit, and the window has begun.
+  ({ store, h } = scenario(500));
+  res = await claimLow(h);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).task.id, "only-low");
+  assert.ok(byId(store, "yielded").quota_yield_since > 0);
+  assert.equal(byId(store, "yielded").status, "pending");
+  assert.equal(byId(store, "only-low").status, "running");
+
+  // Headroom fits neither lease alone: the explicit capacity
+  // refusal stands (same 507 on a repeat poll, never a 204
+  // yield whose window restarts), and no stamp is persisted.
+  ({ store, h } = scenario(30));
+  for (let i = 0; i < 2; i++) {
+    res = await claimLow(h);
+    assert.equal(res.status, 507);
+    assert.equal((await res.json()).code,
+      "tasks_storage_limit");
+  }
+  assert.equal(byId(store, "yielded").status, "pending");
+  assert.equal(byId(store, "yielded").quota_yield_since, 0);
+  assert.equal(byId(store, "only-low").status, "pending");
+});
+
 test("notification retry never writes back the pre-wait snapshot", async () => {
   const store = new Map([["tasks", [
     baseTask({ id: "a", status: "done", finished_at: 2000,
@@ -6731,4 +6817,97 @@ test("rollback report flags same-key different-task conflicts",
   assert.deepEqual(report.create_key_conflicts,
     [{ archived_task_ids: [],
        active_task_ids: ["active-b", "archived-a"] }]);
+});
+
+test("rollback report: conflict classes and pending notifications",
+  async () => {
+  // Unified classification (Python parity): archived_create_key_*
+  // is ONLY the conflict-free missing set (archived key, no
+  // active carrier); every distinct-carrier key -- archived/
+  // archived and active/active included -- is listed solely
+  // under create_key_conflict_* with safe_to_rollback=false.
+  // The same report enumerates pending_notification_task_ids
+  // read-only (owner-only, no lease reap), oldest first, so an
+  // operator can batch retry-notifications by explicit ids.
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const WORKER = "worker-token-0123456789abcdef0123";
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const worker = { authorization: `Bearer ${WORKER}` };
+  const done = (id, over = {}) => baseTask({ id, status: "done",
+    finished_at: 2000, notified: true, ...over });
+  const store = new Map([
+    ["tasks", [
+      // active/active conflict, no archived carrier at all
+      done("active-1", { idempotency_key: "active-pair-key" }),
+      done("active-2", { idempotency_key: "active-pair-key" }),
+      // pending notifications, oldest first
+      done("pending-new", { status: "failed",
+        finished_at: 2500, notified: false }),
+      done("pending-old", { finished_at: 1500,
+        notified: false }),
+      // cascade-settled owes nothing; with a recovery marker
+      // a notification really is owed and it is listed
+      done("cascade-settled", { status: "failed",
+        cascade_failed: true, notified: false }),
+      done("cascade-owed", { status: "failed",
+        finished_at: 1800, cascade_failed: true,
+        notified: false, notification_recovery_pending: true }),
+      // delivery record wins over a lagging snapshot flag
+      done("delivered-record", { notified: false }),
+      // not terminal / canceled: never pending
+      baseTask({ id: "still-running", status: "running",
+        claimed_by: "w", claim_id: "claim-w",
+        heartbeat_at: 1000, notified: false }),
+      done("canceled-one", { status: "canceled",
+        notified: false }),
+    ]],
+    ["notified:delivered-record",
+      { task_id: "delivered-record", ts: 2000 }],
+    // archived/archived conflict plus one missing archived key
+    ["archived:arch-1", done("arch-1",
+      { idempotency_key: "archived-pair-key" })],
+    ["archived:arch-2", done("arch-2",
+      { idempotency_key: "archived-pair-key" })],
+    ["archived:missing-1", done("missing-1",
+      { idempotency_key: "missing-only-key" })],
+    ["archived_count", 3],
+  ]);
+  const h = hubOfStore(store, { COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS:
+      JSON.stringify({ "muse-2": WORKER }) });
+  // owner-only: a worker identity cannot enumerate the list
+  assert.equal((await post(h,
+    "/api/maintenance/rollback-payloads", {}, worker)).status,
+    403);
+  const tasksBefore = JSON.stringify(store.get("tasks"));
+  const report = await (await post(h,
+    "/api/maintenance/rollback-payloads", {}, owner)).json();
+  assert.equal(report.safe_to_rollback, false);
+  assert.deepEqual(report.blockers,
+    ["create_key_conflicts_present"]);
+  assert.deepEqual(report.archived_create_key_task_ids,
+    ["missing-1"]);
+  assert.equal(report.archived_create_key_count, 1);
+  assert.equal(report.create_key_conflict_count, 2);
+  assert.deepEqual(report.create_key_conflicts, [
+    { archived_task_ids: [],
+      active_task_ids: ["active-1", "active-2"] },
+    { archived_task_ids: ["arch-1", "arch-2"],
+      active_task_ids: [] },
+  ]);
+  assert.deepEqual(report.create_key_conflict_task_ids,
+    ["active-1", "active-2", "arch-1", "arch-2"]);
+  assert.deepEqual(report.rollback_warnings,
+    ["archived_create_keys_present",
+     "create_key_conflicts_present"]);
+  assert.deepEqual(report.pending_notification_task_ids,
+    ["pending-old", "cascade-owed", "pending-new"]);
+  for (const raw of ["active-pair-key", "archived-pair-key",
+                     "missing-only-key"])
+    assert.equal(JSON.stringify(report).includes(raw), false);
+  // read-only enumeration: the expired running lease was not
+  // reaped and nothing was written back
+  assert.equal(JSON.stringify(store.get("tasks")), tasksBefore);
+  assert.equal(store.get("tasks")
+    .find(t => t.id === "still-running").status, "running");
 });

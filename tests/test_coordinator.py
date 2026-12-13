@@ -8541,13 +8541,23 @@ class TestCodeRabbitPR4Round19(unittest.TestCase):
                         idempotency_key="key-carried",
                         created_by="other")
         report = q.rollback_create_key_report()
-        self.assertEqual(report["archived_create_key_count"], 2)
+        # Round 21 (Worker parity): archived_create_key_* lists
+        # only the conflict-free archived key; the conflict
+        # carrier is listed solely under create_key_conflict_*.
+        self.assertEqual(report["archived_create_key_count"], 1)
         self.assertEqual(report["archived_create_key_task_ids"],
-                         [listed.id, carried.id])
+                         [listed.id])
         self.assertEqual(
             report["archived_create_key_missing_task_ids"],
             [listed.id])
         self.assertEqual(report["create_key_conflict_count"], 1)
+        self.assertEqual(report["create_key_conflicts"], [{
+            "archived_task_ids": [carried.id],
+            "active_task_ids": [carrier.id]}])
+        self.assertEqual(report["blockers"],
+                         ["create_key_conflicts_present"])
+        self.assertEqual(report["pending_notification_task_ids"],
+                         [])
         self.assertEqual(
             report["archived_create_key_conflict_task_ids"],
             [carried.id])
@@ -8586,10 +8596,15 @@ class TestCodeRabbitPR4Round19(unittest.TestCase):
             code, raw = post(owner)
             self.assertEqual(code, 200)
             out = json.loads(raw)
-            self.assertEqual(out["archived_create_key_count"], 2)
+            self.assertEqual(out["archived_create_key_count"], 1)
             self.assertEqual(out["archived_create_key_task_ids"],
-                             [listed.id, carried.id])
+                             [listed.id])
             self.assertEqual(out["create_key_conflict_count"], 1)
+            self.assertEqual(out["create_key_conflicts"], [{
+                "archived_task_ids": [carried.id],
+                "active_task_ids": [carrier.id]}])
+            self.assertEqual(
+                out["pending_notification_task_ids"], [])
             self.assertFalse(out["safe_to_rollback"])
             self.assertNotIn(b"key-listed", raw)  # ids only
             self.assertNotIn(b"key-carried", raw)
@@ -8846,3 +8861,264 @@ class TestCodeRabbitPR4Round20Python(unittest.TestCase):
                 [e["type"] for e in q.events(task_id=task.id)])
         finally:
             srv.shutdown(); srv.server_close()
+
+class TestCodeRabbitPR4Round21Python(unittest.TestCase):
+    """Round 21 (Python): tracked-container partial failures,
+    unified rollback-report fields, pending-notification
+    inventory, and value versions distinguishing a field update
+    from a termination-time update."""
+
+    def _store(self):
+        import os, tempfile
+        from coordinator import SQLiteStore
+        path = tempfile.mktemp(suffix=".db")
+        self.addCleanup(lambda: os.path.exists(path)
+                        and os.unlink(path))
+        return SQLiteStore(path), path
+
+    def test_sort_raising_still_marks_partial_reorder(self):
+        from coordinator import SQLiteStore
+        store, path = self._store()
+        q = TaskQueue(); task = q.add("A", "p")
+        task.result = [3, 2, 1, 4]
+        store.save(q)
+        calls = {"n": 0}
+        class Key:
+            def __init__(self, value): self.value = value
+            def __lt__(self, other):
+                calls["n"] += 1
+                if calls["n"] >= 4:
+                    raise RuntimeError("comparison failed")
+                return self.value < other.value
+        revision = task._revision
+        with self.assertRaises(RuntimeError):
+            task.result.sort(key=Key)
+        # The partial reorder happened and the container was
+        # marked in finally, original exception preserved.
+        self.assertEqual(list(task.result), [1, 2, 3, 4])
+        self.assertGreater(task._revision, revision)
+        store.save(q); store.close()
+        q2 = SQLiteStore(path).load()
+        self.assertEqual(list(q2.get(task.id).result),
+                         [1, 2, 3, 4])
+
+    def test_dict_update_partial_write_marks_and_persists(self):
+        from coordinator import SQLiteStore
+        store, path = self._store()
+        q = TaskQueue(); task = q.add("A", "p")
+        task.result = {}
+        store.save(q)
+        revision = task._revision
+        with self.assertRaises(TypeError):
+            task.result.update([("x", 1), ([], 2)])
+        # Partial-update semantics kept, and the landed write
+        # was marked despite the later failure.
+        self.assertEqual(dict(task.result), {"x": 1})
+        self.assertGreater(task._revision, revision)
+        store.save(q); store.close()
+        q2 = SQLiteStore(path).load()
+        self.assertEqual(dict(q2.get(task.id).result), {"x": 1})
+        # A failure before any write marks nothing.
+        task2 = q2.get(task.id)
+        revision = task2._revision
+        with self.assertRaises(TypeError):
+            task2.result.update([([], 2)])
+        self.assertEqual(task2._revision, revision)
+        self.assertEqual(dict(task2.result), {"x": 1})
+
+    def test_rollback_report_archived_only_is_safe_warning(self):
+        q = TaskQueue()
+        archived = q.add("A", "p", idempotency_key="key-a",
+                         created_by="owner")
+        archived.status = TaskStatus.DONE
+        archived.notified = True
+        q.archive_terminal()
+        report = q.rollback_create_key_report()
+        # Only a conflict-free archived key: restorable, so
+        # safe with a warning and no blockers (Worker parity).
+        self.assertTrue(report["safe_to_rollback"])
+        self.assertEqual(report["blockers"], [])
+        self.assertEqual(report["rollback_warnings"],
+                         ["archived_create_keys_present"])
+        self.assertEqual(report["archived_create_key_count"], 1)
+        self.assertEqual(report["archived_create_key_task_ids"],
+                         [archived.id])
+        self.assertEqual(report["create_key_conflict_count"], 0)
+        self.assertEqual(report["create_key_conflicts"], [])
+        self.assertEqual(report["create_key_conflict_task_ids"],
+                         [])
+
+    def test_rollback_report_conflicts_not_double_listed(self):
+        q = TaskQueue()
+        # Archived vs archived conflict.
+        a1 = q.add("A1", "p", idempotency_key="key-arch",
+                   created_by="owner")
+        a2 = q.add("A2", "p", idempotency_key="key-arch",
+                   created_by="other")
+        for task in (a1, a2):
+            task.status = TaskStatus.DONE
+            task.notified = True
+        q.archive_terminal()
+        # Active vs active conflict (no archived carrier).
+        b1 = q.add("B1", "p", idempotency_key="key-live",
+                   created_by="owner")
+        b2 = q.add("B2", "p", idempotency_key="key-live",
+                   created_by="other")
+        report = q.rollback_create_key_report()
+        self.assertFalse(report["safe_to_rollback"])
+        self.assertEqual(report["blockers"],
+                         ["create_key_conflicts_present"])
+        self.assertEqual(report["rollback_warnings"],
+                         ["create_key_conflicts_present"])
+        # Conflict carriers appear only in the conflict fields.
+        self.assertEqual(report["archived_create_key_count"], 0)
+        self.assertEqual(report["archived_create_key_task_ids"],
+                         [])
+        self.assertEqual(report["create_key_conflict_count"], 2)
+        self.assertEqual(
+            {tuple(sorted(c["archived_task_ids"]))
+             for c in report["create_key_conflicts"]},
+            {tuple(sorted([a1.id, a2.id])), ()})
+        self.assertEqual(
+            {tuple(sorted(c["active_task_ids"]))
+             for c in report["create_key_conflicts"]},
+            {(), tuple(sorted([b1.id, b2.id]))})
+        self.assertEqual(
+            set(report["create_key_conflict_task_ids"]),
+            {a1.id, a2.id, b1.id, b2.id})
+        self.assertEqual(
+            set(report["archived_create_key_conflict_task_ids"]),
+            {a1.id, a2.id})
+        self.assertEqual(
+            set(report["active_create_key_conflict_task_ids"]),
+            {b1.id, b2.id})
+
+    def test_rollback_report_pending_notifications_read_only(self):
+        q = TaskQueue()
+        done = q.add("done", "p")
+        done.status = TaskStatus.DONE
+        done.finished_at = 200.0
+        failed = q.add("failed", "p")
+        failed.status = TaskStatus.FAILED
+        failed.finished_at = 100.0
+        notified = q.add("notified", "p")
+        notified.status = TaskStatus.DONE
+        notified.notified = True
+        canceled = q.add("canceled", "p")
+        canceled.status = TaskStatus.CANCELED
+        running = q.add("running", "p")
+        running.status = TaskStatus.RUNNING
+        running.claimed_by = "w"
+        running.claim_id = "lease-nonce"
+        running.heartbeat_at = time.time() - 10000
+        report = q.rollback_create_key_report()
+        # Oldest finished first; notified/canceled/running are
+        # not pending notifications.
+        self.assertEqual(report["pending_notification_task_ids"],
+                         [failed.id, done.id])
+        # Read-only enumeration: the expired lease is not
+        # reaped and no notification state changes.
+        self.assertEqual(running.status, TaskStatus.RUNNING)
+        self.assertEqual(running.claim_id, "lease-nonce")
+        self.assertFalse(done.notified)
+        self.assertNotIn(
+            "task_requeued",
+            [e["type"] for e in q.events(task_id=running.id)])
+
+    def test_value_version_cancel_vs_new_submission(self):
+        import sqlite3
+        from coordinator import SQLiteStore
+        from coordinator.store import COLS
+        def build(field="error"):
+            store, path = self._store()
+            q = TaskQueue(); task = q.add("A", "p")
+            setattr(task, field, ["e1"])
+            task.retries = 1
+            task.finished_at = 1000.0
+            task.status = TaskStatus.PENDING
+            store.save(q); store.close()
+            return path, task.id
+        def old_hub_save(path, tid, **changes):
+            # The old hub's save: its own column list (no
+            # result_json/error_json), side table ignored.
+            db = sqlite3.connect(path)
+            cols = [c for c in COLS.split(",")
+                    if c not in ("result_json", "error_json")]
+            row = dict(zip(cols, db.execute(
+                f"SELECT {','.join(cols)} FROM tasks WHERE id=?",
+                (tid,)).fetchone()))
+            row.update(changes)
+            db.execute(
+                f"INSERT OR REPLACE INTO tasks({','.join(cols)}) "
+                f"VALUES ({','.join('?' * len(cols))})",
+                [row[c] for c in cols])
+            db.commit(); db.close()
+        # Path 1: downgrade, empty-reason cancel -- only
+        # status/finished_at move, the error text is untouched.
+        # Re-upgrade keeps the structured error, and the next
+        # save does not delete its type record.
+        path, tid = build()
+        old_hub_save(path, tid, status="canceled",
+                     finished_at=2000.0, updated_at=2000.0,
+                     claimed_by="", claim_id="",
+                     heartbeat_at=0.0)
+        store = SQLiteStore(path); q2 = store.load()
+        self.assertEqual(q2.get(tid).status,
+                         TaskStatus.CANCELED)
+        self.assertEqual(q2.get(tid).error, ["e1"])
+        self.assertIsInstance(q2.get(tid).error, list)
+        store.save(q2); store.close()
+        q3 = SQLiteStore(path).load()
+        self.assertEqual(q3.get(tid).error, ["e1"])
+        self.assertIsInstance(q3.get(tid).error, list)
+        # Path 2: downgrade, a NEW plain-string submission with
+        # the same text -- retries increments. The old type
+        # must not resurrect, even after a later empty cancel.
+        path, tid = build()
+        old_hub_save(path, tid, retries=2, finished_at=2000.0,
+                     updated_at=2000.0)
+        q4 = SQLiteStore(path).load()
+        self.assertEqual(q4.get(tid).error, '["e1"]')
+        self.assertIsInstance(q4.get(tid).error, str)
+        path, tid = build()
+        old_hub_save(path, tid, retries=2, status="canceled",
+                     finished_at=3000.0, updated_at=3000.0,
+                     claimed_by="", claim_id="",
+                     heartbeat_at=0.0)
+        q5 = SQLiteStore(path).load()
+        self.assertEqual(q5.get(tid).error, '["e1"]')
+        self.assertIsInstance(q5.get(tid).error, str)
+        # A cancel WITH a reason equal to the old JSON text is
+        # a field update: the task_canceled event the old hub
+        # recorded proves it, so the type does not restore.
+        path, tid = build()
+        old_hub_save(path, tid, status="canceled",
+                     finished_at=2000.0, updated_at=2000.0,
+                     claimed_by="", claim_id="",
+                     heartbeat_at=0.0)
+        db = sqlite3.connect(path)
+        db.execute(
+            "INSERT INTO events(seq,ts,type,task_id,worker,"
+            "detail) VALUES (?,?,?,?,?,?)",
+            (999001, 2000.0, "task_canceled", tid, "",
+             '{"reason": "[\\"e1\\"]"}'))
+        db.commit(); db.close()
+        q8 = SQLiteStore(path).load()
+        self.assertEqual(q8.get(tid).error, '["e1"]')
+        self.assertIsInstance(q8.get(tid).error, str)
+        # Result side of the same distinction: a failure keeps
+        # the structured result (retries/finished_at move, the
+        # field does not), while a done submission of the same
+        # text as a plain string stays a string.
+        path, tid = build("result")
+        old_hub_save(path, tid, retries=2, finished_at=2000.0,
+                     updated_at=2000.0, error="boom")
+        q6 = SQLiteStore(path).load()
+        self.assertEqual(q6.get(tid).result, ["e1"])
+        self.assertIsInstance(q6.get(tid).result, list)
+        path, tid = build("result")
+        old_hub_save(path, tid, status="done", error="",
+                     finished_at=2000.0, updated_at=2000.0)
+        q7 = SQLiteStore(path).load()
+        self.assertEqual(q7.get(tid).result, '["e1"]')
+        self.assertIsInstance(q7.get(tid).result, str)

@@ -532,7 +532,13 @@ class _TrackedList(_TrackedContainer, list):
     def clear(self):
         if self: list.clear(self); self._touch()
     def sort(self, **kwargs):
-        list.sort(self, **kwargs); self._touch()
+        # list.sort may already have reordered the list when a
+        # comparison raises; mark in finally so the partial
+        # reorder persists, and let the original error propagate.
+        try:
+            list.sort(self, **kwargs)
+        finally:
+            self._touch()
     def reverse(self):
         list.reverse(self); self._touch()
     def __setitem__(self, index, value):
@@ -569,15 +575,27 @@ class _TrackedDict(_TrackedContainer, dict):
         dict.__setitem__(self, key, value); self._touch()
         return value
     def update(self, *args, **kwargs):
-        items = []
-        for arg in args:
-            items.extend(arg.items() if hasattr(arg, "items")
-                         else arg)
-        items.extend(kwargs.items())
-        if items:
-            for key, value in items:
+        # Sequential writes, preserving dict.update's partial-
+        # update semantics: pairs before a failing one (unhashable
+        # key, malformed pair, raising iterable) stay written.
+        # Mark in finally once at least one write landed, so a
+        # partial update persists; a failure before any write
+        # marks nothing. The original error propagates.
+        written = False
+        try:
+            for arg in args:
+                pairs = arg.items() if hasattr(arg, "items") \
+                    else arg
+                for key, value in pairs:
+                    dict.__setitem__(
+                        self, key, self._wrap(value))
+                    written = True
+            for key, value in kwargs.items():
                 dict.__setitem__(self, key, self._wrap(value))
-            self._touch()
+                written = True
+        finally:
+            if written:
+                self._touch()
     def __ior__(self, other):
         self.update(other); return self
 
@@ -3884,35 +3902,44 @@ class TaskQueue:
                     "active_count":len(self._tasks),
                     "archived_count":len(self._archived)}
     def rollback_create_key_report(self):
-        """Creation keys a pre-archive rollback cannot resolve.
+        """Rollback precheck report (Worker report shape).
 
         Code predating archive/tombstones deduplicates creation
         against the active set alone, by the BARE key (no creator
-        scope): replaying the creation key of an archived task
-        after rolling back to it would create a duplicate instead
-        of returning the original. This is the low-cost guard --
-        an owner-only maintenance check (POST
-        /api/maintenance/rollback-payloads, the Worker's route
-        and report shape). Only task ids are reported, never the
-        raw keys. Two distinct hazards, reported separately:
+        scope). Only task ids are reported, never the raw keys.
+        Two distinct hazards, reported separately and never
+        double-listed (Worker parity):
 
-        - Missing: an archived task whose key no other task
-          carries. Restoring it (or pausing creation-key
-          replays) clears this one.
-        - Conflict: one bare key carried by two or more distinct
-          tasks -- an archived task and an active one from
-          another creator scope, two archived, or two active.
-          The old bare-key index can hold only one of them, so a
+        - Archived key (archived_create_key_*): an archived task
+          whose key no active task carries and no other task
+          conflicts with. Rolling back loses it from the dedup
+          index, so a replay would create a duplicate; restoring
+          the task (or pausing creation-key replays) clears it.
+          This alone is a warning, not a blocker:
+          safe_to_rollback stays true.
+        - Conflict (create_key_conflict_*): one bare key carried
+          by two or more distinct tasks -- archived vs active
+          from another creator scope, two archived, or two
+          active. The old bare-key index can hold only one, so a
           replay returns whichever it indexed, not necessarily
-          the creator's original: the active carrier is NOT an
-          equivalent record and does not make the archived key
-          safe. Restoring the archived task alone does not clear
-          this either (both tasks are then active under one bare
-          key, still ambiguous); creation-key replays must stay
-          paused, or the conflict itself resolved (one task's
-          key retired), before rolling back.
+          the creator's original; restoring an archived carrier
+          alone does not clear it (both carriers are then active
+          under one bare key, still ambiguous). Conflict carriers
+          are listed ONLY under create_key_conflict_* (with the
+          archived/active split in create_key_conflicts, the
+          Worker's structure), never also under
+          archived_create_key_*: the archived list is exactly the
+          restorable, conflict-free set. A conflict is a blocker
+          and safe_to_rollback is false while one stands.
 
-        safe_to_rollback is false while either hazard stands.
+        pending_notification_task_ids is the read-only inventory
+        of active done/failed tasks whose notification is still
+        undelivered (oldest finished first, the pending_
+        notifications order), so an operator can record or batch
+        the manual re-send list before rolling back. Enumerating
+        it changes nothing: no lease is reaped (this report is
+        the no-reap maintenance route), no notification is
+        claimed or sent.
         """
         with self._lock:
             # Bare key -> [(task, archived)] over both tables.
@@ -3924,54 +3951,87 @@ class TaskQueue:
                     if isinstance(key, str) and key:
                         by_key.setdefault(key, []).append(
                             (t, archived))
-            missing_ids=[]; conflict_archived_ids=[]
-            conflict_active_ids=[]; conflict_count=0
+            missing_ids=[]; conflicts=[]
+            conflict_archived_ids=[]; conflict_active_ids=[]
             for carriers in by_key.values():
+                # A same-id copy in both tables is one task, not
+                # a conflict (Worker distinct-id rule); the
+                # active copy is the carrier old code can see.
+                if len({t.id for t, _ in carriers})==1:
+                    carriers=[c for c in carriers if not c[1]] \
+                        or carriers[:1]
                 if len(carriers)==1:
                     t, archived=carriers[0]
                     if archived:
                         missing_ids.append(t.id)
                     continue
-                conflict_count+=1
+                entry={"archived_task_ids":[],
+                       "active_task_ids":[]}
                 for t, archived in carriers:
-                    if archived:
-                        conflict_archived_ids.append(t.id)
-                    else:
-                        conflict_active_ids.append(t.id)
+                    entry["archived_task_ids" if archived
+                          else "active_task_ids"].append(t.id)
+                conflicts.append(entry)
+                conflict_archived_ids.extend(
+                    entry["archived_task_ids"])
+                conflict_active_ids.extend(
+                    entry["active_task_ids"])
             # Archived order (insertion), as the restore
-            # checklist has always listed them.
+            # checklist has always listed them; active conflict
+            # carriers keep active insertion order. The flat
+            # conflict list follows the Worker's per-conflict
+            # archived-then-active grouping.
             archived_order={tid: i for i, tid in
                             enumerate(self._archived)}
+            active_order={tid: i for i, tid in
+                          enumerate(self._tasks)}
             missing_ids.sort(key=archived_order.__getitem__)
             conflict_archived_ids.sort(
                 key=archived_order.__getitem__)
-            task_ids=sorted(
-                missing_ids + conflict_archived_ids,
-                key=archived_order.__getitem__)
-            warnings=[]
-            if task_ids:
+            conflict_active_ids.sort(
+                key=active_order.__getitem__)
+            for entry in conflicts:
+                entry["archived_task_ids"].sort(
+                    key=archived_order.__getitem__)
+                entry["active_task_ids"].sort(
+                    key=active_order.__getitem__)
+            conflict_task_ids=[
+                tid for entry in conflicts
+                for tid in (entry["archived_task_ids"]
+                            + entry["active_task_ids"])]
+            pending_notification_task_ids=[
+                t.id for t in sorted(
+                    (t for t in self._tasks.values()
+                     if t.status in (TaskStatus.DONE,
+                                     TaskStatus.FAILED)
+                     and not getattr(t, "notified", False)),
+                    key=lambda t:(t.finished_at or t.created_at,
+                                  t.id))]
+            warnings=[]; blockers=[]
+            if missing_ids:
                 warnings.append("archived_create_keys_present")
-            if conflict_count:
+            if conflicts:
                 warnings.append("create_key_conflicts_present")
+                blockers.append("create_key_conflicts_present")
             return {
-                "safe_to_rollback": not task_ids
-                    and not conflict_count,
+                "safe_to_rollback": not conflicts,
                 "convertible": True,
-                "blockers": [],
-                "archived_create_key_count": len(task_ids),
-                "archived_create_key_task_ids": task_ids,
+                "blockers": blockers,
+                "archived_create_key_count": len(missing_ids),
+                "archived_create_key_task_ids": missing_ids,
                 "archived_create_key_missing_count":
                     len(missing_ids),
                 "archived_create_key_missing_task_ids":
-                    missing_ids,
-                "create_key_conflict_count": conflict_count,
+                    list(missing_ids),
+                "create_key_conflict_count": len(conflicts),
                 "create_key_conflict_task_ids":
-                    conflict_active_ids
-                    + conflict_archived_ids,
+                    conflict_task_ids,
+                "create_key_conflicts": conflicts,
                 "archived_create_key_conflict_task_ids":
                     conflict_archived_ids,
                 "active_create_key_conflict_task_ids":
                     conflict_active_ids,
+                "pending_notification_task_ids":
+                    pending_notification_task_ids,
                 "rollback_warnings": warnings,
             }
     def cascade_failed(self, parent_id, reason="failed"):
