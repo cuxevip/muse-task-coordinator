@@ -1362,6 +1362,11 @@ function taskDict(t) {
     designated_worker: designatedWorker(t) || "",
     authorized: t.approved_at != null || !t.created_by ||
       OPERATOR_SCOPES.includes(t.created_by),
+    // QUARANTINED isolation: empty-prompt legacy tasks are
+    // visible for owner repair/cancel but never claimable.
+    quarantined: !String(t.prompt || "").trim() &&
+      !["done", "failed", "canceled"].includes(t.status),
+    input_required_count: t.input_required_count || 0,
     attachments: t.attachments || [],
     deadline_at: t.deadline_at || 0,
     overdue: !!t.deadline_at && now() > t.deadline_at &&
@@ -5542,7 +5547,7 @@ export class CoordinatorHub {
         requestedCap, identityCap ?? Infinity);
       if (activeCount(tasks, worker) >= effectiveMaxConcurrency) {
         await this.saveEvents(events, { workers });
-        return new Response(null, { status: 204, headers: { "X-Blocked-Input-Required": String(tasks.filter(x=>x.status==="input_required").length) } });  // concurrency full
+        return new Response(null, { status: 204, headers: { "Retry-After": "5", "X-Blocked-Input-Required": String(tasks.filter(x=>x.status==="input_required").length) } });  // concurrency full
       }
       // Long poll (v0.7.6): wait up to 55s for a claimable
       // task instead of a 5-minute poll cycle. Reload the task
@@ -5699,7 +5704,7 @@ export class CoordinatorHub {
             await this.saveEvents(events, { workers });
           }
         } else await this.saveEvents(events, { workers });
-        return new Response(null, { status: 204, headers: { "X-Blocked-Input-Required": String(tasks.filter(x=>x.status==="input_required").length) } });
+        return new Response(null, { status: 204, headers: { "Retry-After": "5", "X-Blocked-Input-Required": String(tasks.filter(x=>x.status==="input_required").length) } });
       }
       if (!next) {
         if (quotaYieldStamped) {

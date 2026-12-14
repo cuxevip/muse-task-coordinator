@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.16
+- 状态机收口（借鉴 BullMQ/Celery/Temporal/LangGraph/Gas Town/Beads 方法，见 `docs/STATE-MACHINE.md`）：空 prompt 任务列表标 `quarantined` 隔离可见不可领，`input_required_count` 回显；领取 204 带 `Retry-After: 5` 退避提示。定向硬校验、Token 身份、租约 fencing（claim_id nonce）、事件幂等、审批去重均已在前版落地并写入状态机文档。Worker 测试 157/157，Python 280/280。
 ## v0.7.15
 - Bark 刷屏修复（Python/Worker 双端，Alertmanager 去重/冷却方法）：空 prompt 旧任务不再进 ready 队列、直领拒绝 `empty_prompt`、approve 必须带 `{prompt}` 补全或取消，断掉空任务重复领取循环；`input_required` 同因 30 分钟内重复只更新状态/事件、不重复 Bark/webhook，计数 `input_required_count` 随任务保存；Python approve 补 `approved_at`。Worker 测试 156/156，Python 280/280。
 ## v0.7.14
