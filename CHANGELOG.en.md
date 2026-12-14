@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.8
+- Remediation (Python+Worker): registration email validation/normalization (empty allowed; whitespace/CRLF/comma/angle brackets/invalid local part or domain/non-string rejected; plain domains and IP-literal domains accepted; validated before card write, normalized address stored); stale threshold fallback (missing/empty/non-finite/<=0 falls back to 600 instead of 500 or filtering everything); stale notification serialized against duplicate sends.
 ## v0.7.7
 - Wake-chain fix: stale notice is marked only after a channel confirms delivery; unconfigured/failed channels stay retryable (60s throttle, Python+Worker). Worker Bark gains optional AES-256-CBC encrypted push (env `BARK_ENC_KEY`, 32 chars; unset = plain). All config via env/secrets (`BARK_KEY`/`BARK_URL`/`BARK_ENC_KEY`/`WORKER_EMAILS`/`NOTIFY_WEBHOOK_URL`/`STALE_AFTER_SECONDS`); public build works with your own values, unconfigured degrades gracefully.
 ## v0.7.6

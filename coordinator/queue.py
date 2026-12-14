@@ -1378,6 +1378,35 @@ def normalize_ledger(ledger, default):
     if not isinstance(ledger, dict): raise ValueError("ledger must be an object")
     return normalize_json_value({**default(), **ledger})
 QUOTA_RESETS_AT_MAX = 253402300799  # 9999-12-31 epoch seconds
+_EMAIL_LOCAL_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$")
+_EMAIL_DOMAIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+_EMAIL_IP_DOMAIN_RE = re.compile(r"^\[(?:IPv6:)?[0-9A-Fa-f:.]+\]$")
+
+def normalize_email(email):
+    """Validate a worker wake-up mailbox and return its plain address.
+
+    The address is SMTP-only: no display name, whitespace, comment, route
+    prefix, CRLF, or label-bearing domain. Empty means the card opts out
+    of mail wake-up; a non-empty malformed value refuses the whole card
+    instead of reaching smtplib after registration.
+    """
+    if email is None:
+        return None
+    if isinstance(email, bool) or not isinstance(email, str):
+        raise ValueError("email must be a mailbox address string")
+    text = normalize_lone_surrogates(email.strip())
+    if text == "":
+        return ""
+    if len(text) > 254 or any(c in "\r\n" for c in text) or " " in text:
+        raise ValueError("email must be a valid mailbox address <= 254 chars")
+    if text.startswith("<") or text.endswith(">") or "," in text:
+        raise ValueError("email must be a single plain mailbox address")
+    local, sep, domain = text.rpartition("@")
+    if not sep or "@" in local or len(local) > 64 \
+            or not (_EMAIL_DOMAIN_RE.match(domain) or _EMAIL_IP_DOMAIN_RE.match(domain)) \
+            or not _EMAIL_LOCAL_RE.match(local):
+        raise ValueError("email must be a valid mailbox address")
+    return text
 
 def validate_weekly_quota(percent=None, resets_at=None):
     """Validate a worker's self-reported weekly free quota.
@@ -3667,6 +3696,7 @@ class TaskQueue:
             if capabilities is not None else None
         norm_tools = normalize_capabilities(tools) \
             if tools is not None else None
+        clean_email = normalize_email(email) if email is not None else None
         now=time.time()
         with self._lock:
             is_new=name not in self._workers
@@ -3677,7 +3707,7 @@ class TaskQueue:
             if norm_tools is not None: w["tools"]=norm_tools
             w.update(coerced_card)
             if max_concurrency is not None: w["max_concurrency"]=max_concurrency
-            if email is not None: w["email"]=str(email)[:254]
+            if clean_email is not None: w["email"]=clean_email
             self._apply_quota_report_locked(
                 w, weekly_free_quota_percent,
                 weekly_free_quota_resets_at, now)

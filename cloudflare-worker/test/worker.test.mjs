@@ -151,7 +151,7 @@ test("health, summary, events, idempotency, artifacts", async () => {
   const health = await h.fetch(new Request("https://localhost/health"));  // no auth
   assert.equal(health.status, 200);
   const hj = await health.json();
-  assert.equal(hj.ok, true); assert.equal(hj.version, "0.7.7");
+  assert.equal(hj.ok, true); assert.equal(hj.version, "0.7.8");
   assert.equal((await h.fetch(new Request("https://localhost/api/summary"))).status, 401);
   const auth = { authorization: "Bearer s3cret-token-0123456789abcdef0123" };
   const r1 = await post(h, "/api/tasks",
@@ -7587,7 +7587,7 @@ test("target_worker alias, attachments, stale filter", async () => {
   assert.equal(t.attachments[0].description, "原图");
   assert.equal((await post(h, "/api/claim", { worker: "muse-2" })).status, 204);
   const stale = await (await h.fetch(new Request(
-    "https://localhost/api/tasks?stale=1&stale_after_seconds=0"))).json();
+    "https://localhost/api/tasks?stale=1&stale_after_seconds=0.000001"))).json();
   assert.equal(stale.tasks.length, 1);
   assert.equal(stale.tasks[0].id, t.id);
 });
@@ -7689,4 +7689,45 @@ test("v0.7.7 deadline, urgent-offline stale, bark push", async () => {
     assert.ok(sent.some(x => x.url.includes("api.day.app")));
     assert.ok(!JSON.stringify(sent).includes("OCID"));
   } finally { globalThis.fetch = origFetch; }
+});
+
+test("register email validation parity (v0.7.8)", async () => {
+  const h = hub();
+  const ok = await post(h, "/api/workers",
+    { worker: "w1", email: "  a.b@muse.ai " });
+  assert.equal(ok.status, 201);
+  assert.equal((await ok.json()).email, "a.b@muse.ai");
+  const empty = await post(h, "/api/workers", { worker: "w2", email: "" });
+  assert.equal(empty.status, 201);
+  assert.equal((await empty.json()).email, "");
+  const ip = await post(h, "/api/workers",
+    { worker: "w3", email: "a@[127.0.0.1]" });
+  assert.equal(ip.status, 201);
+  for (const bad of ["a b@muse.ai", "a@muse.ai\r\nBcc: x@y.z",
+                     "a@muse.ai,b@muse.ai", "<a@muse.ai>",
+                     "a@@muse.ai", "a@-bad-.com", ".a@muse.ai",
+                     "a@muse..ai", 123, true, {}]) {
+    const r = await post(h, "/api/workers", { worker: "wbad", email: bad });
+    assert.equal(r.status, 400, `email ${JSON.stringify(bad)}`);
+  }
+  const workers = await (await h.fetch(
+    new Request("https://localhost/api/workers"))).json();
+  assert.ok(!workers.workers.some(w => w.name === "wbad"));
+});
+
+test("stale threshold fallback parity (v0.7.8)", async () => {
+  const h = hub();
+  await post(h, "/api/tasks", { title: "old", prompt: "p" });
+  for (const q of ["stale=1", "stale=1&stale_after_seconds=",
+                   "stale=1&stale_after_seconds=abc",
+                   "stale=1&stale_after_seconds=0",
+                   "stale=1&stale_after_seconds=-5",
+                   "stale=1&stale_after_seconds=Infinity"]) {
+    const list = await (await h.fetch(
+      new Request(`https://localhost/api/tasks?${q}`))).json();
+    assert.equal(list.tasks.length, 0, q);
+  }
+  const hit = await (await h.fetch(new Request(
+    "https://localhost/api/tasks?stale=1&stale_after_seconds=0.000001"))).json();
+  assert.equal(hit.tasks.length, 1);
 });

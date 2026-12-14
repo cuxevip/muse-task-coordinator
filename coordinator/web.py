@@ -72,7 +72,7 @@ POST requires application/json and a same-host Origin when present
 (CSRF/DNS-rebinding guard for no-auth/reverse-proxy deployments);
 per-principal rate limits return 429. Bodies over 1 MiB get 413.
 """
-import contextlib, hmac, html, json, threading, time
+import contextlib, hmac, html, json, math, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from . import __version__
@@ -135,6 +135,26 @@ def _stale_after():
     import os
     try: return max(1, int(os.environ.get("STALE_AFTER_SECONDS", "600")))
     except Exception: return 600
+
+def _parse_stale_threshold(raw, default=None):
+    """Coerce a stale-after query/env value to a positive finite number.
+
+    Worker Number('')/NaN already filters with an empty list; Python
+    previously called int() on a non-numeric query value and raised a
+    500 inside GET /api/tasks. Missing input falls back to the configured
+    default; malformed input also uses that default instead of failing
+    the list request. Zero/negative thresholds stay rejected by the
+    configured default, matching the Worker's >= 1 gate.
+    """
+    if raw is None or raw == "":
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return int(value) if value.is_integer() else value
 
 def _task_dict(t):
     # Sanitized output: read routes ship the same U+FFFD-normalized
@@ -249,6 +269,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         for name, spec in identities.items()} \
         if identities_configured else None
     _rate = {}; _rate_lock = threading.Lock()
+    _stale_notify_lock = threading.Lock()
     def rate_ok(key, limit):
         now = time.time()
         with _rate_lock:
@@ -276,6 +297,59 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         store.save(queue)
         queue.mark_notifications_persisted(pending)
         queue.mark_notification_channels_persisted(channel_pending)
+    def flush_stale_notifications():
+        """Deadline/stale sweep and wake-up delivery under one critical section.
+
+        Two concurrent GET /api/tasks requests previously both read the
+        task list before either committed its attempt timestamp. The
+        60-second throttle only ordered those writes, so parallel requests
+        could each send the same wake-up email or duplicate the urgent
+        webhook. The queue lock already serializes task mutations; this
+        wrapper keeps the sweep, attempt marker, and best-effort delivery
+        inside the same critical section. Delivery stays synchronous here:
+        a slow SMTP/webhook channel must finish before another list request
+        can observe the same stale task and start a second wake-up attempt.
+        """
+        with _stale_notify_lock, queue._lock:
+            _now = time.time()
+            _online = {w["name"] for w in queue.workers() if w.get("online")}
+            stale_targets = []
+            for _t in queue.all():
+                if _t.status.value == "pending" and getattr(_t, "deadline_at", 0) \
+                        and _now > _t.deadline_at \
+                        and getattr(_t, "deadline_action", "") == "fail":
+                    _t.status = type(_t.status).FAILED
+                    _t.error = "deadline exceeded"; _t.finished_at = _now
+                _urgent = _t.status.value == "pending" and _t.priority >= 900 \
+                    and (_now - _t.created_at) >= 60 and getattr(_t, "assigned_worker", "") \
+                    and _t.assigned_worker not in _online
+                _stale = _urgent or (_t.status.value == "pending" and (_now - _t.created_at) >= _stale_after()) \
+                    or (_t.status.value == "input_required" and (_now - getattr(_t, "updated_at", _t.created_at)) >= _stale_after()) \
+                    or (getattr(_t, "deadline_at", 0) and _now > _t.deadline_at and _t.status.value not in ("done", "failed", "canceled"))
+                if _stale and not getattr(_t, "stale_notified", False) \
+                        and _now - getattr(_t, "stale_notify_last_attempt", 0) >= 60:
+                    _t.stale_notify_last_attempt = _now
+                    stale_targets.append((_t, _urgent,
+                        {w["name"]: w for w in queue.workers()}))
+            for _t, _urgent, _cards in stale_targets:
+                _delivered = False
+                try:
+                    if getattr(_t, "assigned_worker", ""):
+                        _targets = [_t.assigned_worker]
+                    else:
+                        _targets = list(_cards)
+                    from .notify import send_stale_email
+                    for _name in _targets:
+                        _em = (_cards.get(_name) or {}).get("email", "")
+                        _delivered = bool(send_stale_email(_t, to=_em or None)) or _delivered
+                except Exception:
+                    pass
+                if _urgent or _t.status.value == "input_required":
+                    _delivered = bool(_notify_event(notifier, "task_stale_urgent", _t,
+                                                  "urgent task stale / target offline")) or _delivered
+                if _delivered:
+                    _t.stale_notified = True
+            persist()
     def upstream_too_large_body(e):
         # The one structured 413 both claim paths share (ordinary
         # /api/claim, its envelope-encode fallback, and the direct
@@ -482,44 +556,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 else:
                     _src=[t for t in queue.all()
                           if t.status.value not in _term]
-                # Deadline sweep + urgent-offline early stale +
-                # stale notify once (email always, Bark via the
-                # notifier channels when urgent).
-                _now=__import__("time").time()
+                flush_stale_notifications()
                 _online={w["name"] for w in queue.workers() if w.get("online")}
-                for _t in queue.all():
-                    if _t.status.value=="pending" and getattr(_t,"deadline_at",0) \
-                            and _now>_t.deadline_at \
-                            and getattr(_t,"deadline_action","")=="fail":
-                        _t.status=type(_t.status).FAILED
-                        _t.error="deadline exceeded"; _t.finished_at=_now
-                    _urgent=_t.status.value=="pending" and _t.priority>=900 \
-                        and (_now-_t.created_at)>=60 and getattr(_t,"assigned_worker","") \
-                        and _t.assigned_worker not in _online
-                    _stale=_urgent or (_t.status.value=="pending" and (_now-_t.created_at)>=_stale_after()) \
-                        or (_t.status.value=="input_required" and (_now-getattr(_t,"updated_at",_t.created_at))>=_stale_after()) \
-                        or (getattr(_t,"deadline_at",0) and _now>_t.deadline_at and _t.status.value not in ("done","failed","canceled"))
-                    if _stale and not getattr(_t,"stale_notified",False) and _now-getattr(_t,"stale_notify_last_attempt",0)>=60:
-                        # v0.7.7: mark only on confirmed delivery;
-                        # unconfigured/failed channels stay retryable.
-                        _t.stale_notify_last_attempt=_now
-                        _delivered=False
-                        try:
-                            from .notify import send_stale_email
-                            _cards={w["name"]:w for w in queue.workers()}
-                            if getattr(_t,"assigned_worker",""):
-                                _targets=[_t.assigned_worker]
-                            else:
-                                _targets=list(_cards)
-                            for _name in _targets:
-                                _em=(_cards.get(_name) or {}).get("email","")
-                                _delivered=bool(send_stale_email(_t, to=_em or None)) or _delivered
-                        except Exception: pass
-                        if _urgent or _t.status.value=="input_required":
-                            _delivered=bool(_notify_event(notifier,"task_stale_urgent",_t,
-                                          "urgent task stale / target offline")) or _delivered
-                        if _delivered: _t.stale_notified=True
-                persist()
                 _dicts=[_task_dict(t) for t in _src]
                 for _d,_t in zip(_dicts,_src):
                     _d["urgent_offline"]=bool(_t.status.value=="pending" and _t.priority>=900 and getattr(_t,"assigned_worker","") and _t.assigned_worker not in _online)
@@ -527,7 +565,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         _d["stale"]=True
                     if _d.get("overdue"): _d["stale"]=True
                 if _qs.get("stale") in ("1","true"):
-                    _thr=int(_qs.get("stale_after_seconds") or _stale_after())
+                    _thr=_parse_stale_threshold(_qs.get("stale_after_seconds"), _stale_after())
                     _dicts=[d for d in _dicts if d.get("stale") or (d.get("status")=="pending" and d.get("pending_age_seconds",0)>=_thr) or (d.get("status")=="input_required" and d.get("blocked_age_seconds",0)>=_thr)]
                     for d in _dicts: d["stale"]=True
                 self._send(200, dumps_js_json({"counts": queue.counts(), "tasks": _dicts}))

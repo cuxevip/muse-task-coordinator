@@ -322,7 +322,7 @@ const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.7";
+const VERSION = "0.7.8";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -894,6 +894,38 @@ function workerDict(w, tasks) {
 // max_concurrency is a lease count: only integers in [1, 32] are accepted.
 // A fractional cap (1.5) would admit an extra claim (1 < 1.5); out-of-range
 // values are rejected, not clamped, matching the Python hub's 400.
+// Python normalize_email parity: empty opts out of mail wake-up;
+// a non-empty malformed value refuses the whole card (400) before
+// any storage write, so a bad address never reaches the mail relay.
+const EMAIL_LOCAL_RE = /^[A-Za-z0-9!#$%&'*+\/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+\/=?^_`{|}~-]+)*$/;
+const EMAIL_DOMAIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+const EMAIL_IP_DOMAIN_RE = /^\[(?:IPv6:)?[0-9A-Fa-f:.]+\]$/;
+function normalizeEmail(email) {
+  if (email == null) return null;
+  const bad = () => { const e = new Error(
+    "email must be a valid mailbox address"); e.status = 400; throw e; };
+  if (typeof email !== "string") bad();
+  const text = email.trim();
+  if (text === "") return "";
+  if (text.length > 254 || /[\r\n ]/.test(text) ||
+      text.startsWith("<") || text.endsWith(">") || text.includes(","))
+    bad();
+  const at = text.lastIndexOf("@");
+  const local = at < 0 ? "" : text.slice(0, at);
+  const domain = at < 0 ? "" : text.slice(at + 1);
+  if (at < 0 || local.includes("@") || local.length > 64 ||
+      !(EMAIL_DOMAIN_RE.test(domain) || EMAIL_IP_DOMAIN_RE.test(domain)) ||
+      !EMAIL_LOCAL_RE.test(local)) bad();
+  return text;
+}
+// Stale threshold fallback (Python parity): missing/empty/non-finite/
+// non-positive query or env values fall back to the 600s default
+// instead of filtering everything or nothing.
+function staleThreshold(raw) {
+  if (raw == null || raw === "") return 600;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 600;
+}
 function parseMaxConcurrency(v) {
   // JSON number only: "2" is rejected, matching the Python hub's 400.
   const n = typeof v === "number" ? v : NaN;
@@ -3357,6 +3389,8 @@ export class CoordinatorHub {
     // Validate before touching storage so a rejected card changes nothing.
     const maxConcurrency = card.max_concurrency != null
       ? parseMaxConcurrency(card.max_concurrency) : undefined;
+    const cleanEmail = card.email != null
+      ? normalizeEmail(card.email) : undefined;
     const quota = parseWeeklyQuota(card);
     const workers = await this.loadWorkers();
     const isNew = !workers[name];
@@ -3389,7 +3423,7 @@ export class CoordinatorHub {
           w[f] = text;
         }
       if (maxConcurrency !== undefined) w.max_concurrency = maxConcurrency;
-      if (card.email != null) w.email = String(card.email).slice(0, 254);
+      if (cleanEmail !== undefined) w.email = cleanEmail;
       if (card.meta != null) w.meta = validateCardMeta(card.meta);
       if (card.metadata != null) w.metadata = validateCardMeta(card.metadata);
     }
@@ -4497,7 +4531,10 @@ export class CoordinatorHub {
         listTasks = tasks.filter(x => !TERMINAL.includes(x.status));
       }
       if (["1","true"].includes(url.searchParams.get("stale") || "")) {
-        const thr = Number(url.searchParams.get("stale_after_seconds") || this.env.STALE_AFTER_SECONDS || 600);
+        const rawThr = url.searchParams.get("stale_after_seconds");
+        const thr = staleThreshold(
+          rawThr == null || rawThr === ""
+            ? this.env.STALE_AFTER_SECONDS : rawThr);
         listTasks = listTasks.filter(x => (x.status === "pending" && (now()-x.created_at) >= thr) || (x.status === "input_required" && (now()-(x.updated_at||x.created_at)) >= thr));
       }
       const page = await this.renderBudgetedPage(listTasks, readPage,
