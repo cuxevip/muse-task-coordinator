@@ -1,4 +1,7 @@
 # 更新日志
+## v0.7.11
+- 中枢群聊与文件通道（合并 muse-2 补丁并按现版身份体系重做）：线程群聊 `POST/GET /api/threads`、消息 `POST /api/chat`、收件箱 `GET /api/chat/inbox`、已读 `POST /api/chat/read`、技能发布/列表 `/api/skills`。发送者身份绑定令牌（主人=owner、worker 令牌=本人，冒名 403），非线程成员发消息/下载文件 403。
+- 文件上传 `POST /api/files?name=&to=` 支持压缩包、图片及任意文件类型，单文件上限 10MiB，分块存 Durable Object，sha256 校验；下载 `GET /api/files/<id>` 始终附件+nosniff，HTML/SVG/JS 类型中和为 octet-stream 防同源执行；签名链接 `/api/files/<id>/link`（HMAC、过期上限 24h、常数时间比对）；删除仅上传者/主人。Worker 测试 151/151。
 ## v0.7.10
 - 低危修复（Python/Worker 双端）：附件 URL 拒绝私网/保留/回环/链路本地/组播 IP（含混淆数字 IP 与 IPv4-mapped）与 localhost 类主机名，只许 https 公网主机；supplement 备注走凭据扫描（与 result 同口径，含 hub 令牌）；注册邮箱域名要求含点（IP 字面量除外）；/health 不再返回版本号。
 ## v0.7.9

@@ -1,0 +1,60 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { CoordinatorHub } from "../src/worker.js";
+function makeState(store){return{storage:{
+ get:async k=>Array.isArray(k)?new Map(k.filter(x=>store.has(x)).map(x=>[x,structuredClone(store.get(x))])):structuredClone(store.get(k)),
+ put:async(k,v)=>{const e=typeof k==="object"?k:{[k]:v};for(const[a,b]of Object.entries(e))store.set(a,structuredClone(b));},
+ delete:async k=>{let n=0;for(const x of(Array.isArray(k)?k:[k]))if(store.delete(x))n++;return n;},
+ list:async({prefix=""}={})=>new Map([...store.entries()].filter(([k])=>k.startsWith(prefix)).map(([k,v])=>[k,structuredClone(v)])),
+ transaction:async fn=>fn(makeState(store).storage)}};}
+const env={COORDINATOR_OWNER_TOKEN:"owner-token-0123456789abcdef0123456789",
+ COORDINATOR_WORKER_TOKENS:JSON.stringify({"muse-2":{token:"worker2-token-0123456789abcdef0123"},"muse-3":{token:"worker3-token-0123456789abcdef0123"}})};
+const H=t=>({authorization:"Bearer "+t});
+async function post(h,p,b,t){return h.fetch(new Request("https://x"+p,{method:"POST",headers:{"content-type":"application/json",...H(t)},body:JSON.stringify(b)}));}
+async function get(h,p,t){return h.fetch(new Request("https://x"+p,{headers:H(t)}));}
+test("chat thread files identity-bound",async()=>{
+ const h=new CoordinatorHub(makeState(new Map()),env);
+ // register workers
+ await post(h,"/api/workers",{worker:"muse-2"},"worker2-token-0123456789abcdef0123");
+ await post(h,"/api/workers",{worker:"muse-3"},"worker3-token-0123456789abcdef0123");
+ // impersonation refused
+ assert.equal((await post(h,"/api/chat",{from:"muse-3",to:"owner",text:"hi"},"worker2-token-0123456789abcdef0123")).status,403);
+ // thread by muse-2 with owner only; muse-3 non-member
+ const th=await(await post(h,"/api/threads",{title:"t",participants:["owner","muse-2"]},"worker2-token-0123456789abcdef0123")).json();
+ assert.ok(th.thread.id);
+ assert.equal((await post(h,"/api/chat",{thread_id:th.thread.id,text:"x"},"worker3-token-0123456789abcdef0123")).status,403);
+ // upload zip + png (any type), >256KB chunked
+ const zip=new Uint8Array(300000);zip.set([0x50,0x4b,3,4]);
+ const up=await h.fetch(new Request(`https://x/api/files?name=a.zip&to=thread:${th.thread.id}`,{method:"POST",headers:{...H("worker2-token-0123456789abcdef0123"),"content-type":"application/zip"},body:zip}));
+ assert.equal(up.status,201);const f=(await up.json()).file;assert.equal(f.size,300000);assert.equal(f.chunks,2);
+ const png=await h.fetch(new Request("https://x/api/files?name=p.png&to=owner",{method:"POST",headers:{...H("worker2-token-0123456789abcdef0123"),"content-type":"image/png"},body:new Uint8Array([137,80,78,71])}));
+ assert.equal(png.status,201);
+ // html neutralized
+ const html=await(await h.fetch(new Request("https://x/api/files?name=x.html&to=owner",{method:"POST",headers:{...H("worker2-token-0123456789abcdef0123"),"content-type":"text/html"},body:"<script>1</script>"}))).json();
+ assert.equal(html.file.content_type,"application/octet-stream");
+ // send message with file in thread
+ const msg=await post(h,"/api/chat",{thread_id:th.thread.id,text:"see zip",file_ids:[f.id]},"worker2-token-0123456789abcdef0123");
+ assert.equal(msg.status,201);
+ // owner inbox sees it, muse-3 does not
+ const inbox=await(await get(h,"/api/chat/inbox","owner-token-0123456789abcdef0123456789")).json();
+ assert.equal(inbox.messages.length,1);assert.equal(inbox.messages[0].files[0].name,"a.zip");
+ const inbox3=await(await get(h,"/api/chat/inbox","worker3-token-0123456789abcdef0123")).json();
+ assert.equal(inbox3.messages.length,0);
+ // non-member download 403, owner download ok + sha header
+ assert.equal((await get(h,"/api/files/"+f.id,"worker3-token-0123456789abcdef0123")).status,403);
+ const dl=await get(h,"/api/files/"+f.id,"owner-token-0123456789abcdef0123456789");
+ assert.equal(dl.status,200);assert.equal((await dl.arrayBuffer()).byteLength,300000);
+ assert.equal(dl.headers.get("x-sha256"),f.sha256);
+ // signed link works without auth, tampered fails
+ const link=await(await get(h,"/api/files/"+f.id+"/link","owner-token-0123456789abcdef0123456789")).json();
+ assert.equal((await h.fetch(new Request("https://x"+link.url))).status,200);
+ assert.equal((await h.fetch(new Request("https://x"+link.url+"00"))).status,401);
+ // path traversal id 404
+ assert.equal((await get(h,"/api/files/..%2f..%2fetc","owner-token-0123456789abcdef0123456789")).status,404);
+ // oversize declared 413
+ const big=await h.fetch(new Request("https://x/api/files?name=b.bin&to=owner",{method:"POST",headers:{...H("worker2-token-0123456789abcdef0123"),"content-type":"application/octet-stream","content-length":String(11*1024*1024)},body:new Uint8Array(10)}));
+ assert.equal(big.status,413);
+ // delete by non-uploader 403, uploader ok
+ assert.equal((await h.fetch(new Request("https://x/api/files/"+f.id,{method:"DELETE",headers:H("worker3-token-0123456789abcdef0123")}))).status,403);
+ assert.equal((await h.fetch(new Request("https://x/api/files/"+f.id,{method:"DELETE",headers:H("worker2-token-0123456789abcdef0123")}))).status,200);
+});
