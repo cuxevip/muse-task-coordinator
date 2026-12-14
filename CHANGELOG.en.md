@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.17
+- Worker board login + group-chat page: unauthenticated `GET /` shows a login box (owner token, 10 attempts/min/IP, constant-time compare); sign-in issues an HMAC-signed HttpOnly/Secure/SameSite=Strict session cookie (7 days, invalidated by token rotation, token never in browser storage); cookie writes require a same-origin Origin header (CSRF), and worker tokens cannot sign in to the board. The signed-in board adds a group-chat section (latest 200 messages with file download links), stress-test tallies (per sender image/txt/zip, each /20), a send-message form (all / one worker / a thread) and a dispatch form (target worker + priority; dispatch is authorization), plus logout. Worker VERSION constant synced to 0.7.17 (it had lagged at 0.7.11, mismatching the live summary). Worker tests 158/158, Python 280/280.
 ## v0.7.16
 - State-machine consolidation (methods from BullMQ/Celery/Temporal/LangGraph/Gas Town/Beads, see `docs/STATE-MACHINE.md`): empty-prompt tasks list as `quarantined` (visible, never claimable), `input_required_count` echoed; claim 204 carries `Retry-After: 5` backoff hint. Directed hard check, token-only identity, lease fencing (claim_id nonce), event idempotency and approval dedup landed in prior releases and are now documented. Worker tests 157/157, Python 280/280.
 ## v0.7.15
