@@ -778,6 +778,7 @@ async function exportMarkdown() {{
                         # is a deduplication (200), not a creation.
                         before_ids = set(queue._tasks) | set(queue._archived)
                         t = queue.add(body.get("title", "task"), body.get("prompt", ""),
+                                      description=body.get("description", ""),
                                       depends_on=body.get("depends_on"), context=body.get("context", ""),
                                       priority=body.get("priority", 0),
                                       idempotency_key=key, artifacts=body.get("artifacts"),

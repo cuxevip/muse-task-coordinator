@@ -5149,6 +5149,7 @@ export class CoordinatorHub {
       // Type/length validation (Python parity): numeric title used to
       // poison outputs, unbounded priority starved other tasks.
       for (const [f, cap] of [["title", 500], ["prompt", 200000],
+          ["description", 200000],
           ["context", 500000], ["role", 64], ["expected_output", 10000],
           ["acceptance", 10000]]) {
         if (body[f] != null && typeof body[f] !== "string")
@@ -5158,6 +5159,19 @@ export class CoordinatorHub {
       }
       if (!String(body.title || "").trim())
         return json({ error: "title is required" }, 400);
+      // description is the alias dispatchers naturally reach for:
+      // fold it into the envelope instead of silently dropping it
+      // (an empty-prompt task strands the claiming worker in
+      // input_required). Prompt wins when both are given; the
+      // description then rides in context so nothing is lost.
+      if (String(body.description || "").trim()) {
+        if (!String(body.prompt || "").trim())
+          body.prompt = body.description;
+        else if (body.description.trim() !== body.prompt.trim())
+          body.context = body.context
+            ? `${body.description}\n\n${body.context}`
+            : body.description;
+      }
       if (body.priority != null &&
           (typeof body.priority !== "number" || !Number.isFinite(body.priority)))
         return json({ error: "priority must be a finite number" }, 400);
@@ -5192,6 +5206,7 @@ export class CoordinatorHub {
       // prose ones: role/expected_output/acceptance and the required
       // capabilities (either spelling) are echoed to workers too.
       if (containsSecret({ title: body.title, prompt: body.prompt,
+            description: body.description,
             context: body.context, artifacts: body.artifacts,
             role: body.role, expected_output: body.expected_output,
             acceptance: body.acceptance,
@@ -5302,6 +5317,15 @@ export class CoordinatorHub {
             "creating a dependent task",
             archived_dependency: dep }, 400);
       }
+      // After dedup replay (a legacy empty-prompt original still
+      // replays) and every other validation: refuse to store a
+      // new empty envelope. Nothing is stored and the idempotency
+      // key is not consumed, so a corrected retry still creates.
+      if (!String(body.prompt || "").trim())
+        return json({ error: "prompt is required " +
+          "(description is accepted as an alias)" }, 400);
+      if (body.context && body.context.length > 500000)
+        return json({ error: "context exceeds 500000 characters" }, 400);
       if (tasks.length >= MAX_TASKS)
         return json({ error: "task quota exceeded" }, 429);
       const ts = now();

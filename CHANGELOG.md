@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.12
+- 修空信封（Python/Worker 双端）：建任务 `description` 不再被静默丢弃——prompt 为空时映射为 prompt，两者都有时 description 进 context 不丢内容；映射后 prompt 仍空直接 400 报错（`prompt is required (description is accepted as an alias)`），不存任务、不占幂等键，改对重试可建；旧空信封任务同键回放不受影响。description 走类型/限长校验与凭据扫描。Worker 测试 152/152，Python 275/275。
 ## v0.7.11
 - 中枢群聊与文件通道（合并 muse-2 补丁并按现版身份体系重做）：线程群聊 `POST/GET /api/threads`、消息 `POST /api/chat`、收件箱 `GET /api/chat/inbox`、已读 `POST /api/chat/read`、技能发布/列表 `/api/skills`。发送者身份绑定令牌（主人=owner、worker 令牌=本人，冒名 403），非线程成员发消息/下载文件 403。
 - 文件上传 `POST /api/files?name=&to=` 支持压缩包、图片及任意文件类型，单文件上限 10MiB，分块存 Durable Object，sha256 校验；下载 `GET /api/files/<id>` 始终附件+nosniff，HTML/SVG/JS 类型中和为 octet-stream 防同源执行；签名链接 `/api/files/<id>/link`（HMAC、过期上限 24h、常数时间比对）；删除仅上传者/主人。Worker 测试 151/151。
