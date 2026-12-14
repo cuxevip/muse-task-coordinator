@@ -149,7 +149,8 @@ def _task_dict(t):
             "target_worker": getattr(t, "assigned_worker", "") or "",
             "attachments": list(getattr(t, "attachments", []) or []),
             "pending_age_seconds": max(0, int(__import__("time").time()-t.created_at)) if t.status.value=="pending" else 0,
-            "stale": t.status.value=="pending" and (__import__("time").time()-t.created_at)>=900,
+            "stale": (t.status.value=="pending" and (__import__("time").time()-t.created_at)>=900) or (t.status.value=="input_required" and (__import__("time").time()-getattr(t,"updated_at",t.created_at))>=900),
+            "blocked_age_seconds": max(0,int(__import__("time").time()-getattr(t,"updated_at",t.created_at))) if t.status.value=="input_required" else 0,
             "depends_on": list(t.depends_on),
             "artifacts": list(getattr(t, "artifacts", []) or []),
             "role": getattr(t, "role", "general"),
@@ -445,7 +446,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 _qs={k:v[0] for k,v in parse_qs(parsed.query,keep_blank_values=True).items()}
                 if _qs.get("stale") in ("1","true"):
                     _thr=int(_qs.get("stale_after_seconds") or 900)
-                    _dicts=[d for d in _dicts if d.get("status")=="pending" and d.get("pending_age_seconds",0)>=_thr]
+                    _dicts=[d for d in _dicts if (d.get("status")=="pending" and d.get("pending_age_seconds",0)>=_thr) or (d.get("status")=="input_required" and d.get("blocked_age_seconds",0)>=_thr)]
                     for d in _dicts: d["stale"]=True
                 self._send(200, dumps_js_json({"counts": queue.counts(), "tasks": _dicts}))
             elif path == "/api/templates":
@@ -743,7 +744,8 @@ async function exportMarkdown() {{
                     return self._send(413, upstream_too_large_body(e))
                 if t is None:
                     persist()
-                    return self._send(204, b"")  # at capacity / none ready
+                    _blocked=sum(1 for x in queue.all() if x.status.value=="input_required")
+                    return self._send(204, b"", headers={"X-Blocked-Input-Required": str(_blocked)})
                 # Encode the envelope BEFORE persisting the lease, so
                 # an encoding failure can roll the lease back instead
                 # of stranding the task running under a claim_id the

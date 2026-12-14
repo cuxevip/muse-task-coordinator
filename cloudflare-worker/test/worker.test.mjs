@@ -7587,3 +7587,18 @@ test("target_worker alias, attachments, stale filter", async () => {
   assert.equal(stale.tasks.length, 1);
   assert.equal(stale.tasks[0].id, t.id);
 });
+
+test("supplement nudge + blocked header", async () => {
+  const h = hub();
+  const created = await post(h, "/api/tasks", { title: "b", prompt: "p" });
+  const t = (await created.json()).task;
+  const claim = await (await post(h, "/api/claim", { worker: "muse-4" })).json();
+  await post(h, "/api/message", { type: "input_required", task_id: t.id,
+    worker: "muse-4", claim_id: claim.task.claim_id, input_request: { question: "?" } });
+  const sup = await post(h, "/api/message", { type: "supplement", task_id: t.id,
+    worker: "muse-4", note: "催一下" });
+  assert.equal(sup.status, 200);
+  const none = await post(h, "/api/claim", { worker: "muse-2" });
+  assert.equal(none.status, 204);
+  assert.equal(none.headers.get("x-blocked-input-required"), "1");
+});

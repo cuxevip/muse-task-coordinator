@@ -828,6 +828,19 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             # pre-existing ledger text is repaired to the same
             # encodable form instead of riding along poisoned.
             t.progress_ledger = sanitize_text_value(merged)
+    elif typ == "supplement":
+        # Worker nudge on a blocked task: input_required used to be a
+        # dead end (no lease, so no message accepted) until the owner
+        # manually approved. Append the note, keep status, refresh
+        # updated_at so stale-age measures time since last nudge.
+        if t.status != TaskStatus.INPUT_REQUIRED:
+            raise InvalidTransition("supplement requires input_required")
+        note=str(msg.get("note") or msg.get("message") or "")[:2000]
+        if not note: raise ValueError("supplement note required")
+        req=dict(t.input_request or {})
+        sup=list(req.get("supplements") or []); sup.append({"worker":worker,"note":note,"at":time.time()})
+        req["supplements"]=sup[-20:]; t.input_request=req; t.updated_at=time.time()
+        queue.record_event("input_supplement",t.id,worker=worker,detail={"note":note[:200]})
     elif typ == "input_required":
         _require_claim(t, worker, typ, msg)
         req = normalize_input_request(msg)

@@ -211,7 +211,7 @@ class TestV050(unittest.TestCase):
         q=TaskQueue(); a=q.add("A","p",idempotency_key="k9")
         srv,base=self._srv(q,token="s3cret-token-0123456789abcdef0123")
         with urllib.request.urlopen(base+"/health") as r:  # no auth needed
-            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.1")
+            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.5")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(base+"/api/summary")
         self.assertEqual(cm.exception.code,401)
@@ -9722,3 +9722,16 @@ class AttachmentsStaleTest(unittest.TestCase):
         t.created_at = time.time() - 1000
         d = _task_dict(t)
         self.assertTrue(d["stale"]); self.assertGreaterEqual(d["pending_age_seconds"], 1000)
+
+class InputSupplementTest(unittest.TestCase):
+    def test_supplement_nudge(self):
+        from coordinator.protocol import apply_message
+        q = TaskQueue(); t = q.add("blocked", "p")
+        c = q.claim_next("muse-4")
+        apply_message(q, {"type": "input_required", "task_id": t.id,
+                          "worker": "muse-4", "claim_id": c.claim_id,
+                          "input_request": {"question": "?"}})
+        apply_message(q, {"type": "supplement", "task_id": t.id,
+                          "worker": "muse-4", "note": "催一下"})
+        self.assertEqual(t.status.value, "input_required")
+        self.assertEqual(t.input_request["supplements"][0]["note"], "催一下")
