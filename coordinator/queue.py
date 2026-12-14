@@ -1964,6 +1964,7 @@ class Task:
     input_request: dict = None     # set while status == input_required
     approved_at: float = None      # owner approval time (envelope auth)
     input_required_count: int = 0  # anti-spam dedup/cooldown state
+    input_required_by: str = ""  # supplement authz: who raised it
     input_required_key: str = ""
     input_required_notify_at: float = 0.0
     updated_at: float = field(default_factory=time.time)

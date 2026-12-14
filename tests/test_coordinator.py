@@ -10084,3 +10084,20 @@ class TestEmptyPromptAndCooldown(unittest.TestCase):
         q.approve_task(t.id, {"prompt": "real work"})
         self.assertEqual(t.prompt, "real work")
         self.assertIsNotNone(t.approved_at)
+
+class SupplementAuthzTest(unittest.TestCase):
+    def test_other_worker_supplement_rejected(self):
+        from coordinator.protocol import apply_message, InvalidTransition
+        q = TaskQueue(); t = q.add("blocked", "p")
+        c = q.claim_next("muse-4")
+        apply_message(q, {"type": "input_required", "task_id": t.id,
+                          "worker": "muse-4", "claim_id": c.claim_id,
+                          "input_request": {"question": "?", "by": "muse-2"}})
+        self.assertEqual(t.input_required_by, "muse-4")
+        with self.assertRaises(InvalidTransition):
+            apply_message(q, {"type": "supplement", "task_id": t.id,
+                              "worker": "muse-2", "note": "inject"})
+        self.assertFalse(t.input_request.get("supplements"))
+        apply_message(q, {"type": "supplement", "task_id": t.id,
+                          "worker": "muse-4", "note": "催一下"})
+        self.assertEqual(t.input_request["supplements"][0]["note"], "催一下")
