@@ -1848,7 +1848,8 @@ class Task:
     attachments: list = field(default_factory=list)
     deadline_at: float = 0.0  # epoch seconds, 0 = no deadline
     deadline_action: str = ""  # "" = mark overdue only; "fail" = auto-fail
-    stale_notified: bool = False  # stale email/bark sent once
+    stale_notified: bool = False  # set only on confirmed stale delivery (v0.7.7)
+    stale_notify_last_attempt: float = 0.0  # retry throttle
     role: str = "general"          # research/implementation/review/synthesis/...
     expected_output: str = ""      # what a good result looks like
     acceptance: str = ""           # criteria; ok result must attest acceptance_passed

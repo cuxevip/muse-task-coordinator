@@ -205,13 +205,13 @@ def _notify_event(notifier, event, task, body_text=""):
     (v0.7.6): same channels as terminal notify, event-typed.
     Best-effort; never fails the triggering request."""
     if not notifier or task is None:
-        return
+        return False
     try:
-        notifier.notify(getattr(task, "title", "") or event,
+        return bool(notifier.notify(getattr(task, "title", "") or event,
                         str(body_text or "")[:500],
-                        event=event, task_id=getattr(task, "id", ""))
+                        event=event, task_id=getattr(task, "id", "")))
     except Exception:
-        pass
+        return False
 
 def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=300, allow_no_auth=False,
                  owner_token="", worker_tokens=None):
@@ -499,8 +499,11 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     _stale=_urgent or (_t.status.value=="pending" and (_now-_t.created_at)>=_stale_after()) \
                         or (_t.status.value=="input_required" and (_now-getattr(_t,"updated_at",_t.created_at))>=_stale_after()) \
                         or (getattr(_t,"deadline_at",0) and _now>_t.deadline_at and _t.status.value not in ("done","failed","canceled"))
-                    if _stale and not getattr(_t,"stale_notified",False):
-                        _t.stale_notified=True
+                    if _stale and not getattr(_t,"stale_notified",False) and _now-getattr(_t,"stale_notify_last_attempt",0)>=60:
+                        # v0.7.7: mark only on confirmed delivery;
+                        # unconfigured/failed channels stay retryable.
+                        _t.stale_notify_last_attempt=_now
+                        _delivered=False
                         try:
                             from .notify import send_stale_email
                             _cards={w["name"]:w for w in queue.workers()}
@@ -510,11 +513,12 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                                 _targets=list(_cards)
                             for _name in _targets:
                                 _em=(_cards.get(_name) or {}).get("email","")
-                                send_stale_email(_t, to=_em or None)
+                                _delivered=bool(send_stale_email(_t, to=_em or None)) or _delivered
                         except Exception: pass
                         if _urgent or _t.status.value=="input_required":
-                            _notify_event(notifier,"task_stale_urgent",_t,
-                                          "urgent task stale / target offline")
+                            _delivered=bool(_notify_event(notifier,"task_stale_urgent",_t,
+                                          "urgent task stale / target offline")) or _delivered
+                        if _delivered: _t.stale_notified=True
                 persist()
                 _dicts=[_task_dict(t) for t in _src]
                 for _d,_t in zip(_dicts,_src):

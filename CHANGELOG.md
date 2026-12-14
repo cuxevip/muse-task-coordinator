@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.7
+- 唤醒链修复：stale 通知只在渠道确认送达后才置位，未配置/失败不烧掉机会、60 秒节流重试（Python/Worker 双端）；Worker Bark 支持可选 AES-256-CBC 加密推送（env `BARK_ENC_KEY` 32 字符，未设走明文）。全部配置走环境变量/Secret（`BARK_KEY`/`BARK_URL`/`BARK_ENC_KEY`/`WORKER_EMAILS`/`NOTIFY_WEBHOOK_URL`/`STALE_AFTER_SECONDS`），公开版填自己的即可，未配置优雅降级不报错。
 ## v0.7.6
 - 同类项目借鉴（superharness/mac/moa-plus，只学方法）：任务 deadline（`deadline_at`/`deadline_seconds`，超时 `overdue`/`stale` 标记，`deadline_action:"fail"` 可选自动失败）；离线 worker 急活（priority≥900 且 target 离线 60 秒）提前 stale；急事 Bark（env `BARK_KEY`/`BARK_URL`，input_required/急活超时/任务失败，脱敏）；stale 邮件唤醒小弟领取（注册 `email` 字段，定向发该 worker、无定向发全部注册 worker，SMTP 环境变量，`WORKER_EMAILS` 通讯录种子，同任务只发一次）。
 - 默认并发 5 条：注册未声明 `max_concurrency` 默认 5，身份上限配置未写也默认 5（上限校验仍 1-32，显式声明照旧）。完成任务移出列表：`GET /api/tasks` 默认只列活跃任务，终态不占任务列；`?include_terminal=1` 列终态、`?archived=1` 列终态+归档、`GET /api/tasks/{id}` 按 id 查（含归档），事件日志 append-only 完整保留可回放。即时通知：`input_required`/`supplement`/新定向任务触发 webhook 推送（复用 NOTIFY_WEBHOOK_URL，事件 `input_required`/`input_supplement`/`task_assigned`）。claim 长轮询：`wait` 参数最长 55 秒，有任务立即返回。Python/Worker 双端。

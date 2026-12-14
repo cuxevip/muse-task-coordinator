@@ -211,7 +211,7 @@ class TestV050(unittest.TestCase):
         q=TaskQueue(); a=q.add("A","p",idempotency_key="k9")
         srv,base=self._srv(q,token="s3cret-token-0123456789abcdef0123")
         with urllib.request.urlopen(base+"/health") as r:  # no auth needed
-            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.6")
+            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.7")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(base+"/api/summary")
         self.assertEqual(cm.exception.code,401)
@@ -9876,3 +9876,30 @@ class V076StaleRuleTest(unittest.TestCase):
         body = sent[0].get_content()
         self.assertIn("report", body); self.assertIn("blocked", body)
         self.assertIn("hub.example", body)
+
+class V077StaleRetryTest(unittest.TestCase):
+    def test_unconfigured_channel_does_not_burn_stale_notice(self):
+        import os, time
+        from unittest import mock
+        q = TaskQueue(); t = q.add("old", "p", priority=950, assigned_worker="muse-9")
+        t.created_at = time.time() - 120
+        srv, base = V076Test()._srv2(q, notifier=None)
+        try:
+            with mock.patch.dict(os.environ, {"SMTP_HOST": ""}):
+                V076Test()._req(base, "/api/tasks?stale=1")
+            self.assertFalse(t.stale_notified)  # retryable, not burned
+            # channel appears later: throttle elapsed -> delivered -> marked
+            t.stale_notify_last_attempt = 0
+            events = []
+            class N:
+                configured_channels = ["bark"]
+                def notify(self, title, body, event="task", task_id=""):
+                    events.append(event); return ["bark"]
+            srv2, base2 = V076Test()._srv2(q, notifier=N())
+            try:
+                with mock.patch.dict(os.environ, {"SMTP_HOST": ""}):
+                    V076Test()._req(base2, "/api/tasks?stale=1")
+                self.assertTrue(t.stale_notified)
+                self.assertEqual(events.count("task_stale_urgent"), 1)
+            finally: srv2.shutdown()
+        finally: srv.shutdown()
