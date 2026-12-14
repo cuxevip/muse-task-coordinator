@@ -322,7 +322,7 @@ const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.19";
+const VERSION = "0.7.20";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -394,26 +394,115 @@ async function sessionOk(req, secret) {
     return false;
   return timingSafeEq(sig, await fileSig(secret, "hub-session", exp));
 }
+// Board styling follows the M_Bot Oracle panel (themes.css classic
+// light/dark variables + base.css topbar/card/btn/badge/table/login):
+// same palette, gradient logo mark and login card, fluid type, phone
+// first. Dark follows the OS via prefers-color-scheme (no JS needed,
+// login CSP stays script-free). 看板样式学 M_Bot 面板：经典主题变量、
+// 顶栏/卡片/按钮/徽章/表格/渐变登录卡，暗色跟随系统。
+const BOARD_CSS =
+`:root{--bg:#f3f5fa;--surface:#fff;--surface-hover:#f1f5f9;--surface-muted:#f8fafc;` +
+`--border:#e2e8f0;--border-strong:#cbd5e1;--text:#1e293b;--text-muted:#64748b;` +
+`--accent:#2563eb;--accent-hover:#1d4ed8;--accent-soft:#dbeafe;--accent-soft-text:#1e40af;` +
+`--on-accent:#fff;--success:#16a34a;--success-soft:#dcfce7;--warning:#d97706;` +
+`--warning-soft:#fef3c7;--danger:#dc2626;--danger-soft:#fee2e2;--topbar-bg:#fff;` +
+`--input-bg:#fff;--shadow:0 1px 3px rgba(15,23,42,.08),0 4px 12px rgba(15,23,42,.05);color-scheme:light}` +
+`@media(prefers-color-scheme:dark){:root{--bg:#0f172a;--surface:#1e293b;--surface-hover:#26334a;` +
+`--surface-muted:#182234;--border:#334155;--border-strong:#475569;--text:#e2e8f0;--text-muted:#94a3b8;` +
+`--accent:#3b82f6;--accent-hover:#60a5fa;--accent-soft:#1e3a8a;--accent-soft-text:#bfdbfe;` +
+`--success:#22c55e;--success-soft:#14532d;--warning:#f59e0b;--warning-soft:#451a03;` +
+`--danger:#ef4444;--danger-soft:#450a0a;--topbar-bg:#1e293b;--input-bg:#0f172a;` +
+`--shadow:0 1px 3px rgba(0,0,0,.4),0 4px 12px rgba(0,0,0,.3);color-scheme:dark}}` +
+`*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",` +
+`"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",sans-serif;` +
+`font-size:clamp(13px,.35vw + 12px,14px);line-height:1.55;background:var(--bg);color:var(--text)}` +
+`a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}` +
+`button{font:inherit;cursor:pointer}input,select,textarea{font:inherit;color:var(--text);` +
+`background:var(--input-bg);border:1px solid var(--border-strong);border-radius:8px;padding:8px 10px}` +
+`input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent);` +
+`box-shadow:0 0 0 3px var(--accent-soft)}` +
+`.topbar{display:flex;align-items:center;gap:clamp(6px,1.5vw,12px);height:54px;` +
+`padding:0 clamp(10px,2vw,16px);background:var(--topbar-bg);border-bottom:1px solid var(--border);` +
+`position:fixed;top:0;left:0;right:0;z-index:50}` +
+`body.has-topbar{padding-top:54px}.logo{display:flex;align-items:center;gap:10px;user-select:none;min-width:0}` +
+`.logo-mark{width:30px;height:30px;flex-shrink:0;display:flex;align-items:center;justify-content:center;` +
+`border-radius:8px;background:linear-gradient(135deg,var(--accent),#7c3aed);color:#fff;font-weight:700;font-size:18px}` +
+`.logo-text{font-size:clamp(15px,2.5vw,19px);font-weight:700;letter-spacing:.5px;white-space:nowrap;` +
+`overflow:hidden;text-overflow:ellipsis}` +
+`.logo-sub{font-size:11px;color:var(--text-muted);border:1px solid var(--border);border-radius:999px;` +
+`padding:1px 7px;white-space:nowrap}.logo-version{font-size:11px;color:var(--text-muted);white-space:nowrap}` +
+`.topbar-spacer{flex:1}.wrap{max-width:1200px;margin:0 auto;padding:16px clamp(10px,2vw,16px) 40px}` +
+`.btn{display:inline-flex;align-items:center;gap:6px;padding:7px 16px;border-radius:8px;` +
+`border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:14px;white-space:nowrap}` +
+`.btn:hover{background:var(--surface-hover)}.btn-primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}` +
+`.btn-primary:hover{background:var(--accent-hover)}.btn-sm{padding:4px 10px;font-size:13px;border-radius:6px}` +
+`.card{background:var(--surface);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);margin-bottom:16px}` +
+`.card-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:15px;font-weight:600;` +
+`padding:14px 18px 10px;border-bottom:1px solid var(--border);margin:0 0 14px}` +
+`.card-body{padding:0 18px 18px}.stats{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}` +
+`.stat{background:var(--surface);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);` +
+`padding:10px 16px;min-width:96px}.stat b{display:block;font-size:20px;line-height:1.2}` +
+`.stat span{color:var(--text-muted);font-size:12px}.table-wrap{overflow-x:auto}` +
+`table.data{width:100%;border-collapse:collapse;font-size:13.5px}` +
+`table.data th,table.data td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--border);vertical-align:top}` +
+`table.data th{color:var(--text-muted);font-weight:600;white-space:nowrap}` +
+`table.data tbody tr:hover{background:var(--surface-hover)}` +
+`.badge{display:inline-block;font-size:11.5px;font-weight:600;border-radius:999px;padding:1px 8px;white-space:nowrap}` +
+`.badge-green{background:var(--success-soft);color:var(--success)}` +
+`.badge-gray{background:var(--surface-muted);color:var(--text-muted);border:1px solid var(--border)}` +
+`.badge-amber{background:var(--warning-soft);color:var(--warning)}` +
+`.badge-red{background:var(--danger-soft);color:var(--danger)}` +
+`.badge-blue{background:var(--accent-soft);color:var(--accent-soft-text)}` +
+`.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.grid .card{margin-bottom:16px}` +
+`.field{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}.field label{font-size:13px;color:var(--text-muted)}` +
+`.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row>*{flex:1;min-width:0}` +
+`.row .btn{flex:0 0 auto}.status{color:var(--text-muted);font-size:13px}` +
+`.tally{display:flex;align-items:center;gap:8px;white-space:nowrap}` +
+`.bar{width:72px;height:8px;border-radius:999px;background:var(--border);overflow:hidden;display:inline-block}` +
+`.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--accent),#7c3aed)}` +
+`.msg-time{color:var(--text-muted);white-space:nowrap;font-size:12.5px}` +
+`.msg-text{white-space:pre-wrap;overflow-wrap:anywhere}.file{font-size:12.5px;color:var(--text-muted);overflow-wrap:anywhere}` +
+`pre{background:var(--surface-muted);border:1px solid var(--border);border-radius:8px;padding:12px;` +
+`overflow:auto;font-size:12.5px;white-space:pre-wrap;overflow-wrap:anywhere}` +
+`details summary{cursor:pointer;font-weight:600;padding:4px 0}.muted{color:var(--text-muted)}` +
+`@media(max-width:720px){.grid{grid-template-columns:1fr}.logo-sub{display:none}` +
+`.card-body{padding:0 12px 14px}.card-title{padding:12px 12px 8px}table.data th,table.data td{padding:8px}` +
+`.stat{min-width:calc(33% - 6px);flex:1}}` +
+`.login-page{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:#212121;color:#fff}` +
+`.login-card{width:100%;max-width:28rem;background:linear-gradient(to right,#1e40af,#9333ea);` +
+`border-radius:.75rem;padding:2rem;box-shadow:0 25px 50px -12px rgb(0 0 0/.25);box-sizing:border-box}` +
+`.login-title{margin:0;text-align:center;font-size:1.6rem;line-height:2.1rem;font-weight:800;color:#fff}` +
+`.login-subtitle{margin:.5rem 0 0;text-align:center;font-size:.875rem;color:#e5e7eb}` +
+`.login-card label{display:block;margin:1.5rem 0 .4rem;font-size:.875rem;color:#d8b4fe}` +
+`.login-card input{width:100%;box-sizing:border-box;padding:.6rem .7rem;border:1px solid rgba(255,255,255,.35);` +
+`border-radius:.5rem;background:rgba(255,255,255,.12);color:#fff}` +
+`.login-card input:focus{border-color:#a855f7;box-shadow:0 0 0 3px rgba(168,85,247,.35)}` +
+`.login-btn{width:100%;margin-top:1.4rem;padding:.65rem 1rem;border:none;border-radius:.375rem;background:#a855f7;` +
+`color:#fff;font-size:.95rem;font-weight:600;cursor:pointer;box-shadow:0 10px 15px -3px rgb(0 0 0/.1)}` +
+`.login-btn:hover{background:#7e22ce}` +
+`.login-error{background:rgba(127,29,29,.55);border:1px solid rgba(252,165,165,.5);color:#fecaca;` +
+`border-radius:.375rem;padding:9px 12px;font-size:13px;margin:1.2rem 0 0}` +
+`.login-note{color:#e5e7eb;font-size:12.5px;line-height:1.7;margin:1.4rem 0 0;overflow-wrap:anywhere}` +
+`@media(max-width:480px){.login-card{padding:1.5rem}.login-title{font-size:1.35rem}}`;
+const statusBadge = (st) => st === "done" ? "badge-green"
+  : ["failed", "canceled"].includes(st) ? "badge-red"
+  : ["input_required", "pending"].includes(st) ? "badge-amber"
+  : st === "running" ? "badge-blue" : "badge-gray";
 const loginPage = (err = "") => new Response(
   `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">` +
-  `<title>登录 · Muse Task Coordinator</title>` +
-  `<style>body{font-family:system-ui;margin:0;display:grid;place-items:center;min-height:100vh;background:#0f172a;color:#e2e8f0}` +
-  `form{background:#1e293b;padding:28px;border-radius:14px;width:min(92vw,360px);box-sizing:border-box}` +
-  `h1{font-size:20px;margin:0 0 6px}p{color:#94a3b8;font-size:14px}label{display:block;margin:16px 0 6px;font-size:14px}` +
-  `input{width:100%;box-sizing:border-box;padding:11px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#e2e8f0}` +
-  `button{width:100%;margin-top:16px;padding:11px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-size:15px}` +
-  `.err{color:#f87171}</style>` +
-  `<form method=post action=/login><h1>Muse 中枢看板</h1>` +
-  `<p>登录后查看任务、群聊消息与文件。</p>` +
-  (err ? `<p class=err>${esc(err)}</p>` : "") +
+  `<title>登录 · Muse Task Coordinator</title><style>${BOARD_CSS}</style>` +
+  `<body class=login-page><form class=login-card method=post action=/login>` +
+  `<h1 class=login-title>Muse 中枢看板</h1>` +
+  `<p class=login-subtitle>登录后查看任务、群聊消息与文件，也可发消息、派活指挥。</p>` +
+  (err ? `<p class=login-error>${esc(err)}</p>` : "") +
   `<label for=token>主人令牌</label>` +
   `<input id=token name=token type=password autocomplete=current-password required autofocus>` +
-  `<button type=submit>登录</button>` +
-  `<p style="font-size:12px;line-height:1.6">令牌怎么获取：部署时自己设置的 ` +
+  `<button class=login-btn type=submit>登录</button>` +
+  `<p class=login-note>令牌怎么获取：部署时自己设置的 ` +
   `COORDINATOR_OWNER_TOKEN（未设置时用 COORDINATOR_TOKEN），不在 GitHub 仓库里。` +
   `忘了就去 Cloudflare 控制台 Worker → Settings → Variables and Secrets ` +
   `重设，或本地运行 npx wrangler secret put COORDINATOR_OWNER_TOKEN ` +
-  `换一把新的（旧会话随之失效）。生成：openssl rand -hex 32，存密码管理器。</p></form>`,
+  `换一把新的（旧会话随之失效）。生成：openssl rand -hex 32，存密码管理器。</p></form></body>`,
   { status: err ? 401 : 200, headers: { ...SEC_HEADERS,
     "content-type": "text/html; charset=utf-8",
     "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } });
@@ -5232,8 +5321,8 @@ export class CoordinatorHub {
       const page = await this.renderBudgetedPage(
         tasks.filter(x => !["done","failed","canceled"].includes(x.status)),
         readPage,
-        t => ({ row: `<tr><td>${esc(t.title)}</td><td>${esc(t.status)}</td>` +
-                `<td>${esc(t.claimed_by)}</td><td>${esc(displayText(t.result || effectiveError(t) || "").slice(0, 120))} ${art(t)}</td></tr>`,
+        t => ({ row: `<tr><td>${esc(t.title)}</td><td><span class="badge ${statusBadge(t.status)}">${esc(t.status)}</span></td>` +
+                `<td>${t.claimed_by ? `<span class="badge badge-gray">${esc(t.claimed_by)}</span>` : '<span class=muted>—</span>'}</td><td>${esc(displayText(t.result || effectiveError(t) || "").slice(0, 120))} ${art(t)}</td></tr>`,
                 md: markdownTaskLines(t).join("\n") }));
       const rows = page.rendered.map(r => r.row).join("");
       const evs = events.slice(-30)
@@ -5267,9 +5356,11 @@ export class CoordinatorHub {
           tally[m.from] = tally[m.from] || { "图片": 0, txt: 0, zip: 0 };
           tally[m.from][k]++;
         }
+      const tallyCell = (n) => `<td><span class=tally>${n}/20` +
+        `<span class=bar><i style="width:${Math.min(100, n * 5)}%"></i></span></span></td>`;
       const tallyRows = Object.entries(tally).sort()
-        .map(([who, c]) => `<tr><td>${esc(who)}</td><td>${c["图片"]}/20</td>` +
-          `<td>${c.txt}/20</td><td>${c.zip}/20</td></tr>`).join("");
+        .map(([who, c]) => `<tr><td><span class="badge badge-blue">${esc(who)}</span></td>` +
+          tallyCell(c["图片"]) + tallyCell(c.txt) + tallyCell(c.zip) + `</tr>`).join("");
       const chatRows = (inbox?.messages || []).slice().reverse().map(m => {
         const when = new Date(m.ts * 1000).toLocaleString("zh-CN",
           { timeZone: "Asia/Shanghai", hour12: false });
@@ -5277,10 +5368,11 @@ export class CoordinatorHub {
           ? "群聊「" + (threadTitle[m.thread_id] || m.thread_id.slice(0, 8)) + "」"
           : m.to;
         const files = (m.files || []).map(f =>
-          `<a href="/api/files/${esc(f.id)}">${esc(f.name)}</a>` +
-          ` (${f.size}B, sha256:${esc(String(f.sha256 || "").slice(0, 12))}…)`).join("<br>");
-        return `<tr><td>${esc(when)}</td><td>${esc(m.from)} → ${esc(dest)}</td>` +
-          `<td>${esc(m.text || "")}${files ? "<br>" + files : ""}</td></tr>`;
+          `<div class=file><a href="/api/files/${esc(f.id)}">${esc(f.name)}</a>` +
+          ` (${f.size}B, sha256:${esc(String(f.sha256 || "").slice(0, 12))}…)</div>`).join("");
+        return `<tr><td class=msg-time>${esc(when)}</td>` +
+          `<td><span class="badge badge-blue">${esc(m.from)}</span> <span class=muted>→ ${esc(dest)}</span></td>` +
+          `<td><div class=msg-text>${esc(m.text || "")}</div>${files}</td></tr>`;
       }).join("");
       const workerNames = [...new Set([
         ...Object.keys(await this.loadWorkers()),
@@ -5292,16 +5384,24 @@ export class CoordinatorHub {
       const targetOpts = `<option value="">不限（谁先领谁做）</option>` +
         workerNames.map(w => `<option value="${esc(w)}">${esc(w)}</option>`).join("");
       const composeHtml =
-        `<h2>发消息</h2><p><select id=msg-to>${recipOpts}</select> ` +
-        `<input id=msg-text size=60 placeholder="给小弟的话…"> ` +
-        `<button onclick="sendMsg()">发送</button> <span id=msg-status></span></p>` +
-        `<h2>派活指挥（派活即授权）</h2>` +
-        `<p><input id=task-title size=40 placeholder="任务标题"> ` +
-        `<select id=task-target>${targetOpts}</select> ` +
+        `<div class=grid><section class=card><h2 class=card-title>发消息</h2><div class=card-body>` +
+        `<div class=field><label for=msg-to>发给</label><select id=msg-to>${recipOpts}</select></div>` +
+        `<div class=field><label for=msg-text>内容</label>` +
+        `<input id=msg-text placeholder="给小弟的话…"></div>` +
+        `<div class=row><button class="btn btn-primary" onclick="sendMsg()">发送</button>` +
+        `<span class=status id=msg-status></span></div></div></section>` +
+        `<section class=card><h2 class=card-title>派活指挥（派活即授权）</h2><div class=card-body>` +
+        `<div class=field><label for=task-title>任务标题</label>` +
+        `<input id=task-title placeholder="任务标题"></div>` +
+        `<div class=row><div class=field><label for=task-target>定向小弟</label>` +
+        `<select id=task-target>${targetOpts}</select></div>` +
+        `<div class=field><label for=task-priority>优先级</label>` +
         `<select id=task-priority><option value=500>普通</option>` +
-        `<option value=900>急</option><option value=100>低</option></select></p>` +
-        `<p><textarea id=task-prompt rows=4 cols=80 placeholder="任务内容（写全背景、验收标准）"></textarea></p>` +
-        `<p><button onclick="dispatchTask()">派活</button> <span id=task-status></span></p>` +
+        `<option value=900>急</option><option value=100>低</option></select></div></div>` +
+        `<div class=field><label for=task-prompt>任务内容</label>` +
+        `<textarea id=task-prompt rows=4 placeholder="任务内容（写全背景、验收标准）"></textarea></div>` +
+        `<div class=row><button class="btn btn-primary" onclick="dispatchTask()">派活</button>` +
+        `<span class=status id=task-status></span></div></div></section></div>` +
         `<script>async function postJson(path,body){const r=await fetch(path,{method:"POST",` +
         `headers:{"content-type":"application/json"},body:JSON.stringify(body)});` +
         `const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||r.status);return d;}` +
@@ -5322,23 +5422,38 @@ export class CoordinatorHub {
         `setTimeout(()=>location.reload(),800);}` +
         `catch(e){document.getElementById("task-status").textContent="派活失败："+e.message;}}</script>`;
       const chatHtml = composeHtml +
-        `<h2>群聊（最近 ${inbox?.count ?? 0} 条）</h2>` +
-        `<h3>压测统计（图片/txt/zip，各 /20）</h3>` +
-        `<table border=1 cellspacing=0 cellpadding=6><tr><th>发送者<th>图片<th>txt<th>zip${tallyRows}</table>` +
-        `<table border=1 cellspacing=0 cellpadding=6><tr><th>时间<th>谁 → 哪<th>内容/文件${chatRows}</table>`;
-      return new Response(`<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=30>` +
-        `<title>Muse Task Coordinator</title><h1>任务看板 ${esc(JSON.stringify(counts(tasks)))}</h1>` +
-        `<form method=post action=/logout style="display:inline"><button>退出登录</button></form> ` +
-        `<p><button onclick="exportMarkdown()">导出汇总报告（本页）</button></p>${pageNote}` +
-        `<table border=1 cellspacing=0 cellpadding=6><tr><th>任务<th>状态<th>执行者<th>结果/产物${rows}</table>` +
+        `<section class=card><h2 class=card-title>压测统计（图片/txt/zip，各 /20）</h2>` +
+        `<div class=card-body><div class=table-wrap><table class=data>` +
+        `<thead><tr><th>发送者<th>图片<th>txt<th>zip</thead><tbody>${tallyRows}</tbody></table></div></div></section>` +
+        `<section class=card><h2 class=card-title>群聊（最近 ${inbox?.count ?? 0} 条）</h2>` +
+        `<div class=card-body><div class=table-wrap><table class=data>` +
+        `<thead><tr><th>时间<th>谁 → 哪<th>内容/文件</thead><tbody>${chatRows}</tbody></table></div></div></section>`;
+      const statChips = Object.entries(counts(tasks))
+        .map(([k, v]) => `<div class=stat><b>${v}</b><span>${esc(k)}</span></div>`).join("");
+      return new Response(`<!doctype html><meta charset=utf-8>` +
+        `<meta name=viewport content="width=device-width,initial-scale=1">` +
+        `<meta http-equiv=refresh content=30>` +
+        `<title>Muse Task Coordinator</title><style>${BOARD_CSS}</style>` +
+        `<body class=has-topbar><header class=topbar><div class=logo>` +
+        `<span class=logo-mark>M</span><span class=logo-text>Muse 中枢看板</span>` +
+        `<span class=logo-sub>多 Muse 协作</span><span class=logo-version>v${VERSION}</span></div>` +
+        `<div class=topbar-spacer></div>` +
+        `<button class="btn btn-sm" onclick="exportMarkdown()">导出汇总报告</button>` +
+        `<form method=post action=/logout><button class="btn btn-sm">退出登录</button></form></header>` +
+        `<main class=wrap><div class=stats>${statChips}</div>` +
+        `<section class=card><h1 class=card-title>任务看板</h1><div class=card-body>${pageNote}` +
+        `<div class=table-wrap><table class=data><thead><tr><th>任务<th>状态<th>执行者<th>结果/产物</thead>` +
+        `<tbody>${rows}</tbody></table></div></div></section>` +
         chatHtml +
-        `<h2>事件 Trace</h2><pre>${esc(evs)}</pre><pre id="summary">${esc(md)}</pre>` +
+        `<section class=card><h2 class=card-title>事件 Trace</h2><div class=card-body>` +
+        `<pre>${esc(evs)}</pre><details><summary>汇总报告（Markdown）</summary>` +
+        `<pre id="summary">${esc(md)}</pre></details></div></section></main>` +
         // Export from the rendered summary; never store the bearer
         // token in localStorage, where any XSS could steal it.
         `<script>async function exportMarkdown(){let md=document.getElementById("summary").textContent;` +
         `const a=document.createElement("a");` +
         `a.href=URL.createObjectURL(new Blob([md],{type:"text/markdown;charset=utf-8"}));` +
-        `a.download="muse-summary-report.md";a.click();}</script>`,
+        `a.download="muse-summary-report.md";a.click();}</script></body>`,
         { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
           "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
     }

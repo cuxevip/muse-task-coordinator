@@ -14,6 +14,9 @@
       },
       "MAX_RETRIES": {
         "description": "Optional. Max task retries (default 2)."
+      },
+      "COORDINATOR_OWNER_TOKEN": {
+        "description": "Recommended. Separate owner token for dashboard login / creating tasks (openssl rand -hex 32, different from COORDINATOR_TOKEN). If unset, COORDINATOR_TOKEN is used for both."
       }
     }
   }
