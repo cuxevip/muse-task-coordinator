@@ -1502,6 +1502,23 @@ def _normalize_artifacts(artifacts, recover=False, preserve_lengths=False):
         raise ValueError("artifacts capped at 100 references")
     return out, 0
 
+def normalize_attachments(attachments):
+    """Material links [{url, description, expires_at}]; https only."""
+    if attachments is None: return []
+    if not isinstance(attachments,(list,tuple)): raise ValueError("attachments must be an array")
+    if len(attachments)>20: raise ValueError("attachments capped at 20")
+    out=[]
+    for item in attachments:
+        if not isinstance(item,dict): raise ValueError("attachment must be an object")
+        url=str(item.get("url") or "").strip()
+        if not url.startswith("https://") or len(url)>2048 or any(c.isspace() for c in url):
+            raise ValueError("attachment url must be https")
+        desc=str(item.get("description") or item.get("note") or "")[:500]
+        exp=item.get("expires_at")
+        if exp is not None and not isinstance(exp,(int,float,str)): raise ValueError("attachment expires_at invalid")
+        out.append({"url":url,"description":desc,"expires_at":exp})
+    return out
+
 def normalize_artifacts(artifacts):
     """Normalize artifact references to [{name, url, kind?}], deduped.
 
@@ -1826,6 +1843,8 @@ class Task:
     idempotency_key: str = ""  # same key re-submitted returns this task
     artifacts: list = field(default_factory=list)  # [{name,url}] references
     required_capabilities: list = field(default_factory=list)  # claim needs all
+    assigned_worker: str = ""
+    attachments: list = field(default_factory=list)  # directed dispatch: only this worker may claim ("" = anyone)
     role: str = "general"          # research/implementation/review/synthesis/...
     expected_output: str = ""      # what a good result looks like
     acceptance: str = ""           # criteria; ok result must attest acceptance_passed
@@ -2177,7 +2196,7 @@ class TaskQueue:
             idempotency_key="", artifacts=None, required_capabilities=None,
             role="general", expected_output="", acceptance="", budget=None,
             task_ledger=None, progress_ledger=None, stall_count=0,
-            input_request=None, created_by=""):
+            input_request=None, created_by="", assigned_worker="", attachments=None, target_worker=None):
         # The key is an identity, not text: a non-string key, or a
         # lone surrogate in it, is refused before any dedup lookup,
         # never coerced/normalized into the distinct U+FFFD key
@@ -2237,6 +2256,16 @@ class TaskQueue:
         # Validate/normalize every field before storing anything: a bad
         # depends_on (or ledger/budget) must not leave a task or consume
         # the idempotency key, so a corrected retry can still create it.
+        # Directed dispatch: empty/missing = anyone may claim; a
+        # non-empty value must be a registrable worker name, refused
+        # before storage so a bad value consumes no idempotency key.
+        if target_worker is not None:
+            assigned_worker = target_worker
+        if assigned_worker is None:
+            assigned_worker = ""
+        if not isinstance(assigned_worker, str) or (
+                assigned_worker and not valid_worker_name(assigned_worker)):
+            raise ValueError("assigned_worker must be a valid worker name")
         deps=normalize_depends_on(depends_on)
         fields=dict(depends_on=deps, context=context or "", priority=priority,
                idempotency_key=key, artifacts=normalize_artifacts(artifacts),
@@ -2245,7 +2274,7 @@ class TaskQueue:
                acceptance=str(acceptance or ""), budget=normalize_budget(budget),
                task_ledger=normalize_ledger(task_ledger, default_task_ledger),
                progress_ledger=normalize_ledger(progress_ledger, default_progress_ledger),
-               stall_count=stall_count,
+               stall_count=stall_count, assigned_worker=assigned_worker, attachments=normalize_attachments(attachments),
                created_by=normalize_lone_surrogates(_js_string(created_by or "")),
                input_request=normalize_json_value(input_request)
                if isinstance(input_request, dict) else None)
@@ -2594,6 +2623,14 @@ class TaskQueue:
                 self.record_event("task_claim_rejected",t.id,worker=worker,
                                   detail={"required_capabilities":sorted(required)})
                 return t,False,"capabilities"
+            assigned=getattr(t,"assigned_worker","") or ""
+            if assigned and assigned!=worker:
+                # Directed dispatch: never hand the lease (or an
+                # existing claim_id) to a non-assignee.
+                self.record_event("task_claim_rejected",t.id,worker=worker,
+                                  detail={"reason":"assigned_worker",
+                                          "assigned_worker":assigned})
+                return t,False,"assigned_worker"
             if t.status==TaskStatus.RUNNING and t.claimed_by==worker:
                 # Idempotent replay: refresh the quota report only;
                 # claim_id/status/heartbeat are untouched and no
@@ -2732,6 +2769,9 @@ class TaskQueue:
             # explicit blocked event below instead of a silent
             # no-work poll; they are never claimed.
             for t in self._ready_locked(None, include_legacy=True):
+                assigned=getattr(t,"assigned_worker","") or ""
+                if assigned and assigned!=worker:
+                    continue  # directed to another worker; silent skip
                 required=set(
                     getattr(t, "required_capabilities", []) or [])
                 legacy=legacy_capability_labels(t)
@@ -3518,6 +3558,8 @@ class TaskQueue:
             context=self._quota_yield_context_locked(worker)
         if context["tier"] == "exhausted": return "quota_exhausted"
         if context["tier"] == "high": return None
+        if (getattr(task,"assigned_worker","") or "") == worker:
+            return None  # directed: no one else may take it, no yield
         required=set(getattr(task, "required_capabilities", []) or [])
         counts=context["counts"]
         for name, caps, limit in context["candidates"]:

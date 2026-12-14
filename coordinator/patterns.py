@@ -39,7 +39,7 @@ from .queue import (MAX_CONTEXT_CHARS, _js_string,
 
 # Keys a spec may carry that TaskQueue.add accepts directly.
 _TASK_KEYS = ("title", "prompt", "context", "priority", "artifacts",
-              "required_capabilities", "role", "expected_output",
+              "required_capabilities", "assigned_worker", "role", "expected_output",
               "acceptance", "budget", "task_ledger", "progress_ledger")
 
 

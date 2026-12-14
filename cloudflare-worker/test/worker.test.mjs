@@ -7540,3 +7540,65 @@ test("retry batch: concurrent confirmed delivery is not settled",
   assert.equal(raced.notified, true);
   assert.equal(raced.notification_settled_no_channel, false);
 });
+
+test("assigned_worker directed dispatch", async () => {
+  const h = hub();
+  const bad = await post(h, "/api/tasks",
+    { title: "bad", prompt: "p", assigned_worker: "bad name!",
+      idempotency_key: "k-bad" });
+  assert.equal(bad.status, 400);
+  const created = await post(h, "/api/tasks",
+    { title: "directed", prompt: "p", assigned_worker: "muse-4",
+      idempotency_key: "k-bad" });  // key not consumed by the 400
+  assert.equal(created.status, 201);
+  const t = (await created.json()).task;
+  assert.equal(t.assigned_worker, "muse-4");
+  // non-assignee: ordinary claim sees no work, direct claim refused
+  assert.equal((await post(h, "/api/claim", { worker: "muse-2" })).status, 204);
+  const direct = await post(h, "/api/message",
+    { type: "claim", task_id: t.id, worker: "muse-2" });
+  const directBody = await direct.json();
+  assert.notEqual(directBody.task?.claimed_by, "muse-2");
+  assert.ok(!directBody.task?.claim_id);
+  // assignee claims it
+  const claim = await (await post(h, "/api/claim", { worker: "muse-4" })).json();
+  assert.equal(claim.task.id, t.id);
+  assert.equal(claim.task.assigned_worker, "muse-4");
+  const list = await (await h.fetch(
+    new Request("https://localhost/api/tasks"))).json();
+  assert.equal(list.tasks[0].assigned_worker, "muse-4");
+});
+
+test("target_worker alias, attachments, stale filter", async () => {
+  const h = hub();
+  const bad = await post(h, "/api/tasks",
+    { title: "bad", prompt: "p", attachments: [{ url: "http://x/a" }] });
+  assert.equal(bad.status, 400);
+  const created = await post(h, "/api/tasks",
+    { title: "mat", prompt: "p", target_worker: "muse-4",
+      attachments: [{ url: "https://example.com/a.jpg", description: "原图", expires_at: 1797392383 }] });
+  assert.equal(created.status, 201);
+  const t = (await created.json()).task;
+  assert.equal(t.target_worker, "muse-4");
+  assert.equal(t.attachments[0].description, "原图");
+  assert.equal((await post(h, "/api/claim", { worker: "muse-2" })).status, 204);
+  const stale = await (await h.fetch(new Request(
+    "https://localhost/api/tasks?stale=1&stale_after_seconds=0"))).json();
+  assert.equal(stale.tasks.length, 1);
+  assert.equal(stale.tasks[0].id, t.id);
+});
+
+test("supplement nudge + blocked header", async () => {
+  const h = hub();
+  const created = await post(h, "/api/tasks", { title: "b", prompt: "p" });
+  const t = (await created.json()).task;
+  const claim = await (await post(h, "/api/claim", { worker: "muse-4" })).json();
+  await post(h, "/api/message", { type: "input_required", task_id: t.id,
+    worker: "muse-4", claim_id: claim.task.claim_id, input_request: { question: "?" } });
+  const sup = await post(h, "/api/message", { type: "supplement", task_id: t.id,
+    worker: "muse-4", note: "催一下" });
+  assert.equal(sup.status, 200);
+  const none = await post(h, "/api/claim", { worker: "muse-2" });
+  assert.equal(none.status, 204);
+  assert.equal(none.headers.get("x-blocked-input-required"), "1");
+});
