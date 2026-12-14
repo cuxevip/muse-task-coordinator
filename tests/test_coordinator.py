@@ -268,7 +268,7 @@ class TestV050(unittest.TestCase):
         q=TaskQueue(); a=q.add("A","p",idempotency_key="k9")
         srv,base=self._srv(q,token="s3cret-token-0123456789abcdef0123")
         with urllib.request.urlopen(base+"/health") as r:  # no auth needed
-            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.8")
+            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.9")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(base+"/api/summary")
         self.assertEqual(cm.exception.code,401)
