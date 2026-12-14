@@ -841,6 +841,12 @@ def _apply_message_locked(queue, msg, identity_limits=None,
         # updated_at so stale-age measures time since last nudge.
         if t.status != TaskStatus.INPUT_REQUIRED:
             raise InvalidTransition("supplement requires input_required")
+        _allowed = {getattr(t, "input_required_by", ""),
+                    getattr(t, "assigned_worker", ""), "owner"}
+        if worker not in _allowed:
+            raise InvalidTransition(
+                "supplement only by the worker that raised "
+                "input_required, the assigned worker, or owner")
         note=str(msg.get("note") or msg.get("message") or "")[:2000]
         if not note: raise ValueError("supplement note required")
         # Same credential scan as result/input_request: the note is
@@ -871,6 +877,7 @@ def _apply_message_locked(queue, msg, identity_limits=None,
         if not _repeat:
             t.input_required_notify_at = time.time()
         t._suppress_input_notify = _repeat
+        t.input_required_by = worker
         t.status = TaskStatus.INPUT_REQUIRED; t.input_request = req
         t.quota_yield_since = 0.0
         t.claimed_by = ""; t.heartbeat_at = 0.0; t.claim_id = ""
