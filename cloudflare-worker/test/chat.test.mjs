@@ -58,3 +58,63 @@ test("chat thread files identity-bound",async()=>{
  assert.equal((await h.fetch(new Request("https://x/api/files/"+f.id,{method:"DELETE",headers:H("worker3-token-0123456789abcdef0123")}))).status,403);
  assert.equal((await h.fetch(new Request("https://x/api/files/"+f.id,{method:"DELETE",headers:H("worker2-token-0123456789abcdef0123")}))).status,200);
 });
+test("board login box + cookie session + chat view",async()=>{
+ const h=new CoordinatorHub(makeState(new Map()),env);
+ const owner="owner-token-0123456789abcdef0123456789";
+ await post(h,"/api/workers",{worker:"muse-2"},"worker2-token-0123456789abcdef0123");
+ const up=await h.fetch(new Request("https://x/api/files?name=shot.png&to=owner",{method:"POST",headers:{...H("worker2-token-0123456789abcdef0123"),"content-type":"image/png"},body:new Uint8Array([137,80,78,71])}));
+ const f=(await up.json()).file;
+ await post(h,"/api/chat",{to:"owner",text:"hello <b>board</b>",file_ids:[f.id]},"worker2-token-0123456789abcdef0123");
+ // unauthenticated board = login box, no chat/task data leaked
+ const anon=await h.fetch(new Request("https://x/"));
+ assert.equal(anon.status,200);
+ const anonHtml=await anon.text();
+ assert.match(anonHtml,/action=\/login/); assert.match(anonHtml,/type=password/);
+ assert.ok(!anonHtml.includes("hello"));
+ // wrong token: 401, no cookie
+ const bad=await h.fetch(new Request("https://x/login",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded",origin:"https://x"},body:"token=wrong"}));
+ assert.equal(bad.status,401); assert.equal(bad.headers.get("set-cookie"),null);
+ // worker token cannot log in as owner
+ const wk=await h.fetch(new Request("https://x/login",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded",origin:"https://x"},body:"token=worker2-token-0123456789abcdef0123"}));
+ assert.equal(wk.status,401);
+ // correct owner token: 303 + HttpOnly session cookie
+ const ok=await h.fetch(new Request("https://x/login",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded",origin:"https://x"},body:"token="+owner}));
+ assert.equal(ok.status,303);
+ const cookie=ok.headers.get("set-cookie");
+ assert.match(cookie,/hub_session=\d+\.[a-f0-9]{64}/);
+ assert.match(cookie,/HttpOnly/); assert.match(cookie,/Secure/); assert.match(cookie,/SameSite=Strict/);
+ const session=cookie.split(";")[0];
+ // cookie opens board with chat, escaped text, file link, stress tally
+ const board=await h.fetch(new Request("https://x/",{headers:{cookie:session}}));
+ assert.equal(board.status,200);
+ const html=await board.text();
+ assert.match(html,/群聊/); assert.match(html,/hello &lt;b&gt;board&lt;\/b&gt;/);
+ assert.ok(html.includes("/api/files/"+f.id));
+ assert.match(html,/muse-2<\/td><td>1\/20<\/td><td>0\/20<\/td><td>0\/20/);
+ assert.match(html,/action=\/logout/);
+ // compose: send-message + dispatch forms with worker recipients
+ assert.match(html,/发消息/); assert.match(html,/派活指挥/);
+ assert.ok(html.includes('<option value="muse-2">muse-2</option>'));
+ assert.ok(html.includes('id=msg-text')); assert.ok(html.includes('id=task-prompt'));
+ // cookie download + inbox work; tampered cookie does not
+ assert.equal((await h.fetch(new Request("https://x/api/files/"+f.id,{headers:{cookie:session}}))).status,200);
+ const tampered=session.slice(0,-1)+(session.endsWith("0")?"1":"0");
+ assert.equal((await h.fetch(new Request("https://x/api/chat/inbox",{headers:{cookie:tampered}}))).status,401);
+ // cookie writes need same-origin Origin (CSRF)
+ const csrf=await h.fetch(new Request("https://x/api/chat",{method:"POST",headers:{"content-type":"application/json",cookie:session,origin:"https://evil.example"},body:JSON.stringify({to:"muse-2",text:"x"})}));
+ assert.equal(csrf.status,403);
+ const noOrigin=await h.fetch(new Request("https://x/api/chat",{method:"POST",headers:{"content-type":"application/json",cookie:session},body:JSON.stringify({to:"muse-2",text:"x"})}));
+ assert.equal(noOrigin.status,403);
+ const sameOrigin=await h.fetch(new Request("https://x/api/chat",{method:"POST",headers:{"content-type":"application/json",cookie:session,origin:"https://x"},body:JSON.stringify({to:"muse-2",text:"from board"})}));
+ assert.equal(sameOrigin.status,201);
+ // cookie dispatch: owner creates assigned task, authorized envelope
+ const disp=await h.fetch(new Request("https://x/api/tasks",{method:"POST",headers:{"content-type":"application/json",cookie:session,origin:"https://x"},body:JSON.stringify({title:"board job",prompt:"do it",assigned_worker:"muse-2",priority:900})}));
+ assert.equal(disp.status,201);
+ const dt=(await disp.json()).task;
+ assert.equal(dt.assigned_worker,"muse-2"); assert.equal(dt.authorized,true);
+ const dispCsrf=await h.fetch(new Request("https://x/api/tasks",{method:"POST",headers:{"content-type":"application/json",cookie:session,origin:"https://evil.example"},body:JSON.stringify({title:"x",prompt:"y"})}));
+ assert.equal(dispCsrf.status,403);
+ // logout clears cookie
+ const out=await h.fetch(new Request("https://x/logout",{method:"POST",headers:{cookie:session,origin:"https://x"}}));
+ assert.equal(out.status,303); assert.match(out.headers.get("set-cookie"),/Max-Age=0/);
+});

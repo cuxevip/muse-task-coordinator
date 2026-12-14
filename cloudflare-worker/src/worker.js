@@ -322,7 +322,7 @@ const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.11";
+const VERSION = "0.7.17";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -367,6 +367,51 @@ async function fileSig(secret, id, exp) {
     new TextEncoder().encode(id + "." + exp));
   return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, "0")).join("");
 }
+const timingSafeEq = (a, b) => {
+  let diff = String(a).length ^ String(b).length;
+  const n = Math.max(String(a).length, String(b).length);
+  for (let i = 0; i < n; i++)
+    diff |= (String(a).charCodeAt(i) || 0) ^ (String(b).charCodeAt(i) || 0);
+  return diff === 0;
+};
+// Board login session: HMAC-signed expiry in an HttpOnly cookie, keyed
+// by the owner (or trusted shared) token. The token itself never
+// reaches browser storage; rotating the token kills every session.
+const SESSION_COOKIE = "hub_session", SESSION_TTL_SEC = 7 * 86400;
+async function sessionCookieValue(secret) {
+  const exp = Math.floor(now()) + SESSION_TTL_SEC;
+  return exp + "." + await fileSig(secret, "hub-session", exp);
+}
+async function sessionOk(req, secret) {
+  if (!secret) return false;
+  const raw = (req.headers.get("cookie") || "").split(";")
+    .map(x => x.trim()).find(x => x.startsWith(SESSION_COOKIE + "="));
+  if (!raw) return false;
+  const [expS, sig] = raw.slice(SESSION_COOKIE.length + 1).split(".");
+  const exp = Number(expS);
+  if (!Number.isInteger(exp) || exp <= now() ||
+      exp > now() + SESSION_TTL_SEC + 60 || !/^[a-f0-9]{64}$/.test(sig || ""))
+    return false;
+  return timingSafeEq(sig, await fileSig(secret, "hub-session", exp));
+}
+const loginPage = (err = "") => new Response(
+  `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">` +
+  `<title>登录 · Muse Task Coordinator</title>` +
+  `<style>body{font-family:system-ui;margin:0;display:grid;place-items:center;min-height:100vh;background:#0f172a;color:#e2e8f0}` +
+  `form{background:#1e293b;padding:28px;border-radius:14px;width:min(92vw,360px);box-sizing:border-box}` +
+  `h1{font-size:20px;margin:0 0 6px}p{color:#94a3b8;font-size:14px}label{display:block;margin:16px 0 6px;font-size:14px}` +
+  `input{width:100%;box-sizing:border-box;padding:11px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#e2e8f0}` +
+  `button{width:100%;margin-top:16px;padding:11px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-size:15px}` +
+  `.err{color:#f87171}</style>` +
+  `<form method=post action=/login><h1>Muse 中枢看板</h1>` +
+  `<p>登录后查看任务、群聊消息与文件。</p>` +
+  (err ? `<p class=err>${esc(err)}</p>` : "") +
+  `<label for=token>主人令牌</label>` +
+  `<input id=token name=token type=password autocomplete=current-password required autofocus>` +
+  `<button type=submit>登录</button></form>`,
+  { status: err ? 401 : 200, headers: { ...SEC_HEADERS,
+    "content-type": "text/html; charset=utf-8",
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } });
 const displayText = (v) => typeof v === "string" ? v : v == null ? "" : JSON.stringify(v);
 
 // Artifact references: strings or {name,url|ref|path} -> [{name,url,kind?}], deduped.
@@ -4215,13 +4260,7 @@ export class CoordinatorHub {
   bearerOk(req, expected) {
     const auth = req.headers.get("authorization") || "";
     if (!expected || !auth.startsWith("Bearer ")) return false;
-    const presented = auth.slice(7);
-    // Constant-time compare (length folded in, no early exit).
-    let diff = presented.length ^ expected.length;
-    const n = Math.max(presented.length, expected.length);
-    for (let i = 0; i < n; i++)
-      diff |= (presented.charCodeAt(i) || 0) ^ (expected.charCodeAt(i) || 0);
-    return diff === 0;
+    return timingSafeEq(auth.slice(7), expected);
   }
   config() {
     const { identities, error, configured: identitiesConfigured } =
@@ -4237,13 +4276,16 @@ export class CoordinatorHub {
                error: "owner/shared/worker tokens must all differ" };
     return { identities, identitiesConfigured, token, owner, error: problem };
   }
-  principal(req, cfg, url) {
+  async principal(req, cfg, url) {
     // -> {role: owner|worker|shared|anon, name} or null. Independent
     // identities configured => shared token is dead (fail closed),
     // including an empty "{}" mapping: only a never-configured
     // COORDINATOR_WORKER_TOKENS leaves the legacy shared token alive.
     if (cfg.owner && this.bearerOk(req, cfg.owner))
       return { role: "owner", name: "" };
+    const sessionSecret = cfg.owner || (cfg.identitiesConfigured ? "" : cfg.token);
+    if (sessionSecret && await sessionOk(req, sessionSecret))
+      return { role: cfg.owner ? "owner" : "shared", name: "", via: "cookie" };
     for (const [name, spec] of Object.entries(cfg.identities))
       if (this.bearerOk(req, spec.token)) return { role: "worker", name };
     if (cfg.identitiesConfigured) return null;
@@ -4278,6 +4320,12 @@ export class CoordinatorHub {
     return principal?.role === "worker" &&
       principal.name === t.claimed_by &&
       workerName === t.claimed_by;
+  }
+  loginRateLimited(ip) {  // 10 login attempts/min/IP, fail closed
+    const key = "login|" + ip, nowMs = Date.now();
+    const hits = (this._rate.get(key) || []).filter(t => nowMs - t < 60000);
+    if (hits.length >= 10) { this._rate.set(key, hits); return true; }
+    hits.push(nowMs); this._rate.set(key, hits); return false;
   }
   rateLimited(principal, req, create = false) {
     const ip = req.headers.get("cf-connecting-ip") || "";
@@ -4459,11 +4507,11 @@ export class CoordinatorHub {
         files: fileIds.length }) }); } catch {} }
     return json({ ok: true, message: msg }, 201);
   }
-  async handleChatInbox(principal, url) {
+  async chatInboxData(principal, url) {
     const since = Number(url.searchParams.get("since") || 0) || 0;
     const me = await this.chatIdentity(principal,
       url.searchParams.get("worker") || "");
-    if (!me) return json({ error: "unknown or mismatched worker" }, 403);
+    if (!me) return null;
     const threadListed = await this.state.storage.list({ prefix: "thread:" });
     const myThreads = new Map();
     for (const t of threadListed.values())
@@ -4488,8 +4536,13 @@ export class CoordinatorHub {
       }
       messages.push({ ...msg, files });
     }
-    return json({ ok: true, worker: me, count: messages.length,
-      threads: [...myThreads.values()], messages });
+    return { ok: true, worker: me, count: messages.length,
+      threads: [...myThreads.values()], messages };
+  }
+  async handleChatInbox(principal, url) {
+    const data = await this.chatInboxData(principal, url);
+    if (!data) return json({ error: "unknown or mismatched worker" }, 403);
+    return json(data);
   }
   async handleChatRead(principal, body) {
     const me = await this.chatIdentity(principal, body.worker);
@@ -4735,7 +4788,51 @@ export class CoordinatorHub {
     const cfg = this.config();
     if (cfg.error)  // weak/duplicate/malformed tokens: fail closed
       return json({ error: "hub auth misconfigured: " + cfg.error }, 500);
-    const principal = this.principal(req, cfg, url);
+    const principal = await this.principal(req, cfg, url);
+    const sameOrigin = () => {
+      const origin = req.headers.get("origin");
+      if (!origin) return false;
+      try { return new URL(origin).host ===
+        (req.headers.get("host") || url.host); } catch { return false; }
+    };
+    if (req.method === "GET" && url.pathname === "/login")
+      return principal && this.ownerAuthorized(principal)
+        ? new Response(null, { status: 303, headers: { location: "/" } })
+        : loginPage();
+    if (req.method === "POST" && url.pathname === "/login") {
+      if (req.headers.get("origin") && !sameOrigin())
+        return json({ error: "cross-origin request refused" }, 403);
+      const ip = req.headers.get("cf-connecting-ip") || "";
+      if (this.loginRateLimited(ip))
+        return loginPage("尝试太频繁，请稍后再试");
+      const text = await readBodyText(req);
+      if (text === null || text.length > 4096)
+        return loginPage("请求过大");
+      const presented = new URLSearchParams(text).get("token") || "";
+      const secret = cfg.owner ||
+        (cfg.identitiesConfigured ? "" : cfg.token);
+      if (!secret || !timingSafeEq(presented, secret))
+        return loginPage("令牌不正确");
+      const cookie = SESSION_COOKIE + "=" +
+        await sessionCookieValue(secret) +
+        "; Path=/; Max-Age=" + SESSION_TTL_SEC +
+        "; HttpOnly; Secure; SameSite=Strict";
+      return new Response(null, { status: 303,
+        headers: { location: "/", "set-cookie": cookie, ...SEC_HEADERS } });
+    }
+    if (req.method === "POST" && url.pathname === "/logout") {
+      if (req.headers.get("origin") && !sameOrigin())
+        return json({ error: "cross-origin request refused" }, 403);
+      return new Response(null, { status: 303, headers: {
+        location: "/login", ...SEC_HEADERS,
+        "set-cookie": SESSION_COOKIE +
+          "=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict" } });
+    }
+    // Cookie sessions are ambient authority: writes need a same-origin
+    // Origin header (browsers always send one on POST), unlike Bearer.
+    if (principal?.via === "cookie" && req.method !== "GET" &&
+        req.method !== "HEAD" && !sameOrigin())
+      return json({ error: "cross-origin request refused" }, 403);
     if (!principal) {
       // Unauthenticated attempts count too (bounded IP bucket):
       // config parse + per-token compare must not be free to hammer.
@@ -4744,6 +4841,7 @@ export class CoordinatorHub {
         return new Response(JSON.stringify({ error: "rate limited" }),
           { status: 429, headers: { "content-type": "application/json",
             "retry-after": "60", ...SEC_HEADERS } });
+      if (req.method === "GET" && url.pathname === "/") return loginPage();
       return json({ error: "unauthorized" }, 401);
     }
     if (this.rateLimited(principal, req,
@@ -5138,10 +5236,90 @@ export class CoordinatorHub {
           `（完整报告 GET /api/export.md）</p>` : "";
       const md = markdownFromChunks(
         page.rendered.map(r => r.md), tasks, page);
-      return new Response(`<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5>` +
+      // Group chat (latest 200 messages) + stress-test tally:
+      // per sender, image/txt/zip files received out of 20 each.
+      const inbox = await this.chatInboxData(principal, url);
+      const threadTitle = Object.fromEntries(
+        (inbox?.threads || []).map(t => [t.id, t.title || t.id.slice(0, 8)]));
+      const tally = {};
+      const kindOf = (name) => {
+        const ext = String(name || "").toLowerCase().split(".").pop();
+        if (["png","jpg","jpeg","gif","webp"].includes(ext)) return "图片";
+        if (ext === "txt") return "txt";
+        if (ext === "zip") return "zip";
+        return "";
+      };
+      for (const m of inbox?.messages || [])
+        for (const f of m.files || []) {
+          const k = kindOf(f.name); if (!k) continue;
+          tally[m.from] = tally[m.from] || { "图片": 0, txt: 0, zip: 0 };
+          tally[m.from][k]++;
+        }
+      const tallyRows = Object.entries(tally).sort()
+        .map(([who, c]) => `<tr><td>${esc(who)}</td><td>${c["图片"]}/20</td>` +
+          `<td>${c.txt}/20</td><td>${c.zip}/20</td></tr>`).join("");
+      const chatRows = (inbox?.messages || []).slice().reverse().map(m => {
+        const when = new Date(m.ts * 1000).toLocaleString("zh-CN",
+          { timeZone: "Asia/Shanghai", hour12: false });
+        const dest = m.to.startsWith("thread:")
+          ? "群聊「" + (threadTitle[m.thread_id] || m.thread_id.slice(0, 8)) + "」"
+          : m.to;
+        const files = (m.files || []).map(f =>
+          `<a href="/api/files/${esc(f.id)}">${esc(f.name)}</a>` +
+          ` (${f.size}B, sha256:${esc(String(f.sha256 || "").slice(0, 12))}…)`).join("<br>");
+        return `<tr><td>${esc(when)}</td><td>${esc(m.from)} → ${esc(dest)}</td>` +
+          `<td>${esc(m.text || "")}${files ? "<br>" + files : ""}</td></tr>`;
+      }).join("");
+      const workerNames = [...new Set([
+        ...Object.keys(await this.loadWorkers()),
+        ...Object.keys(this.config().identities)])].sort();
+      const recipOpts = `<option value="all">全体（all）</option>` +
+        workerNames.map(w => `<option value="${esc(w)}">${esc(w)}</option>`).join("") +
+        (inbox?.threads || []).map(t =>
+          `<option value="thread:${esc(t.id)}">群聊「${esc(t.title || t.id.slice(0, 8))}」</option>`).join("");
+      const targetOpts = `<option value="">不限（谁先领谁做）</option>` +
+        workerNames.map(w => `<option value="${esc(w)}">${esc(w)}</option>`).join("");
+      const composeHtml =
+        `<h2>发消息</h2><p><select id=msg-to>${recipOpts}</select> ` +
+        `<input id=msg-text size=60 placeholder="给小弟的话…"> ` +
+        `<button onclick="sendMsg()">发送</button> <span id=msg-status></span></p>` +
+        `<h2>派活指挥（派活即授权）</h2>` +
+        `<p><input id=task-title size=40 placeholder="任务标题"> ` +
+        `<select id=task-target>${targetOpts}</select> ` +
+        `<select id=task-priority><option value=500>普通</option>` +
+        `<option value=900>急</option><option value=100>低</option></select></p>` +
+        `<p><textarea id=task-prompt rows=4 cols=80 placeholder="任务内容（写全背景、验收标准）"></textarea></p>` +
+        `<p><button onclick="dispatchTask()">派活</button> <span id=task-status></span></p>` +
+        `<script>async function postJson(path,body){const r=await fetch(path,{method:"POST",` +
+        `headers:{"content-type":"application/json"},body:JSON.stringify(body)});` +
+        `const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||r.status);return d;}` +
+        `async function sendMsg(){const to=document.getElementById("msg-to").value;` +
+        `const text=document.getElementById("msg-text").value.trim();if(!text)return;` +
+        `const body=to.startsWith("thread:")?{thread_id:to.slice(7),text}:{to,text};` +
+        `try{await postJson("/api/chat",body);location.reload();}` +
+        `catch(e){document.getElementById("msg-status").textContent="发送失败："+e.message;}}` +
+        `async function dispatchTask(){const title=document.getElementById("task-title").value.trim();` +
+        `const prompt=document.getElementById("task-prompt").value.trim();` +
+        `const target=document.getElementById("task-target").value;` +
+        `const priority=Number(document.getElementById("task-priority").value);` +
+        `if(!title||!prompt){document.getElementById("task-status").textContent="标题和内容都要填";return;}` +
+        `const body={title,prompt,priority,context:"主人看板派活",acceptance:"回报结果"};` +
+        `if(target)body.assigned_worker=target;` +
+        `try{const d=await postJson("/api/tasks",body);` +
+        `document.getElementById("task-status").textContent="已派活 "+(d.task?.id||"").slice(0,8);` +
+        `setTimeout(()=>location.reload(),800);}` +
+        `catch(e){document.getElementById("task-status").textContent="派活失败："+e.message;}}</script>`;
+      const chatHtml = composeHtml +
+        `<h2>群聊（最近 ${inbox?.count ?? 0} 条）</h2>` +
+        `<h3>压测统计（图片/txt/zip，各 /20）</h3>` +
+        `<table border=1 cellspacing=0 cellpadding=6><tr><th>发送者<th>图片<th>txt<th>zip${tallyRows}</table>` +
+        `<table border=1 cellspacing=0 cellpadding=6><tr><th>时间<th>谁 → 哪<th>内容/文件${chatRows}</table>`;
+      return new Response(`<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=30>` +
         `<title>Muse Task Coordinator</title><h1>任务看板 ${esc(JSON.stringify(counts(tasks)))}</h1>` +
+        `<form method=post action=/logout style="display:inline"><button>退出登录</button></form> ` +
         `<p><button onclick="exportMarkdown()">导出汇总报告（本页）</button></p>${pageNote}` +
         `<table border=1 cellspacing=0 cellpadding=6><tr><th>任务<th>状态<th>执行者<th>结果/产物${rows}</table>` +
+        chatHtml +
         `<h2>事件 Trace</h2><pre>${esc(evs)}</pre><pre id="summary">${esc(md)}</pre>` +
         // Export from the rendered summary; never store the bearer
         // token in localStorage, where any XSS could steal it.
@@ -5150,7 +5328,7 @@ export class CoordinatorHub {
         `a.href=URL.createObjectURL(new Blob([md],{type:"text/markdown;charset=utf-8"}));` +
         `a.download="muse-summary-report.md";a.click();}</script>`,
         { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
-          "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'" } });
+          "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
     }
     if (req.method !== "POST") return json({ error: "not found" }, 404);
     if (url.pathname === "/api/workers") {
