@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.15
+- Bark spam fix (Python+Worker, Alertmanager-style dedup/cooldown): empty-prompt legacy tasks never enter ready, direct claim refuses `empty_prompt`, approve must supply `{prompt}` or cancel — breaking the empty-task re-claim loop; repeated `input_required` with the same reason within 30 minutes updates state/events without re-sending Bark/webhook, count kept as `input_required_count`; Python approve now stamps `approved_at`. Worker tests 156/156, Python 280/280.
 ## v0.7.14
 - Learned from peer projects (Gas Town/Beads directed assignment and identity, Temporal/Celery named-queue routing, HITL approval travelling with the work; methods only): `assignee` alias recognized; unknown `*_worker` routing fields refuse 400 at create instead of being silently ignored (the misclaim root-cause class); envelope and task list echo `designated_worker` plus `authorized`/`approved_at` — dispatch is authorization and owner approval travels in the envelope, so claimers need not stall on authorization. Worker tests 155/155, Python 278/278.
 ## v0.7.13

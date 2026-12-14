@@ -863,6 +863,14 @@ def _apply_message_locked(queue, msg, identity_limits=None,
         if secret:
             raise ResultRejected("input_request appears to contain a "
                                  "credential; redact it before submission")
+        _key = str(req).strip()[:500]
+        _repeat = getattr(t, "input_required_key", "") == _key and \
+            time.time() - (getattr(t, "input_required_notify_at", 0) or 0) < 1800
+        t.input_required_count = (getattr(t, "input_required_count", 0) or 0) + 1
+        t.input_required_key = _key
+        if not _repeat:
+            t.input_required_notify_at = time.time()
+        t._suppress_input_notify = _repeat
         t.status = TaskStatus.INPUT_REQUIRED; t.input_request = req
         t.quota_yield_since = 0.0
         t.claimed_by = ""; t.heartbeat_at = 0.0; t.claim_id = ""

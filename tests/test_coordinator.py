@@ -10059,3 +10059,28 @@ class TestAssigneeAlias(unittest.TestCase):
         self.assertIsNone(q.claim_next("muse-2"))
         with self.assertRaises(ValueError):
             q.add("x", "p", assigned_worker="muse-2", assignee="muse-4")
+
+class TestEmptyPromptAndCooldown(unittest.TestCase):
+    def test_empty_prompt_not_ready_or_claimable(self):
+        q = TaskQueue()
+        t = q.add("legacy", "p")
+        t.prompt = ""  # legacy row
+        self.assertIsNone(q.claim_next("muse-2"))
+        _t, holds, reason = q.claim_task(t.id, "muse-2")
+        self.assertFalse(holds)
+        self.assertEqual(reason, "empty_prompt")
+
+    def test_approve_empty_prompt_needs_prompt(self):
+        from coordinator.protocol import apply_message
+        q = TaskQueue()
+        t = q.add("legacy", "p")
+        c = q.claim_next("muse-4")
+        t.prompt = ""
+        apply_message(q, {"type": "input_required", "task_id": t.id,
+                          "worker": "muse-4", "claim_id": c.claim_id,
+                          "input_request": "empty"})
+        with self.assertRaises(ValueError):
+            q.approve_task(t.id, {})
+        q.approve_task(t.id, {"prompt": "real work"})
+        self.assertEqual(t.prompt, "real work")
+        self.assertIsNotNone(t.approved_at)
