@@ -79,6 +79,7 @@ def summary_dict(queue, version=""):
                        "retries": t.retries, "result": t.result, "error": t.error,
                        "created_by": getattr(t, "created_by", ""),
                        "required_capabilities": list(getattr(t, "required_capabilities", []) or []),
+                       "assigned_worker": getattr(t, "assigned_worker", "") or "",
                        "artifacts": list(getattr(t, "artifacts", []) or []),
                        "role": getattr(t, "role", "general"),
                        "expected_output": getattr(t, "expected_output", ""),

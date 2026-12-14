@@ -145,6 +145,11 @@ def _task_dict(t):
             "result": t.result, "error": t.error,
             "priority": t.priority, "retries": t.retries,
             "required_capabilities": list(getattr(t, "required_capabilities", []) or []),
+            "assigned_worker": getattr(t, "assigned_worker", "") or "",
+            "target_worker": getattr(t, "assigned_worker", "") or "",
+            "attachments": list(getattr(t, "attachments", []) or []),
+            "pending_age_seconds": max(0, int(__import__("time").time()-t.created_at)) if t.status.value=="pending" else 0,
+            "stale": t.status.value=="pending" and (__import__("time").time()-t.created_at)>=900,
             "depends_on": list(t.depends_on),
             "artifacts": list(getattr(t, "artifacts", []) or []),
             "role": getattr(t, "role", "general"),
@@ -436,8 +441,13 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if path == "/api/workers":
                 self._send(200, dumps_js_json({"workers": queue.workers()}, ensure_ascii=False))
             elif path == "/api/tasks":
-                self._send(200, dumps_js_json({"counts": queue.counts(),
-                    "tasks": [_task_dict(t) for t in queue.all()]}))
+                _dicts=[_task_dict(t) for t in queue.all()]
+                _qs={k:v[0] for k,v in parse_qs(parsed.query,keep_blank_values=True).items()}
+                if _qs.get("stale") in ("1","true"):
+                    _thr=int(_qs.get("stale_after_seconds") or 900)
+                    _dicts=[d for d in _dicts if d.get("status")=="pending" and d.get("pending_age_seconds",0)>=_thr]
+                    for d in _dicts: d["stale"]=True
+                self._send(200, dumps_js_json({"counts": queue.counts(), "tasks": _dicts}))
             elif path == "/api/templates":
                 self._send(200, dumps_js_json(TEMPLATES, ensure_ascii=False))
             elif path == "/api/summary":
@@ -649,6 +659,7 @@ async function exportMarkdown() {{
                                       budget=body.get("budget"),
                                       task_ledger=body.get("task_ledger"),
                                       progress_ledger=body.get("progress_ledger"),
+                                      assigned_worker=body.get("assigned_worker", ""), target_worker=body.get("target_worker"), attachments=body.get("attachments"),
                                       created_by=creator)
                         dedup = t.id in before_ids
                 except (ValueError, TypeError) as e:

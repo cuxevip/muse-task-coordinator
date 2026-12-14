@@ -223,6 +223,7 @@ class Dispatcher:
                         return True
                     if dep.status==TaskStatus.PENDING and (
                             legacy_capability_labels(dep)
+                            or (getattr(dep,"assigned_worker","") or "")
                             or blocked_by_wait(dep, seen)):
                         return True
                 return False
@@ -231,6 +232,10 @@ class Dispatcher:
             # (and its dependents) pending, never fail it as a
             # dependency cycle.
             if any(legacy_capability_labels(t) for t in pending):
+                return True
+            # Directed tasks wait on their named external worker,
+            # like input_required waits on the owner.
+            if any(getattr(t,"assigned_worker","") for t in pending):
                 return True
             if any(blocked_by_wait(t) for t in pending):
                 return True  # waiting on owner/external worker, not dead
@@ -256,6 +261,8 @@ class Dispatcher:
             futures={}
             while time.time()<deadline:
                 for t in self.queue.ready():
+                    if getattr(t,"assigned_worker",""):
+                        continue  # directed: only the named worker runs it
                     if t.id not in futures:
                         futures[t.id]=pool.submit(self._run_one,t)
                 futures={k:v for k,v in futures.items() if not v.done()}

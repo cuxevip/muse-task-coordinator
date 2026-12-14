@@ -9651,3 +9651,74 @@ class TestCodeRabbitPR5Round3(unittest.TestCase):
             self.assertEqual(len(sent), 1)
         finally:
             srv.shutdown()
+
+class TestAssignedWorker(unittest.TestCase):
+    def test_only_assignee_claims_next(self):
+        q = TaskQueue()
+        t = q.add("directed", "p", assigned_worker="muse-4")
+        self.assertIsNone(q.claim_next("muse-2"))
+        self.assertEqual(t.status, TaskStatus.PENDING)
+        claimed = q.claim_next("muse-4")
+        self.assertEqual(claimed.id, t.id)
+        self.assertEqual(claimed.claimed_by, "muse-4")
+
+    def test_direct_claim_rejected_for_non_assignee(self):
+        q = TaskQueue()
+        t = q.add("directed", "p", assigned_worker="muse-4")
+        _t, holds, reason = q.claim_task(t.id, "muse-2")
+        self.assertFalse(holds)
+        self.assertEqual(reason, "assigned_worker")
+        self.assertEqual(t.status, TaskStatus.PENDING)
+        _t, holds, reason = q.claim_task(t.id, "muse-4")
+        self.assertTrue(holds)
+        self.assertIsNone(reason)
+
+    def test_unassigned_and_invalid(self):
+        q = TaskQueue()
+        t = q.add("open", "p")
+        self.assertEqual(q.claim_next("muse-2").id, t.id)
+        for bad in (123, "bad name!", "x" * 65, "-lead"):
+            with self.assertRaises(ValueError):
+                q.add("bad", "p", assigned_worker=bad,
+                      idempotency_key="k-bad")
+        # refused creates consumed no idempotency key
+        ok = q.add("ok", "p", assigned_worker="muse-4",
+                   idempotency_key="k-bad")
+        self.assertEqual(ok.assigned_worker, "muse-4")
+
+    def test_persistence_roundtrip(self):
+        import os, tempfile
+        from coordinator import SQLiteStore
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "hub.db")
+            q = TaskQueue()
+            q.add("directed", "p", assigned_worker="muse-4")
+            SQLiteStore(path).save(q)
+            q2 = SQLiteStore(path).load()
+            tasks = q2.all()
+            self.assertEqual(len(tasks), 1)
+            self.assertEqual(tasks[0].assigned_worker, "muse-4")
+            self.assertIsNone(q2.claim_next("muse-2"))
+
+class AttachmentsStaleTest(unittest.TestCase):
+    def test_target_worker_alias_and_attachments(self):
+        q = TaskQueue()
+        t = q.add("mat", "p", target_worker="muse-4",
+                  attachments=[{"url": "https://example.com/a.jpg",
+                                "description": "原图", "expires_at": 1797392383}])
+        self.assertEqual(t.assigned_worker, "muse-4")
+        self.assertEqual(t.attachments[0]["description"], "原图")
+        self.assertIsNone(q.claim_next("muse-2"))
+        self.assertEqual(q.claim_next("muse-4").id, t.id)
+    def test_attachment_validation(self):
+        q = TaskQueue()
+        for bad in ([{"url": "http://x/a"}], [{"url": "notaurl"}], "x", [{}]):
+            with self.assertRaises(ValueError):
+                q.add("bad", "p", attachments=bad)
+    def test_stale_marker(self):
+        import time
+        from coordinator.web import _task_dict
+        q = TaskQueue(); t = q.add("old", "p")
+        t.created_at = time.time() - 1000
+        d = _task_dict(t)
+        self.assertTrue(d["stale"]); self.assertGreaterEqual(d["pending_age_seconds"], 1000)

@@ -312,6 +312,7 @@ def task_envelope(task, queue=None):
         "depends_on": list(task.depends_on), "created_at": task.created_at,
         "context": getattr(task, "context", ""), "priority": getattr(task, "priority", 0),
         "required_capabilities": list(getattr(task, "required_capabilities", []) or []),
+        "assigned_worker": getattr(task, "assigned_worker", "") or "", "target_worker": getattr(task, "assigned_worker", "") or "", "attachments": list(getattr(task, "attachments", []) or []),
         "artifacts": list(getattr(task, "artifacts", []) or []),
         "status": task.status.value,
         "role": getattr(task, "role", "general"),

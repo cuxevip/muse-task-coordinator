@@ -662,6 +662,12 @@ function normalizeTask(t) {
   // summary and every later save.
   t.artifacts = normalizeArtifacts(t.artifacts, true);
   t.required_capabilities = t.required_capabilities || [];
+  // Only when present: backfilling every stored task would grow
+  // the single tasks value (storage-limit tests); absent = anyone.
+  if ("assigned_worker" in t)
+    t.assigned_worker = typeof t.assigned_worker === "string"
+      ? t.assigned_worker : "";
+  if (!Array.isArray(t.attachments)) t.attachments = [];
   t.claim_id = t.claim_id || "";
   // First quota yield for the current pending spell (epoch
   // seconds, 0 = not yielding); see quotaYieldReason.
@@ -796,6 +802,8 @@ function quotaYieldReason(worker, task, workers, counts, identities) {
   const tier = quotaTier(workers[worker] || {});
   if (tier === "exhausted") return "quota_exhausted";
   if (tier === "high") return null;
+  if (task.assigned_worker && task.assigned_worker === worker)
+    return null;  // directed: no one else may take it, no yield
   const yieldSince = validQuotaValue(task.quota_yield_since, null) || 0;
   if (yieldSince && (yieldSince > now() ||
       now() - yieldSince >= QUOTA_YIELD_WINDOW_SEC))
@@ -1161,7 +1169,8 @@ function envelope(t, includeClaimId = false) {
     stall_count: t.stall_count, input_request: t.input_request,
     artifacts: t.artifacts || [],
     claim_id: includeClaimId ? (t.claim_id || "") : "",
-    required_capabilities: t.required_capabilities || [] } };
+    required_capabilities: t.required_capabilities || [],
+    assigned_worker: t.assigned_worker || "", target_worker: t.assigned_worker || "", attachments: t.attachments || [] } };
 }
 function envelopeWithUpstream(t, tasks, measuredEntries = null) {
   const env = envelope(t, true);
@@ -1199,6 +1208,10 @@ function taskDict(t) {
       !!t.notification_settled_no_channel,
     artifacts: t.artifacts || [],
     required_capabilities: t.required_capabilities || [],
+    assigned_worker: t.assigned_worker || "", target_worker: t.assigned_worker || "",
+    attachments: t.attachments || [],
+    pending_age_seconds: t.status==="pending" ? Math.max(0, Math.floor(now()-t.created_at)) : 0,
+    stale: t.status==="pending" && (now()-t.created_at)>=900,
     depends_on: t.depends_on || [] };
 }
 function counts(tasks) {
@@ -4329,7 +4342,12 @@ export class CoordinatorHub {
       return json({ error: "limit/offset must be unsigned " +
         "integers (limit >= 1)" }, 400);
     if (req.method === "GET" && url.pathname === "/api/tasks") {
-      const page = await this.renderBudgetedPage(tasks, readPage,
+      let listTasks = tasks;
+      if (["1","true"].includes(url.searchParams.get("stale") || "")) {
+        const thr = Number(url.searchParams.get("stale_after_seconds") || 900);
+        listTasks = tasks.filter(x => x.status === "pending" && (now()-x.created_at) >= thr);
+      }
+      const page = await this.renderBudgetedPage(listTasks, readPage,
         t => JSON.stringify(taskDict(t)));
       return jsonText(`{"counts":${JSON.stringify(counts(tasks))},` +
         `"tasks":[${page.rendered.join(",")}],${pageFieldsJson(page)}}`);
@@ -4485,6 +4503,32 @@ export class CoordinatorHub {
       if (body.priority != null &&
           (typeof body.priority !== "number" || !Number.isFinite(body.priority)))
         return json({ error: "priority must be a finite number" }, 400);
+      // Directed dispatch (Python parity): empty/missing = anyone;
+      // a non-empty value must be a registrable worker name, refused
+      // before dedup/storage so the idempotency key is not consumed.
+      if (body.assigned_worker != null &&
+          (typeof body.assigned_worker !== "string" ||
+           (body.assigned_worker &&
+            !validWorkerName(body.assigned_worker))))
+        return json({ error:
+          "assigned_worker must be a valid worker name" }, 400);
+      if (body.target_worker != null) body.assigned_worker = body.target_worker;
+      if (body.assigned_worker != null &&
+          (typeof body.assigned_worker !== "string" ||
+           (body.assigned_worker && !validWorkerName(body.assigned_worker))))
+        return json({ error: "target_worker must be a valid worker name" }, 400);
+      let attachments = [];
+      if (body.attachments != null) {
+        if (!Array.isArray(body.attachments) || body.attachments.length > 20)
+          return json({ error: "attachments must be an array capped at 20" }, 400);
+        for (const a of body.attachments) {
+          if (!a || typeof a !== "object" || typeof a.url !== "string" ||
+              !a.url.startsWith("https://") || a.url.length > 2048 || /\s/.test(a.url))
+            return json({ error: "attachment url must be https" }, 400);
+          attachments.push({ url: a.url, description: String(a.description || a.note || "").slice(0,500),
+            expires_at: (typeof a.expires_at === "number" || typeof a.expires_at === "string") ? a.expires_at : null });
+        }
+      }
       // Scan every field that lands in the task envelope, not just the
       // prose ones: role/expected_output/acceptance and the required
       // capabilities (either spelling) are echoed to workers too.
@@ -4622,7 +4666,8 @@ export class CoordinatorHub {
         stall_count: 0, input_request: null, approved_at: null,
         idempotency_key: key, artifacts,
         required_capabilities: normalizeCaps(
-          body.required_capabilities ?? body.caps) };
+          body.required_capabilities ?? body.caps),
+        assigned_worker: body.assigned_worker || "", attachments };
       tasks.push(t);
       this.record(events, "task_created", t.id, "",
         { title: t.title, priority: t.priority, depends_on: t.depends_on, role: t.role });
@@ -4751,6 +4796,9 @@ export class CoordinatorHub {
       let leaseReserves = null;
       for (let ci = 0; ci < candidates.length; ci++) {
         const candidate = candidates[ci];
+        if (candidate.assigned_worker &&
+            candidate.assigned_worker !== worker)
+          continue;  // directed to another worker; silent skip
         const reason = quotaYieldReason(worker, candidate,
                                         allWorkers, counts,
                                         identities);
@@ -5249,6 +5297,13 @@ export class CoordinatorHub {
           } else if (!required.every(c => caps.includes(c))) {
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { required_capabilities: required });
+          } else if (t.assigned_worker &&
+                     t.assigned_worker !== w.name) {
+            // Directed dispatch: never hand the lease (or an
+            // existing claim_id) to a non-assignee.
+            this.record(events, "task_claim_rejected", t.id, body.worker,
+                        { reason: "assigned_worker",
+                          assigned_worker: t.assigned_worker });
           } else if (t.status === "running" && t.claimed_by === w.name) {
             // re-claiming own running task: harmless no-op, holds
             // claim -- authorized, so the existing claim_id is
