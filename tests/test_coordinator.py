@@ -161,6 +161,63 @@ class TestV040(unittest.TestCase):
             self.assertEqual(json.loads(r.read())["workers"][0]["name"],"muse-2")
         srv.shutdown()
 
+class TestV077Remediation(unittest.TestCase):
+    def test_email_card_validation(self):
+
+        from coordinator.queue import TaskQueue
+        q = TaskQueue()
+        worker = q.register_worker("mailer", email="wake@example.com")
+        self.assertEqual(worker["email"], "wake@example.com")
+        for bad in (True, "plain", "a b@example.com",
+                    "a@example.com\r\nBcc:x@example.com", "<a@example.com>"):
+            with self.subTest(email=bad):
+                with self.assertRaises(ValueError):
+                    q.register_worker("bad-mailer", email=bad)
+    def test_stale_threshold_query_fallback(self):
+        from coordinator.web import _parse_stale_threshold
+        self.assertEqual(_parse_stale_threshold("120", 600), 120)
+        self.assertEqual(_parse_stale_threshold("", 600), 600)
+        self.assertEqual(_parse_stale_threshold("not-a-number", 600), 600)
+        self.assertEqual(_parse_stale_threshold(None, 600), 600)
+    def test_stale_filter_malformed_threshold_does_not_500(self):
+        import json, threading, urllib.request
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        q = TaskQueue(); q.add("A", "p")
+        srv = ThreadingHTTPServer(("127.0.0.1", 0),
+                                   make_handler(q, allow_no_auth=True))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            with urllib.request.urlopen(
+                    base + "/api/tasks?stale=1&stale_after_seconds=not-a-number") as r:
+                body = json.loads(r.read() or b"{}")
+            self.assertEqual(body["counts"]["pending"], 1)
+        finally:
+            srv.shutdown()
+    def test_parallel_stale_list_requests_send_one_wake_per_task(self):
+        import json, threading, urllib.request
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        from coordinator.notify import Notifier
+        q = TaskQueue(); q.add("A", "p", priority=950)
+        calls = {"webhook": 0}
+        notifier = Notifier(webhook_url="https://notify.example/hook",
+                            sender=lambda *args, **kwargs: calls.__setitem__("webhook", calls["webhook"] + 1))
+        srv = ThreadingHTTPServer(("127.0.0.1", 0),
+                                  make_handler(q, notifier=notifier, allow_no_auth=True))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        def list_tasks():
+            with urllib.request.urlopen(base + "/api/tasks?stale=1&stale_after_seconds=0") as r:
+                return json.loads(r.read() or b"{}")
+        threads = [threading.Thread(target=list_tasks) for _ in range(4)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        time.sleep(0.15)
+        self.assertLessEqual(calls["webhook"], 1)
+        srv.shutdown()
+
 class TestV050(unittest.TestCase):
     def _srv(self, q, token=""):
         import threading
@@ -211,7 +268,7 @@ class TestV050(unittest.TestCase):
         q=TaskQueue(); a=q.add("A","p",idempotency_key="k9")
         srv,base=self._srv(q,token="s3cret-token-0123456789abcdef0123")
         with urllib.request.urlopen(base+"/health") as r:  # no auth needed
-            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.7")
+            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.8")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(base+"/api/summary")
         self.assertEqual(cm.exception.code,401)

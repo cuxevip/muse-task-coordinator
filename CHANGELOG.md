@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.8
+- 整改（Python/Worker 双端）：注册邮箱校验归一化（空串放行，拒空白/CRLF/逗号/尖括号/非法本地部分或域名/非字符串，域名接受普通域名与 IP 字面量，写卡片前校验、存归一化地址）；stale 阈值兜底（缺失/空/非有限/≤0 回退默认 600，不再 500 或全过滤）；stale 通知并发串行化防重复发送。
 ## v0.7.7
 - 唤醒链修复：stale 通知只在渠道确认送达后才置位，未配置/失败不烧掉机会、60 秒节流重试（Python/Worker 双端）；Worker Bark 支持可选 AES-256-CBC 加密推送（env `BARK_ENC_KEY` 32 字符，未设走明文）。全部配置走环境变量/Secret（`BARK_KEY`/`BARK_URL`/`BARK_ENC_KEY`/`WORKER_EMAILS`/`NOTIFY_WEBHOOK_URL`/`STALE_AFTER_SECONDS`），公开版填自己的即可，未配置优雅降级不报错。
 ## v0.7.6
