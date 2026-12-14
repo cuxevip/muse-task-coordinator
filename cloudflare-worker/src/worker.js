@@ -322,7 +322,7 @@ const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.10";
+const VERSION = "0.7.11";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -342,6 +342,31 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&
 const now = () => Date.now() / 1000;
 const uid = () => crypto.randomUUID().replaceAll("-", "");  // full UUID: no birthday collisions
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+
+const CHAT_TEXT_MAX = 8192;
+const FILE_MAX_BYTES = 10 * 1024 * 1024;  // any file type, chunked in DO storage
+const FILE_CHUNK_BYTES = 256 * 1024;
+const safeFileName = (s) => String(s ?? "file").replace(/[\u0000-\u001f/\\]/g, "_").slice(0, 200) || "file";
+async function sha256Hex(buf) {
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+const b64encode = (u) => { let s = "";
+  for (let i = 0; i < u.length; i += 0x8000)
+    s += String.fromCharCode(...u.subarray(i, i + 0x8000));
+  return btoa(s); };
+const b64decode = (s) => { const bin = atob(s);
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u; };
+async function fileSig(secret, id, exp) {
+  const key = await crypto.subtle.importKey("raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key,
+    new TextEncoder().encode(id + "." + exp));
+  return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
 const displayText = (v) => typeof v === "string" ? v : v == null ? "" : JSON.stringify(v);
 
 // Artifact references: strings or {name,url|ref|path} -> [{name,url,kind?}], deduped.
@@ -4287,6 +4312,346 @@ export class CoordinatorHub {
     }
     return null;
   }
+  // --- Chat + file channel (merged from muse-2 patch, identity-bound) ---
+  // Sender identity comes from the authenticated principal: owner token
+  // => "owner", per-worker token => that worker (claimed names that
+  // disagree are refused, no impersonation). Shared/anon principals
+  // (trusted legacy mode only) must name a registered worker.
+  async chatIdentity(principal, claimed) {
+    if (principal.role === "owner") {
+      if (claimed && claimed !== "owner") return "";
+      return "owner";
+    }
+    if (principal.role === "worker") {
+      if (claimed && claimed !== principal.name) return "";
+      return principal.name;
+    }
+    const name = String(claimed || "").trim();
+    if (!name || name === "owner" || name === "all" ||
+        !validWorkerName(name)) return "";
+    const workers = await this.loadWorkers();
+    return workers[name] ? name : "";
+  }
+  async chatKnownRecipient(to) {
+    if (to === "owner" || to === "all") return true;
+    if (to.startsWith("thread:")) return true;
+    const workers = await this.loadWorkers();
+    return !!workers[to];
+  }
+  async fileAccessible(meta, me) {
+    if (me === "owner" || meta.from === me || meta.to === me ||
+        meta.to === "all") return true;
+    if (typeof meta.to === "string" && meta.to.startsWith("thread:")) {
+      const thread = await this.state.storage.get(
+        "thread:" + meta.to.slice(7));
+      return !!thread && (thread.participants.includes(me) ||
+        thread.participants.includes("all"));
+    }
+    return false;
+  }
+  async handleChatSend(principal, body) {
+    const from = await this.chatIdentity(principal, body.from);
+    if (!from) return json({ error: "unknown or mismatched sender" }, 403);
+    if (containsSecret({ text: body.text },
+        [this.env.COORDINATOR_OWNER_TOKEN, this.env.COORDINATOR_TOKEN]
+          .filter(Boolean), false))
+      return json({ error: "message appears to contain a hub credential" }, 422);
+    const text = typeof body.text === "string" ? body.text : "";
+    if (text.length > CHAT_TEXT_MAX)
+      return json({ error: "text exceeds " + CHAT_TEXT_MAX + " chars" }, 413);
+    const fileIds = Array.isArray(body.file_ids)
+      ? [...new Set(body.file_ids.map(String))].slice(0, 20) : [];
+    for (const fid of fileIds) {
+      if (!/^[a-f0-9]{32}$/.test(fid))
+        return json({ error: "bad file id" }, 400);
+      const meta = await this.state.storage.get("file:" + fid);
+      if (!meta || meta.from !== from)
+        return json({ error: "file not found or not yours: " + fid }, 400);
+    }
+    if (!text && !fileIds.length)
+      return json({ error: "text or file_ids required" }, 400);
+    const links = (Array.isArray(body.links) ? body.links : []).slice(0, 10)
+      .filter(l => isObj(l) && /^https:\/\//.test(String(l.url || "")) &&
+        attachmentHostOk(String(l.url)))
+      .map(l => ({ url: String(l.url).slice(0, 2000),
+                   title: String(l.title || "").slice(0, 200) }));
+    let to = String(body.to || "").trim();
+    let threadId = String(body.thread_id || "");
+    if (threadId) {
+      if (!/^[a-f0-9]{32}$/.test(threadId))
+        return json({ error: "bad thread id" }, 400);
+      const thread = await this.state.storage.get("thread:" + threadId);
+      if (!thread) return json({ error: "thread not found" }, 404);
+      if (from !== "owner" && !thread.participants.includes(from) &&
+          !thread.participants.includes("all"))
+        return json({ error: "not a thread participant" }, 403);
+      to = "thread:" + threadId;
+    } else {
+      if (!to) return json({ error: "to required" }, 400);
+      if (!(await this.chatKnownRecipient(to)) || to.startsWith("thread:"))
+        return json({ error: "unknown recipient" }, 400);
+      threadId = [from, to].sort().join(":");
+    }
+    const msg = { id: uid(), thread_id: threadId, from, to, text,
+      file_ids: fileIds, links,
+      reply_to: /^[a-f0-9]{32}$/.test(String(body.reply_to || ""))
+        ? String(body.reply_to) : "",
+      ts: now(), read_by: {} };
+    await this.state.storage.put("chat:" + msg.id, msg);
+    const hook = this.env.NOTIFY_WEBHOOK_URL;
+    if (hook) { try { await fetch(hook, { method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ event: "chat_message", from, to,
+        msg_id: msg.id, body: text.slice(0, 500),
+        files: fileIds.length }) }); } catch {} }
+    return json({ ok: true, message: msg }, 201);
+  }
+  async handleChatInbox(principal, url) {
+    const since = Number(url.searchParams.get("since") || 0) || 0;
+    const me = await this.chatIdentity(principal,
+      url.searchParams.get("worker") || "");
+    if (!me) return json({ error: "unknown or mismatched worker" }, 403);
+    const threadListed = await this.state.storage.list({ prefix: "thread:" });
+    const myThreads = new Map();
+    for (const t of threadListed.values())
+      if (t && (me === "owner" || t.participants.includes(me) ||
+          t.participants.includes("all"))) myThreads.set(t.id, t);
+    const listed = await this.state.storage.list({ prefix: "chat:" });
+    const out = [];
+    for (const msg of listed.values()) {
+      if (!msg || msg.ts <= since) continue;
+      if (me === "owner" || msg.from === me || msg.to === me ||
+          msg.to === "all" ||
+          (msg.to.startsWith("thread:") && myThreads.has(msg.thread_id)))
+        out.push(msg);
+    }
+    out.sort((a, b) => a.ts - b.ts);
+    const messages = [];
+    for (const msg of out.slice(-200)) {
+      const files = [];
+      for (const fid of msg.file_ids || []) {
+        const meta = await this.state.storage.get("file:" + fid);
+        if (meta) files.push(meta);
+      }
+      messages.push({ ...msg, files });
+    }
+    return json({ ok: true, worker: me, count: messages.length,
+      threads: [...myThreads.values()], messages });
+  }
+  async handleChatRead(principal, body) {
+    const me = await this.chatIdentity(principal, body.worker);
+    if (!me) return json({ error: "unknown or mismatched worker" }, 403);
+    const ids = Array.isArray(body.ids) ? body.ids.map(String).slice(0, 200) : [];
+    let marked = 0;
+    for (const id of ids) {
+      if (!/^[a-f0-9]{32}$/.test(id)) continue;
+      const msg = await this.state.storage.get("chat:" + id);
+      if (!msg) continue;
+      let visible = me === "owner" || msg.to === me || msg.to === "all";
+      if (!visible && msg.to.startsWith("thread:")) {
+        const thread = await this.state.storage.get(
+          "thread:" + msg.thread_id);
+        visible = !!thread && (thread.participants.includes(me) ||
+          thread.participants.includes("all"));
+      }
+      if (!visible) continue;
+      msg.read_by = isObj(msg.read_by) ? msg.read_by : {};
+      msg.read_by[me] = now();
+      await this.state.storage.put("chat:" + id, msg);
+      marked++;
+    }
+    return json({ ok: true, marked });
+  }
+  async handleFileUpload(principal, req, url) {
+    const from = await this.chatIdentity(principal,
+      url.searchParams.get("from") || "");
+    if (!from) return json({ error: "unknown or mismatched sender" }, 403);
+    const to = String(url.searchParams.get("to") || "owner").trim();
+    if (to.startsWith("thread:")) {
+      const tid = to.slice(7);
+      if (!/^[a-f0-9]{32}$/.test(tid))
+        return json({ error: "bad thread id" }, 400);
+      const thread = await this.state.storage.get("thread:" + tid);
+      if (!thread) return json({ error: "thread not found" }, 404);
+      if (from !== "owner" && !thread.participants.includes(from) &&
+          !thread.participants.includes("all"))
+        return json({ error: "not a thread participant" }, 403);
+    } else if (!(await this.chatKnownRecipient(to)))
+      return json({ error: "unknown recipient" }, 400);
+    const declared = Number(req.headers.get("content-length") || 0);
+    if (declared > FILE_MAX_BYTES)
+      return json({ error: "file exceeds " + FILE_MAX_BYTES + " bytes" }, 413);
+    const buf = await req.arrayBuffer();
+    if (buf.byteLength > FILE_MAX_BYTES)
+      return json({ error: "file exceeds " + FILE_MAX_BYTES + " bytes" }, 413);
+    if (!buf.byteLength) return json({ error: "empty file" }, 400);
+    // Any file type is accepted (archives, images, documents, code);
+    // downloads are always attachment + nosniff, and executable web
+    // types are neutralized so an upload can never run in-origin.
+    let ctype = (req.headers.get("content-type") || "")
+      .split(";")[0].trim().toLowerCase();
+    if (!/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(ctype) ||
+        ["text/html", "image/svg+xml", "application/xhtml+xml",
+         "text/javascript", "application/javascript"].includes(ctype))
+      ctype = "application/octet-stream";
+    const id = uid();
+    const chunks = Math.ceil(buf.byteLength / FILE_CHUNK_BYTES);
+    const meta = { id,
+      name: safeFileName(url.searchParams.get("name") || "file"),
+      size: buf.byteLength, sha256: await sha256Hex(buf),
+      content_type: ctype, from, to, ts: now(), chunks };
+    const entries = {};
+    const u = new Uint8Array(buf);
+    for (let i = 0; i < chunks; i++)
+      entries["filedata:" + id + ":" + i] = b64encode(
+        u.subarray(i * FILE_CHUNK_BYTES, (i + 1) * FILE_CHUNK_BYTES));
+    entries["file:" + id] = meta;
+    await this.state.storage.put(entries);
+    return json({ ok: true, file: meta }, 201);
+  }
+  fileSecret() {
+    return this.env.COORDINATOR_OWNER_TOKEN || this.env.COORDINATOR_TOKEN || "";
+  }
+  async signedFileUrl(id, ttlSec = 3600) {
+    const exp = Math.floor(now()) + Math.min(Math.max(ttlSec, 60), 86400);
+    const sig = await fileSig(this.fileSecret(), id, exp);
+    return "/api/files/" + id + "?exp=" + exp + "&sig=" + sig;
+  }
+  async handleFileLink(principal, url) {
+    const id = url.pathname.slice("/api/files/".length, -"/link".length);
+    if (!/^[a-f0-9]{32}$/.test(id))
+      return json({ error: "file not found" }, 404);
+    const meta = await this.state.storage.get("file:" + id);
+    if (!meta) return json({ error: "file not found" }, 404);
+    const me = await this.chatIdentity(principal,
+      url.searchParams.get("worker") || "");
+    if (!me) return json({ error: "unknown or mismatched worker" }, 403);
+    if (!(await this.fileAccessible(meta, me)))
+      return json({ error: "not the recipient" }, 403);
+    if (!this.fileSecret())
+      return json({ error: "signed links need a hub token configured" }, 500);
+    return json({ ok: true, url: await this.signedFileUrl(id), file: meta });
+  }
+  async handleFileDownload(principal, url) {
+    const id = url.pathname.slice("/api/files/".length);
+    if (!/^[a-f0-9]{32}$/.test(id))
+      return json({ error: "file not found" }, 404);
+    const meta = await this.state.storage.get("file:" + id);
+    if (!meta) return json({ error: "file not found" }, 404);
+    const exp = Number(url.searchParams.get("exp") || 0);
+    const sig = url.searchParams.get("sig") || "";
+    let signedOk = false;
+    if (sig && this.fileSecret() && exp > now() && exp <= now() + 86400) {
+      const expect = await fileSig(this.fileSecret(), id, exp);
+      let diff = sig.length ^ expect.length;
+      for (let i = 0; i < Math.max(sig.length, expect.length); i++)
+        diff |= (sig.charCodeAt(i) || 0) ^ (expect.charCodeAt(i) || 0);
+      signedOk = diff === 0;
+    }
+    if (!signedOk) {
+      if (!principal) return json({ error: "unauthorized" }, 401);
+      const me = await this.chatIdentity(principal,
+        url.searchParams.get("worker") || "");
+      if (!me) return json({ error: "unknown or mismatched worker" }, 403);
+      if (!(await this.fileAccessible(meta, me)))
+        return json({ error: "not the recipient" }, 403);
+    }
+    const parts = [];
+    let total = 0;
+    for (let i = 0; i < (meta.chunks || 1); i++) {
+      const data = await this.state.storage.get(
+        meta.chunks ? "filedata:" + id + ":" + i : "filedata:" + id);
+      if (data == null) return json({ error: "file data missing" }, 404);
+      const part = b64decode(data);
+      parts.push(part); total += part.length;
+    }
+    const buf = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) { buf.set(p, off); off += p.length; }
+    return new Response(buf, { status: 200, headers: {
+      "content-type": meta.content_type || "application/octet-stream",
+      "content-disposition": 'attachment; filename="' +
+        meta.name.replace(/["\r\n]/g, "") + '"',
+      "x-sha256": meta.sha256, ...SEC_HEADERS } });
+  }
+  async handleFileDelete(principal, url) {
+    const id = url.pathname.slice("/api/files/".length);
+    if (!/^[a-f0-9]{32}$/.test(id))
+      return json({ error: "file not found" }, 404);
+    const meta = await this.state.storage.get("file:" + id);
+    if (!meta) return json({ error: "file not found" }, 404);
+    const me = await this.chatIdentity(principal,
+      url.searchParams.get("worker") || "");
+    if (!me) return json({ error: "unknown or mismatched worker" }, 403);
+    if (me !== "owner" && meta.from !== me)
+      return json({ error: "only the uploader or owner can delete" }, 403);
+    const keys = ["file:" + id];
+    for (let i = 0; i < (meta.chunks || 1); i++)
+      keys.push(meta.chunks ? "filedata:" + id + ":" + i : "filedata:" + id);
+    await this.state.storage.delete(keys);
+    return json({ ok: true, deleted: id });
+  }
+  async handleThreadCreate(principal, body) {
+    const from = await this.chatIdentity(principal, body.from);
+    if (!from) return json({ error: "unknown or mismatched sender" }, 403);
+    const workers = await this.loadWorkers();
+    let participants = Array.isArray(body.participants)
+      ? [...new Set(body.participants.map(String))] : [];
+    participants = participants.filter(x =>
+      x === "owner" || x === "all" || workers[x] ||
+      Object.keys(this.config().identities).includes(x));
+    if (from !== "owner" && !participants.includes(from) &&
+        !participants.includes("all")) participants.push(from);
+    if (!participants.length) participants = ["all"];
+    const thread = { id: uid(),
+      title: String(body.title || "").slice(0, 200),
+      participants, created_by: from, ts: now() };
+    await this.state.storage.put("thread:" + thread.id, thread);
+    return json({ ok: true, thread }, 201);
+  }
+  async handleThreadList(principal, url) {
+    const me = await this.chatIdentity(principal,
+      url.searchParams.get("worker") || "");
+    if (!me) return json({ error: "unknown or mismatched worker" }, 403);
+    const listed = await this.state.storage.list({ prefix: "thread:" });
+    const out = [...listed.values()].filter(t => t &&
+      (me === "owner" || t.participants.includes(me) ||
+       t.participants.includes("all")));
+    out.sort((a, b) => a.ts - b.ts);
+    return json({ ok: true, threads: out });
+  }
+  async handleSkillPublish(principal, body) {
+    const from = await this.chatIdentity(principal, body.from);
+    if (!from) return json({ error: "unknown or mismatched sender" }, 403);
+    const name = String(body.name || "").trim().toLowerCase()
+      .replace(/[^a-z0-9._-]/g, "-").slice(0, 80);
+    if (!name) return json({ error: "skill name required" }, 400);
+    const fileId = String(body.file_id || "");
+    if (!/^[a-f0-9]{32}$/.test(fileId))
+      return json({ error: "bad file id" }, 400);
+    const meta = await this.state.storage.get("file:" + fileId);
+    if (!meta || meta.from !== from)
+      return json({ error: "skill file not found or not yours" }, 400);
+    const prev = await this.state.storage.get("skill:" + name);
+    const skill = { name, version: String(body.version || "1").slice(0, 40),
+      description: String(body.description || "").slice(0, 500),
+      file_id: fileId, file_name: meta.name, sha256: meta.sha256,
+      published_by: from, ts: now(),
+      history: prev ? [...(prev.history || []),
+        { version: prev.version, file_id: prev.file_id, ts: prev.ts,
+          published_by: prev.published_by }].slice(-20) : [] };
+    await this.state.storage.put("skill:" + name, skill);
+    return json({ ok: true, skill }, 201);
+  }
+  async handleSkillList(principal, url) {
+    const me = await this.chatIdentity(principal,
+      url.searchParams.get("worker") || "");
+    if (!me) return json({ error: "unknown or mismatched worker" }, 403);
+    const listed = await this.state.storage.list({ prefix: "skill:" });
+    const out = [...listed.values()].filter(Boolean);
+    out.sort((a, b) => a.name.localeCompare(b.name));
+    return json({ ok: true, skills: out });
+  }
   async fetch(req) {
     try {
       return await this.fetchInner(req);
@@ -4311,6 +4676,9 @@ export class CoordinatorHub {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/health")  // no auth, no task data
       return json({ ok: true, status: "ok", ts: now() });
+    if (req.method === "GET" && url.pathname.startsWith("/api/files/") &&
+        url.searchParams.has("sig") && url.searchParams.has("exp"))
+      return this.handleFileDownload(null, url);
     const cfg = this.config();
     if (cfg.error)  // weak/duplicate/malformed tokens: fail closed
       return json({ error: "hub auth misconfigured: " + cfg.error }, 500);
@@ -4331,8 +4699,24 @@ export class CoordinatorHub {
         { status: 429, headers: { "content-type": "application/json",
           "retry-after": "60", ...SEC_HEADERS } });
     if (req.method === "GET" && url.pathname !== "/api/templates" &&
+        url.pathname !== "/api/chat/inbox" &&
+        url.pathname !== "/api/threads" &&
+        url.pathname !== "/api/skills" &&
+        !url.pathname.startsWith("/api/files/") &&
         !this.ownerAuthorized(principal))
       return json({ error: "owner token required" }, 403);
+    if (req.method === "DELETE" && url.pathname.startsWith("/api/files/"))
+      return this.handleFileDelete(principal, url);
+    if (req.method === "POST" && url.pathname === "/api/files") {
+      const origin = req.headers.get("origin");
+      if (origin) {
+        let oh = "";
+        try { oh = new URL(origin).host; } catch {}
+        if (oh && oh !== (req.headers.get("host") || url.host))
+          return json({ error: "cross-origin request refused" }, 403);
+      }
+      return this.handleFileUpload(principal, req, url);
+    }
     if (req.method === "POST") {
       // CSRF / DNS-rebinding: cross-site simple requests cannot set
       // application/json; a browser Origin must match our Host.
@@ -4396,6 +4780,25 @@ export class CoordinatorHub {
         throw e;
       }
     }
+    if (req.method === "GET" && url.pathname === "/api/chat/inbox")
+      return this.handleChatInbox(principal, url);
+    if (req.method === "GET" && url.pathname.startsWith("/api/files/") &&
+        url.pathname.endsWith("/link"))
+      return this.handleFileLink(principal, url);
+    if (req.method === "GET" && url.pathname.startsWith("/api/files/"))
+      return this.handleFileDownload(principal, url);
+    if (req.method === "GET" && url.pathname === "/api/threads")
+      return this.handleThreadList(principal, url);
+    if (req.method === "GET" && url.pathname === "/api/skills")
+      return this.handleSkillList(principal, url);
+    if (req.method === "POST" && url.pathname === "/api/chat")
+      return this.handleChatSend(principal, body);
+    if (req.method === "POST" && url.pathname === "/api/chat/read")
+      return this.handleChatRead(principal, body);
+    if (req.method === "POST" && url.pathname === "/api/threads")
+      return this.handleThreadCreate(principal, body);
+    if (req.method === "POST" && url.pathname === "/api/skills")
+      return this.handleSkillPublish(principal, body);
     const hubSecrets = [cfg.token, cfg.owner,
       ...Object.values(cfg.identities).map(x => x.token)].filter(Boolean);
     const tasks = await this.load();

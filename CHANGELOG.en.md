@@ -1,4 +1,7 @@
 # Changelog
+## v0.7.11
+- Hub chat + file channel (muse-2 patch merged and rebuilt on the current identity model): threads, messages, inbox, read receipts, skill publish/list. Sender identity is token-bound (owner/worker, impersonation 403); non-members cannot post or download (403).
+- File upload accepts archives, images and any file type up to 10MiB, chunked in Durable Object storage with sha256; downloads are always attachment+nosniff, HTML/SVG/JS types neutralized; HMAC signed links (max 24h); delete restricted to uploader/owner. Worker tests 151/151.
 ## v0.7.10
 - Low-severity fixes (Python+Worker): attachment URLs reject private/reserved/loopback/link-local/multicast IPs (including obfuscated numeric IPs and IPv4-mapped forms) and localhost-class hostnames, https public hosts only; supplement notes go through the credential scan (same as result, hub tokens included); registration email domains must contain a dot (IP literals exempt); /health no longer returns the version.
 ## v0.7.9

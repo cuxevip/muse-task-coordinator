@@ -9,7 +9,7 @@
 [![Discussions](https://img.shields.io/github/discussions/jimu2000/muse-task-coordinator?label=discussions&color=purple)](https://github.com/jimu2000/muse-task-coordinator/discussions)
 [![Last commit](https://img.shields.io/github/last-commit/jimu2000/muse-task-coordinator?label=last%20commit)](https://github.com/jimu2000/muse-task-coordinator/commits/main)
 
-Current version v0.7.10 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Deploy prompts for Muse](docs/DEPLOY-PROMPT.en.md) · [Multi-Muse guide](docs/MULTI-CLAUDE.en.md) · [Worker training](docs/WORKER-TRAINING.md) · [Patterns](docs/PATTERNS.en.md) · [Examples](docs/EXAMPLES.md) · [Discussions](https://github.com/jimu2000/muse-task-coordinator/discussions) · Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
+Current version v0.7.11 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Deploy prompts for Muse](docs/DEPLOY-PROMPT.en.md) · [Multi-Muse guide](docs/MULTI-CLAUDE.en.md) · [Worker training](docs/WORKER-TRAINING.md) · [Patterns](docs/PATTERNS.en.md) · [Examples](docs/EXAMPLES.md) · [Discussions](https://github.com/jimu2000/muse-task-coordinator/discussions) · Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
 Automated multi-Muse task dispatch and collaboration: queue + parallel sub-agents + protocol + web board.
 
