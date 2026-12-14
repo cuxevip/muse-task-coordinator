@@ -1696,7 +1696,30 @@ def _ceiling_bound_capabilities(caps, worker, identity_limits):
         return False
     declared=normalize_capabilities(caps, trusted_ceiling=True)
     allowed=set(normalize_capabilities(ceiling, trusted_ceiling=True))
+    allowed.add(f"worker:{worker}")  # own routing label, not a grant
     return set(declared) <= allowed
+
+def designated_worker(task):
+    """Worker a task is routed to, or "" (anyone) / None (conflict).
+
+    Directed routing (misclaim fix, Worker parity): assigned_worker
+    or a legacy required capability "worker:<name>". Judged on the
+    designated name itself, never on who declares the label: the
+    identity ceiling strips worker:* from declarations, which
+    stranded designees while unclamped workers could misclaim.
+    """
+    names=set()
+    assigned=getattr(task,"assigned_worker","") or ""
+    if assigned:
+        names.add(assigned)
+    for c in getattr(task,"required_capabilities",[]) or []:
+        if isinstance(c,str) and c.startswith("worker:") and len(c)>7:
+            names.add(c[7:])
+    if not names:
+        return ""
+    if len(names)>1:
+        return None
+    return next(iter(names))
 
 def recover_capabilities(caps):
     """Legacy stored capability labels -> (kept, dropped_count);
@@ -2283,7 +2306,7 @@ class TaskQueue:
             idempotency_key="", artifacts=None, required_capabilities=None,
             role="general", expected_output="", acceptance="", budget=None,
             task_ledger=None, progress_ledger=None, stall_count=0,
-            input_request=None, created_by="", assigned_worker="", attachments=None, target_worker=None, deadline_at=0, deadline_seconds=None, deadline_action=""):
+            input_request=None, created_by="", assigned_worker="", attachments=None, target_worker=None, designated_worker=None, deadline_at=0, deadline_seconds=None, deadline_action=""):
         # The key is an identity, not text: a non-string key, or a
         # lone surrogate in it, is refused before any dedup lookup,
         # never coerced/normalized into the distinct U+FFFD key
@@ -2364,6 +2387,41 @@ class TaskQueue:
         if not isinstance(assigned_worker, str) or (
                 assigned_worker and not valid_worker_name(assigned_worker)):
             raise ValueError("assigned_worker must be a valid worker name")
+        # designated_worker: third spelling of the routing field;
+        # ignoring it made the task claimable by anyone.
+        if designated_worker is not None:
+            if not isinstance(designated_worker, str) or (
+                    designated_worker
+                    and not valid_worker_name(designated_worker)):
+                raise ValueError(
+                    "designated_worker must be a valid worker name")
+            if assigned_worker and designated_worker \
+                    and assigned_worker != designated_worker:
+                raise ValueError("assigned_worker and "
+                                 "designated_worker disagree")
+            if designated_worker:
+                assigned_worker = designated_worker
+        # Legacy required_capabilities=["worker:<name>"] folds into
+        # assigned_worker hard routing at create (Worker parity).
+        _req = required_capabilities
+        if isinstance(_req, str):
+            _req = _req.split(",")
+        if isinstance(_req, (list, tuple)):
+            _routed = {str(c).strip()[7:] for c in _req
+                       if str(c).strip().startswith("worker:")}
+            if any(not valid_worker_name(n) for n in _routed):
+                raise ValueError("worker:<name> capability must "
+                                 "name a valid worker")
+            if len(_routed) > 1:
+                raise ValueError("multiple worker:<name> "
+                                 "capabilities designate "
+                                 "different workers")
+            if _routed:
+                _name = next(iter(_routed))
+                if assigned_worker and assigned_worker != _name:
+                    raise ValueError("assigned_worker disagrees "
+                                     "with worker:<name> capability")
+                assigned_worker = _name
         deps=normalize_depends_on(depends_on)
         fields=dict(depends_on=deps, context=context or "", priority=priority,
                idempotency_key=key, artifacts=normalize_artifacts(artifacts),
@@ -2728,18 +2786,19 @@ class TaskQueue:
                             "legacy_capability_labels":len(legacy),
                             "migration_required":True})
                 return t,False,LEGACY_CAPABILITY_REASON
-            if not required<=caps:
+            assigned=designated_worker(t)
+            if assigned is None or (assigned and assigned!=worker):
+                # Directed dispatch: never hand the lease (or an
+                # existing claim_id) to a non-designee, whatever
+                # capability labels they declare.
+                self.record_event("task_claim_rejected",t.id,worker=worker,
+                                  detail={"reason":"assigned_worker",
+                                          "assigned_worker":assigned or ""})
+                return t,False,"assigned_worker"
+            if not required<=caps|{f"worker:{worker}"}:
                 self.record_event("task_claim_rejected",t.id,worker=worker,
                                   detail={"required_capabilities":sorted(required)})
                 return t,False,"capabilities"
-            assigned=getattr(t,"assigned_worker","") or ""
-            if assigned and assigned!=worker:
-                # Directed dispatch: never hand the lease (or an
-                # existing claim_id) to a non-assignee.
-                self.record_event("task_claim_rejected",t.id,worker=worker,
-                                  detail={"reason":"assigned_worker",
-                                          "assigned_worker":assigned})
-                return t,False,"assigned_worker"
             if t.status==TaskStatus.RUNNING and t.claimed_by==worker:
                 # Idempotent replay: refresh the quota report only;
                 # claim_id/status/heartbeat are untouched and no
@@ -2878,8 +2937,8 @@ class TaskQueue:
             # explicit blocked event below instead of a silent
             # no-work poll; they are never claimed.
             for t in self._ready_locked(None, include_legacy=True):
-                assigned=getattr(t,"assigned_worker","") or ""
-                if assigned and assigned!=worker:
+                assigned=designated_worker(t)
+                if assigned is None or (assigned and assigned!=worker):
                     continue  # directed to another worker; silent skip
                 required=set(
                     getattr(t, "required_capabilities", []) or [])
@@ -2894,7 +2953,7 @@ class TaskQueue:
                             first_legacy = t
                         skipped_legacy += 1
                     continue
-                if not required<=caps:
+                if not required<=caps|{f"worker:{worker}"}:
                     continue
                 if self._quota_yield_reason_locked(worker, t, context):
                     continue

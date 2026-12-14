@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.13
+- 修定向任务误领根源（Python/Worker 双端）：`designated_worker` 作为第三种定向字段被正式识别（此前被忽略，任务变成任何人可领）；旧式 `required_capabilities=["worker:<name>"]` 建任务时折叠为 `assigned_worker` 硬路由，冲突（多名/与 assigned 不一致/非法名）建任务直接 400 不占幂等键。领取拦截按指定人判定（claim_next 跳过、直领拒绝），不再依赖能力标签——身份天花板此前剥离 `worker:*` 声明使被指定人领不到、未被钳制者反而能误领；现天花板保留 `worker:<本人>`、剥离 `worker:<他人>`，注册卡保留本人路由标签。Worker 测试 154/154，Python 277/277。
 ## v0.7.12
 - 修空信封（Python/Worker 双端）：建任务 `description` 不再被静默丢弃——prompt 为空时映射为 prompt，两者都有时 description 进 context 不丢内容；映射后 prompt 仍空直接 400 报错（`prompt is required (description is accepted as an alias)`），不存任务、不占幂等键，改对重试可建；旧空信封任务同键回放不受影响。description 走类型/限长校验与凭据扫描。Worker 测试 152/152，Python 275/275。
 ## v0.7.11

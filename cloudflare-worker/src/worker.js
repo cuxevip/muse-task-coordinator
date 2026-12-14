@@ -557,6 +557,27 @@ function recoverCaps(caps) {
 const hasLegacyCapabilityLabel = (task) =>
   (task.required_capabilities || []).some(c =>
     typeof c === "string" && hasLoneSurrogate(c));
+// Directed routing (misclaim fix): a task is designated for one
+// worker via assigned_worker/target_worker/designated_worker, or
+// legacy-style via a required capability "worker:<name>". The
+// capability form alone was unsafe: the identity ceiling strips
+// worker:* from register/claim declarations (ceiling is e.g.
+// [coding, research]), so the designee could not claim while a
+// worker whose declaration was not clamped could. Routing is
+// therefore judged on the designated name itself, never on who
+// declares the label. Multiple distinct worker:* labels (or a
+// label disagreeing with assigned_worker) designate nobody:
+// unclaimable until the owner fixes the envelope.
+function designatedWorker(task) {
+  const names = new Set();
+  if (task.assigned_worker) names.add(task.assigned_worker);
+  for (const c of task.required_capabilities || [])
+    if (typeof c === "string" && c.startsWith("worker:") &&
+        c.length > 7) names.add(c.slice(7));
+  if (names.size === 0) return "";
+  if (names.size > 1) return null;
+  return [...names][0];
+}
 // depends_on for NEW tasks: a list of non-empty task-id strings, deduped.
 // Anything else is a caller error rejected before the task or its
 // idempotency key is stored, matching the Python hub's 400.
@@ -827,7 +848,7 @@ function quotaYieldReason(worker, task, workers, counts, identities) {
   const tier = quotaTier(workers[worker] || {});
   if (tier === "exhausted") return "quota_exhausted";
   if (tier === "high") return null;
-  if (task.assigned_worker && task.assigned_worker === worker)
+  if (designatedWorker(task) === worker)
     return null;  // directed: no one else may take it, no yield
   const yieldSince = validQuotaValue(task.quota_yield_since, null) || 0;
   if (yieldSince && (yieldSince > now() ||
@@ -4281,6 +4302,20 @@ export class CoordinatorHub {
       return `token is bound to worker ${name}; cannot act as ${body.worker}`;
     body.worker = name;
     const spec = cfg.identities[name];
+    // worker:<self> is the worker's own routing label, not a
+    // grantable capability: the ceiling filter must not strip it
+    // (that stranded designated tasks), and worker:<other> must
+    // never survive a declaration (that enabled misclaims).
+    const ownLabel = `worker:${name}`;
+    if (spec.capabilities == null) {
+      for (const field of ["capabilities", "caps"]) {
+        if (Array.isArray(body[field]))
+          body[field] = body[field].filter(c =>
+            !(typeof c === "string" &&
+              c.trim().startsWith("worker:") &&
+              c.trim() !== ownLabel));
+      }
+    }
     if (spec.capabilities != null) {
       // Normalize BOTH sides before the ceiling filter (this
       // gate runs before inbound body normalization): a declared
@@ -4298,11 +4333,11 @@ export class CoordinatorHub {
           if (Array.isArray(declared))
             body[field] = declared
               .map(c => sanitizeText(String(c).trim()))
-              .filter(c => ceiling.includes(c));
+              .filter(c => ceiling.includes(c) || c === ownLabel);
         }
       }
       if (body.capabilities == null && body.caps == null)
-        body.capabilities = [...ceiling];
+        body.capabilities = [...new Set([...ceiling, ownLabel])];
     }
     {
       const cap = spec.max_concurrency ?? 5;
@@ -5189,6 +5224,52 @@ export class CoordinatorHub {
           (typeof body.assigned_worker !== "string" ||
            (body.assigned_worker && !validWorkerName(body.assigned_worker))))
         return json({ error: "target_worker must be a valid worker name" }, 400);
+      // designated_worker: third spelling of the same routing
+      // field; ignoring it silently made the task claimable by
+      // anyone (misclaim root cause).
+      if (body.designated_worker != null) {
+        if (typeof body.designated_worker !== "string" ||
+            (body.designated_worker &&
+             !validWorkerName(body.designated_worker)))
+          return json({ error:
+            "designated_worker must be a valid worker name" }, 400);
+        if (body.assigned_worker &&
+            body.designated_worker &&
+            body.assigned_worker !== body.designated_worker)
+          return json({ error: "assigned_worker and " +
+            "designated_worker disagree" }, 400);
+        if (body.designated_worker)
+          body.assigned_worker = body.designated_worker;
+      }
+      // Legacy directed form required_capabilities=["worker:<name>"]:
+      // fold it into assigned_worker hard routing at create, so
+      // claim interception does not depend on capability labels
+      // surviving the identity ceiling. Conflicts refuse before
+      // storage/idempotency consumption.
+      {
+        const reqCaps = body.required_capabilities ?? body.caps;
+        const labels = typeof reqCaps === "string"
+          ? reqCaps.split(",") : reqCaps;
+        if (Array.isArray(labels)) {
+          const routed = [...new Set(labels
+            .map(c => sanitizeText(String(c).trim()))
+            .filter(c => c.startsWith("worker:"))
+            .map(c => c.slice(7)))];
+          if (routed.some(n => !validWorkerName(n)))
+            return json({ error: "worker:<name> capability must " +
+              "name a valid worker" }, 400);
+          if (routed.length > 1)
+            return json({ error: "multiple worker:<name> " +
+              "capabilities designate different workers" }, 400);
+          if (routed.length === 1) {
+            if (body.assigned_worker &&
+                body.assigned_worker !== routed[0])
+              return json({ error: "assigned_worker disagrees " +
+                "with worker:<name> capability" }, 400);
+            body.assigned_worker = routed[0];
+          }
+        }
+      }
       let attachments = [];
       if (body.attachments != null) {
         if (!Array.isArray(body.attachments) || body.attachments.length > 20)
@@ -5423,6 +5504,7 @@ export class CoordinatorHub {
       const capsSet = new Set(caps == null
         ? recoverCaps(w.capabilities)
         : normalizeCaps(caps, this.trustedCaps(principal, cfg)));
+      capsSet.add(`worker:${worker}`);  // own routing label
       const identityCap = cfg.identities[w.name]?.max_concurrency;
       const effectiveMaxConcurrency = Math.min(w.max_concurrency,
         requestedCap, identityCap ?? Infinity);
@@ -5439,7 +5521,8 @@ export class CoordinatorHub {
       if (waitSec > 0) {
         const deadline = Date.now() + waitSec * 1000;
         const claimable = () => ready(tasks, capsSet).some(
-          x => !x.assigned_worker || x.assigned_worker === worker);
+          x => { const d = designatedWorker(x);
+                 return !d || d === worker; });
         while (!claimable() && Date.now() < deadline) {
           await new Promise(r => setTimeout(r, 500));
           const fresh = await this.load();
@@ -5504,8 +5587,9 @@ export class CoordinatorHub {
       let leaseReserves = null;
       for (let ci = 0; ci < candidates.length; ci++) {
         const candidate = candidates[ci];
-        if (candidate.assigned_worker &&
-            candidate.assigned_worker !== worker)
+        const designated = designatedWorker(candidate);
+        if (designated === null ||
+            (designated && designated !== worker))
           continue;  // directed to another worker; silent skip
         const reason = quotaYieldReason(worker, candidate,
                                         allWorkers, counts,
@@ -6018,16 +6102,19 @@ export class CoordinatorHub {
             // it. The label itself is not echoed into the trace.
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: "legacy_capability_label" });
-          } else if (!required.every(c => caps.includes(c))) {
-            this.record(events, "task_claim_rejected", t.id, body.worker,
-                        { required_capabilities: required });
-          } else if (t.assigned_worker &&
-                     t.assigned_worker !== w.name) {
+          } else if (designatedWorker(t) === null ||
+                     (designatedWorker(t) &&
+                      designatedWorker(t) !== w.name)) {
             // Directed dispatch: never hand the lease (or an
-            // existing claim_id) to a non-assignee.
+            // existing claim_id) to a non-designee, whatever
+            // capability labels they declare.
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: "assigned_worker",
-                          assigned_worker: t.assigned_worker });
+                          assigned_worker: designatedWorker(t) || "" });
+          } else if (!required.every(c => caps.includes(c) ||
+                       c === `worker:${w.name}`)) {
+            this.record(events, "task_claim_rejected", t.id, body.worker,
+                        { required_capabilities: required });
           } else if (t.status === "running" && t.claimed_by === w.name) {
             // re-claiming own running task: harmless no-op, holds
             // claim -- authorized, so the existing claim_id is
