@@ -1606,7 +1606,7 @@ class TestV070Identity(unittest.TestCase):
             self.assertEqual(self._req(base, "/api/tasks",
                 {"title": "x", "priority": "high"}, self.OWNER)[0], 400)
             code, env = self._req(base, "/api/tasks",
-                {"title": "x", "priority": 10 ** 9}, self.OWNER)
+                {"title": "x", "prompt": "p", "priority": 10 ** 9}, self.OWNER)
             self.assertEqual(code, 201)
             self.assertEqual(env["task"]["priority"], 1000)  # clamped
             self.assertEqual(self._req(base, "/api/tasks",
@@ -9998,3 +9998,22 @@ class V0710LowFixTest(unittest.TestCase):
                               "worker": "muse-4",
                               "note": "password=supersecret123"})
         self.assertFalse(t.input_request.get("supplements"))
+
+class V0712DescriptionAliasTest(unittest.TestCase):
+    def test_description_folds_into_prompt(self):
+        q = TaskQueue()
+        t = q.add("desc-only", "", description="do the thing")
+        self.assertEqual(t.prompt, "do the thing")
+        self.assertEqual(q.claim_next("muse-3").prompt, "do the thing")
+    def test_both_keeps_prompt_description_to_context(self):
+        q = TaskQueue()
+        t = q.add("both", "main", description="extra", context="bg")
+        self.assertEqual(t.prompt, "main")
+        self.assertEqual(t.context, "extra\n\nbg")
+    def test_empty_prompt_refused(self):
+        q = TaskQueue()
+        for kwargs in ({}, {"description": "  "}):
+            with self.assertRaisesRegex(ValueError, "prompt is required"):
+                q.add("empty", "", **kwargs)
+        with self.assertRaises(ValueError):
+            q.add("typed", "", description=42)

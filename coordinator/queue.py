@@ -2279,6 +2279,7 @@ class TaskQueue:
             return True
 
     def add(self, title, prompt, depends_on=None, context="", priority=0,
+            description="",
             idempotency_key="", artifacts=None, required_capabilities=None,
             role="general", expected_output="", acceptance="", budget=None,
             task_ledger=None, progress_ledger=None, stall_count=0,
@@ -2308,6 +2309,7 @@ class TaskQueue:
         # same poisoning as heartbeat next_action.
         cleaned={}
         for fname, value, cap in (("title", title, 500), ("prompt", prompt, 200000),
+                                  ("description", description, 200000),
                                   ("context", context, MAX_CONTEXT_CHARS),
                                   ("role", role, 64),
                                   ("expected_output", expected_output, 10000),
@@ -2326,6 +2328,16 @@ class TaskQueue:
             cleaned["acceptance"])
         if not str(title or "").strip():
             raise ValueError("title is required")
+        # description alias (Worker parity): fold into prompt, or
+        # into context when prompt is already given; never drop it
+        # silently and never store an empty-prompt envelope.
+        description = cleaned["description"]
+        if str(description or "").strip():
+            if not str(prompt or "").strip():
+                prompt = description
+            elif description.strip() != prompt.strip():
+                context = (f"{description}\n\n{context}"
+                           if context else description)
         if isinstance(priority, bool) or not isinstance(priority, (int, float)) \
                 or (isinstance(priority, float) and not math.isfinite(priority)):
             raise ValueError("priority must be a finite number")
@@ -2419,6 +2431,14 @@ class TaskQueue:
                                 **({"migrated_creator":creator}
                                    if migrated else {})})
                     return existing
+            # After dedup replay (Worker parity): refuse a new
+            # empty envelope without consuming the key.
+            if not str(prompt or "").strip():
+                raise ValueError("prompt is required "
+                                 "(description is accepted as an alias)")
+            if context and len(context) > MAX_CONTEXT_CHARS:
+                raise ValueError(
+                    f"context exceeds {MAX_CONTEXT_CHARS} characters")
             if len(key) > 256: raise ValueError("idempotency_key too long")
             # A dependency on an archived task can never be claimed
             # (claim paths search the active set only), so accepting

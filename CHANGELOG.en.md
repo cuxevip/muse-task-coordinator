@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.12
+- Empty-envelope fix (Python+Worker): task creation no longer silently drops `description` — it becomes the prompt when prompt is empty, and rides in context when both are given; a still-empty prompt is refused with 400 (`prompt is required (description is accepted as an alias)`), storing nothing and not consuming the idempotency key, so a corrected retry creates. Legacy empty-prompt tasks still replay by key. `description` goes through type/length validation and the credential scan. Worker tests 152/152, Python 275/275.
 ## v0.7.11
 - Hub chat + file channel (muse-2 patch merged and rebuilt on the current identity model): threads, messages, inbox, read receipts, skill publish/list. Sender identity is token-bound (owner/worker, impersonation 403); non-members cannot post or download (403).
 - File upload accepts archives, images and any file type up to 10MiB, chunked in Durable Object storage with sha256; downloads are always attachment+nosniff, HTML/SVG/JS types neutralized; HMAC signed links (max 24h); delete restricted to uploader/owner. Worker tests 151/151.

@@ -1051,10 +1051,10 @@ test("v0.7 config fail-closed, CSRF, type validation, scoped idempotency", async
   assert.equal((await post(h, "/api/maintenance/stalls",
     { timeout_sec: -5 }, owner)).status, 400);
   const big = await (await post(h, "/api/tasks",
-    { title: "x", priority: 1e9 }, owner)).json();
+    { title: "x", prompt: "p", priority: 1e9 }, owner)).json();
   assert.equal(big.task.priority, 1000);
   // result idempotency scoped per task: same raw key, second task lands
-  const t2 = await (await post(h, "/api/tasks", { title: "y" }, owner)).json();
+  const t2 = await (await post(h, "/api/tasks", { title: "y", prompt: "p" }, owner)).json();
   await post(h, "/api/workers", { worker: "w", max_concurrency: 4 }, owner);
   const c1 = await (await post(h, "/api/claim", { worker: "w" }, owner)).json();
   const c2 = await (await post(h, "/api/claim", { worker: "w" }, owner)).json();
@@ -7062,11 +7062,11 @@ test("capability/tier limits count code points; refusal is 400",
   const astral = "\u{1F600}";
   // 65 non-BMP chars = 65 code points (130 UTF-16 units): within
   // the 128 cap, Python parity
-  const ok = await post(h, "/api/tasks", { title: "T",
+  const ok = await post(h, "/api/tasks", { title: "T", prompt: "p",
     required_capabilities: [astral.repeat(65)] });
   assert.equal(ok.status, 201);
   // over-long label: controlled 400 JSON, nothing stored
-  const bad = await post(h, "/api/tasks", { title: "T2",
+  const bad = await post(h, "/api/tasks", { title: "T2", prompt: "p",
     required_capabilities: ["x".repeat(129)] });
   assert.equal(bad.status, 400);
   assert.match((await bad.json()).error, /too long/);
@@ -7114,7 +7114,7 @@ test("identity ceiling wider than card caps stays usable",
   assert.equal((await post(h,
     "/api/maintenance/rollback-payloads", {}, owner)).status, 200);
   const created = await post(h, "/api/tasks",
-    { title: "T", required_capabilities: ["cap-69"] }, owner);
+    { title: "T", prompt: "p", required_capabilities: ["cap-69"] }, owner);
   assert.equal(created.status, 201);
   // absent declaration takes the whole ceiling and claims
   const claim = await post(h, "/api/claim", {}, wide);
@@ -7767,4 +7767,28 @@ test("v0.7.10 low fixes: attachment host, email dot, supplement scan, health", a
     new Request("https://localhost/health"))).json();
   assert.equal(health.ok, true);
   assert.ok(!("version" in health));
+});
+
+test("description alias folds into prompt, empty prompt refused", async () => {
+  const h = hub();
+  const a = await post(h, "/api/tasks",
+    { title: "desc-only", description: "do the thing" });
+  assert.equal(a.status, 201);
+  assert.equal((await a.json()).task.prompt, "do the thing");
+  const claim = await (await post(h, "/api/claim",
+    { worker: "muse-3" })).json();
+  assert.equal(claim.task.prompt, "do the thing");
+  const b = await (await post(h, "/api/tasks",
+    { title: "both", prompt: "main", description: "extra",
+      context: "bg" })).json();
+  assert.equal(b.task.prompt, "main");
+  assert.equal(b.task.context, "extra\n\nbg");
+  for (const body of [{ title: "empty" },
+      { title: "blank", prompt: "  ", description: " " }]) {
+    const r = await post(h, "/api/tasks", body);
+    assert.equal(r.status, 400);
+    assert.match((await r.json()).error, /prompt is required/);
+  }
+  assert.equal((await post(h, "/api/tasks",
+    { title: "typed", description: 42 })).status, 400);
 });
