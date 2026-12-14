@@ -18,7 +18,8 @@ QUOTA_URGENT_PRIORITY = 900   # owner-marked urgent tasks bypass quota yielding
 MAX_UPSTREAM_ENVELOPE_BYTES = 4 * 1024 * 1024  # upstream_results cap (Worker parity)
 DEFAULT_MAX_CONCURRENCY = 5  # undeclared registration / identity ceiling
 # ===== 配置区结束 =====
-import copy, json, math, re, threading, time, uuid, weakref
+import copy, ipaddress, json, math, re, threading, time, uuid, weakref
+from urllib.parse import urlparse
 from .identity import valid_worker_name
 from dataclasses import dataclass, field
 from enum import Enum
@@ -1403,7 +1404,8 @@ def normalize_email(email):
         raise ValueError("email must be a single plain mailbox address")
     local, sep, domain = text.rpartition("@")
     if not sep or "@" in local or len(local) > 64 \
-            or not (_EMAIL_DOMAIN_RE.match(domain) or _EMAIL_IP_DOMAIN_RE.match(domain)) \
+            or not (_EMAIL_IP_DOMAIN_RE.match(domain)
+                    or ("." in domain and _EMAIL_DOMAIN_RE.match(domain))) \
             or not _EMAIL_LOCAL_RE.match(local):
         raise ValueError("email must be a valid mailbox address")
     return text
@@ -1532,6 +1534,55 @@ def _normalize_artifacts(artifacts, recover=False, preserve_lengths=False):
         raise ValueError("artifacts capped at 100 references")
     return out, 0
 
+
+_LOCAL_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan",
+                        ".home", ".intranet", ".corp")
+
+def _numeric_ipv4(host):
+    """Obfuscated IPv4 forms (2130706433, 0x7f000001, 0177.0.0.1,
+    127.1) -> IPv4Address, else None. Browsers/inet_aton accept
+    these, so a plain ipaddress parse would wave them through."""
+    parts = host.split(".")
+    if len(parts) > 4: return None
+    vals = []
+    for part in parts:
+        try:
+            if part.lower().startswith("0x"): v = int(part, 16)
+            elif len(part) > 1 and part.startswith("0") and part.isdigit():
+                v = int(part, 8)
+            elif part.isdigit(): v = int(part, 10)
+            else: return None
+        except ValueError:
+            return None
+        vals.append(v)
+    if any(v < 0 for v in vals): return None
+    if len(vals) == 1:
+        return ipaddress.IPv4Address(vals[0]) if vals[0] <= 0xFFFFFFFF else None
+    if any(v > 255 for v in vals[:-1]): return None
+    last_max = (1 << (8 * (5 - len(vals)))) - 1
+    if vals[-1] > last_max: return None
+    addr = vals[-1]
+    for i, v in enumerate(vals[:-1]):
+        addr += v << (8 * (3 - i))
+    return ipaddress.IPv4Address(addr)
+
+def _attachment_host_ok(url):
+    """Attachments are fetched by workers: https to a public host
+    only. Private/reserved/loopback/link-local/multicast IPs and
+    localhost-class names are refused (SSRF into the worker LAN)."""
+    host = (urlparse(url).hostname or "").rstrip(".").lower()
+    if not host: return False
+    if host == "localhost" or host.endswith(_LOCAL_HOST_SUFFIXES):
+        return False
+    ip = None
+    try: ip = ipaddress.ip_address(host)
+    except ValueError: ip = _numeric_ipv4(host)
+    if ip is not None:
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return ip.is_global
+    return "." in host
+
 def normalize_attachments(attachments):
     """Material links [{url, description, expires_at}]; https only."""
     if attachments is None: return []
@@ -1541,8 +1592,9 @@ def normalize_attachments(attachments):
     for item in attachments:
         if not isinstance(item,dict): raise ValueError("attachment must be an object")
         url=str(item.get("url") or "").strip()
-        if not url.startswith("https://") or len(url)>2048 or any(c.isspace() for c in url):
-            raise ValueError("attachment url must be https")
+        if not url.startswith("https://") or len(url)>2048 or any(c.isspace() for c in url) \
+                or not _attachment_host_ok(url):
+            raise ValueError("attachment url must be https to a public host")
         desc=str(item.get("description") or item.get("note") or "")[:500]
         exp=item.get("expires_at")
         if exp is not None and not isinstance(exp,(int,float,str)): raise ValueError("attachment expires_at invalid")

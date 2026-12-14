@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.10
+- Low-severity fixes (Python+Worker): attachment URLs reject private/reserved/loopback/link-local/multicast IPs (including obfuscated numeric IPs and IPv4-mapped forms) and localhost-class hostnames, https public hosts only; supplement notes go through the credential scan (same as result, hub tokens included); registration email domains must contain a dot (IP literals exempt); /health no longer returns the version.
 ## v0.7.9
 - Added worker training handbook `docs/WORKER-TRAINING.md` (public training memory): authorization rule (lead-assigned task is already authorized, report registry info directly, stop only for irreversible actions, state exactly what material is missing), input_required usage rules, claim-execute-report loop, concurrency 5, attachments first, timeout reporting, email for urgent wake-ups only, three training scenarios with standard answers, lead grading and approve fallback, and a problem-becomes-update case library (mis-claim, input_required stall, missing attachments, concurrency 1, offline without wake-up, finished tasks crowding the list, stale notify once, authorization stall; symptom-root cause-rule); linked from both READMEs.
 ## v0.7.8

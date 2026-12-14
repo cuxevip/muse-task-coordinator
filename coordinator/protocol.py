@@ -837,6 +837,11 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             raise InvalidTransition("supplement requires input_required")
         note=str(msg.get("note") or msg.get("message") or "")[:2000]
         if not note: raise ValueError("supplement note required")
+        # Same credential scan as result/input_request: the note is
+        # stored, event-traced and pushed to the owner.
+        if contains_secret({"note": note}):
+            raise ResultRejected("supplement appears to contain a "
+                                 "credential; redact it before submission")
         req=dict(t.input_request or {})
         sup=list(req.get("supplements") or []); sup.append({"worker":worker,"note":note,"at":time.time()})
         req["supplements"]=sup[-20:]; t.input_request=req; t.updated_at=time.time()
