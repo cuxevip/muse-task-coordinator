@@ -322,7 +322,7 @@ const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.17";
+const VERSION = "0.7.18";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -1412,6 +1412,7 @@ function taskDict(t) {
     quarantined: !String(t.prompt || "").trim() &&
       !["done", "failed", "canceled"].includes(t.status),
     input_required_count: t.input_required_count || 0,
+    input_required_by: t.input_required_by || "",
     attachments: t.attachments || [],
     deadline_at: t.deadline_at || 0,
     overdue: !!t.deadline_at && now() > t.deadline_at &&
@@ -6220,6 +6221,8 @@ export class CoordinatorHub {
       } else if (body.type === "supplement") {
         if (t.status !== "input_required")
           return json({ error: "supplement requires input_required", status: t.status }, 409);
+        if (![t.input_required_by, t.assigned_worker, "owner"].includes(body.worker || ""))
+          return json({ error: "supplement only by the worker that raised input_required, the assigned worker, or owner", status: t.status }, 403);
         const note = String(body.note || body.message || "").slice(0,2000);
         if (!note) return json({ error: "supplement note required" }, 400);
         // Same credential scan as result/input_request (patterns +
@@ -6267,6 +6270,7 @@ export class CoordinatorHub {
         t._suppress_input_notify = repeat;
         t.status = "input_required";
         t.input_request = inputRequest;
+        t.input_required_by = body.worker || "";
         t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
         t.quota_yield_since = 0;
         // lease released while waiting

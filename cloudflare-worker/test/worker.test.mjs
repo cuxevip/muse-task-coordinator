@@ -7909,3 +7909,18 @@ test("quarantined flag and claim 204 Retry-After", async () => {
   assert.equal(r.status, 204);
   assert.equal(r.headers.get("retry-after"), "5");
 });
+
+test("supplement authz: other worker rejected, raiser allowed", async () => {
+  const h = hub();
+  const t = (await (await post(h, "/api/tasks", { title: "b", prompt: "p" })).json()).task;
+  const claim = await (await post(h, "/api/claim", { worker: "muse-4" })).json();
+  await post(h, "/api/message", { type: "input_required", task_id: t.id,
+    worker: "muse-4", claim_id: claim.task.claim_id,
+    input_request: { question: "?", by: "muse-2" } });
+  const bad = await post(h, "/api/message", { type: "supplement", task_id: t.id,
+    worker: "muse-2", note: "inject" });
+  assert.equal(bad.status, 403);
+  const good = await post(h, "/api/message", { type: "supplement", task_id: t.id,
+    worker: "muse-4", note: "催一下" });
+  assert.equal(good.status, 200);
+});

@@ -178,6 +178,7 @@ def _task_dict(t):
             "quarantined": not str(getattr(t, "prompt", "") or "").strip()
                 and t.status.value not in ("done", "failed", "canceled"),
             "input_required_count": getattr(t, "input_required_count", 0) or 0,
+            "input_required_by": getattr(t, "input_required_by", "") or "",
             "authorized": getattr(t, "approved_at", None) is not None
                 or not getattr(t, "created_by", "")
                 or getattr(t, "created_by", "") in ("owner", "shared", "anon"),
