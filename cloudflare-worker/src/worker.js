@@ -322,7 +322,7 @@ const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.1";
+const VERSION = "0.7.6";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -816,7 +816,7 @@ function quotaYieldReason(worker, task, workers, counts, identities) {
     const spec = identities ? identities[name] : null;
     const cap = Math.min(
       Math.max(1, Math.min(32,
-        Math.floor(Number(other.max_concurrency)) || 1)),
+        Math.floor(Number(other.max_concurrency)) || 5)),
       spec?.max_concurrency ?? Infinity);
     if ((counts.get(name) || 0) >= cap) continue;
     // The registered card is stored state: exact labels
@@ -874,7 +874,7 @@ function normalizeWorker(w) {
   delete w.quota_tier; delete w.dispatch_rank;  // derived, never stored
   // Legacy stored values: floor so a stored 1.5 can never admit a 2nd lease.
   w.max_concurrency = Math.max(1, Math.min(32,
-    Math.floor(Number(w.max_concurrency)) || 1));
+    Math.floor(Number(w.max_concurrency)) || 5));
   w.tasks_done = w.tasks_done || 0;
   w.tasks_failed = w.tasks_failed || 0;
   return w;
@@ -1210,8 +1210,12 @@ function taskDict(t) {
     required_capabilities: t.required_capabilities || [],
     assigned_worker: t.assigned_worker || "", target_worker: t.assigned_worker || "",
     attachments: t.attachments || [],
+    deadline_at: t.deadline_at || 0,
+    overdue: !!t.deadline_at && now() > t.deadline_at &&
+      !["done","failed","canceled"].includes(t.status),
+    urgent_offline: !!t.urgent_offline,
     pending_age_seconds: t.status==="pending" ? Math.max(0, Math.floor(now()-t.created_at)) : 0,
-    stale: (t.status==="pending" && (now()-t.created_at)>=900) || (t.status==="input_required" && (now()-(t.updated_at||t.created_at))>=900),
+    stale: (t.status==="pending" && (now()-t.created_at)>=600) || (t.status==="input_required" && (now()-(t.updated_at||t.created_at))>=600) || (!!t.deadline_at && now()>t.deadline_at && !["done","failed","canceled"].includes(t.status)) || (!!t.urgent_offline && t.status==="pending" && (now()-t.created_at)>=60),
     blocked_age_seconds: t.status==="input_required" ? Math.max(0,Math.floor(now()-(t.updated_at||t.created_at))) : 0,
     depends_on: t.depends_on || [] };
 }
@@ -1344,8 +1348,8 @@ function parseWorkerTokens(raw) {
       // sanitizes lone surrogates); the token above never does.
       caps = normalizeCaps(caps, true);
     }
-    const mc = spec.max_concurrency ?? null;
-    if (mc != null && (!Number.isInteger(mc) || mc < 1 || mc > 32))
+    const mc = spec.max_concurrency ?? 5;
+    if (!Number.isInteger(mc) || mc < 1 || mc > 32)
       return { identities: {}, configured: true, error: `worker ${name}: max_concurrency must be 1-32` };
     identities[name] = { token: spec.token, capabilities: caps, max_concurrency: mc };
   }
@@ -3385,6 +3389,7 @@ export class CoordinatorHub {
           w[f] = text;
         }
       if (maxConcurrency !== undefined) w.max_concurrency = maxConcurrency;
+      if (card.email != null) w.email = String(card.email).slice(0, 254);
       if (card.meta != null) w.meta = validateCardMeta(card.meta);
       if (card.metadata != null) w.metadata = validateCardMeta(card.metadata);
     }
@@ -3420,7 +3425,48 @@ export class CoordinatorHub {
   // leaves the task un-notified so a replay or the owner's retry
   // maintenance can recover it and archive keeps retaining it.
   // Notification failure never fails the result itself.
+  // Instant event push (v0.7.6): input_required / supplement /
+  // directed-task creation must not wait for a poll cycle.
+  // Best-effort on the same NOTIFY_WEBHOOK_URL; failure never
+  // fails the request that triggered it.
+  // Bark urgent push (v0.7.6): env BARK_KEY / BARK_URL only,
+  // never hard-coded; redacted title/body, no IPs/credentials.
+  async barkPush(title, bodyText) {
+    const key = this.env.BARK_KEY; if (!key) return false;
+    const base = (this.env.BARK_URL || "https://api.day.app").replace(/\/$/, "");
+    try {
+      const res = await fetch(base + "/push", { method: "POST",
+        redirect: "manual", signal: AbortSignal.timeout(5000),
+        headers: {"content-type":"application/json"},
+        body: JSON.stringify({ device_key: key,
+          title: sanitizeText(displayText(title)).slice(0, 200),
+          body: [...sanitizeText(displayText(bodyText || ""))]
+            .slice(0, 500).join(""), group: "muse-coordinator" }) });
+      try { await res?.body?.cancel(); } catch {}
+      return !!res && res.status >= 200 && res.status < 300;
+    } catch { return false; }
+  }
+  async notifyEvent(event, task, bodyText) {
+    if (["input_required","task_stale_urgent","task_failed"].includes(event))
+      await this.barkPush(task.title || event, bodyText || event);
+    const url = this.env.NOTIFY_WEBHOOK_URL; if (!url) return false;
+    try {
+      const res = await fetch(url, { method: "POST", redirect: "manual",
+        signal: AbortSignal.timeout(5000),
+        headers: {"content-type":"application/json"},
+        body: JSON.stringify({ event, task_id: task.id,
+          title: sanitizeText(displayText(task.title)),
+          worker: task.assigned_worker || task.claimed_by || "",
+          body: [...sanitizeText(displayText(bodyText || ""))]
+            .slice(0, 500).join("") }) });
+      try { await res?.body?.cancel(); } catch {}
+      return !!res && res.status >= 200 && res.status < 300;
+    } catch { return false; }
+  }
   async notify(task) {
+    if (task.status === "failed")
+      await this.barkPush(task.title || "task_failed",
+        displayText(task.error || "failed"));
     const url = this.env.NOTIFY_WEBHOOK_URL; if (!url) return false;
     try {
       const res = await fetch(url, { method: "POST", redirect: "manual",
@@ -4114,10 +4160,11 @@ export class CoordinatorHub {
       if (body.capabilities == null && body.caps == null)
         body.capabilities = [...ceiling];
     }
-    if (spec.max_concurrency != null) {
+    {
+      const cap = spec.max_concurrency ?? 5;
       const mc = body.max_concurrency;
       body.max_concurrency = Number.isInteger(mc)
-        ? Math.min(mc, spec.max_concurrency) : spec.max_concurrency;
+        ? Math.min(mc, cap) : cap;
     }
     return null;
   }
@@ -4342,11 +4389,88 @@ export class CoordinatorHub {
           .includes(url.pathname) && !readPage)
       return json({ error: "limit/offset must be unsigned " +
         "integers (limit >= 1)" }, 400);
+    if (req.method === "GET" && url.pathname.startsWith("/api/tasks/")) {
+      // One task by id, active or archived (history lookup;
+      // the event log stays replayable via /api/events?task_id=).
+      const id = decodeURIComponent(url.pathname.slice("/api/tasks/".length));
+      let t = tasks.find(x => x.id === id);
+      let archived = false;
+      if (!t && typeof this.state.storage.get === "function") {
+        t = await this.state.storage.get(archivedTaskKey(id));
+        archived = !!t;
+      }
+      if (!t) return json({ error: "task not found" }, 404);
+      await this.hydratePayload(t);
+      return json({ task: taskDict(t), archived });
+    }
     if (req.method === "GET" && url.pathname === "/api/tasks") {
-      let listTasks = tasks;
+      // Default list is the active column only: terminal tasks
+      // leave it. ?include_terminal=1 lists them in place;
+      // ?archived=1 lists terminal + archived records.
+      // Deadline sweep + urgent-offline early stale + stale
+      // notify once (webhook event; Bark when urgent). Email
+      // stale notice runs on the Python hub (SMTP); Worker
+      // emits the same event for a mail relay webhook.
+      {
+        const workersNow = await this.loadWorkers();
+        const online = new Set(Object.values(workersNow)
+          .filter(w => now() - w.last_seen <= 120).map(w => w.name));
+        let dirty = false;
+        for (const t of tasks) {
+          if (t.status === "pending" && t.deadline_at &&
+              now() > t.deadline_at && t.deadline_action === "fail") {
+            t.status = "failed"; t.error = "deadline exceeded";
+            t.finished_at = now(); dirty = true;
+          }
+          t.urgent_offline = t.status === "pending" &&
+            (t.priority || 0) >= 900 && !!t.assigned_worker &&
+            !online.has(t.assigned_worker);
+          const stale = (t.urgent_offline && now() - t.created_at >= 60) ||
+            (t.status === "pending" && now() - t.created_at >= (Number(this.env.STALE_AFTER_SECONDS) || 600)) ||
+            (t.status === "input_required" &&
+              now() - (t.updated_at || t.created_at) >= (Number(this.env.STALE_AFTER_SECONDS) || 600)) ||
+            (!!t.deadline_at && now() > t.deadline_at &&
+              !["done","failed","canceled"].includes(t.status));
+          if (stale && !t.stale_notified) {
+            t.stale_notified = true; dirty = true;
+            await this.notifyEvent(
+              t.urgent_offline || t.status === "input_required"
+                ? "task_stale_urgent" : "task_stale",
+              t, "stale task, no claim / blocked");
+            // Wake the worker(s) by mail relay: directed task
+            // wakes its worker, undirected wakes every
+            // registered worker with an email (no token sent).
+            const book = (() => { try {
+              return JSON.parse(this.env.WORKER_EMAILS || "{}");
+            } catch { return {}; } })();
+            const targets = t.assigned_worker
+              ? [t.assigned_worker] : Object.keys(workersNow);
+            for (const name of targets) {
+              const em = workersNow[name]?.email || book[name] || "";
+              if (em) await this.notifyEvent("task_stale_wake", t,
+                `wake ${name} <${em}> to claim from the coordinator hub`);
+            }
+          }
+        }
+        if (dirty) await this.saveTasksAndEvents(tasks, events, {});
+      }
+      const TERMINAL = ["done", "failed", "canceled"];
+      let listTasks;
+      if (["1","true"].includes(url.searchParams.get("archived") || "")) {
+        listTasks = tasks.filter(x => TERMINAL.includes(x.status));
+        if (typeof this.state.storage.list === "function") {
+          const recs = await this.state.storage.list({ prefix: "archived:" });
+          for (const [, rec] of recs) if (rec && rec.id) listTasks.push(rec);
+        }
+      } else if (["1","true"].includes(
+          url.searchParams.get("include_terminal") || "")) {
+        listTasks = tasks;
+      } else {
+        listTasks = tasks.filter(x => !TERMINAL.includes(x.status));
+      }
       if (["1","true"].includes(url.searchParams.get("stale") || "")) {
-        const thr = Number(url.searchParams.get("stale_after_seconds") || 900);
-        listTasks = tasks.filter(x => (x.status === "pending" && (now()-x.created_at) >= thr) || (x.status === "input_required" && (now()-(x.updated_at||x.created_at)) >= thr));
+        const thr = Number(url.searchParams.get("stale_after_seconds") || this.env.STALE_AFTER_SECONDS || 600);
+        listTasks = listTasks.filter(x => (x.status === "pending" && (now()-x.created_at) >= thr) || (x.status === "input_required" && (now()-(x.updated_at||x.created_at)) >= thr));
       }
       const page = await this.renderBudgetedPage(listTasks, readPage,
         t => JSON.stringify(taskDict(t)));
@@ -4411,7 +4535,9 @@ export class CoordinatorHub {
           ? `<a href="${esc(a.url)}">${esc(a.name)}</a>` : esc(a.name)).join(" ");
       // Same byte-budgeted page as the JSON reads, rendered and
       // released batch by batch.
-      const page = await this.renderBudgetedPage(tasks, readPage,
+      const page = await this.renderBudgetedPage(
+        tasks.filter(x => !["done","failed","canceled"].includes(x.status)),
+        readPage,
         t => ({ row: `<tr><td>${esc(t.title)}</td><td>${esc(t.status)}</td>` +
                 `<td>${esc(t.claimed_by)}</td><td>${esc(displayText(t.result || effectiveError(t) || "").slice(0, 120))} ${art(t)}</td></tr>`,
                 md: markdownTaskLines(t).join("\n") }));
@@ -4668,7 +4794,13 @@ export class CoordinatorHub {
         idempotency_key: key, artifacts,
         required_capabilities: normalizeCaps(
           body.required_capabilities ?? body.caps),
-        assigned_worker: body.assigned_worker || "", attachments };
+        assigned_worker: body.assigned_worker || body.target_worker || "", attachments,
+        deadline_at: (typeof body.deadline_at === "number" && body.deadline_at)
+          ? body.deadline_at
+          : (typeof body.deadline_seconds === "number" && body.deadline_seconds)
+            ? ts + body.deadline_seconds : 0,
+        deadline_action: body.deadline_action === "fail" ? "fail" : "",
+        stale_notified: false };
       tasks.push(t);
       this.record(events, "task_created", t.id, "",
         { title: t.title, priority: t.priority, depends_on: t.depends_on, role: t.role });
@@ -4676,6 +4808,9 @@ export class CoordinatorHub {
       // (and every existing non-terminal task's) must stay free.
       await this.saveTasksAndEvents(tasks, events, {}, [], null,
                                     "reserve");
+      if (t.assigned_worker)
+        await this.notifyEvent("task_assigned", t,
+          `directed task for ${t.assigned_worker}`);
       return json({ ...envelope(t), deduplicated: false,
                     archived: false }, 201);
     }
@@ -4738,6 +4873,22 @@ export class CoordinatorHub {
       if (activeCount(tasks, worker) >= effectiveMaxConcurrency) {
         await this.saveEvents(events, { workers });
         return new Response(null, { status: 204, headers: { "X-Blocked-Input-Required": String(tasks.filter(x=>x.status==="input_required").length) } });  // concurrency full
+      }
+      // Long poll (v0.7.6): wait up to 55s for a claimable
+      // task instead of a 5-minute poll cycle. Reload the task
+      // list while waiting; a directed task for this worker
+      // (or any ready task) ends the wait immediately.
+      const waitSec = typeof body.wait === "number"
+        ? Math.min(55, Math.max(0, body.wait)) : 0;
+      if (waitSec > 0) {
+        const deadline = Date.now() + waitSec * 1000;
+        const claimable = () => ready(tasks, capsSet).some(
+          x => !x.assigned_worker || x.assigned_worker === worker);
+        while (!claimable() && Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 500));
+          const fresh = await this.load();
+          tasks.length = 0; tasks.push(...fresh);
+        }
       }
       const allWorkers = workers;
       // One running-count tally for the whole claim scan, and
@@ -5591,6 +5742,12 @@ export class CoordinatorHub {
           (t.status === "done" || t.status === "failed") &&
           (!deduplicated || notificationResend))
         await this.notifyOnce(t);
+      if (body.type === "input_required" && t.status === "input_required")
+        await this.notifyEvent("input_required", t,
+          displayText(t.input_request));
+      if (body.type === "supplement")
+        await this.notifyEvent("input_supplement", t,
+          String(body.note || body.message || ""));
       const out = { ok: true, deduplicated, status: t.status };
       // claim_id follows THIS request's authorization, not the
       // task's current holder: a refused direct claim (ceiling,

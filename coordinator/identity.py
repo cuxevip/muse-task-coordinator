@@ -22,6 +22,7 @@ WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PLACEHOLDERS = {"change-me", "changeme", "replace-me", "your-token",
                 "your_token", "example-token", "placeholder"}
 MIN_TOKEN_LEN = 32
+DEFAULT_MAX_CONCURRENCY = 5  # owner-set: five task lines per worker
 
 
 def valid_worker_name(name):
@@ -42,7 +43,7 @@ def check_token_strength(name, value):
 
 def parse_worker_tokens(raw):
     """Parse COORDINATOR_WORKER_TOKENS -> {name: {token, capabilities|None,
-    max_concurrency|None}}. Accepts a JSON string or an already-parsed
+    max_concurrency}} (default 5 when omitted). Accepts a JSON string or an already-parsed
     dict (tests / embedding). Raises ValueError on any malformed entry:
     a half-parsed identity map must never silently degrade to shared
     access. Duplicate tokens across workers (or a token reused as the
@@ -90,8 +91,8 @@ def parse_worker_tokens(raw):
             # the lone-surrogate rule to the parsed ceiling.
             caps = list(dict.fromkeys(
                 str(c).strip() for c in caps if str(c).strip()))
-        mc = spec.get("max_concurrency")
-        if mc is not None and (type(mc) is not int or not 1 <= mc <= 32):
+        mc = spec.get("max_concurrency", DEFAULT_MAX_CONCURRENCY)
+        if type(mc) is not int or not 1 <= mc <= 32:
             raise ValueError(f"worker {name}: max_concurrency must be 1-32")
         out[name] = {"token": token, "capabilities": caps,
                      "max_concurrency": mc}

@@ -589,7 +589,7 @@ def _quota_fields(percent, resets_at):
     return fields
 
 def register_worker(hub, token, worker, capabilities=None, tools=None,
-                    model_tier="unknown", cost_level="unknown", max_concurrency=1,
+                    model_tier="unknown", cost_level="unknown", max_concurrency=5,
                     allow_http=False, weekly_free_quota_percent=None,
                     weekly_free_quota_resets_at=None):
     """Register the worker capability card; returns (status, body)."""
@@ -707,7 +707,7 @@ def main():
                     help="capability card: model tier label, e.g. high/standard")
     ap.add_argument("--cost-level", default="unknown",
                     help="capability card: cost level label, e.g. free/low")
-    ap.add_argument("--max-concurrency", type=_concurrency, default=1,
+    ap.add_argument("--max-concurrency", type=_concurrency, default=5,
                     help="capability card: max simultaneous tasks, 1-32")
     ap.add_argument("--weekly-free-quota-percent", type=_quota_percent,
                     default=None,

@@ -339,7 +339,7 @@ def pick_fair(ready, running_by_key, *, key_of, limit_per_key=1):
 
 
 def managed_agent_card(name, description, *, capabilities=(), tools=(),
-                       model_tier="", cost_level="", max_concurrency=1,
+                       model_tier="", cost_level="", max_concurrency=5,
                        provide_run_summary=True):
     """smolagents ManagedAgent: register payload plus the manager-facing
     description, so the main Muse routes by declared competence instead

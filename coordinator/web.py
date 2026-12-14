@@ -129,6 +129,13 @@ TEMPLATES = {
     ],
 }
 
+def _stale_after():
+    """Stale threshold seconds (owner rule: poll 5min, unclaimed
+    10min = stale). Env STALE_AFTER_SECONDS, default 600."""
+    import os
+    try: return max(1, int(os.environ.get("STALE_AFTER_SECONDS", "600")))
+    except Exception: return 600
+
 def _task_dict(t):
     # Sanitized output: read routes ship the same U+FFFD-normalized
     # text the envelope does, never an unencodable lone surrogate.
@@ -149,7 +156,9 @@ def _task_dict(t):
             "target_worker": getattr(t, "assigned_worker", "") or "",
             "attachments": list(getattr(t, "attachments", []) or []),
             "pending_age_seconds": max(0, int(__import__("time").time()-t.created_at)) if t.status.value=="pending" else 0,
-            "stale": (t.status.value=="pending" and (__import__("time").time()-t.created_at)>=900) or (t.status.value=="input_required" and (__import__("time").time()-getattr(t,"updated_at",t.created_at))>=900),
+            "stale": (t.status.value=="pending" and (__import__("time").time()-t.created_at)>=_stale_after()) or (t.status.value=="input_required" and (__import__("time").time()-getattr(t,"updated_at",t.created_at))>=_stale_after()),
+            "deadline_at": getattr(t,"deadline_at",0) or 0,
+            "overdue": bool(getattr(t,"deadline_at",0)) and __import__("time").time()>t.deadline_at and t.status.value not in ("done","failed","canceled"),
             "blocked_age_seconds": max(0,int(__import__("time").time()-getattr(t,"updated_at",t.created_at))) if t.status.value=="input_required" else 0,
             "depends_on": list(t.depends_on),
             "artifacts": list(getattr(t, "artifacts", []) or []),
@@ -190,6 +199,19 @@ def _task_dict(t):
 
 RATE_LIMIT_PER_MIN = 1200       # per principal+IP; worker poll is ~12/min
 RATE_LIMIT_CREATE_PER_MIN = 600  # task creation, per principal+IP
+
+def _notify_event(notifier, event, task, body_text=""):
+    """Instant push for input_required/supplement/directed create
+    (v0.7.6): same channels as terminal notify, event-typed.
+    Best-effort; never fails the triggering request."""
+    if not notifier or task is None:
+        return
+    try:
+        notifier.notify(getattr(task, "title", "") or event,
+                        str(body_text or "")[:500],
+                        event=event, task_id=getattr(task, "id", ""))
+    except Exception:
+        pass
 
 def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=300, allow_no_auth=False,
                  owner_token="", worker_tokens=None):
@@ -413,7 +435,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     # never silently replaced by the ceiling/card.
                     body["capabilities"] = declared
                 body.pop("caps", None)
-            cap_mc = spec.get("max_concurrency")
+            cap_mc = spec.get("max_concurrency", 5)
             if cap_mc is not None:
                 mc = body.get("max_concurrency")
                 body["max_concurrency"] = cap_mc if type(mc) is not int \
@@ -442,13 +464,78 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if path == "/api/workers":
                 self._send(200, dumps_js_json({"workers": queue.workers()}, ensure_ascii=False))
             elif path == "/api/tasks":
-                _dicts=[_task_dict(t) for t in queue.all()]
+                # Default list is the active column only: terminal
+                # (done/failed/canceled) tasks leave it so finished
+                # work never occupies the board. History is kept:
+                # ?include_terminal=1 lists them in place,
+                # ?archived=1 lists terminal + archived records,
+                # GET /api/tasks/{id} fetches one by id, and the
+                # append-only event log stays replayable via
+                # GET /api/events?task_id=.
                 _qs={k:v[0] for k,v in parse_qs(parsed.query,keep_blank_values=True).items()}
+                _term=("done","failed","canceled")
+                if _qs.get("archived") in ("1","true"):
+                    _src=[t for t in queue.all()
+                          if t.status.value in _term]+queue.archived()
+                elif _qs.get("include_terminal") in ("1","true"):
+                    _src=queue.all()
+                else:
+                    _src=[t for t in queue.all()
+                          if t.status.value not in _term]
+                # Deadline sweep + urgent-offline early stale +
+                # stale notify once (email always, Bark via the
+                # notifier channels when urgent).
+                _now=__import__("time").time()
+                _online={w["name"] for w in queue.workers() if w.get("online")}
+                for _t in queue.all():
+                    if _t.status.value=="pending" and getattr(_t,"deadline_at",0) \
+                            and _now>_t.deadline_at \
+                            and getattr(_t,"deadline_action","")=="fail":
+                        _t.status=type(_t.status).FAILED
+                        _t.error="deadline exceeded"; _t.finished_at=_now
+                    _urgent=_t.status.value=="pending" and _t.priority>=900 \
+                        and (_now-_t.created_at)>=60 and getattr(_t,"assigned_worker","") \
+                        and _t.assigned_worker not in _online
+                    _stale=_urgent or (_t.status.value=="pending" and (_now-_t.created_at)>=_stale_after()) \
+                        or (_t.status.value=="input_required" and (_now-getattr(_t,"updated_at",_t.created_at))>=_stale_after()) \
+                        or (getattr(_t,"deadline_at",0) and _now>_t.deadline_at and _t.status.value not in ("done","failed","canceled"))
+                    if _stale and not getattr(_t,"stale_notified",False):
+                        _t.stale_notified=True
+                        try:
+                            from .notify import send_stale_email
+                            _cards={w["name"]:w for w in queue.workers()}
+                            if getattr(_t,"assigned_worker",""):
+                                _targets=[_t.assigned_worker]
+                            else:
+                                _targets=list(_cards)
+                            for _name in _targets:
+                                _em=(_cards.get(_name) or {}).get("email","")
+                                send_stale_email(_t, to=_em or None)
+                        except Exception: pass
+                        if _urgent or _t.status.value=="input_required":
+                            _notify_event(notifier,"task_stale_urgent",_t,
+                                          "urgent task stale / target offline")
+                persist()
+                _dicts=[_task_dict(t) for t in _src]
+                for _d,_t in zip(_dicts,_src):
+                    _d["urgent_offline"]=bool(_t.status.value=="pending" and _t.priority>=900 and getattr(_t,"assigned_worker","") and _t.assigned_worker not in _online)
+                    if _d["urgent_offline"] and _d.get("pending_age_seconds",0)>=60:
+                        _d["stale"]=True
+                    if _d.get("overdue"): _d["stale"]=True
                 if _qs.get("stale") in ("1","true"):
-                    _thr=int(_qs.get("stale_after_seconds") or 900)
-                    _dicts=[d for d in _dicts if (d.get("status")=="pending" and d.get("pending_age_seconds",0)>=_thr) or (d.get("status")=="input_required" and d.get("blocked_age_seconds",0)>=_thr)]
+                    _thr=int(_qs.get("stale_after_seconds") or _stale_after())
+                    _dicts=[d for d in _dicts if d.get("stale") or (d.get("status")=="pending" and d.get("pending_age_seconds",0)>=_thr) or (d.get("status")=="input_required" and d.get("blocked_age_seconds",0)>=_thr)]
                     for d in _dicts: d["stale"]=True
                 self._send(200, dumps_js_json({"counts": queue.counts(), "tasks": _dicts}))
+            elif path.startswith("/api/tasks/"):
+                _t=queue.get(path.rsplit("/",1)[-1])
+                if _t is None:
+                    self._send(404, '{"error":"task not found"}')
+                else:
+                    self._send(200, dumps_js_json(
+                        {"task": _task_dict(_t),
+                         "archived": queue.get_archived(_t.id) is not None},
+                        ensure_ascii=False))
             elif path == "/api/templates":
                 self._send(200, dumps_js_json(TEMPLATES, ensure_ascii=False))
             elif path == "/api/summary":
@@ -488,7 +575,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 rows = "".join(f"<tr><td>{html.escape(t.title)}</td><td>{t.status.value}</td>"
                                f"<td>{html.escape(t.claimed_by)}</td>"
                                f"<td>{html.escape(result_text(t))} {art(t)}</td></tr>"
-                               for t in queue.all())
+                               for t in queue.all() if t.status.value not in ("done","failed","canceled"))
                 evs = "\n".join(f"#{e['seq']} {e['type']} task={e['task_id']} worker={e['worker']}"
                                 for e in queue.events(limit=30))
                 self._send(200, normalize_lone_surrogates(
@@ -598,7 +685,7 @@ async function exportMarkdown() {{
                         body.get("meta", body.get("metadata")),
                         tools=body.get("tools"), model_tier=body.get("model_tier"),
                         cost_level=body.get("cost_level"),
-                        max_concurrency=body.get("max_concurrency"),
+                        max_concurrency=body.get("max_concurrency"), email=body.get("email"),
                         weekly_free_quota_percent=body.get(
                             "weekly_free_quota_percent"),
                         weekly_free_quota_resets_at=body.get(
@@ -660,13 +747,16 @@ async function exportMarkdown() {{
                                       budget=body.get("budget"),
                                       task_ledger=body.get("task_ledger"),
                                       progress_ledger=body.get("progress_ledger"),
-                                      assigned_worker=body.get("assigned_worker", ""), target_worker=body.get("target_worker"), attachments=body.get("attachments"),
+                                      assigned_worker=body.get("assigned_worker", ""), target_worker=body.get("target_worker"), attachments=body.get("attachments"), deadline_at=body.get("deadline_at",0), deadline_seconds=body.get("deadline_seconds"), deadline_action=body.get("deadline_action",""),
                                       created_by=creator)
                         dedup = t.id in before_ids
                 except (ValueError, TypeError) as e:
                     code = 429 if "quota" in str(e) else 400
                     return self._send(code, dumps_js_json({"error": str(e)}))
                 persist()
+                if not dedup and getattr(t, "assigned_worker", ""):
+                    _notify_event(notifier, "task_assigned", t,
+                                  f"directed task for {t.assigned_worker}")
                 env = task_envelope(t); env["deduplicated"] = dedup
                 env["archived"] = queue.get_archived(t.id) is not None
                 # The claim nonce belongs only to the claiming worker;
@@ -735,10 +825,22 @@ async function exportMarkdown() {{
                 # UpstreamTooLarge raise, with those tasks still
                 # pending and no claim_id minted (structured 413,
                 # never a saved lease the client cannot receive).
+                # Long poll (v0.7.6): wait up to 55s for a task
+                # instead of forcing a 5-minute poll cycle.
+                _wait = body.get("wait")
+                _wait = min(55, max(0, _wait)) \
+                    if type(_wait) in (int, float) else 0
+                _deadline = __import__("time").time() + _wait
                 try:
                     t = queue.claim_next(worker, caps,
                                          max_concurrency=requested_mc,
                                          identity_limits=yield_identities)
+                    while t is None and __import__("time").time() < _deadline:
+                        __import__("time").sleep(0.5)
+                        queue.reap_stale(heartbeat_timeout)
+                        t = queue.claim_next(
+                            worker, caps, max_concurrency=requested_mc,
+                            identity_limits=yield_identities)
                 except UpstreamTooLarge as e:
                     persist()  # rejection event / card, never a lease
                     return self._send(413, upstream_too_large_body(e))
@@ -940,6 +1042,14 @@ async function exportMarkdown() {{
                 t, dedup, snap = (outcome["task"], outcome["deduplicated"],
                                   outcome["snapshot"])
                 persist()
+                if t and body.get("type") == "input_required" \
+                        and t.status.value == "input_required":
+                    _notify_event(notifier, "input_required", t,
+                                  str(getattr(t, "input_request", "") or ""))
+                if t and body.get("type") == "supplement":
+                    _notify_event(notifier, "input_supplement", t,
+                                  str(body.get("note")
+                                      or body.get("message") or ""))
                 # Notify from the snapshot taken under the queue lock when
                 # THIS message applied -- never the live task, whose state
                 # a concurrent re-claim may already have moved on. A
