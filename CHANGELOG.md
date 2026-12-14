@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.14
+- 学同类项目（Gas Town/Beads 定向指派与身份、Temporal/Celery 命名队列路由、HITL 审批随任务下发，只学方法）：`assignee` 别名正式识别；未知 `*_worker` 路由字段建任务直接 400 报错、不再静默忽略（误领根源类）；信封与任务列表回显 `designated_worker` 与 `authorized`/`approved_at`——派活即授权、主人批准状态随信封下发，领取者不用再卡授权确认。Worker 测试 155/155，Python 278/278。
 ## v0.7.13
 - 修定向任务误领根源（Python/Worker 双端）：`designated_worker` 作为第三种定向字段被正式识别（此前被忽略，任务变成任何人可领）；旧式 `required_capabilities=["worker:<name>"]` 建任务时折叠为 `assigned_worker` 硬路由，冲突（多名/与 assigned 不一致/非法名）建任务直接 400 不占幂等键。领取拦截按指定人判定（claim_next 跳过、直领拒绝），不再依赖能力标签——身份天花板此前剥离 `worker:*` 声明使被指定人领不到、未被钳制者反而能误领；现天花板保留 `worker:<本人>`、剥离 `worker:<他人>`，注册卡保留本人路由标签。Worker 测试 154/154，Python 277/277。
 ## v0.7.12

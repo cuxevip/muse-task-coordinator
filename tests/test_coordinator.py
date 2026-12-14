@@ -10050,3 +10050,12 @@ class TestDesignatedWorkerRouting(unittest.TestCase):
         with self.assertRaises(ValueError):
             q.add("x", "p", assigned_worker="muse-2",
                   designated_worker="muse-4")
+
+class TestAssigneeAlias(unittest.TestCase):
+    def test_assignee_routes(self):
+        q = TaskQueue()
+        t = q.add("a", "p", assignee="muse-4")
+        self.assertEqual(t.assigned_worker, "muse-4")
+        self.assertIsNone(q.claim_next("muse-2"))
+        with self.assertRaises(ValueError):
+            q.add("x", "p", assigned_worker="muse-2", assignee="muse-4")

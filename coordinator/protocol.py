@@ -23,7 +23,7 @@ from .queue import (Task, TaskStatus, MAX_RETRIES, MAX_WORKERS,
                     UpstreamTooLarge, upstream_result_entry,
                     check_upstream_envelope_size, has_lone_surrogate,
                     validate_idempotency_key, _metered_json_bytes,
-                    normalize_lone_surrogates, sanitize_text_value,
+                    normalize_lone_surrogates, sanitize_text_value, designated_worker,
                     normalize_json_value, normalize_js_number,
                     dumps_js_json, _deepcopy_value,
                     _ceiling_bound_capabilities)
@@ -312,7 +312,13 @@ def task_envelope(task, queue=None):
         "depends_on": list(task.depends_on), "created_at": task.created_at,
         "context": getattr(task, "context", ""), "priority": getattr(task, "priority", 0),
         "required_capabilities": list(getattr(task, "required_capabilities", []) or []),
-        "assigned_worker": getattr(task, "assigned_worker", "") or "", "target_worker": getattr(task, "assigned_worker", "") or "", "attachments": list(getattr(task, "attachments", []) or []),
+        "assigned_worker": getattr(task, "assigned_worker", "") or "", "target_worker": getattr(task, "assigned_worker", "") or "",
+        "designated_worker": designated_worker(task) or "",
+        "authorized": getattr(task, "approved_at", None) is not None
+            or not getattr(task, "created_by", "")
+            or getattr(task, "created_by", "") in ("owner", "shared", "anon"),
+        "approved_at": getattr(task, "approved_at", None),
+        "attachments": list(getattr(task, "attachments", []) or []),
         "artifacts": list(getattr(task, "artifacts", []) or []),
         "status": task.status.value,
         "role": getattr(task, "role", "general"),
