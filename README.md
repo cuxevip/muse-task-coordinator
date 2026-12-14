@@ -9,7 +9,7 @@
 [![讨论评论](https://img.shields.io/github/discussions/jimu2000/muse-task-coordinator?label=%E8%AE%A8%E8%AE%BA%E8%AF%84%E8%AE%BA&color=purple)](https://github.com/jimu2000/muse-task-coordinator/discussions)
 [![最后提交](https://img.shields.io/github/last-commit/jimu2000/muse-task-coordinator?label=%E6%9C%80%E5%90%8E%E6%8F%90%E4%BA%A4)](https://github.com/jimu2000/muse-task-coordinator/commits/main)
 
-当前版本 v0.7.6 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md) · [多 Muse 聚合教程](docs/MULTI-MUSE.md) · [编排模式](docs/PATTERNS.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions) · 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
+当前版本 v0.7.7 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md) · [多 Muse 聚合教程](docs/MULTI-MUSE.md) · [编排模式](docs/PATTERNS.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions) · 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
 多 Muse 任务自动化分发与共同协作：任务队列 + 并行子代理 + 协作协议 + Web 看板。
 
@@ -85,3 +85,11 @@ python3 -m unittest discover -s tests
 ## 🤝 友情链接
 
 - [LINUX DO](https://linux.do/) — 新的理想型社区，本项目认可并链接 LINUX DO 社区。
+
+## 唤醒链配置（Bark / 邮件，公开版填自己的）
+全部走环境变量/Secret，不写死任何 Key/邮箱/域名；未配置时优雅降级、不报错，stale 通知不置位、配置好后自动重试。
+1. Bark（急事推送）：`wrangler secret put BARK_KEY`（你的 Bark device key）；可选 `BARK_URL`（自建 Bark 服务器）、`BARK_ENC_KEY`（32 字符，设了走 AES-256-CBC 加密推送）。
+2. 邮件唤醒：Python hub 配 `SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASS/SMTP_FROM`；Worker 端配 `NOTIFY_WEBHOOK_URL` 指向你的邮件中继（接 `task_stale_wake` 事件真发邮件）。
+3. 通讯录：`WORKER_EMAILS='{"worker-name":"you@example.com"}'`（示例占位，换成自己的；没邮箱的 worker 跳过）。
+4. 超时阈值：`STALE_AFTER_SECONDS=600`（默认 10 分钟没领算超时）。
+📺 YouTube 视频教程：https://www.youtube.com/@FreeCloudLab

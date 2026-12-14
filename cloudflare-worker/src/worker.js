@@ -322,7 +322,7 @@ const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.6";
+const VERSION = "0.7.7";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -3435,21 +3435,43 @@ export class CoordinatorHub {
     const key = this.env.BARK_KEY; if (!key) return false;
     const base = (this.env.BARK_URL || "https://api.day.app").replace(/\/$/, "");
     try {
+      // Optional AES-256-CBC encrypted Bark (v0.7.7): set
+      // BARK_ENC_KEY (32 chars) and the payload ships as
+      // ciphertext+iv, never plaintext. Unset = plain push.
+      // All values come from env/secrets; nothing hard-coded,
+      // so the public build works with the user's own keys.
+      let payload = { device_key: key,
+          title: sanitizeText(displayText(title)).slice(0, 200),
+          body: [...sanitizeText(displayText(bodyText || ""))]
+            .slice(0, 500).join(""), group: "muse-coordinator" };
+      const encKey = this.env.BARK_ENC_KEY || "";
+      if (encKey.length === 32 && globalThis.crypto?.subtle) {
+        const ivChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        const rnd = new Uint8Array(16); crypto.getRandomValues(rnd);
+        const iv = [...rnd].map(b => ivChars[b % ivChars.length]).join("");
+        const ck = await crypto.subtle.importKey("raw",
+          new TextEncoder().encode(encKey), "AES-CBC", false, ["encrypt"]);
+        const ct = await crypto.subtle.encrypt(
+          { name: "AES-CBC", iv: new TextEncoder().encode(iv) }, ck,
+          new TextEncoder().encode(JSON.stringify(
+            { title: payload.title, body: payload.body,
+              level: "active", group: "muse-coordinator" })));
+        payload = { device_key: key, iv,
+          ciphertext: btoa(String.fromCharCode(...new Uint8Array(ct))) };
+      }
       const res = await fetch(base + "/push", { method: "POST",
         redirect: "manual", signal: AbortSignal.timeout(5000),
         headers: {"content-type":"application/json"},
-        body: JSON.stringify({ device_key: key,
-          title: sanitizeText(displayText(title)).slice(0, 200),
-          body: [...sanitizeText(displayText(bodyText || ""))]
-            .slice(0, 500).join(""), group: "muse-coordinator" }) });
+        body: JSON.stringify(payload) });
       try { await res?.body?.cancel(); } catch {}
       return !!res && res.status >= 200 && res.status < 300;
     } catch { return false; }
   }
   async notifyEvent(event, task, bodyText) {
+    let barkOk = false;
     if (["input_required","task_stale_urgent","task_failed"].includes(event))
-      await this.barkPush(task.title || event, bodyText || event);
-    const url = this.env.NOTIFY_WEBHOOK_URL; if (!url) return false;
+      barkOk = await this.barkPush(task.title || event, bodyText || event);
+    const url = this.env.NOTIFY_WEBHOOK_URL; if (!url) return barkOk;
     try {
       const res = await fetch(url, { method: "POST", redirect: "manual",
         signal: AbortSignal.timeout(5000),
@@ -3460,8 +3482,8 @@ export class CoordinatorHub {
           body: [...sanitizeText(displayText(bodyText || ""))]
             .slice(0, 500).join("") }) });
       try { await res?.body?.cancel(); } catch {}
-      return !!res && res.status >= 200 && res.status < 300;
-    } catch { return false; }
+      return barkOk || (!!res && res.status >= 200 && res.status < 300);
+    } catch { return barkOk; }
   }
   async notify(task) {
     if (task.status === "failed")
@@ -4431,9 +4453,14 @@ export class CoordinatorHub {
               now() - (t.updated_at || t.created_at) >= (Number(this.env.STALE_AFTER_SECONDS) || 600)) ||
             (!!t.deadline_at && now() > t.deadline_at &&
               !["done","failed","canceled"].includes(t.status));
-          if (stale && !t.stale_notified) {
-            t.stale_notified = true; dirty = true;
-            await this.notifyEvent(
+          if (stale && !t.stale_notified &&
+              now() - (t.stale_notify_last_attempt || 0) >= 60) {
+            // v0.7.7: do not burn the one shot before delivery.
+            // Mark notified only when a channel confirms; an
+            // unconfigured/failed channel leaves it retryable
+            // (throttled to one attempt per minute).
+            t.stale_notify_last_attempt = now(); dirty = true;
+            let delivered = await this.notifyEvent(
               t.urgent_offline || t.status === "input_required"
                 ? "task_stale_urgent" : "task_stale",
               t, "stale task, no claim / blocked");
@@ -4447,9 +4474,10 @@ export class CoordinatorHub {
               ? [t.assigned_worker] : Object.keys(workersNow);
             for (const name of targets) {
               const em = workersNow[name]?.email || book[name] || "";
-              if (em) await this.notifyEvent("task_stale_wake", t,
-                `wake ${name} <${em}> to claim from the coordinator hub`);
+              if (em) delivered = (await this.notifyEvent("task_stale_wake", t,
+                `wake ${name} <${em}> to claim from the coordinator hub`)) || delivered;
             }
+            if (delivered) t.stale_notified = true;
           }
         }
         if (dirty) await this.saveTasksAndEvents(tasks, events, {});

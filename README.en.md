@@ -9,7 +9,7 @@
 [![Discussions](https://img.shields.io/github/discussions/jimu2000/muse-task-coordinator?label=discussions&color=purple)](https://github.com/jimu2000/muse-task-coordinator/discussions)
 [![Last commit](https://img.shields.io/github/last-commit/jimu2000/muse-task-coordinator?label=last%20commit)](https://github.com/jimu2000/muse-task-coordinator/commits/main)
 
-Current version v0.7.6 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Deploy prompts for Muse](docs/DEPLOY-PROMPT.en.md) · [Multi-Muse guide](docs/MULTI-CLAUDE.en.md) · [Patterns](docs/PATTERNS.en.md) · [Examples](docs/EXAMPLES.md) · [Discussions](https://github.com/jimu2000/muse-task-coordinator/discussions) · Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
+Current version v0.7.7 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Deploy prompts for Muse](docs/DEPLOY-PROMPT.en.md) · [Multi-Muse guide](docs/MULTI-CLAUDE.en.md) · [Patterns](docs/PATTERNS.en.md) · [Examples](docs/EXAMPLES.md) · [Discussions](https://github.com/jimu2000/muse-task-coordinator/discussions) · Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
 Automated multi-Muse task dispatch and collaboration: queue + parallel sub-agents + protocol + web board.
 
@@ -74,3 +74,11 @@ Priority claiming, collaborator registry with online status, heartbeat requeue (
 - [x] Docs & deployment: API/architecture/deployment/examples, SOP templates, Docker Compose, SQLite backup script
 - [x] Role/acceptance/budget fields, result guardrails, `input_required`/`canceled`, dual ledgers, capability cards, stall detection
 - [ ] Multi-hub federation
+
+## Wake-chain config (Bark / email; bring your own values)
+Everything is env/secret driven; no key, mailbox or domain is hard-coded. Unconfigured channels degrade gracefully and the stale notice stays retryable once configured.
+1. Bark (urgent push): `wrangler secret put BARK_KEY` (your Bark device key); optional `BARK_URL` (self-hosted Bark), `BARK_ENC_KEY` (32 chars, enables AES-256-CBC encrypted push).
+2. Email wake: Python hub `SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASS/SMTP_FROM`; Worker `NOTIFY_WEBHOOK_URL` pointing at your mail relay (handles `task_stale_wake`).
+3. Address book: `WORKER_EMAILS='{"worker-name":"you@example.com"}'` (placeholder example; workers without a mailbox are skipped).
+4. Stale threshold: `STALE_AFTER_SECONDS=600` (default: unclaimed for 10 minutes).
+📺 YouTube tutorials: https://www.youtube.com/@FreeCloudLab

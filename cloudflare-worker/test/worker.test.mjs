@@ -151,7 +151,7 @@ test("health, summary, events, idempotency, artifacts", async () => {
   const health = await h.fetch(new Request("https://localhost/health"));  // no auth
   assert.equal(health.status, 200);
   const hj = await health.json();
-  assert.equal(hj.ok, true); assert.equal(hj.version, "0.7.6");
+  assert.equal(hj.ok, true); assert.equal(hj.version, "0.7.7");
   assert.equal((await h.fetch(new Request("https://localhost/api/summary"))).status, 401);
   const auth = { authorization: "Bearer s3cret-token-0123456789abcdef0123" };
   const r1 = await post(h, "/api/tasks",
@@ -228,7 +228,7 @@ test("caps claim, state, export.md, upstream_results", async () => {
   assert.match(board, /导出汇总报告/); assert.match(board, /exportMarkdown/);
 });
 
-// Default /api/tasks hides terminal tasks (v0.7.6); most tests
+// Default /api/tasks hides terminal tasks (v0.7.7); most tests
 // assert on finished work, so the helper opts back in unless the
 // caller already chose a list view.
 const get = (h, path, headers = {}) => {
@@ -2346,7 +2346,7 @@ test("claim max_concurrency is a per-request ceiling, card untouched", async () 
     { worker: "duo" })).status, 200);
   assert.equal((await card("duo")).max_concurrency, 4);
 
-  // a fresh card defaults to 5 (v0.7.6): request ceiling 4
+  // a fresh card defaults to 5 (v0.7.7): request ceiling 4
   // admits leases up to the ceiling, card stays 5
   assert.equal((await post(h, "/api/claim",
     { worker: "newbie", max_concurrency: 4 })).status, 200);
@@ -4644,7 +4644,7 @@ test("bounded reads: default page hydrates one page, export streams", async () =
   assert.equal(listed.has_more, false);
   assert.equal(listed.next_offset, null);
   // board shows the active column only: all 300 are done, so
-  // no rows and no next-page link (v0.7.6)
+  // no rows and no next-page link (v0.7.7)
   let boardHtml = await (await get(h, "/?limit=2")).text();
   assert.doesNotMatch(boardHtml, />下一页<\/a>/);
   assert.doesNotMatch(boardHtml, /p-0/);
@@ -4997,7 +4997,7 @@ test("byte-budgeted pages: count and cumulative body bytes", async () => {
   assert.deepEqual(Object.keys(state.tasks), ids.slice(0, 4));
   assert.equal(state.next_offset, 4);
   assert.equal(state.page_byte_budget, BUDGET);
-  // board is the active column: done tasks leave it (v0.7.6)
+  // board is the active column: done tasks leave it (v0.7.7)
   const board = await (await get(h, "/?limit=200")).text();
   assert.doesNotMatch(board, /title-3/);
 
@@ -7607,7 +7607,7 @@ test("supplement nudge + blocked header", async () => {
   assert.equal(none.headers.get("x-blocked-input-required"), "1");
 });
 
-test("v0.7.6 default concurrency 5, terminal leaves list, history kept", async () => {
+test("v0.7.7 default concurrency 5, terminal leaves list, history kept", async () => {
   const h = hub();
   const reg = await (await post(h, "/api/workers", { worker: "w" })).json();
   assert.equal(reg.max_concurrency, 5);
@@ -7626,7 +7626,7 @@ test("v0.7.6 default concurrency 5, terminal leaves list, history kept", async (
   assert.ok(evs.events.some(e => e.type === "task_done"));
 });
 
-test("v0.7.6 webhook instant events + long poll", async () => {
+test("v0.7.7 webhook instant events + long poll", async () => {
   const sent = [];
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url, opts) => {
@@ -7656,7 +7656,7 @@ test("v0.7.6 webhook instant events + long poll", async () => {
   } finally { globalThis.fetch = origFetch; }
 });
 
-test("v0.7.6 deadline, urgent-offline stale, bark push", async () => {
+test("v0.7.7 deadline, urgent-offline stale, bark push", async () => {
   const sent = [];
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url, opts) => {
