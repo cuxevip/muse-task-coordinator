@@ -100,7 +100,9 @@ test("board login box + cookie session + chat view",async()=>{
  const html=await board.text();
  assert.match(html,/群聊/); assert.match(html,/hello &lt;b&gt;board&lt;\/b&gt;/);
  assert.ok(html.includes("/api/files/"+f.id));
- assert.match(html,/muse-2<\/td><td>1\/20<\/td><td>0\/20<\/td><td>0\/20/);
+ assert.match(html,/muse-2<\/span><\/td><td><span class=tally>1\/20/);
+ assert.match(html,/class=topbar/); assert.match(html,/logo-mark/);
+ assert.match(html,/prefers-color-scheme:dark/); assert.match(html,/table class=data/);
  assert.match(html,/action=\/logout/);
  // compose: send-message + dispatch forms with worker recipients
  assert.match(html,/发消息/); assert.match(html,/派活指挥/);
