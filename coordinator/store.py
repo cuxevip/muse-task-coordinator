@@ -33,7 +33,9 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
  quota_yield_since REAL DEFAULT 0,
  result_json TEXT, error_json TEXT,
  notification_settled_no_channel INTEGER DEFAULT 0,
- assigned_worker TEXT DEFAULT '', attachments TEXT DEFAULT '[]')"""
+ assigned_worker TEXT DEFAULT '', attachments TEXT DEFAULT '[]',
+ deadline_at REAL DEFAULT 0, deadline_action TEXT DEFAULT '',
+ stale_notified INTEGER DEFAULT 0)"""
 # Archived terminal tasks: same columns, own table, out of the
 # active quota but retained complete and restorable (queue.
 # archive_terminal). Create-idempotency records are rebuilt from
@@ -108,7 +110,7 @@ COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
         "progress_ledger,stall_count,input_request,updated_at,claim_id,notified,created_by,"
         "notification_recovery_pending,notification_delivered_channels,"
         "quota_yield_since,result_json,error_json,"
-        "notification_settled_no_channel,assigned_worker,attachments")
+        "notification_settled_no_channel,assigned_worker,attachments,deadline_at,deadline_action,stale_notified")
 NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT ''"),
             ("artifacts","TEXT DEFAULT '[]'"), ("required_capabilities","TEXT DEFAULT '[]'"),
             ("role","TEXT DEFAULT 'general'"), ("expected_output","TEXT DEFAULT ''"),
@@ -147,7 +149,10 @@ NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT '
             # Directed dispatch target (queue.Task.assigned_worker);
             # old rows default '' = anyone may claim.
             ("assigned_worker", "TEXT DEFAULT ''"),
-            ("attachments", "TEXT DEFAULT '[]'"))
+            ("attachments", "TEXT DEFAULT '[]'"),
+            ("deadline_at", "REAL DEFAULT 0"),
+            ("deadline_action", "TEXT DEFAULT ''"),
+            ("stale_notified", "INTEGER DEFAULT 0"))
 
 def _row_hash(row):
     """Content hash of one stored task row (tuple in COLS order).
@@ -747,7 +752,10 @@ class SQLiteStore:
                              t,"notification_settled_no_channel",
                              False) else 0,
                          _text(getattr(t,"assigned_worker","") or ""),
-                         json.dumps(getattr(t,"attachments",[]) or [], ensure_ascii=False))
+                         json.dumps(getattr(t,"attachments",[]) or [], ensure_ascii=False),
+                         float(getattr(t,"deadline_at",0) or 0),
+                         _text(getattr(t,"deadline_action","") or ""),
+                         1 if getattr(t,"stale_notified",False) else 0)
                 # Active and archived sets sync EXACTLY, deletions
                 # included, in this transaction: an insert-only sync
                 # would resurrect an archived task as active on
@@ -1278,7 +1286,10 @@ class SQLiteStore:
                                         TaskStatus.FAILED)),
                      assigned_worker=_text(r[35] or "")
                          if len(r) > 35 else "",
-                     attachments=(json.loads(r[36]) if len(r)>36 and r[36] else []))
+                     attachments=(json.loads(r[36]) if len(r)>36 and r[36] else []),
+                     deadline_at=float(r[37] or 0) if len(r)>37 else 0.0,
+                     deadline_action=_text(r[38] or "") if len(r)>38 else "",
+                     stale_notified=bool(len(r)>39 and r[39]))
             return t
         for r in rows:
             t = build(r)
@@ -1313,8 +1324,8 @@ class SQLiteStore:
                         w[_f] = None
                     else:
                         w[_f] = normalize_js_number(_v)
-                mc=w.get("max_concurrency",1)
-                w["max_concurrency"]=mc if type(mc) is int and 1<=mc<=32 else 1
+                mc=w.get("max_concurrency",5)
+                w["max_concurrency"]=mc if type(mc) is int and 1<=mc<=32 else 5
                 # A recovered card's capabilities are the other side
                 # of the claim gate: preserve them exactly too, so a
                 # legacy worker holding all 65 labels can still claim

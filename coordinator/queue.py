@@ -16,6 +16,7 @@ QUOTA_YIELD_WINDOW_SEC = 60   # first yield starts this anti-starvation window
 QUOTA_REPORT_MAX_AGE_SEC = 7 * 86400  # older/reset-passed report = unknown, ask again
 QUOTA_URGENT_PRIORITY = 900   # owner-marked urgent tasks bypass quota yielding
 MAX_UPSTREAM_ENVELOPE_BYTES = 4 * 1024 * 1024  # upstream_results cap (Worker parity)
+DEFAULT_MAX_CONCURRENCY = 5  # undeclared registration / identity ceiling
 # ===== 配置区结束 =====
 import copy, json, math, re, threading, time, uuid, weakref
 from .identity import valid_worker_name
@@ -1844,7 +1845,10 @@ class Task:
     artifacts: list = field(default_factory=list)  # [{name,url}] references
     required_capabilities: list = field(default_factory=list)  # claim needs all
     assigned_worker: str = ""
-    attachments: list = field(default_factory=list)  # directed dispatch: only this worker may claim ("" = anyone)
+    attachments: list = field(default_factory=list)
+    deadline_at: float = 0.0  # epoch seconds, 0 = no deadline
+    deadline_action: str = ""  # "" = mark overdue only; "fail" = auto-fail
+    stale_notified: bool = False  # stale email/bark sent once
     role: str = "general"          # research/implementation/review/synthesis/...
     expected_output: str = ""      # what a good result looks like
     acceptance: str = ""           # criteria; ok result must attest acceptance_passed
@@ -2196,7 +2200,7 @@ class TaskQueue:
             idempotency_key="", artifacts=None, required_capabilities=None,
             role="general", expected_output="", acceptance="", budget=None,
             task_ledger=None, progress_ledger=None, stall_count=0,
-            input_request=None, created_by="", assigned_worker="", attachments=None, target_worker=None):
+            input_request=None, created_by="", assigned_worker="", attachments=None, target_worker=None, deadline_at=0, deadline_seconds=None, deadline_action=""):
         # The key is an identity, not text: a non-string key, or a
         # lone surrogate in it, is refused before any dedup lookup,
         # never coerced/normalized into the distinct U+FFFD key
@@ -2275,6 +2279,8 @@ class TaskQueue:
                task_ledger=normalize_ledger(task_ledger, default_task_ledger),
                progress_ledger=normalize_ledger(progress_ledger, default_progress_ledger),
                stall_count=stall_count, assigned_worker=assigned_worker, attachments=normalize_attachments(attachments),
+               deadline_at=(float(deadline_at) if type(deadline_at) in (int,float) and deadline_at else (time.time()+float(deadline_seconds) if type(deadline_seconds) in (int,float) and deadline_seconds else 0.0)),
+               deadline_action=deadline_action if deadline_action in ("","fail") else "",
                created_by=normalize_lone_surrogates(_js_string(created_by or "")),
                input_request=normalize_json_value(input_request)
                if isinstance(input_request, dict) else None)
@@ -2422,8 +2428,9 @@ class TaskQueue:
         return counts
     def _max_concurrency_locked(self, name):
         w=self._workers.get(name) or {}
-        value=w.get("max_concurrency",1)
-        return value if type(value) is int and 1<=value<=32 else 1
+        value=w.get("max_concurrency",DEFAULT_MAX_CONCURRENCY)
+        return value if type(value) is int and 1<=value<=32 \
+            else DEFAULT_MAX_CONCURRENCY
     def _claim_locked(self, t, worker):
         # Sanitize the ledger BEFORE minting the lease: a stored
         # object whose keys collide after normalization is refused
@@ -3516,7 +3523,8 @@ class TaskQueue:
                     ceiling=spec.get("capabilities")
                     if ceiling is not None:
                         caps&= _stored_capability_set(ceiling)
-                    cap_mc=spec.get("max_concurrency")
+                    cap_mc=spec.get("max_concurrency",
+                                     DEFAULT_MAX_CONCURRENCY)
                     if type(cap_mc) is int and 1<=cap_mc<=32:
                         limit=min(limit, cap_mc)
                 candidates.append((name, caps, limit))
@@ -3584,11 +3592,11 @@ class TaskQueue:
                         model_tier=None, cost_level=None, max_concurrency=None,
                         weekly_free_quota_percent=None,
                         weekly_free_quota_resets_at=None,
-                        capabilities_trusted=False):
+                        capabilities_trusted=False, email=None):
         """Register/refresh a worker capability card.
 
         Card fields left as None keep their registered values; defaults are
-        tools=[], model_tier/cost_level="unknown", max_concurrency=1 (1-32).
+        tools=[], model_tier/cost_level="unknown", max_concurrency=5 (1-32).
         """
         if not valid_worker_name(name):
             raise ValueError("worker name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -3668,12 +3676,13 @@ class TaskQueue:
             if norm_tools is not None: w["tools"]=norm_tools
             w.update(coerced_card)
             if max_concurrency is not None: w["max_concurrency"]=max_concurrency
+            if email is not None: w["email"]=str(email)[:254]
             self._apply_quota_report_locked(
                 w, weekly_free_quota_percent,
                 weekly_free_quota_resets_at, now)
             w.setdefault("capabilities",[]); w.setdefault("tools",[])
             w.setdefault("model_tier","unknown"); w.setdefault("cost_level","unknown")
-            w.setdefault("max_concurrency",1)
+            w.setdefault("max_concurrency",DEFAULT_MAX_CONCURRENCY); w.setdefault("email","")
             w.update(meta=clean_meta
                      if meta is not None else w.get("meta",{}),
                      last_seen=now)
@@ -3687,7 +3696,7 @@ class TaskQueue:
         out=dict(w)
         out.setdefault("capabilities",[]); out.setdefault("tools",[])
         out.setdefault("model_tier","unknown"); out.setdefault("cost_level","unknown")
-        out.setdefault("max_concurrency",1); out.setdefault("meta",{})
+        out.setdefault("max_concurrency",DEFAULT_MAX_CONCURRENCY); out.setdefault("meta",{})
         out.setdefault("weekly_free_quota_percent",None)
         out.setdefault("weekly_free_quota_resets_at",None)
         out.setdefault("quota_reported_at",None)
@@ -3725,7 +3734,7 @@ class TaskQueue:
                     return False
                 w={"name":name,"registered_at":time.time(),
                    "capabilities":[],"tools":[],"model_tier":"unknown",
-                   "cost_level":"unknown","max_concurrency":1,"meta":{},
+                   "cost_level":"unknown","max_concurrency":DEFAULT_MAX_CONCURRENCY,"meta":{},
                    "weekly_free_quota_percent":None,
                    "weekly_free_quota_resets_at":None,
                    "quota_reported_at":None,

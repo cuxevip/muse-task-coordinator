@@ -400,3 +400,48 @@ def deliver_task_finished(notifier, task):
     """Send task's terminal notification; True iff it is settled
     (see deliver_task_finished_detailed for the channel record)."""
     return deliver_task_finished_detailed(notifier, task)["settled"]
+
+def send_stale_email(task, sender=None, env=None, to=None, hub_url=""):
+    """Wake-up email to a worker for a stale task (v0.7.6):
+    SMTP from environment only (SMTP_HOST/PORT/USER/PASS/FROM).
+    Recipient is the worker's registered email (or `to`);
+    WORKER_EMAILS env JSON seeds known addresses
+    ({"muse-4":"rrp@muse.ai"}; muse-2 has no muse.ai mailbox
+    yet and is skipped). Carries title + hub address, never a
+    token/IP/OCID/credential. Returns True when sent."""
+    import json, os, smtplib
+    from email.message import EmailMessage
+    env = os.environ if env is None else env
+    if not to:
+        try:
+            book = json.loads(env.get("WORKER_EMAILS", "") or "{}")
+        except Exception:
+            book = {}
+        to = book.get(getattr(task, "assigned_worker", "") or "", "")
+    if not to:
+        return False
+    host = env.get("SMTP_HOST", "")
+    if not host and sender is None:
+        return False
+    msg = EmailMessage()
+    msg["Subject"] = f"[muse-coordinator] wake up, claim task: {task.title}"[:200]
+    msg["From"] = env.get("SMTP_FROM", "muse-coordinator@localhost")
+    msg["To"] = to
+    hub = hub_url or env.get("COORDINATOR_HUB_URL", "")
+    msg.set_content(
+        f"Task {task.id} ({task.title}) is waiting unclaimed: "
+        f"status={task.status.value} priority={task.priority}. "
+        f"Please claim it from the coordinator hub {hub} "
+        f"(long-poll wait supported). After claiming, report "
+        f"back via supplement/result: claimed or not, progress, "
+        f"and where you are blocked if stuck.")
+    if sender is not None:
+        sender(msg); return True
+    port = int(env.get("SMTP_PORT", "587"))
+    with smtplib.SMTP(host, port, timeout=10) as s:
+        if env.get("SMTP_TLS", "1") == "1":
+            s.starttls()
+        if env.get("SMTP_USER"):
+            s.login(env["SMTP_USER"], env.get("SMTP_PASS", ""))
+        s.send_message(msg)
+    return True

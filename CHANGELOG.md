@@ -1,4 +1,7 @@
 # 更新日志
+## v0.7.6
+- 同类项目借鉴（superharness/mac/moa-plus，只学方法）：任务 deadline（`deadline_at`/`deadline_seconds`，超时 `overdue`/`stale` 标记，`deadline_action:"fail"` 可选自动失败）；离线 worker 急活（priority≥900 且 target 离线 60 秒）提前 stale；急事 Bark（env `BARK_KEY`/`BARK_URL`，input_required/急活超时/任务失败，脱敏）；stale 邮件唤醒小弟领取（注册 `email` 字段，定向发该 worker、无定向发全部注册 worker，SMTP 环境变量，`WORKER_EMAILS` 通讯录种子，同任务只发一次）。
+- 默认并发 5 条：注册未声明 `max_concurrency` 默认 5，身份上限配置未写也默认 5（上限校验仍 1-32，显式声明照旧）。完成任务移出列表：`GET /api/tasks` 默认只列活跃任务，终态不占任务列；`?include_terminal=1` 列终态、`?archived=1` 列终态+归档、`GET /api/tasks/{id}` 按 id 查（含归档），事件日志 append-only 完整保留可回放。即时通知：`input_required`/`supplement`/新定向任务触发 webhook 推送（复用 NOTIFY_WEBHOOK_URL，事件 `input_required`/`input_supplement`/`task_assigned`）。claim 长轮询：`wait` 参数最长 55 秒，有任务立即返回。Python/Worker 双端。
 ## v0.7.5
 - 定向派发：建任务可带 `target_worker`（别名 `assigned_worker`），只有该 worker 能领取，他人普通领取跳过、直领被拒；不指定行为不变。素材通道：`attachments:[{url,description,expires_at}]`（https 校验、上限20）随信封下发。超时标记：任务列表带 `pending_age_seconds`/`stale`（pending≥900秒），`GET /api/tasks?stale=1&stale_after_seconds=N` 只列超时未领取，供老大 Bark 提醒。Python/Worker 双端。 input_required 不再卡死：worker 可发 `supplement` 补充催办，stale 覆盖 input_required，claim 204 带 `X-Blocked-Input-Required` 计数头。
 ## v0.7.1

@@ -65,3 +65,11 @@ ids = enqueue(q, specs, run_id="2026-12-13-research")  # 重跑幂等，不重�
 - Microsoft Agent Framework 编排：https://devblogs.microsoft.com/agent-framework/unlocking-enterprise-ai-complexity-multi-agent-orchestration-with-the-microsoft-agent-framework/
 - Restate Saga：https://docs.restate.dev/guides/sagas
 - smolagents 多 Agent：https://huggingface.co/docs/smolagents/guided_tour
+
+## v0.7.6 借鉴（只学方法不抄代码）
+| 来源 | 方法 | 落地 |
+|---|---|---|
+| superharness | 生命周期自动归档、截止时间、双看门狗、一屏状态 | 终态移出活跃列表+归档查询、deadline 超时标记/可选自动失败、stale 标记与通知、看板/汇总一屏 |
+| jordanhubbard/mac | 按健康/能力/容量/过期租约派发、结构化消息、审查绑定证据 | 定向派发+容量上限+离线急活提前 stale、结构化 webhook 事件、acceptance 护栏（已有） |
+| moa-plus | 并行派发、通知与请求回复分开、慢任务转后台 | 默认并发 5、webhook/Bark/邮件通知与 input_required 回复分离、长轮询 wait |
+路线图：双看门狗独立进程、审查证据包绑定 PR、慢任务自动转后台队列、健康评分派发。

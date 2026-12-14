@@ -151,7 +151,7 @@ test("health, summary, events, idempotency, artifacts", async () => {
   const health = await h.fetch(new Request("https://localhost/health"));  // no auth
   assert.equal(health.status, 200);
   const hj = await health.json();
-  assert.equal(hj.ok, true); assert.equal(hj.version, "0.7.1");
+  assert.equal(hj.ok, true); assert.equal(hj.version, "0.7.6");
   assert.equal((await h.fetch(new Request("https://localhost/api/summary"))).status, 401);
   const auth = { authorization: "Bearer s3cret-token-0123456789abcdef0123" };
   const r1 = await post(h, "/api/tasks",
@@ -228,7 +228,15 @@ test("caps claim, state, export.md, upstream_results", async () => {
   assert.match(board, /导出汇总报告/); assert.match(board, /exportMarkdown/);
 });
 
-const get = (h, path, headers = {}) => h.fetch(new Request("https://localhost" + path, { headers }));
+// Default /api/tasks hides terminal tasks (v0.7.6); most tests
+// assert on finished work, so the helper opts back in unless the
+// caller already chose a list view.
+const get = (h, path, headers = {}) => {
+  if (path.startsWith("/api/tasks") && !path.includes("include_terminal")
+      && !path.includes("archived=") && !path.startsWith("/api/tasks/"))
+    path += (path.includes("?") ? "&" : "?") + "include_terminal=1";
+  return h.fetch(new Request("https://localhost" + path, { headers }));
+};
 
 test("task contract fields, defaults, templates", async () => {
   const h = hub();
@@ -439,7 +447,7 @@ test("legacy stored tasks and workers get new-field defaults", async () => {
   assert.deepEqual(list.tasks[0].progress_ledger,
     { completion: 0, stalled: false, next_action: "" });
   const workers = await (await get(h, "/api/workers")).json();
-  assert.equal(workers.workers[0].max_concurrency, 1);
+  assert.equal(workers.workers[0].max_concurrency, 5);
   assert.deepEqual(workers.workers[0].tools, []);
   assert.equal(workers.workers[0].active_count, 1);
   assert.equal(workers.workers[0].completed_count, 3);
@@ -2338,13 +2346,13 @@ test("claim max_concurrency is a per-request ceiling, card untouched", async () 
     { worker: "duo" })).status, 200);
   assert.equal((await card("duo")).max_concurrency, 4);
 
-  // a first claim cannot raise a fresh card: request 4 on a new
-  // worker still admits one lease until /api/workers sets the card
+  // a fresh card defaults to 5 (v0.7.6): request ceiling 4
+  // admits leases up to the ceiling, card stays 5
   assert.equal((await post(h, "/api/claim",
     { worker: "newbie", max_concurrency: 4 })).status, 200);
   assert.equal((await post(h, "/api/claim",
-    { worker: "newbie", max_concurrency: 4 })).status, 204);
-  assert.equal((await card("newbie")).max_concurrency, 1);
+    { worker: "newbie", max_concurrency: 4 })).status, 200);
+  assert.equal((await card("newbie")).max_concurrency, 5);
   await post(h, "/api/workers", { worker: "newbie", max_concurrency: 4 });
   assert.equal((await post(h, "/api/claim",
     { worker: "newbie" })).status, 200);
@@ -4635,12 +4643,11 @@ test("bounded reads: default page hydrates one page, export streams", async () =
   assert.equal(listed.offset, 9007199254740991);
   assert.equal(listed.has_more, false);
   assert.equal(listed.next_offset, null);
-  // board: no JSON fields, but a next-page link generated from
-  // next_offset; the last page has no such link
+  // board shows the active column only: all 300 are done, so
+  // no rows and no next-page link (v0.7.6)
   let boardHtml = await (await get(h, "/?limit=2")).text();
-  assert.match(boardHtml, /href="\/\?limit=2&amp;offset=2">下一页<\/a>/);
-  boardHtml = await (await get(h, "/?limit=200&offset=299")).text();
   assert.doesNotMatch(boardHtml, />下一页<\/a>/);
+  assert.doesNotMatch(boardHtml, /p-0/);
 
   // summary: whole-queue counts/total, one page of tasks and
   // markdown, one page of payloads hydrated
@@ -4665,10 +4672,8 @@ test("bounded reads: default page hydrates one page, export streams", async () =
   // board: same bounded page, with the queue total shown
   counter.reset();
   const board = await (await get(h, "/")).text();
-  assert.match(board, /result-p-99/);
-  assert.doesNotMatch(board, /result-p-299/);
-  assert.match(board, /共 300 条/);
-  assert.equal(counter.keys, 100);
+  assert.doesNotMatch(board, /result-p-99/);  // done leaves board
+  assert.equal(counter.keys, 0);
 
   // export: complete report, streamed in small hydration
   // batches instead of accumulating every body
@@ -4992,10 +4997,9 @@ test("byte-budgeted pages: count and cumulative body bytes", async () => {
   assert.deepEqual(Object.keys(state.tasks), ids.slice(0, 4));
   assert.equal(state.next_offset, 4);
   assert.equal(state.page_byte_budget, BUDGET);
+  // board is the active column: done tasks leave it (v0.7.6)
   const board = await (await get(h, "/?limit=200")).text();
-  assert.match(board, /title-3/);
-  assert.doesNotMatch(board, /title-4/);
-  assert.match(board, /共 10 条/);
+  assert.doesNotMatch(board, /title-3/);
 
   // a single task larger than the whole budget is returned
   // alone and untruncated; the next page continues after it
@@ -7601,4 +7605,88 @@ test("supplement nudge + blocked header", async () => {
   const none = await post(h, "/api/claim", { worker: "muse-2" });
   assert.equal(none.status, 204);
   assert.equal(none.headers.get("x-blocked-input-required"), "1");
+});
+
+test("v0.7.6 default concurrency 5, terminal leaves list, history kept", async () => {
+  const h = hub();
+  const reg = await (await post(h, "/api/workers", { worker: "w" })).json();
+  assert.equal(reg.max_concurrency, 5);
+  const a = (await (await post(h, "/api/tasks", { title: "A", prompt: "p" })).json()).task;
+  const b = (await (await post(h, "/api/tasks", { title: "B", prompt: "p" })).json()).task;
+  const claim = await (await post(h, "/api/claim", { worker: "w" })).json();
+  await post(h, "/api/message", { type: "result", task_id: a.id, worker: "w",
+    ok: true, result: "done", claim_id: claim.task.claim_id });
+  const raw = async (path) => (await h.fetch(
+    new Request("https://localhost" + path))).json();
+  assert.deepEqual((await raw("/api/tasks")).tasks.map(t => t.id), [b.id]);
+  assert.deepEqual((await raw("/api/tasks?archived=1")).tasks.map(t => t.id), [a.id]);
+  const one = await raw("/api/tasks/" + a.id);
+  assert.equal(one.task.status, "done");
+  const evs = await raw("/api/events?task_id=" + a.id);
+  assert.ok(evs.events.some(e => e.type === "task_done"));
+});
+
+test("v0.7.6 webhook instant events + long poll", async () => {
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    sent.push(JSON.parse(opts.body));
+    return new Response("ok", { status: 200 });
+  };
+  try {
+    const h = hub({ NOTIFY_WEBHOOK_URL: "https://notify.example/hook" });
+    const t = (await (await post(h, "/api/tasks",
+      { title: "D", prompt: "p", target_worker: "muse-4" })).json()).task;
+    assert.ok(sent.some(e => e.event === "task_assigned" && e.task_id === t.id));
+    const claim = await (await post(h, "/api/claim", { worker: "muse-4" })).json();
+    await post(h, "/api/message", { type: "input_required", task_id: t.id,
+      worker: "muse-4", claim_id: claim.task.claim_id,
+      input_request: { question: "?" } });
+    assert.ok(sent.some(e => e.event === "input_required"));
+    await post(h, "/api/message", { type: "supplement", task_id: t.id,
+      worker: "muse-4", note: "催" });
+    assert.ok(sent.some(e => e.event === "input_supplement"));
+    const t0 = Date.now();
+    const polling = post(h, "/api/claim", { worker: "muse-2", wait: 10 });
+    await new Promise(r => setTimeout(r, 700));
+    await post(h, "/api/tasks", { title: "L", prompt: "p" });
+    const res = await polling;
+    assert.equal(res.status, 200);
+    assert.ok(Date.now() - t0 < 5000);
+  } finally { globalThis.fetch = origFetch; }
+});
+
+test("v0.7.6 deadline, urgent-offline stale, bark push", async () => {
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    sent.push({ url: String(url), body: JSON.parse(opts.body) });
+    return new Response("ok", { status: 200 });
+  };
+  try {
+    const h = hub({ NOTIFY_WEBHOOK_URL: "https://notify.example/hook",
+                    BARK_KEY: "test-bark-key" });
+    const a = (await (await post(h, "/api/tasks",
+      { title: "A", prompt: "p", deadline_seconds: -1 })).json()).task;
+    const b = (await (await post(h, "/api/tasks",
+      { title: "B", prompt: "p", deadline_seconds: -1,
+        deadline_action: "fail" })).json()).task;
+    const u = (await (await post(h, "/api/tasks",
+      { title: "U", prompt: "p", priority: 950,
+        target_worker: "muse-9" })).json()).task;
+    const raw = async (path) => (await h.fetch(
+      new Request("https://localhost" + path))).json();
+    const lst = await raw("/api/tasks?include_terminal=1");
+    const by = Object.fromEntries(lst.tasks.map(t => [t.id, t]));
+    assert.equal(by[a.id].overdue, true);
+    assert.equal(by[b.id].status, "failed");
+    assert.equal(by[u.id].urgent_offline, true);
+    // input_required fires Bark
+    const claim = await (await post(h, "/api/claim", { worker: "muse-2" })).json();
+    await post(h, "/api/message", { type: "input_required",
+      task_id: claim.task.id, worker: "muse-2",
+      claim_id: claim.task.claim_id, input_request: { question: "?" } });
+    assert.ok(sent.some(x => x.url.includes("api.day.app")));
+    assert.ok(!JSON.stringify(sent).includes("OCID"));
+  } finally { globalThis.fetch = origFetch; }
 });

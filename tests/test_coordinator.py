@@ -211,7 +211,7 @@ class TestV050(unittest.TestCase):
         q=TaskQueue(); a=q.add("A","p",idempotency_key="k9")
         srv,base=self._srv(q,token="s3cret-token-0123456789abcdef0123")
         with urllib.request.urlopen(base+"/health") as r:  # no auth needed
-            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.5")
+            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.6")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(base+"/api/summary")
         self.assertEqual(cm.exception.code,401)
@@ -299,16 +299,15 @@ class TestCapsStateExportDemo(unittest.TestCase):
         # no caps: high-priority research task is skipped, any-task claimed
         code,env=post("/api/claim",{"worker":"plain"})
         self.assertEqual(env["task"]["title"],"any-task")
-        # caps via claim body; the claim's max_concurrency=2 is a
-        # per-request ceiling only and must not raise the registered
-        # card (default 1), so a second claim is still 204 until the
-        # card itself is registered with max_concurrency=2
-        code,env=post("/api/claim",{"worker":"scholar","caps":"research","max_concurrency":2})
+        # caps via claim body; the claim's max_concurrency=1 is a
+        # per-request ceiling only and must not lower the registered
+        # card (default 5), so a second claim at ceiling 1 is 204
+        code,env=post("/api/claim",{"worker":"scholar","caps":"research","max_concurrency":1})
         self.assertEqual(env["task"]["title"],"research-task")
         self.assertEqual(env["task"]["required_capabilities"],["research"])
-        self.assertEqual(q.get_worker("scholar")["max_concurrency"],1)
+        self.assertEqual(q.get_worker("scholar")["max_concurrency"],5)
         q.add("research-2","p",required_capabilities=["research"])
-        code,env=post("/api/claim",{"worker":"scholar","max_concurrency":2})
+        code,env=post("/api/claim",{"worker":"scholar","max_concurrency":1})
         self.assertEqual(code,204); self.assertIsNone(env)
         code,_=post("/api/workers",{"worker":"scholar","max_concurrency":2})
         self.assertEqual(code,201)
@@ -447,7 +446,7 @@ class TestFullMerge(unittest.TestCase):
         q.register_worker("plain")
         plain=q.get_worker("plain")
         self.assertEqual((plain["tools"],plain["model_tier"],plain["max_concurrency"]),
-                         ([],"unknown",1))
+                         ([],"unknown",5))
 
     def test_result_acceptance_guard(self):
         from coordinator import claim_msg, result_msg, apply_message
@@ -1466,7 +1465,9 @@ class TestV070Identity(unittest.TestCase):
                  "max_concurrency": 32}, self.W2)
             self.assertEqual((code, env["task"]["id"]), (200, a.id))
             self.assertEqual(q.get_worker("muse-2")["capabilities"], ["research"])
-            self.assertEqual(q.get_worker("muse-2")["max_concurrency"], 1)
+            # card default is 5; identity ceiling 1 is enforced
+            # per claim (folded into the request), not stored
+            self.assertEqual(q.get_worker("muse-2")["max_concurrency"], 5)
             # forged result: muse-2 token naming muse-3 -> identity gate;
             # muse-3 token with stolen claim_id -> claim check
             code, _ = self._req(base, "/api/message",
@@ -2906,7 +2907,7 @@ class TestCodeRabbitPR4(unittest.TestCase):
               "COORDINATOR_WORKER_TOKENS":
                   json.dumps({"muse-2": self.W2})},
              {"muse-2": {"token": self.W2, "capabilities": None,
-                         "max_concurrency": None}}, False),
+                         "max_concurrency": 5}}, False),
             ({}, None, True),
             ({"ALLOW_NO_AUTH": "1"}, None, False),
             ({"ALLOW_NO_AUTH": "1",
@@ -9735,3 +9736,143 @@ class InputSupplementTest(unittest.TestCase):
                           "worker": "muse-4", "note": "催一下"})
         self.assertEqual(t.status.value, "input_required")
         self.assertEqual(t.input_request["supplements"][0]["note"], "催一下")
+
+class V076Test(unittest.TestCase):
+    def _srv2(self, q, notifier=None):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        srv = ThreadingHTTPServer(("127.0.0.1", 0),
+            make_handler(q, allow_no_auth=True, notifier=notifier))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    def _req(self, base, path, obj=None):
+        import json, urllib.request
+        req = urllib.request.Request(base + path,
+            data=json.dumps(obj).encode() if obj is not None else None,
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                body = r.read()
+                return r.status, json.loads(body) if body else None
+        except Exception as e:
+            body = e.read(); return e.code, json.loads(body) if body else None
+    def test_default_concurrency_five(self):
+        q = TaskQueue()
+        self.assertEqual(q.register_worker("w")["max_concurrency"], 5)
+        from coordinator.identity import parse_worker_tokens
+        spec = parse_worker_tokens({"muse-2": "x" * 40})
+        self.assertEqual(spec["muse-2"]["max_concurrency"], 5)
+        for i in range(6): q.add(f"T{i}", "p")
+        got = [q.claim_next("w") for _ in range(6)]
+        self.assertEqual(sum(1 for g in got if g), 5)
+    def test_terminal_leaves_list_history_kept(self):
+        q = TaskQueue(); a = q.add("A", "p"); b = q.add("B", "p")
+        c = q.claim_next("w")
+        from coordinator.protocol import apply_message
+        apply_message(q, {"type": "result", "task_id": a.id, "worker": "w",
+                          "ok": True, "result": "done", "claim_id": c.claim_id})
+        srv, base = self._srv2(q)
+        try:
+            _, lst = self._req(base, "/api/tasks")
+            self.assertEqual([t["id"] for t in lst["tasks"]], [b.id])
+            _, lst2 = self._req(base, "/api/tasks?archived=1")
+            self.assertEqual([t["id"] for t in lst2["tasks"]], [a.id])
+            code, one = self._req(base, f"/api/tasks/{a.id}")
+            self.assertEqual((code, one["task"]["status"]), (200, "done"))
+            _, evs = self._req(base, f"/api/events?task_id={a.id}")
+            self.assertTrue(any(e["type"] == "task_done" for e in evs["events"]))
+        finally: srv.shutdown()
+    def test_webhook_events_and_long_poll(self):
+        import threading, time
+        sent = []
+        class N:
+            configured_channels = ["webhook"]
+            def notify(self, title, body, event="task", task_id=""):
+                sent.append((event, task_id)); return ["webhook"]
+        q = TaskQueue(); srv, base = self._srv2(q, notifier=N())
+        try:
+            _, env = self._req(base, "/api/tasks",
+                {"title": "D", "prompt": "p", "target_worker": "muse-4"})
+            tid = env["task"]["id"]
+            self.assertIn(("task_assigned", tid), sent)
+            _, claim = self._req(base, "/api/claim", {"worker": "muse-4"})
+            self._req(base, "/api/message",
+                {"type": "input_required", "task_id": tid, "worker": "muse-4",
+                 "claim_id": claim["task"]["claim_id"],
+                 "input_request": {"question": "?"}})
+            self.assertIn(("input_required", tid), sent)
+            self._req(base, "/api/message",
+                {"type": "supplement", "task_id": tid, "worker": "muse-4",
+                 "note": "催"})
+            self.assertIn(("input_supplement", tid), sent)
+            # long poll returns as soon as a task appears
+            out = {}
+            def poll():
+                out["r"] = self._req(base, "/api/claim",
+                                     {"worker": "muse-2", "wait": 10})
+            th = threading.Thread(target=poll); t0 = time.time(); th.start()
+            time.sleep(0.7)
+            self._req(base, "/api/tasks", {"title": "L", "prompt": "p"})
+            th.join(5)
+            self.assertEqual(out["r"][0], 200)
+            self.assertLess(time.time() - t0, 5)
+        finally: srv.shutdown()
+
+class V076DeadlineBarkMailTest(unittest.TestCase):
+    def test_deadline_overdue_and_auto_fail(self):
+        import time
+        q = TaskQueue()
+        a = q.add("A", "p", deadline_seconds=-1)
+        b = q.add("B", "p", deadline_seconds=-1, deadline_action="fail")
+        srv_base = V076Test()._srv2(q); srv, base = srv_base
+        try:
+            _, lst = V076Test()._req(base, "/api/tasks?include_terminal=1")
+            by = {t["id"]: t for t in lst["tasks"]}
+            self.assertTrue(by[a.id]["overdue"]); self.assertTrue(by[a.id]["stale"])
+            self.assertEqual(by[b.id]["status"], "failed")
+        finally: srv.shutdown()
+    def test_stale_email_once_and_urgent_bark(self):
+        import os, time
+        from unittest import mock
+        from coordinator.notify import send_stale_email
+        q = TaskQueue()
+        t = q.add("urgent", "p", priority=950, assigned_worker="muse-9")
+        t.created_at = time.time() - 120
+        sent = []
+        self.assertTrue(send_stale_email(t, sender=sent.append,
+                                         to="rrp@muse.ai"))
+        self.assertEqual(sent[0]["To"], "rrp@muse.ai")
+        self.assertNotIn("OCID", sent[0].get_content())
+        # urgent offline stale: bark via notifier + email once
+        events = []
+        class N:
+            configured_channels = ["bark", "webhook"]
+            def notify(self, title, body, event="task", task_id=""):
+                events.append(event); return ["bark"]
+        srv, base = V076Test()._srv2(q, notifier=N())
+        try:
+            with mock.patch.dict(os.environ, {"SMTP_HOST": ""}):
+                V076Test()._req(base, "/api/tasks?stale=1")
+                V076Test()._req(base, "/api/tasks?stale=1")
+            self.assertEqual(events.count("task_stale_urgent"), 1)
+            _, lst = V076Test()._req(base, "/api/tasks?stale=1")
+            self.assertEqual([x["id"] for x in lst["tasks"]], [t.id])
+            self.assertTrue(lst["tasks"][0]["urgent_offline"])
+        finally: srv.shutdown()
+
+class V076StaleRuleTest(unittest.TestCase):
+    def test_stale_default_600_and_email_report_requirement(self):
+        import time
+        from coordinator.web import _stale_after, _task_dict
+        from coordinator.notify import send_stale_email
+        self.assertEqual(_stale_after(), 600)
+        q = TaskQueue(); t = q.add("old", "p", assigned_worker="muse-4")
+        t.created_at = time.time() - 601
+        self.assertTrue(_task_dict(t)["stale"])
+        sent = []
+        send_stale_email(t, sender=sent.append, to="rrp@muse.ai",
+                         hub_url="https://hub.example")
+        body = sent[0].get_content()
+        self.assertIn("report", body); self.assertIn("blocked", body)
+        self.assertIn("hub.example", body)

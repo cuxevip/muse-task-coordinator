@@ -145,5 +145,17 @@ Both hubs (Python stdlib `coordinator/server.py` and Cloudflare Worker) expose t
 ## v0.7.5 定向/素材/超时
 - 建任务 `target_worker`（别名 `assigned_worker`）：只有该 worker 可领取。
 - `attachments:[{url(https),description,expires_at}]` 上限20，随信封下发。
-- 列表字段 `pending_age_seconds`、`stale`；`GET /api/tasks?stale=1&stale_after_seconds=900` 只列超时 pending。
+- 列表字段 `pending_age_seconds`、`stale`；`GET /api/tasks?stale=1&stale_after_seconds=600` 只列超时 pending。
 - `POST /api/message {type:"supplement",task_id,worker,note}`：input_required 任务补充催办；claim 无任务 204 带 `X-Blocked-Input-Required` 头。
+
+## v0.7.6 默认并发5 / 终态移出列表 / 即时通知 / 长轮询
+- `max_concurrency` 未声明默认 5（注册与身份上限配置均然），校验仍 1-32。
+- `GET /api/tasks` 默认只列活跃（pending/running/input_required）；`?include_terminal=1` 含终态；`?archived=1` 只列终态+已归档；`GET /api/tasks/{id}` 按 id 查（含归档，404 不存在）。事件日志保留：`GET /api/events?task_id=` 回放。
+- webhook 即时事件（NOTIFY_WEBHOOK_URL）：`task_assigned`（新定向任务）、`input_required`、`input_supplement`，载荷 `{event,task_id,title,worker,body}`。
+- `POST /api/claim {"wait":55}` 长轮询：最长等 55 秒，有可领任务立即返回，超时 204。
+- Default concurrency 5 when undeclared (registration and identity ceiling); list hides terminal by default (`include_terminal=1` / `archived=1` / `GET /api/tasks/{id}` for history, events replayable); instant webhook events `task_assigned`/`input_required`/`input_supplement`; claim `wait` long-poll up to 55s.
+
+- 建任务 `deadline_at`(epoch)/`deadline_seconds`，`deadline_action:"fail"` 超时自动失败；列表字段 `overdue`/`urgent_offline`。
+- Bark：env `BARK_KEY`/`BARK_URL`（默认 https://api.day.app），急事事件推送，脱敏。
+- stale 邮件唤醒：worker 注册带 `email`；定向超时发该 worker、无定向发全部注册 worker；SMTP env `SMTP_HOST/PORT/USER/PASS/FROM`，`WORKER_EMAILS` JSON 通讯录种子（如 {"muse-4":"rrp@muse.ai"}，老二暂无 muse.ai 信箱跳过），同任务只发一次，带标题与中枢地址不带令牌。Worker 端发 `task_stale_wake` webhook 事件供邮件中继。
+- 超时规则：5 分钟轮询、10 分钟未领即 stale（`STALE_AFTER_SECONDS` 默认 600 可配）；超时邮件唤醒小弟并要求回报领取/进度/卡点（supplement/result 回报）。
