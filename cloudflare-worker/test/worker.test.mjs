@@ -7857,3 +7857,18 @@ test("identity ceiling keeps worker:<self>, strips worker:<other>", async () => 
   assert.ok(card.capabilities.includes("worker:muse-4"));
   assert.ok(!card.capabilities.includes("worker:muse-2"));
 });
+
+test("assignee alias, unknown routing field, envelope auth echo", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks",
+    { title: "assignee", prompt: "p", assignee: "muse-4" })).json();
+  assert.equal(a.task.assigned_worker, "muse-4");
+  assert.equal(a.task.designated_worker, "muse-4");
+  assert.equal(a.task.authorized, true);
+  assert.equal((await post(h, "/api/tasks",
+    { title: "typo", prompt: "p", assignee_worker: "muse-4" })).status, 400);
+  assert.equal((await post(h, "/api/claim", { worker: "muse-2" })).status, 204);
+  const claim = await (await post(h, "/api/claim", { worker: "muse-4" })).json();
+  assert.equal(claim.task.designated_worker, "muse-4");
+  assert.equal(claim.task.authorized, true);
+});

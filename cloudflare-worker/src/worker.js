@@ -1311,7 +1311,16 @@ function envelope(t, includeClaimId = false) {
     artifacts: t.artifacts || [],
     claim_id: includeClaimId ? (t.claim_id || "") : "",
     required_capabilities: t.required_capabilities || [],
-    assigned_worker: t.assigned_worker || "", target_worker: t.assigned_worker || "", attachments: t.attachments || [] } };
+    assigned_worker: t.assigned_worker || "", target_worker: t.assigned_worker || "",
+    designated_worker: designatedWorker(t) || "",
+    // Dispatch is authorization: an operator-created task, or one
+    // the owner approved after input_required, rides the envelope
+    // as authorized so the claimer need not re-ask (HITL pattern:
+    // approval state travels with the work, not in chat memory).
+    authorized: t.approved_at != null || !t.created_by ||
+      OPERATOR_SCOPES.includes(t.created_by),
+    approved_at: t.approved_at ?? null,
+    attachments: t.attachments || [] } };
 }
 function envelopeWithUpstream(t, tasks, measuredEntries = null) {
   const env = envelope(t, true);
@@ -1350,6 +1359,9 @@ function taskDict(t) {
     artifacts: t.artifacts || [],
     required_capabilities: t.required_capabilities || [],
     assigned_worker: t.assigned_worker || "", target_worker: t.assigned_worker || "",
+    designated_worker: designatedWorker(t) || "",
+    authorized: t.approved_at != null || !t.created_by ||
+      OPERATOR_SCOPES.includes(t.created_by),
     attachments: t.attachments || [],
     deadline_at: t.deadline_at || 0,
     overdue: !!t.deadline_at && now() > t.deadline_at &&
@@ -5224,6 +5236,25 @@ export class CoordinatorHub {
           (typeof body.assigned_worker !== "string" ||
            (body.assigned_worker && !validWorkerName(body.assigned_worker))))
         return json({ error: "target_worker must be a valid worker name" }, 400);
+      // assignee: the spelling Beads/GitHub-style dispatchers use.
+      if (body.assignee != null) {
+        if (typeof body.assignee !== "string" ||
+            (body.assignee && !validWorkerName(body.assignee)))
+          return json({ error: "assignee must be a valid worker name" }, 400);
+        if (body.assigned_worker && body.assignee &&
+            body.assigned_worker !== body.assignee)
+          return json({ error: "assigned_worker and assignee disagree" }, 400);
+        if (body.assignee) body.assigned_worker = body.assignee;
+      }
+      // Unknown routing-like fields must refuse loudly, never be
+      // silently ignored (that silence caused the misclaims):
+      // any other *_worker key is a dispatcher typo.
+      for (const k of Object.keys(body))
+        if (k.endsWith("_worker") &&
+            !["assigned_worker", "target_worker",
+              "designated_worker"].includes(k))
+          return json({ error: `unknown routing field ${k}; use ` +
+            "assigned_worker/target_worker/designated_worker" }, 400);
       // designated_worker: third spelling of the same routing
       // field; ignoring it silently made the task claimable by
       // anyone (misclaim root cause).

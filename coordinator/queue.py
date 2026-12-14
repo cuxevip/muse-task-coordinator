@@ -2306,7 +2306,7 @@ class TaskQueue:
             idempotency_key="", artifacts=None, required_capabilities=None,
             role="general", expected_output="", acceptance="", budget=None,
             task_ledger=None, progress_ledger=None, stall_count=0,
-            input_request=None, created_by="", assigned_worker="", attachments=None, target_worker=None, designated_worker=None, deadline_at=0, deadline_seconds=None, deadline_action=""):
+            input_request=None, created_by="", assigned_worker="", attachments=None, target_worker=None, designated_worker=None, assignee=None, deadline_at=0, deadline_seconds=None, deadline_action=""):
         # The key is an identity, not text: a non-string key, or a
         # lone surrogate in it, is refused before any dedup lookup,
         # never coerced/normalized into the distinct U+FFFD key
@@ -2387,6 +2387,16 @@ class TaskQueue:
         if not isinstance(assigned_worker, str) or (
                 assigned_worker and not valid_worker_name(assigned_worker)):
             raise ValueError("assigned_worker must be a valid worker name")
+        # assignee: Beads/GitHub-style spelling of the same field.
+        if assignee is not None:
+            if not isinstance(assignee, str) or (
+                    assignee and not valid_worker_name(assignee)):
+                raise ValueError("assignee must be a valid worker name")
+            if assigned_worker and assignee \
+                    and assigned_worker != assignee:
+                raise ValueError("assigned_worker and assignee disagree")
+            if assignee:
+                assigned_worker = assignee
         # designated_worker: third spelling of the routing field;
         # ignoring it made the task claimable by anyone.
         if designated_worker is not None:

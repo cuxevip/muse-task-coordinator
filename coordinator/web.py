@@ -90,7 +90,7 @@ from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
                     MAX_UPSTREAM_ENVELOPE_BYTES, sanitize_text_value,
                     channel_identity, has_lone_surrogate,
                     normalize_lone_surrogates, dumps_js_json,
-                    normalize_js_number)
+                    normalize_js_number, designated_worker)
 from .summary import summarize, summary_dict
 
 def _notification_channel_configured(notifier):
@@ -174,6 +174,10 @@ def _task_dict(t):
             "required_capabilities": list(getattr(t, "required_capabilities", []) or []),
             "assigned_worker": getattr(t, "assigned_worker", "") or "",
             "target_worker": getattr(t, "assigned_worker", "") or "",
+            "designated_worker": designated_worker(t) or "",
+            "authorized": getattr(t, "approved_at", None) is not None
+                or not getattr(t, "created_by", "")
+                or getattr(t, "created_by", "") in ("owner", "shared", "anon"),
             "attachments": list(getattr(t, "attachments", []) or []),
             "pending_age_seconds": max(0, int(__import__("time").time()-t.created_at)) if t.status.value=="pending" else 0,
             "stale": (t.status.value=="pending" and (__import__("time").time()-t.created_at)>=_stale_after()) or (t.status.value=="input_required" and (__import__("time").time()-getattr(t,"updated_at",t.created_at))>=_stale_after()),
@@ -776,6 +780,15 @@ async function exportMarkdown() {{
                 rejection = secret_rejection(body, "task")
                 if rejection:
                     return self._send(422, dumps_js_json({"error": rejection}))
+                _unknown_routing = [k for k in body
+                    if k.endswith("_worker") and k not in
+                    ("assigned_worker", "target_worker",
+                     "designated_worker")]
+                if _unknown_routing:
+                    return self._send(400, dumps_js_json({"error":
+                        f"unknown routing field {_unknown_routing[0]}; "
+                        "use assigned_worker/target_worker/"
+                        "designated_worker"}))
                 creator = principal[1] or principal[0]
                 try:
                     # Dedup flag read in the same critical section as the
@@ -802,7 +815,7 @@ async function exportMarkdown() {{
                                       budget=body.get("budget"),
                                       task_ledger=body.get("task_ledger"),
                                       progress_ledger=body.get("progress_ledger"),
-                                      assigned_worker=body.get("assigned_worker", ""), target_worker=body.get("target_worker"), designated_worker=body.get("designated_worker"), attachments=body.get("attachments"), deadline_at=body.get("deadline_at",0), deadline_seconds=body.get("deadline_seconds"), deadline_action=body.get("deadline_action",""),
+                                      assigned_worker=body.get("assigned_worker", ""), target_worker=body.get("target_worker"), designated_worker=body.get("designated_worker"), assignee=body.get("assignee"), attachments=body.get("attachments"), deadline_at=body.get("deadline_at",0), deadline_seconds=body.get("deadline_seconds"), deadline_action=body.get("deadline_action",""),
                                       created_by=creator)
                         dedup = t.id in before_ids
                 except (ValueError, TypeError) as e:
