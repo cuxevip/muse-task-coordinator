@@ -1,9 +1,8 @@
 # 更新日志
 ## v0.7.19
-- 修手机浏览器登录看板空白：手机内置 WebView/隐私浏览器同站表单 POST 发 `Origin: null`，此前同源校验误判跨站返回空白 JSON 403。现只拒绝明确跨站证据（`Sec-Fetch-Site: cross-site` 或可解析 Origin 与请求 URL host 不符，不再信可伪造的 Host 头）；登录/退出跨站拒绝改回可见登录页提示。登录页加令牌获取提示，README 双语加「登录令牌怎么获取」：令牌部署时自设 `COORDINATOR_OWNER_TOKEN`（未设用 `COORDINATOR_TOKEN`）、`openssl rand -hex 32` 生成、Cloudflare 控制台或 `wrangler secret put` 设置/重设、忘了只能重设。Worker 测试 158/158。
+- 修手机浏览器登录看板空白：手机内置 WebView/隐私浏览器同站表单 POST 发 `Origin: null`，此前同源校验误判跨站返回空白 JSON 403。现只拒绝明确跨站证据（`Sec-Fetch-Site: cross-site` 或可解析 Origin 与请求 URL host 不符，不再信可伪造的 Host 头）；登录/退出跨站拒绝改回可见登录页提示。登录页加令牌获取提示，README 双语加「登录令牌怎么获取」：令牌部署时自设 `COORDINATOR_OWNER_TOKEN`（未设用 `COORDINATOR_TOKEN`）、`openssl rand -hex 32` 生成、Cloudflare 控制台或 `wrangler secret put` 设置/重设、忘了只能重设。Worker 测试 159/159。
 ## v0.7.18
 - 连续测试首轮（`docs/TEST-PLAN.md`，测试→修复→再测试）：线上探针确认 supplement 越权——任意 worker 可给他人 input_required 任务发 supplement 注入 owner 通知。双端修复：input_required 时服务端盖章 `input_required_by`（客户端伪造无效），supplement 只允许发起者/指派者/owner，他人 Worker 返回 403、Python 拒绝；任务列表回显 `input_required_by`。双端各加回归测试。Worker 测试 159/159，Python 281/281。
->>>>>>> origin/main
 ## v0.7.17
 - Worker 看板登录框+群聊页：未登录打开 `/` 显示登录框（主人令牌，10 次/分钟/IP 限流，常数时间比对），登录发 HMAC 签名 HttpOnly/Secure/SameSite=Strict 会话 Cookie（7 天，轮换令牌即失效，令牌不进浏览器存储）；Cookie 写操作强制同源 Origin 防 CSRF，worker 令牌不能登录看板。登录后看板新增群聊区（最近 200 条消息、文件下载链接）、压测统计（按发送者图片/txt/zip 各 /20）、发消息（全体/单个 worker/群聊线程）与派活指挥表单（定向 worker+优先级，派活即授权）；退出登录清 Cookie。Worker VERSION 常量同步 0.7.17（此前停在 0.7.11 与线上 summary 对不上）。Worker 测试 158/158，Python 280/280。
 ## v0.7.16
