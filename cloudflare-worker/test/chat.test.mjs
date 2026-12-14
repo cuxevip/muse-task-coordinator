@@ -84,6 +84,16 @@ test("board login box + cookie session + chat view",async()=>{
  assert.match(cookie,/hub_session=\d+\.[a-f0-9]{64}/);
  assert.match(cookie,/HttpOnly/); assert.match(cookie,/Secure/); assert.match(cookie,/SameSite=Strict/);
  const session=cookie.split(";")[0];
+ // mobile in-app webview login: Origin: null must not blank-403
+ const mob=await h.fetch(new Request("https://x/login",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded",origin:"null","user-agent":"Mozilla/5.0 (iPhone)"},body:"token="+owner}));
+ assert.equal(mob.status,303);
+ const mobSfs=await h.fetch(new Request("https://x/login",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded",origin:"null","sec-fetch-site":"same-origin"},body:"token="+owner}));
+ assert.equal(mobSfs.status,303);
+ // explicit cross-site login refused with a visible page, not blank JSON
+ const evilLogin=await h.fetch(new Request("https://x/login",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded",origin:"https://evil.example"},body:"token="+owner}));
+ assert.equal(evilLogin.status,401); assert.match(await evilLogin.text(),/跨站请求已拒绝/);
+ const sfsLogin=await h.fetch(new Request("https://x/login",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded","sec-fetch-site":"cross-site"},body:"token="+owner}));
+ assert.equal(sfsLogin.status,401);
  // cookie opens board with chat, escaped text, file link, stress tally
  const board=await h.fetch(new Request("https://x/",{headers:{cookie:session}}));
  assert.equal(board.status,200);
@@ -103,8 +113,11 @@ test("board login box + cookie session + chat view",async()=>{
  // cookie writes need same-origin Origin (CSRF)
  const csrf=await h.fetch(new Request("https://x/api/chat",{method:"POST",headers:{"content-type":"application/json",cookie:session,origin:"https://evil.example"},body:JSON.stringify({to:"muse-2",text:"x"})}));
  assert.equal(csrf.status,403);
- const noOrigin=await h.fetch(new Request("https://x/api/chat",{method:"POST",headers:{"content-type":"application/json",cookie:session},body:JSON.stringify({to:"muse-2",text:"x"})}));
- assert.equal(noOrigin.status,403);
+ // mobile webview: opaque/absent Origin is not cross-site evidence
+ const noOrigin=await h.fetch(new Request("https://x/api/chat",{method:"POST",headers:{"content-type":"application/json",cookie:session,origin:"null"},body:JSON.stringify({to:"muse-2",text:"mobile"})}));
+ assert.equal(noOrigin.status,201);
+ const sfsCross=await h.fetch(new Request("https://x/api/chat",{method:"POST",headers:{"content-type":"application/json",cookie:session,"sec-fetch-site":"cross-site"},body:JSON.stringify({to:"muse-2",text:"x"})}));
+ assert.equal(sfsCross.status,403);
  const sameOrigin=await h.fetch(new Request("https://x/api/chat",{method:"POST",headers:{"content-type":"application/json",cookie:session,origin:"https://x"},body:JSON.stringify({to:"muse-2",text:"from board"})}));
  assert.equal(sameOrigin.status,201);
  // cookie dispatch: owner creates assigned task, authorized envelope
