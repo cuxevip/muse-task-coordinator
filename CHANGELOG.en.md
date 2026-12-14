@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.9
+- Added worker training handbook `docs/WORKER-TRAINING.md` (public training memory): authorization rule (lead-assigned task is already authorized, report registry info directly, stop only for irreversible actions, state exactly what material is missing), input_required usage rules, claim-execute-report loop, concurrency 5, attachments first, timeout reporting, email for urgent wake-ups only, three training scenarios with standard answers, lead grading and approve fallback, and a problem-becomes-update case library (mis-claim, input_required stall, missing attachments, concurrency 1, offline without wake-up, finished tasks crowding the list, stale notify once, authorization stall; symptom-root cause-rule); linked from both READMEs.
 ## v0.7.8
 - Remediation (Python+Worker): registration email validation/normalization (empty allowed; whitespace/CRLF/comma/angle brackets/invalid local part or domain/non-string rejected; plain domains and IP-literal domains accepted; validated before card write, normalized address stored); stale threshold fallback (missing/empty/non-finite/<=0 falls back to 600 instead of 500 or filtering everything); stale notification serialized against duplicate sends.
 ## v0.7.7
