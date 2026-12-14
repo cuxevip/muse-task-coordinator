@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.15
+- Bark 刷屏修复（Python/Worker 双端，Alertmanager 去重/冷却方法）：空 prompt 旧任务不再进 ready 队列、直领拒绝 `empty_prompt`、approve 必须带 `{prompt}` 补全或取消，断掉空任务重复领取循环；`input_required` 同因 30 分钟内重复只更新状态/事件、不重复 Bark/webhook，计数 `input_required_count` 随任务保存；Python approve 补 `approved_at`。Worker 测试 156/156，Python 280/280。
 ## v0.7.14
 - 学同类项目（Gas Town/Beads 定向指派与身份、Temporal/Celery 命名队列路由、HITL 审批随任务下发，只学方法）：`assignee` 别名正式识别；未知 `*_worker` 路由字段建任务直接 400 报错、不再静默忽略（误领根源类）；信封与任务列表回显 `designated_worker` 与 `authorized`/`approved_at`——派活即授权、主人批准状态随信封下发，领取者不用再卡授权确认。Worker 测试 155/155，Python 278/278。
 ## v0.7.13

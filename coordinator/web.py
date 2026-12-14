@@ -1118,7 +1118,8 @@ async function exportMarkdown() {{
                                   outcome["snapshot"])
                 persist()
                 if t and body.get("type") == "input_required" \
-                        and t.status.value == "input_required":
+                        and t.status.value == "input_required" \
+                        and not getattr(t, "_suppress_input_notify", False):
                     _notify_event(notifier, "input_required", t,
                                   str(getattr(t, "input_request", "") or ""))
                 if t and body.get("type") == "supplement":

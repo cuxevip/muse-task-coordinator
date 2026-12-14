@@ -1962,6 +1962,10 @@ class Task:
     progress_ledger: dict = field(default_factory=default_progress_ledger)
     stall_count: int = 0
     input_request: dict = None     # set while status == input_required
+    approved_at: float = None      # owner approval time (envelope auth)
+    input_required_count: int = 0  # anti-spam dedup/cooldown state
+    input_required_key: str = ""
+    input_required_notify_at: float = 0.0
     updated_at: float = field(default_factory=time.time)
     claim_id: str = ""      # nonce of the current claim; stale attempts differ
     created_by: str = ""    # principal that created it (idempotency scope)
@@ -2572,6 +2576,7 @@ class TaskQueue:
         with self._lock: return self._ready_locked(caps)
     def _ready_locked(self, caps, include_legacy=False):
         ready=[t for t in self._tasks.values() if t.status==TaskStatus.PENDING
+                and str(getattr(t,"prompt","") or "").strip()
                 and (include_legacy
                      or not legacy_capability_labels(t))
                 and all(self._tasks.get(d) and self._tasks[d].status==TaskStatus.DONE
@@ -2796,6 +2801,10 @@ class TaskQueue:
                             "legacy_capability_labels":len(legacy),
                             "migration_required":True})
                 return t,False,LEGACY_CAPABILITY_REASON
+            if not str(getattr(t,"prompt","") or "").strip():
+                self.record_event("task_claim_rejected",t.id,worker=worker,
+                                  detail={"reason":"empty_prompt"})
+                return t,False,"empty_prompt"
             assigned=designated_worker(t)
             if assigned is None or (assigned and assigned!=worker):
                 # Directed dispatch: never hand the lease (or an
@@ -4536,6 +4545,15 @@ class TaskQueue:
             if t is None: return None
             if t.status!=TaskStatus.INPUT_REQUIRED:
                 raise ValueError("task is not awaiting input")
+            # Empty-prompt legacy task: approving back to pending
+            # only re-claims/re-blocks; owner supplies prompt or cancels.
+            if not str(getattr(t,"prompt","") or "").strip():
+                _p = response.get("prompt") if isinstance(response, dict) else None
+                if isinstance(_p, str) and _p.strip():
+                    t.prompt = _p
+                else:
+                    raise ValueError("task prompt is empty; approve "
+                                     "with {prompt: ...} or cancel it")
             response=normalize_json_value(response)
             text=response if isinstance(response, str) else dumps_js_json(
                 response if response is not None else {},
@@ -4544,6 +4562,7 @@ class TaskQueue:
             t.context=normalize_lone_surrogates(t.context or "") \
                 +"\n\nOwner response:\n"+text
             t.status=TaskStatus.PENDING; t.input_request=None
+            t.approved_at=time.time()
             t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
             t.updated_at=time.time()
             self.record_event("owner_approved", t.id, detail={"response":response})

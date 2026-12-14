@@ -1386,6 +1386,7 @@ function counts(tasks) {
 function ready(tasks, caps) {
   const byId = new Map(tasks.map(t => [t.id, t]));
   return tasks.filter(t => t.status === "pending" &&
+    String(t.prompt || "").trim() &&
     !hasLegacyCapabilityLabel(t) &&
     repairDependsOn(t.depends_on).every(d => byId.get(d)?.status === "done") &&
     (caps === null || (t.required_capabilities || []).every(c => caps.has(c))))
@@ -5875,6 +5876,15 @@ export class CoordinatorHub {
           return json({ error: "approve response appears to contain a credential; redact it" }, 422);
         if (t.status !== "input_required")
           return json({ error: "task is not awaiting input" }, 409);
+        // Empty-prompt legacy task: approving it back to pending
+        // only re-claims and re-blocks (Bark spam loop). Owner
+        // must supply the prompt here or cancel the task.
+        if (!String(t.prompt || "").trim()) {
+          if (typeof body.prompt === "string" && body.prompt.trim())
+            t.prompt = body.prompt;
+          else return json({ error: "task prompt is empty; " +
+            "approve with {prompt: ...} or cancel it" }, 400);
+        }
         t.status = "pending"; t.input_request = null; t.approved_at = now();
         t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
         t.quota_yield_since = 0;
@@ -6062,6 +6072,16 @@ export class CoordinatorHub {
           return json({ error: "input_request appears to contain a " +
             "credential; redact it before submission" }, 422);
         }
+        // Anti-spam (Alertmanager-style dedup/cooldown): same
+        // reason repeating within 30 min updates state/event but
+        // does not re-Bark/re-webhook. Count rides the task.
+        const reqKey = displayText(inputRequest).trim().slice(0, 500);
+        const repeat = t.input_required_key === reqKey &&
+          now() - (t.input_required_notify_at || 0) < 1800;
+        t.input_required_count = (t.input_required_count || 0) + 1;
+        t.input_required_key = reqKey;
+        if (!repeat) t.input_required_notify_at = now();
+        t._suppress_input_notify = repeat;
         t.status = "input_required";
         t.input_request = inputRequest;
         t.claimed_by = ""; t.heartbeat_at = 0; t.claim_id = "";
@@ -6133,6 +6153,9 @@ export class CoordinatorHub {
             // it. The label itself is not echoed into the trace.
             this.record(events, "task_claim_rejected", t.id, body.worker,
                         { reason: "legacy_capability_label" });
+          } else if (!String(t.prompt || "").trim()) {
+            this.record(events, "task_claim_rejected", t.id, body.worker,
+                        { reason: "empty_prompt" });
           } else if (designatedWorker(t) === null ||
                      (designatedWorker(t) &&
                       designatedWorker(t) !== w.name)) {
@@ -6422,9 +6445,11 @@ export class CoordinatorHub {
           (t.status === "done" || t.status === "failed") &&
           (!deduplicated || notificationResend))
         await this.notifyOnce(t);
-      if (body.type === "input_required" && t.status === "input_required")
+      if (body.type === "input_required" && t.status === "input_required" &&
+          !t._suppress_input_notify)
         await this.notifyEvent("input_required", t,
           displayText(t.input_request));
+      delete t._suppress_input_notify;
       if (body.type === "supplement")
         await this.notifyEvent("input_supplement", t,
           String(body.note || body.message || ""));
