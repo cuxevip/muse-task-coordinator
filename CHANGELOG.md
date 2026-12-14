@@ -1,4 +1,7 @@
 # 更新日志
+## v0.7.20
+- 看板美化，风格 CSS 学 M_Bot Oracle 管理面板：经典主题 CSS 变量（亮色默认、暗色跟随系统 `prefers-color-scheme`，登录页无脚本不变）、固定顶栏（渐变 logo 标+版本号+导出/退出）、状态统计卡、任务/压测/群聊卡片化、状态徽章、压测进度条、发消息与派活双卡表单、表格横向滚动、手机窄屏单列自适应；登录页换 M_Bot 渐变登录卡（蓝→紫、紫色按钮、错误提示框）。纯样式改动，接口与安全头不变。Worker 测试 159/159。
+- 一键安装补完实测与回归：一键脚本下载→克隆→生成双令牌→安装、启动后 /health 200、无/错令牌 401、主人令牌 200、建任务→定向领取→回传闭环、重跑一键更新令牌与数据库不覆盖（done 任务保留）全部实测通过，新增 `tests/test_oneclick_install.py` 自动化回归。Cloudflare 一键按钮核实：按钮链接 307 跳转 Cloudflare 部署页并带仓库地址，`cloudflare-worker/package.json` 新增 `COORDINATOR_OWNER_TOKEN` 绑定说明，一键设置页会提示填主人令牌（此前只提示协作者令牌，看板登录与领取共用一把、无权限分离）。
 ## v0.7.19
 - 修手机浏览器登录看板空白：手机内置 WebView/隐私浏览器同站表单 POST 发 `Origin: null`，此前同源校验误判跨站返回空白 JSON 403。现只拒绝明确跨站证据（`Sec-Fetch-Site: cross-site` 或可解析 Origin 与请求 URL host 不符，不再信可伪造的 Host 头）；登录/退出跨站拒绝改回可见登录页提示。登录页加令牌获取提示，README 双语加「登录令牌怎么获取」：令牌部署时自设 `COORDINATOR_OWNER_TOKEN`（未设用 `COORDINATOR_TOKEN`）、`openssl rand -hex 32` 生成、Cloudflare 控制台或 `wrangler secret put` 设置/重设、忘了只能重设。Worker 测试 159/159。
 ## v0.7.18
