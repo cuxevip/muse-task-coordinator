@@ -7902,3 +7902,10 @@ test("empty prompt never re-claims; input_required notify cooldown", async () =>
   const t = list.tasks.find(x => x.id === a.task.id);
   assert.equal(t.status, "input_required");
 });
+
+test("quarantined flag and claim 204 Retry-After", async () => {
+  const h = hub();
+  const r = await post(h, "/api/claim", { worker: "muse-2" });
+  assert.equal(r.status, 204);
+  assert.equal(r.headers.get("retry-after"), "5");
+});

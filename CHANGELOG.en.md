@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.16
+- State-machine consolidation (methods from BullMQ/Celery/Temporal/LangGraph/Gas Town/Beads, see `docs/STATE-MACHINE.md`): empty-prompt tasks list as `quarantined` (visible, never claimable), `input_required_count` echoed; claim 204 carries `Retry-After: 5` backoff hint. Directed hard check, token-only identity, lease fencing (claim_id nonce), event idempotency and approval dedup landed in prior releases and are now documented. Worker tests 157/157, Python 280/280.
 ## v0.7.15
 - Bark spam fix (Python+Worker, Alertmanager-style dedup/cooldown): empty-prompt legacy tasks never enter ready, direct claim refuses `empty_prompt`, approve must supply `{prompt}` or cancel — breaking the empty-task re-claim loop; repeated `input_required` with the same reason within 30 minutes updates state/events without re-sending Bark/webhook, count kept as `input_required_count`; Python approve now stamps `approved_at`. Worker tests 156/156, Python 280/280.
 ## v0.7.14

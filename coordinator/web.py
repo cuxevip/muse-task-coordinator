@@ -175,6 +175,9 @@ def _task_dict(t):
             "assigned_worker": getattr(t, "assigned_worker", "") or "",
             "target_worker": getattr(t, "assigned_worker", "") or "",
             "designated_worker": designated_worker(t) or "",
+            "quarantined": not str(getattr(t, "prompt", "") or "").strip()
+                and t.status.value not in ("done", "failed", "canceled"),
+            "input_required_count": getattr(t, "input_required_count", 0) or 0,
             "authorized": getattr(t, "approved_at", None) is not None
                 or not getattr(t, "created_by", "")
                 or getattr(t, "created_by", "") in ("owner", "shared", "anon"),
@@ -915,7 +918,7 @@ async function exportMarkdown() {{
                 if t is None:
                     persist()
                     _blocked=sum(1 for x in queue.all() if x.status.value=="input_required")
-                    return self._send(204, b"", headers={"X-Blocked-Input-Required": str(_blocked)})
+                    return self._send(204, b"", headers={"Retry-After": "5", "X-Blocked-Input-Required": str(_blocked)})
                 # Encode the envelope BEFORE persisting the lease, so
                 # an encoding failure can roll the lease back instead
                 # of stranding the task running under a claim_id the
