@@ -480,6 +480,17 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             body["worker"] = name
             spec = identities[name]
             ceiling = spec.get("capabilities")
+            # worker:<self> routing label survives the ceiling;
+            # worker:<other> never survives a declaration.
+            own_label = f"worker:{name}"
+            if ceiling is None:
+                for field in ("capabilities", "caps"):
+                    if isinstance(body.get(field), (list, tuple)):
+                        body[field] = [
+                            c for c in body[field]
+                            if not (isinstance(c, str)
+                                    and c.strip().startswith("worker:")
+                                    and c.strip() != own_label)]
             if ceiling is not None:
                 # capabilities/caps are ONE declaration (protocol
                 # precedence: a non-null capabilities wins, caps is
@@ -494,7 +505,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 if declared is None:
                     declared = body.get("caps")
                 if declared is None:
-                    body["capabilities"] = list(ceiling)
+                    body["capabilities"] = list(dict.fromkeys(
+                        [*ceiling, own_label]))
                 else:
                     if isinstance(declared, str):
                         declared = declared.split(",")
@@ -503,7 +515,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                                     (normalize_lone_surrogates(
                                         str(x).strip())
                                      for x in declared)
-                                    if c in ceiling]
+                                    if c in ceiling or c == own_label]
                     # A non-list declaration is left as-is for the
                     # claim/register validation to refuse (400),
                     # never silently replaced by the ceiling/card.
@@ -790,7 +802,7 @@ async function exportMarkdown() {{
                                       budget=body.get("budget"),
                                       task_ledger=body.get("task_ledger"),
                                       progress_ledger=body.get("progress_ledger"),
-                                      assigned_worker=body.get("assigned_worker", ""), target_worker=body.get("target_worker"), attachments=body.get("attachments"), deadline_at=body.get("deadline_at",0), deadline_seconds=body.get("deadline_seconds"), deadline_action=body.get("deadline_action",""),
+                                      assigned_worker=body.get("assigned_worker", ""), target_worker=body.get("target_worker"), designated_worker=body.get("designated_worker"), attachments=body.get("attachments"), deadline_at=body.get("deadline_at",0), deadline_seconds=body.get("deadline_seconds"), deadline_action=body.get("deadline_action",""),
                                       created_by=creator)
                         dedup = t.id in before_ids
                 except (ValueError, TypeError) as e:

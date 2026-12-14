@@ -10017,3 +10017,36 @@ class V0712DescriptionAliasTest(unittest.TestCase):
                 q.add("empty", "", **kwargs)
         with self.assertRaises(ValueError):
             q.add("typed", "", description=42)
+
+class TestDesignatedWorkerRouting(unittest.TestCase):
+    def test_designated_alias_and_worker_cap_fold(self):
+        q = TaskQueue()
+        t = q.add("desig", "p", designated_worker="muse-4")
+        self.assertEqual(t.assigned_worker, "muse-4")
+        self.assertIsNone(q.claim_next("muse-2"))
+        q2 = TaskQueue()
+        t2 = q2.add("legacy", "p",
+                    required_capabilities=["worker:muse-4"])
+        self.assertEqual(t2.assigned_worker, "muse-4")
+        # declaring the label does not let a non-designee claim
+        self.assertIsNone(q2.claim_next(
+            "muse-2", capabilities=["worker:muse-4"]))
+        _t, holds, reason = q2.claim_task(
+            t2.id, "muse-2", capabilities=["worker:muse-4"])
+        self.assertFalse(holds)
+        self.assertEqual(reason, "assigned_worker")
+        self.assertEqual(q2.claim_next("muse-4").id, t2.id)
+
+    def test_routing_conflicts_refused(self):
+        q = TaskQueue()
+        with self.assertRaises(ValueError):
+            q.add("x", "p", assigned_worker="muse-2",
+                  required_capabilities=["worker:muse-4"])
+        with self.assertRaises(ValueError):
+            q.add("x", "p", required_capabilities=[
+                "worker:muse-2", "worker:muse-4"])
+        with self.assertRaises(ValueError):
+            q.add("x", "p", designated_worker="bad name!")
+        with self.assertRaises(ValueError):
+            q.add("x", "p", assigned_worker="muse-2",
+                  designated_worker="muse-4")

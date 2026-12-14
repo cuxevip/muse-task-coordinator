@@ -7792,3 +7792,68 @@ test("description alias folds into prompt, empty prompt refused", async () => {
   assert.equal((await post(h, "/api/tasks",
     { title: "typed", description: 42 })).status, 400);
 });
+
+test("designated_worker alias and worker:* routing stop misclaims", async () => {
+  const h = hub();
+  // designated_worker spelling must route, not be ignored
+  const a = await (await post(h, "/api/tasks",
+    { title: "desig", prompt: "p", designated_worker: "muse-4" })).json();
+  assert.equal(a.task.assigned_worker, "muse-4");
+  assert.equal((await post(h, "/api/claim", { worker: "muse-2" })).status, 204);
+  // legacy worker:* required capability folds into hard routing;
+  // declaring the label does not let a non-designee claim
+  const b = await (await post(h, "/api/tasks",
+    { title: "legacy", prompt: "p",
+      required_capabilities: ["worker:muse-4"] })).json();
+  assert.equal(b.task.assigned_worker, "muse-4");
+  assert.equal((await post(h, "/api/claim",
+    { worker: "muse-2", capabilities: ["worker:muse-4"] })).status, 204);
+  const direct = await (await post(h, "/api/message",
+    { type: "claim", task_id: b.task.id, worker: "muse-2",
+      capabilities: ["worker:muse-4"] })).json();
+  assert.notEqual(direct.task?.claimed_by, "muse-2");
+  assert.ok(!direct.task?.claim_id);
+  // conflicts refuse at create
+  assert.equal((await post(h, "/api/tasks",
+    { title: "x", prompt: "p", assigned_worker: "muse-2",
+      required_capabilities: ["worker:muse-4"] })).status, 400);
+  assert.equal((await post(h, "/api/tasks",
+    { title: "x", prompt: "p",
+      required_capabilities: ["worker:muse-2", "worker:muse-4"] })).status, 400);
+  assert.equal((await post(h, "/api/tasks",
+    { title: "x", prompt: "p", designated_worker: "bad name!" })).status, 400);
+  // designee claims both, in order
+  const c1 = await (await post(h, "/api/claim", { worker: "muse-4" })).json();
+  assert.equal(c1.task.id, a.task.id);
+});
+
+test("identity ceiling keeps worker:<self>, strips worker:<other>", async () => {
+  const W2 = "worker2-token-0123456789abcdef012";
+  const W4 = "worker4-token-0123456789abcdef012";
+  const OWNER = "owner-token-0123456789abcdef01234";
+  const h = hub({ COORDINATOR_OWNER_TOKEN: OWNER,
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({
+      "muse-2": { token: W2, capabilities: ["coding", "research"] },
+      "muse-4": { token: W4, capabilities: ["coding", "research"] } }) });
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const w2 = { authorization: `Bearer ${W2}` };
+  const w4 = { authorization: `Bearer ${W4}` };
+  const t = await (await post(h, "/api/tasks",
+    { title: "for4", prompt: "p",
+      required_capabilities: ["worker:muse-4"] }, owner)).json();
+  assert.equal(t.task.assigned_worker, "muse-4");
+  // muse-2 declaring worker:muse-4: stripped + routed away
+  assert.equal((await post(h, "/api/claim",
+    { capabilities: ["coding", "worker:muse-4"] }, w2)).status, 204);
+  // muse-4 with ceiling-clamped declaration still claims its task
+  const claim = await (await post(h, "/api/claim",
+    { capabilities: ["coding", "worker:muse-4"] }, w4)).json();
+  assert.equal(claim.task.id, t.task.id);
+  assert.equal(claim.task.status, "running");
+  assert.ok(claim.task.claim_id);
+  // register keeps own routing label on the card
+  const card = await (await post(h, "/api/workers",
+    { capabilities: ["coding", "worker:muse-4", "worker:muse-2"] }, w4)).json();
+  assert.ok(card.capabilities.includes("worker:muse-4"));
+  assert.ok(!card.capabilities.includes("worker:muse-2"));
+});
