@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.19
+- 修手机浏览器登录看板空白：手机内置 WebView/隐私浏览器同站表单 POST 发 `Origin: null`，此前同源校验误判跨站返回空白 JSON 403。现只拒绝明确跨站证据（`Sec-Fetch-Site: cross-site` 或可解析 Origin 与请求 URL host 不符，不再信可伪造的 Host 头）；登录/退出跨站拒绝改回可见登录页提示。登录页加令牌获取提示，README 双语加「登录令牌怎么获取」：令牌部署时自设 `COORDINATOR_OWNER_TOKEN`（未设用 `COORDINATOR_TOKEN`）、`openssl rand -hex 32` 生成、Cloudflare 控制台或 `wrangler secret put` 设置/重设、忘了只能重设。Worker 测试 159/159。
 ## v0.7.18
 - 连续测试首轮（`docs/TEST-PLAN.md`，测试→修复→再测试）：线上探针确认 supplement 越权——任意 worker 可给他人 input_required 任务发 supplement 注入 owner 通知。双端修复：input_required 时服务端盖章 `input_required_by`（客户端伪造无效），supplement 只允许发起者/指派者/owner，他人 Worker 返回 403、Python 拒绝；任务列表回显 `input_required_by`。双端各加回归测试。Worker 测试 159/159，Python 281/281。
 ## v0.7.17

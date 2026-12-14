@@ -322,7 +322,7 @@ const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.18";
+const VERSION = "0.7.19";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -408,7 +408,12 @@ const loginPage = (err = "") => new Response(
   (err ? `<p class=err>${esc(err)}</p>` : "") +
   `<label for=token>主人令牌</label>` +
   `<input id=token name=token type=password autocomplete=current-password required autofocus>` +
-  `<button type=submit>登录</button></form>`,
+  `<button type=submit>登录</button>` +
+  `<p style="font-size:12px;line-height:1.6">令牌怎么获取：部署时自己设置的 ` +
+  `COORDINATOR_OWNER_TOKEN（未设置时用 COORDINATOR_TOKEN），不在 GitHub 仓库里。` +
+  `忘了就去 Cloudflare 控制台 Worker → Settings → Variables and Secrets ` +
+  `重设，或本地运行 npx wrangler secret put COORDINATOR_OWNER_TOKEN ` +
+  `换一把新的（旧会话随之失效）。生成：openssl rand -hex 32，存密码管理器。</p></form>`,
   { status: err ? 401 : 200, headers: { ...SEC_HEADERS,
     "content-type": "text/html; charset=utf-8",
     "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } });
@@ -4790,19 +4795,35 @@ export class CoordinatorHub {
     if (cfg.error)  // weak/duplicate/malformed tokens: fail closed
       return json({ error: "hub auth misconfigured: " + cfg.error }, 500);
     const principal = await this.principal(req, cfg, url);
-    const sameOrigin = () => {
+    // Mobile in-app webviews / privacy browsers send `Origin: null`
+    // (opaque origin) on a same-site form POST, and some omit
+    // Sec-Fetch-*; treating that as cross-origin locked the owner
+    // out of the board with a blank JSON 403 (2026-12-15). Only
+    // explicit cross-site evidence refuses: Sec-Fetch-Site:
+    // cross-site, or a parseable Origin whose host differs from
+    // the request URL host (never the spoofable Host header).
+    // SameSite=Strict already keeps the session cookie off
+    // cross-site requests; this check is defense in depth.
+    const crossOriginBrowser = () => {
+      const sfs = (req.headers.get("sec-fetch-site") || "")
+        .trim().toLowerCase();
+      if (sfs === "cross-site") return true;
       const origin = req.headers.get("origin");
-      if (!origin) return false;
-      try { return new URL(origin).host ===
-        (req.headers.get("host") || url.host); } catch { return false; }
+      if (origin && origin !== "null") {
+        try { return new URL(origin).host !== url.host; }
+        catch { return true; }
+      }
+      // Opaque/absent Origin with no cross-site fetch metadata:
+      // mobile webview same-site POST, not evidence of CSRF.
+      return false;
     };
     if (req.method === "GET" && url.pathname === "/login")
       return principal && this.ownerAuthorized(principal)
         ? new Response(null, { status: 303, headers: { location: "/" } })
         : loginPage();
     if (req.method === "POST" && url.pathname === "/login") {
-      if (req.headers.get("origin") && !sameOrigin())
-        return json({ error: "cross-origin request refused" }, 403);
+      if (crossOriginBrowser())
+        return loginPage("跨站请求已拒绝，请从看板页面重新登录");
       const ip = req.headers.get("cf-connecting-ip") || "";
       if (this.loginRateLimited(ip))
         return loginPage("尝试太频繁，请稍后再试");
@@ -4822,17 +4843,17 @@ export class CoordinatorHub {
         headers: { location: "/", "set-cookie": cookie, ...SEC_HEADERS } });
     }
     if (req.method === "POST" && url.pathname === "/logout") {
-      if (req.headers.get("origin") && !sameOrigin())
-        return json({ error: "cross-origin request refused" }, 403);
+      if (crossOriginBrowser())
+        return loginPage("跨站请求已拒绝");
       return new Response(null, { status: 303, headers: {
         location: "/login", ...SEC_HEADERS,
         "set-cookie": SESSION_COOKIE +
           "=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict" } });
     }
-    // Cookie sessions are ambient authority: writes need a same-origin
-    // Origin header (browsers always send one on POST), unlike Bearer.
+    // Cookie sessions are ambient authority: refuse writes with
+    // explicit cross-site evidence (see crossOriginBrowser).
     if (principal?.via === "cookie" && req.method !== "GET" &&
-        req.method !== "HEAD" && !sameOrigin())
+        req.method !== "HEAD" && crossOriginBrowser())
       return json({ error: "cross-origin request refused" }, 403);
     if (!principal) {
       // Unauthenticated attempts count too (bounded IP bucket):
@@ -4860,13 +4881,8 @@ export class CoordinatorHub {
     if (req.method === "DELETE" && url.pathname.startsWith("/api/files/"))
       return this.handleFileDelete(principal, url);
     if (req.method === "POST" && url.pathname === "/api/files") {
-      const origin = req.headers.get("origin");
-      if (origin) {
-        let oh = "";
-        try { oh = new URL(origin).host; } catch {}
-        if (oh && oh !== (req.headers.get("host") || url.host))
-          return json({ error: "cross-origin request refused" }, 403);
-      }
+      if (crossOriginBrowser())
+        return json({ error: "cross-origin request refused" }, 403);
       return this.handleFileUpload(principal, req, url);
     }
     if (req.method === "POST") {
@@ -4876,13 +4892,8 @@ export class CoordinatorHub {
         .split(";")[0].trim().toLowerCase();
       if (ctype !== "application/json")
         return json({ error: "content-type must be application/json" }, 415);
-      const origin = req.headers.get("origin");
-      if (origin) {
-        let oh = "";
-        try { oh = new URL(origin).host; } catch {}
-        if (oh && oh !== (req.headers.get("host") || url.host))
-          return json({ error: "cross-origin request refused" }, 403);
-      }
+      if (crossOriginBrowser())
+        return json({ error: "cross-origin request refused" }, 403);
     }
     // POST: read and parse the body BEFORE loading the task snapshot. The
     // Durable Object input gate only blocks other requests during storage
