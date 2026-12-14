@@ -322,7 +322,7 @@ const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.9";
+const VERSION = "0.7.10";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -914,7 +914,8 @@ function normalizeEmail(email) {
   const local = at < 0 ? "" : text.slice(0, at);
   const domain = at < 0 ? "" : text.slice(at + 1);
   if (at < 0 || local.includes("@") || local.length > 64 ||
-      !(EMAIL_DOMAIN_RE.test(domain) || EMAIL_IP_DOMAIN_RE.test(domain)) ||
+      !(EMAIL_IP_DOMAIN_RE.test(domain) ||
+        (domain.includes(".") && EMAIL_DOMAIN_RE.test(domain))) ||
       !EMAIL_LOCAL_RE.test(local)) bad();
   return text;
 }
@@ -925,6 +926,68 @@ function staleThreshold(raw) {
   if (raw == null || raw === "") return 600;
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : 600;
+}
+
+// Attachment host guard (Python _attachment_host_ok parity):
+// workers fetch attachment URLs, so private/reserved/loopback/
+// link-local/multicast IPs and localhost-class names are refused.
+function numericIpv4(host) {
+  const parts = host.split(".");
+  if (parts.length > 4) return null;
+  const vals = [];
+  for (const part of parts) {
+    let v;
+    if (/^0[xX][0-9a-fA-F]+$/.test(part)) v = parseInt(part, 16);
+    else if (/^0[0-7]+$/.test(part)) v = parseInt(part, 8);
+    else if (/^[0-9]+$/.test(part)) v = parseInt(part, 10);
+    else return null;
+    if (!Number.isSafeInteger(v) || v < 0) return null;
+    vals.push(v);
+  }
+  if (vals.length === 1) return vals[0] <= 0xffffffff ? vals[0] : null;
+  if (vals.slice(0, -1).some(v => v > 255)) return null;
+  const lastMax = 2 ** (8 * (5 - vals.length)) - 1;
+  if (vals[vals.length - 1] > lastMax) return null;
+  let addr = vals[vals.length - 1];
+  vals.slice(0, -1).forEach((v, i) => { addr += v * 2 ** (8 * (3 - i)); });
+  return addr;
+}
+function ipv4IsPublic(n) {
+  const a = Math.floor(n / 16777216), b = Math.floor(n / 65536) % 256,
+        c = Math.floor(n / 256) % 256;
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;      // CGNAT
+  if (a === 169 && b === 254) return false;                 // link-local
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
+  if (a === 192 && b === 88 && c === 99) return false;      // 6to4 relay (deprecated)
+  if (a === 198 && (b === 18 || b === 19)) return false;    // benchmarking
+  if (a === 198 && b === 51 && c === 100) return false;     // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return false;      // TEST-NET-3
+  return true;
+}
+function attachmentHostOk(rawUrl) {
+  let host;
+  try { host = new URL(rawUrl).hostname; } catch { return false; }
+  host = host.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  if (!host) return false;
+  if (host === "localhost" ||
+      /\.(localhost|local|internal|lan|home|intranet|corp)$/.test(host))
+    return false;
+  if (host.includes(":")) {  // IPv6 literal
+    const h = host.replace(/^0+/, "");
+    if (h === "" || h === "1" || h === "::1") return false;
+    if (/^fe[89ab]/.test(host) || /^f[cd]/.test(host) ||
+        /^ff/.test(host) || /^2001:db8/.test(host)) return false;
+    const mapped = host.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) { const n = numericIpv4(mapped[1]);
+      return n !== null && ipv4IsPublic(n); }
+    return true;
+  }
+  const n = numericIpv4(host);
+  if (n !== null) return ipv4IsPublic(n);
+  return host.includes(".");
 }
 function parseMaxConcurrency(v) {
   // JSON number only: "2" is rejected, matching the Python hub's 400.
@@ -4247,7 +4310,7 @@ export class CoordinatorHub {
   async fetchInner(req) {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/health")  // no auth, no task data
-      return json({ ok: true, status: "ok", version: VERSION, ts: now() });
+      return json({ ok: true, status: "ok", ts: now() });
     const cfg = this.config();
     if (cfg.error)  // weak/duplicate/malformed tokens: fail closed
       return json({ error: "hub auth misconfigured: " + cfg.error }, 500);
@@ -4715,8 +4778,9 @@ export class CoordinatorHub {
           return json({ error: "attachments must be an array capped at 20" }, 400);
         for (const a of body.attachments) {
           if (!a || typeof a !== "object" || typeof a.url !== "string" ||
-              !a.url.startsWith("https://") || a.url.length > 2048 || /\s/.test(a.url))
-            return json({ error: "attachment url must be https" }, 400);
+              !a.url.startsWith("https://") || a.url.length > 2048 || /\s/.test(a.url) ||
+              !attachmentHostOk(a.url))
+            return json({ error: "attachment url must be https to a public host" }, 400);
           attachments.push({ url: a.url, description: String(a.description || a.note || "").slice(0,500),
             expires_at: (typeof a.expires_at === "number" || typeof a.expires_at === "string") ? a.expires_at : null });
         }
@@ -5423,6 +5487,12 @@ export class CoordinatorHub {
           return json({ error: "supplement requires input_required", status: t.status }, 409);
         const note = String(body.note || body.message || "").slice(0,2000);
         if (!note) return json({ error: "supplement note required" }, 400);
+        // Same credential scan as result/input_request (patterns +
+        // exact hub tokens): the note is stored, event-traced and
+        // pushed to the owner.
+        if (containsSecret({ note }, hubSecrets))
+          return json({ error: "supplement appears to contain a " +
+            "credential; redact it before submission" }, 422);
         const req = (t.input_request && typeof t.input_request === "object") ? t.input_request : {};
         req.supplements = [...(Array.isArray(req.supplements)?req.supplements:[]),
           { worker: body.worker || "", note, at: now() }].slice(-20);

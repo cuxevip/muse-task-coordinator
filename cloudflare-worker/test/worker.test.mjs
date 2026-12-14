@@ -151,7 +151,7 @@ test("health, summary, events, idempotency, artifacts", async () => {
   const health = await h.fetch(new Request("https://localhost/health"));  // no auth
   assert.equal(health.status, 200);
   const hj = await health.json();
-  assert.equal(hj.ok, true); assert.equal(hj.version, "0.7.9");
+  assert.equal(hj.ok, true); assert.ok(!("version" in hj));
   assert.equal((await h.fetch(new Request("https://localhost/api/summary"))).status, 401);
   const auth = { authorization: "Bearer s3cret-token-0123456789abcdef0123" };
   const r1 = await post(h, "/api/tasks",
@@ -7730,4 +7730,41 @@ test("stale threshold fallback parity (v0.7.8)", async () => {
   const hit = await (await h.fetch(new Request(
     "https://localhost/api/tasks?stale=1&stale_after_seconds=0.000001"))).json();
   assert.equal(hit.tasks.length, 1);
+});
+
+test("v0.7.10 low fixes: attachment host, email dot, supplement scan, health", async () => {
+  const h = hub();
+  for (const good of ["https://example.com/a", "https://8.8.8.8/a"]) {
+    const r = await post(h, "/api/tasks",
+      { title: "g", prompt: "p", attachments: [{ url: good }] });
+    assert.equal(r.status, 201, good);
+  }
+  for (const bad of ["https://127.0.0.1/a", "https://10.0.0.1/a",
+      "https://192.168.1.1/a", "https://169.254.169.254/latest",
+      "https://100.64.0.1/a", "https://[::1]/a", "https://[fe80::1]/a",
+      "https://[fd00::1]/a", "https://localhost/a", "https://foo.local/a",
+      "https://svc.internal/a", "https://2130706433/a",
+      "https://0x7f000001/a", "https://intranet/a"]) {
+    const r = await post(h, "/api/tasks",
+      { title: "b", prompt: "p", attachments: [{ url: bad }] });
+    assert.equal(r.status, 400, bad);
+  }
+  assert.equal((await post(h, "/api/workers",
+    { worker: "wdot", email: "a@localhost" })).status, 400);
+  assert.equal((await post(h, "/api/workers",
+    { worker: "wip", email: "a@[127.0.0.1]" })).status, 201);
+  const h2 = hub();
+  const t = (await (await post(h2, "/api/tasks",
+    { title: "blocked", prompt: "p" })).json()).task;
+  const claim = await (await post(h2, "/api/claim", { worker: "muse-4" })).json();
+  await post(h2, "/api/message", { type: "input_required", task_id: t.id,
+    worker: "muse-4", claim_id: claim.task.claim_id,
+    input_request: { question: "?" } });
+  const sup = await post(h2, "/api/message", { type: "supplement",
+    task_id: t.id, worker: "muse-4", note: "password=supersecret123" });
+  assert.equal(sup.status, 422);
+  const health = await (await h.fetch(
+    new Request("https://localhost/health"))).json();
+  assert.equal(health.ok, true);
+  assert.ok(!("version" in health));
 });

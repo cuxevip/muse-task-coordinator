@@ -1,6 +1,6 @@
 """Web dashboard + collaboration API (stdlib only).
 
-GET  /health        liveness, no auth, no task data: {ok,version}
+GET  /health        liveness, no auth, no task data: {ok,status,ts}
 GET  /              dashboard (queue board, auto-refresh)
 GET  /api/tasks     list tasks + counts (owner-only when owner token set)
 POST /api/tasks     {"title":..,"prompt":..,"context":..,"depends_on":[..],
@@ -520,7 +520,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
             if path == "/health":  # unauthenticated liveness, no task data
                 return self._send(200, dumps_js_json(
-                    {"ok": True, "status": "ok", "version": __version__, "ts": time.time()}))
+                    {"ok": True, "status": "ok", "ts": time.time()}))
             principal = self._principal()
             if principal is None:
                 if self._unauth_rate_limited():
@@ -1064,6 +1064,13 @@ async function exportMarkdown() {{
                     # shared collaborator naming the executor is not
                     # the executor.
                     return self._send(409, '{"error":"claim_id required"}')
+                if body.get("type") == "supplement":
+                    rejection = secret_rejection(
+                        {"note": body.get("note") or body.get("message") or ""},
+                        "supplement")
+                    if rejection:
+                        return self._send(422, dumps_js_json(
+                            {"error": rejection}))
                 try: outcome = apply_message_outcome(
                     queue, body, identity_limits=yield_identities,
                     notification_recovery_authorized=recovery_authorized,

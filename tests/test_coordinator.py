@@ -268,7 +268,7 @@ class TestV050(unittest.TestCase):
         q=TaskQueue(); a=q.add("A","p",idempotency_key="k9")
         srv,base=self._srv(q,token="s3cret-token-0123456789abcdef0123")
         with urllib.request.urlopen(base+"/health") as r:  # no auth needed
-            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertEqual(h["version"],"0.7.9")
+            h=json.loads(r.read()); self.assertTrue(h["ok"]); self.assertNotIn("version",h)
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(base+"/api/summary")
         self.assertEqual(cm.exception.code,401)
@@ -9960,3 +9960,41 @@ class V077StaleRetryTest(unittest.TestCase):
                 self.assertEqual(events.count("task_stale_urgent"), 1)
             finally: srv2.shutdown()
         finally: srv.shutdown()
+
+class V0710LowFixTest(unittest.TestCase):
+    def test_attachment_private_host_rejected(self):
+        from coordinator.queue import normalize_attachments
+        for good in ("https://example.com/a", "https://8.8.8.8/a",
+                     "https://[2606:4700:4700::1111]/a"):
+            self.assertEqual(normalize_attachments([{"url": good}])[0]["url"], good)
+        for bad in ("https://127.0.0.1/a", "https://10.0.0.1/a",
+                    "https://172.16.0.1/a", "https://192.168.1.1/a",
+                    "https://169.254.169.254/latest", "https://100.64.0.1/a",
+                    "https://[::1]/a", "https://[fe80::1]/a",
+                    "https://[fd00::1]/a", "https://[::ffff:127.0.0.1]/a",
+                    "https://localhost/a", "https://x.localhost/a",
+                    "https://foo.local/a", "https://svc.internal/a",
+                    "https://2130706433/a", "https://0x7f000001/a",
+                    "https://0177.0.0.1/a", "https://intranet/a"):
+            with self.subTest(url=bad):
+                with self.assertRaises(ValueError):
+                    normalize_attachments([{"url": bad}])
+    def test_email_domain_needs_dot(self):
+        from coordinator.queue import normalize_email
+        self.assertEqual(normalize_email("a@example.com"), "a@example.com")
+        self.assertEqual(normalize_email("a@[127.0.0.1]"), "a@[127.0.0.1]")
+        for bad in ("a@localhost", "a@intranet"):
+            with self.assertRaises(ValueError):
+                normalize_email(bad)
+    def test_supplement_secret_rejected(self):
+        from coordinator.protocol import apply_message, ResultRejected
+        q = TaskQueue(); t = q.add("blocked", "p")
+        c = q.claim_next("muse-4")
+        apply_message(q, {"type": "input_required", "task_id": t.id,
+                          "worker": "muse-4", "claim_id": c.claim_id,
+                          "input_request": {"question": "?"}})
+        with self.assertRaises(ResultRejected):
+            apply_message(q, {"type": "supplement", "task_id": t.id,
+                              "worker": "muse-4",
+                              "note": "password=supersecret123"})
+        self.assertFalse(t.input_request.get("supplements"))
