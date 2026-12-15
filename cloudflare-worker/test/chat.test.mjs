@@ -306,7 +306,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  // board + inbox show display names
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
- assert.ok(board.includes("v0.7.34")); // version beside logo
+ assert.ok(/logo-version>v\d+\.\d+\.\d+</.test(board)); // version beside logo
  assert.ok(board.indexOf("deploy-btn")<board.indexOf("id=lang-toggle")); // deploy button topmost in topbar (v0.7.34)
  assert.ok(board.includes("deploy.workers.cloudflare.com/?url="));
  assert.ok(board.includes("id=menu-toggle")&&board.includes("toggleMenu()")); // menu collapsible
