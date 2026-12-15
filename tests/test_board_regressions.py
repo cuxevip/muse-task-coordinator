@@ -162,6 +162,7 @@ class TestChatUploadEntry(unittest.TestCase):
                            'addEventListener("paste"'):
                 self.assertIn(needle, board)
             self.assertIn("img-src 'self' blob:", csp)
+            self.assertIn("media-src 'self' blob:", csp)
             png = b"\x89PNG\r\n\x1a\n" + b"0" * 32
             req = urllib.request.Request(
                 base + "/api/files?name=shot.png&to=all", data=png,
@@ -188,6 +189,42 @@ class TestChatUploadEntry(unittest.TestCase):
             with urllib.request.urlopen(urllib.request.Request(
                     base + "/api/files/" + fid, headers=auth)) as r:
                 self.assertEqual(r.read(), png)
+            # v0.7.53: video plays inline in the bubble (not a
+            # blue download link), with inline + Range support
+            mp4 = b"\x00\x00\x00\x18ftypmp42" + b"v" * 64
+            req = urllib.request.Request(
+                base + "/api/files?name=clip.mp4&to=all", data=mp4,
+                method="POST",
+                headers={**auth, "Content-Type": "video/mp4"})
+            with urllib.request.urlopen(req) as r:
+                vid = (json.loads(r.read()).get("file") or {})["id"]
+            req = urllib.request.Request(
+                base + "/api/chat", method="POST",
+                data=json.dumps({"to": "all", "text": "看视频",
+                                 "file_ids": [vid]}).encode(),
+                headers={**auth, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req) as r:
+                self.assertEqual(r.status, 201)
+            with urllib.request.urlopen(urllib.request.Request(
+                    base + "/", headers=auth)) as r:
+                board = r.read().decode()
+            self.assertIn(
+                f'<video class=wx-video controls preload=metadata '
+                f'playsinline src="/api/files/{vid}?inline=1">', board)
+            with urllib.request.urlopen(urllib.request.Request(
+                    base + f"/api/files/{vid}?inline=1",
+                    headers={**auth, "Range": "bytes=4-11"})) as r:
+                self.assertEqual(r.status, 206)
+                self.assertEqual(r.read(), mp4[4:12])
+                self.assertTrue(r.headers.get(
+                    "Content-Disposition", "").startswith("inline;"))
+                self.assertEqual(r.headers.get("Content-Range"),
+                                 f"bytes 4-11/{len(mp4)}")
+            # plain download stays attachment
+            with urllib.request.urlopen(urllib.request.Request(
+                    base + "/api/files/" + vid, headers=auth)) as r:
+                self.assertTrue(r.headers.get(
+                    "Content-Disposition", "").startswith("attachment;"))
             # empty text + no files is refused (Worker parity)
             req = urllib.request.Request(
                 base + "/api/chat", method="POST",

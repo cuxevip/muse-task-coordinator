@@ -8134,6 +8134,36 @@ test("v0.7.52 group chat upload entry: attach, paste, image bubble", async () =>
   const dl = await get(h, "/api/files/" + fid, auth);
   assert.equal(dl.status, 200);
   assert.deepEqual(new Uint8Array(await dl.arrayBuffer()), png);
+  // v0.7.53: video plays inline in the bubble, inline + Range
+  const mp4 = new Uint8Array([0,0,0,24,102,116,121,112,
+    ...new Array(64).fill(118)]);
+  const vup = await h.fetch(new Request(
+    "https://localhost/api/files?name=clip.mp4&to=all",
+    { method: "POST", headers: { ...auth, "content-type": "video/mp4" },
+      body: mp4 }));
+  assert.equal(vup.status, 201);
+  const vid = (await vup.json()).file.id;
+  assert.equal((await post(h, "/api/chat",
+    { to: "all", text: "看视频", file_ids: [vid] }, auth)).status, 201);
+  const board3 = await (await get(h, "/", auth)).text();
+  assert.ok(board3.includes(
+    `<video class=wx-video controls preload=metadata playsinline ` +
+    `src="/api/files/${vid}?inline=1">`));
+  assert.ok((await get(h, "/", auth)).headers
+    .get("content-security-policy").includes("media-src 'self' blob:"));
+  const part = await h.fetch(new Request(
+    `https://localhost/api/files/${vid}?inline=1`,
+    { headers: { ...auth, range: "bytes=4-11" } }));
+  assert.equal(part.status, 206);
+  assert.deepEqual(new Uint8Array(await part.arrayBuffer()),
+    mp4.slice(4, 12));
+  assert.ok(part.headers.get("content-disposition")
+    .startsWith("inline;"));
+  assert.equal(part.headers.get("content-range"),
+    `bytes 4-11/${mp4.length}`);
+  const plain = await get(h, "/api/files/" + vid, auth);
+  assert.ok(plain.headers.get("content-disposition")
+    .startsWith("attachment;"));
 });
 
 test("v0.7.52 chat recipients: single muse-2 is not all", async () => {

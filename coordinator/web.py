@@ -122,7 +122,7 @@ from .notify import (deliver_task_finished_detailed,
 
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
 _CHAT_ID_RE = re.compile(r"^[a-f0-9]{32}$")
-def _attachment_disposition(name):
+def _attachment_disposition(name, inline=False):
     """Content-Disposition for a download (M9): RFC 5987
     filename* carries the real (possibly non-ASCII) name UTF-8
     percent-encoded; filename= is an ASCII fallback. A raw
@@ -130,7 +130,8 @@ def _attachment_disposition(name):
     (latin-1) and 500s the download."""
     name = re.sub(r'[\r\n"]', "", str(name or "file")) or "file"
     fallback = re.sub(r"[^A-Za-z0-9._-]", "_", name) or "file"
-    return ("attachment; filename=\"" + fallback + "\"; "
+    return (("inline" if inline else "attachment") +
+            "; filename=\"" + fallback + "\"; "
             "filename*=UTF-8''" + url_quote(name, safe=""))
 from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
                     MAX_UPSTREAM_ENVELOPE_BYTES, sanitize_text_value,
@@ -717,7 +718,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     headers and "Content-Security-Policy" in headers):
                 self.send_header("Content-Security-Policy",
                     "default-src 'none'; object-src 'none'; script-src 'unsafe-inline'; "
-                    "connect-src 'self'; img-src 'self' blob:; "
+                    "connect-src 'self'; img-src 'self' blob:; media-src 'self' blob:; "
                     "style-src 'unsafe-inline'; "
                     "base-uri 'none'; "
                     # form-action 'self', not 'none': the board's
@@ -774,7 +775,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             return self._send(200, normalize_lone_surrogates(
                 "<!doctype html><meta charset=utf-8>"
                 '<meta name=viewport content="width=device-width,'
-                'initial-scale=1">'
+                'initial-scale=1,maximum-scale=1,user-scalable=no,'
+                'viewport-fit=cover">'
                 "<title>Muse 中枢登录 / Muse Hub login</title>"
                 "<style>body{font-family:system-ui,sans-serif;"
                 "display:flex;justify-content:center;padding:12vh 16px}"
@@ -1088,12 +1090,42 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             body = chat.get_file_body(fid)
             if body is None:
                 return self._send(404, '{"error":"file data missing"}')
-            return self._send(
-                200, body,
-                meta.get("content_type") or "application/octet-stream",
-                headers={"Content-Disposition":
-                    _attachment_disposition(meta.get("name", "file")),
-                    "X-Sha256": meta.get("sha256", "")})
+            ctype = meta.get("content_type") or "application/octet-stream"
+            # Inline playback (v0.7.53): chat <video> asks ?inline=1;
+            # only media types may go inline, everything else stays
+            # attachment (upload-can-never-run-in-origin invariant).
+            inline = qs.get("inline") == "1" and ctype.startswith(
+                ("video/", "image/"))
+            headers = {"Content-Disposition":
+                _attachment_disposition(meta.get("name", "file"), inline),
+                "X-Sha256": meta.get("sha256", ""),
+                "Accept-Ranges": "bytes"}
+            # Single-range support so <video> can seek (Safari
+            # refuses to play media endpoints without it).
+            rng = self.headers.get("Range", "")
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip()) \
+                if rng else None
+            if rng and (not m or (not m.group(1) and not m.group(2))):
+                headers["Content-Range"] = f"bytes */{len(body)}"
+                return self._send(416, '{"error":"bad range"}',
+                                  headers=headers)
+            if m:
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = int(m.group(2)) if m.group(2) else len(body) - 1
+                else:  # suffix range: last N bytes
+                    start = max(0, len(body) - int(m.group(2)))
+                    end = len(body) - 1
+                if start >= len(body) or end < start:
+                    headers["Content-Range"] = f"bytes */{len(body)}"
+                    return self._send(416, '{"error":"bad range"}',
+                                      headers=headers)
+                end = min(end, len(body) - 1)
+                headers["Content-Range"] = \
+                    f"bytes {start}-{end}/{len(body)}"
+                return self._send(206, body[start:end + 1], ctype,
+                                  headers=headers)
+            return self._send(200, body, ctype, headers=headers)
         def _chat_send(self, principal, body):
             sender = self._chat_identity(principal, body.get("from"))
             if not sender:
@@ -1843,7 +1875,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     self._send(200, normalize_lone_surrogates(
                         f"<!doctype html><meta charset=utf-8>"
                         f"<meta name=viewport content='width=device-width,"
-                        f"initial-scale=1'><title>{_esc(_d['title'])}</title>"
+                        f"initial-scale=1,maximum-scale=1,user-scalable=no,"
+                        f"viewport-fit=cover'><title>{_esc(_d['title'])}</title>"
                         f"<style>{_CSS}</style><body><main class=wrap>"
                         f"<p><a href='{self._prefix()}/#tasks'>← 任务看板</a></p>"
                         f"<section class=card><h1 class=card-title>"
