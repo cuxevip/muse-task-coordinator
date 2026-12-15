@@ -4705,6 +4705,34 @@ class TaskQueue:
                               detail={"reason":_js_string(reason or "")})
             self.cascade_failed(t.id, reason="canceled")
             return t
+    def manage_task(self, tid, action, assigned_worker=""):
+        """Owner task management: retry/reassign/delete (v0.7.31)."""
+        with self._lock:
+            t=self._tasks.get(tid)
+            if t is None: return None
+            if action=="delete":
+                if t.status not in TERMINAL_STATUSES:
+                    raise ValueError("only terminal tasks can be deleted; cancel first")
+                del self._tasks[tid]
+                self.record_event("task_deleted", tid, detail={})
+                return t
+            if action=="retry":
+                t.status=TaskStatus.PENDING; t.claimed_by=""; t.claim_id=""
+                t.heartbeat_at=0.0; t.finished_at=0.0; t.input_request=None
+                t.approved_at=time.time(); t.updated_at=time.time()
+                if assigned_worker: t.assigned_worker=assigned_worker
+                self.record_event("task_retried", tid, detail={})
+                return t
+            if action=="reassign":
+                t.assigned_worker=assigned_worker or ""
+                if t.status==TaskStatus.RUNNING:
+                    t.status=TaskStatus.PENDING; t.claimed_by=""
+                    t.claim_id=""; t.heartbeat_at=0.0
+                t.updated_at=time.time()
+                self.record_event("task_reassigned", tid,
+                    detail={"assigned_worker":t.assigned_worker})
+                return t
+            raise ValueError("bad manage action")
     def update_ledger(self, tid, task_ledger=None, progress_ledger=None):
         """Merge ledger updates; returns task or None. ValueError on non-dict."""
         for led in (task_ledger, progress_ledger):

@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.30";
+const VERSION = "0.7.31";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -5781,7 +5781,11 @@ export class CoordinatorHub {
       const page = await this.renderBudgetedPage(
         tasks.filter(x => !["done","failed","canceled"].includes(x.status)),
         readPage,
-        t => ({ row: `<tr data-status=${t.status}><td><a href="/task/${esc(t.id)}">${esc(t.title)}</a></td><td><span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span></td>` +
+        t => ({ row: `<tr data-status=${t.status} data-search="${esc((t.title+" "+t.status+" "+(t.claimed_by||"")+" "+(t.assigned_worker||"")).toLowerCase())}"><td><input type=checkbox class=task-check value=${esc(t.id)}></td><td><a href="/task/${esc(t.id)}">${esc(t.title)}</a>` +
+                `<div class=row><button class="btn btn-sm" onclick="manageTask('${esc(t.id)}','cancel')">取消</button>` +
+                `<button class="btn btn-sm" onclick="manageTask('${esc(t.id)}','retry')">重试</button>` +
+                (t.status==="input_required" ? `<button class="btn btn-sm" onclick="manageTask('${esc(t.id)}','approve')">放行</button>` : "") +
+                `<button class="btn btn-sm" onclick="manageTask('${esc(t.id)}','reassign')">改派</button></div></td><td><span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span></td>` +
                 `<td>${t.claimed_by ? `<span class="badge badge-gray">${esc(nameOf(t.claimed_by))}</span>` : '<span class=muted>—</span>'}</td><td>${esc(displayText(t.result || effectiveError(t) || "").slice(0, 120))} ${art(t)}</td></tr>`,
                 md: markdownTaskLines(t).join("\n") }));
       const rows = page.rendered.map(r => r.row).join("");
@@ -5974,6 +5978,9 @@ export class CoordinatorHub {
         `catch(e){document.getElementById("msg-status").textContent="发送失败："+e.message;}}` +
         `function toggleChip(el){if(el.dataset.to==="all"){document.querySelectorAll(".chip").forEach(c=>c.classList.remove("on"));el.classList.add("on");}else{document.querySelector('.chip[data-to="all"]')?.classList.remove("on");el.classList.toggle("on");if(!document.querySelector(".chip.on"))document.querySelector('.chip[data-to="all"]').classList.add("on");}}` +
         `async function sendChatBar(){const text=document.getElementById("chat-text").value.trim();if(!text)return;const sel=[...document.querySelectorAll(".chip.on")].map(c=>c.dataset.to);const body=sel.includes("all")||!sel.length?{to:"all",text}:{recipients:sel,text};try{const d=await postJson("/api/chat",body);document.getElementById("chat-text").value="";document.getElementById("chat-status").textContent="已发送，唤醒 "+(d.wake_tasks||[]).length+" 人（不自动刷新）";}catch(e){document.getElementById("chat-status").textContent="发送失败："+e.message;}}` +
+        `function filterTasks(){const q=document.getElementById("task-search").value.toLowerCase();document.querySelectorAll("tr[data-search]").forEach(r=>r.style.display=r.dataset.search.includes(q)?"":"none");}` +
+        `async function manageTask(id,action){const body=action==="reassign"?{assigned_worker:document.getElementById("batch-target").value}:{};try{await postJson("/api/tasks/"+id+"/"+action,body);document.getElementById("manage-status").textContent="已"+action+"（刷新看最新）";}catch(e){document.getElementById("manage-status").textContent="失败："+e.message;}}` +
+        `async function batchManage(action){const ids=[...document.querySelectorAll(".task-check:checked")].map(c=>c.value);if(action!=="cleanup_terminal"&&!ids.length){document.getElementById("manage-status").textContent="先勾选任务";return;}try{const d=await postJson("/api/tasks/batch",{action,ids,assigned_worker:document.getElementById("batch-target").value});document.getElementById("manage-status").textContent="完成 "+d.done.length+"，跳过 "+d.skipped.length+"（刷新看最新）";}catch(e){document.getElementById("manage-status").textContent="失败："+e.message;}}` +
         `let pastedArtifacts=[];document.getElementById("task-prompt").addEventListener("paste",async e=>{` +
         `const items=[...(e.clipboardData?.items||[])].filter(i=>i.type.startsWith("image/"));if(!items.length)return;e.preventDefault();` +
         `const target=document.getElementById("task-target").value;` +
@@ -6040,7 +6047,16 @@ export class CoordinatorHub {
         `<main class=wrap>` +
         `<div class=stats>${statChips}</div>` +
         `<section class="card page" id=tasks><h1 class=card-title><span data-zh="任务看板" data-en="Tasks">任务看板</span></h1><div class=card-body>${pageNote}` +
-        `<div class=table-wrap><table class=data><thead><tr><th>任务<th>状态<th>执行者<th>结果/产物</thead>` +
+        `<div class=row><input id=task-search placeholder="搜索任务/状态/成员" oninput="filterTasks()">` +
+        `<select id=batch-target><option value="">改派给…</option>${workerNames.map(w=>`<option value="${esc(w)}">${esc(nameOf(w))}</option>`).join("")}</select>` +
+        `<button class="btn btn-sm" onclick="batchManage('cancel')">批量取消</button>` +
+        `<button class="btn btn-sm" onclick="batchManage('approve')">批量放行</button>` +
+        `<button class="btn btn-sm" onclick="batchManage('retry')">批量重试</button>` +
+        `<button class="btn btn-sm" onclick="batchManage('reassign')">批量改派</button>` +
+        `<button class="btn btn-sm" onclick="batchManage('delete')">批量删除</button>` +
+        `<button class="btn btn-sm" onclick="batchManage('cleanup_terminal')">清理已完成/已取消</button>` +
+        `<span class=status id=manage-status></span></div>` +
+        `<div class=table-wrap><table class=data><thead><tr><th><th>任务/管理<th>状态<th>执行者<th>结果/产物</thead>` +
         `<tbody>${rows}</tbody></table></div></div></section>` +
         resultsHtml + chatHtml + dispatchHtml + concHtml +
         `<section class="card page" id=events><h2 class=card-title><span data-zh="事件 Trace" data-en="Event trace">事件 Trace</span>（最近100条，点任务看事件链）</h2><div class=card-body>` +
@@ -6806,7 +6822,62 @@ export class CoordinatorHub {
       if (detected.length) { await this.saveTasksAndEvents(tasks, events); }
       return json({ ok: true, detected });
     }
-    const actionMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/(approve|cancel|ledger)$/);
+    if (url.pathname === "/api/tasks/batch") {
+      if (!this.ownerAuthorized(principal))
+        return json({ error: "owner token required" }, 403);
+      const action = String(body.action || "");
+      if (!["cancel","approve","retry","delete","reassign",
+            "cleanup_terminal"].includes(action))
+        return json({ error: "bad batch action" }, 400);
+      let ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+      if (action === "cleanup_terminal")
+        ids = tasks.filter(t => ["done","canceled"].includes(t.status))
+          .map(t => t.id);
+      const done = [], skipped = [];
+      for (const id of ids.slice(0, 500)) {
+        const i = tasks.findIndex(x => x.id === id);
+        if (i < 0) { skipped.push(id); continue; }
+        const t = tasks[i];
+        if (action === "delete" || action === "cleanup_terminal") {
+          if (!["done","failed","canceled"].includes(t.status)) {
+            skipped.push(id); continue; }
+          tasks.splice(i, 1);
+          this.record(events, "task_deleted", id, "", { batch: action });
+        } else if (action === "cancel") {
+          if (["done","failed","canceled"].includes(t.status)) {
+            skipped.push(id); continue; }
+          t.status = "canceled"; t.claimed_by = ""; t.claim_id = "";
+          t.heartbeat_at = 0; t.finished_at = now(); t.updated_at = now();
+          this.record(events, "task_canceled", id, "", { batch: true });
+          await this.cascade(tasks, events, id);
+        } else if (action === "approve") {
+          if (t.status !== "input_required" ||
+              !String(t.prompt || "").trim()) { skipped.push(id); continue; }
+          t.status = "pending"; t.input_request = null;
+          t.approved_at = now(); t.claimed_by = ""; t.claim_id = "";
+          t.heartbeat_at = 0; t.updated_at = now();
+          this.record(events, "owner_approved", id, "", { batch: true });
+        } else if (action === "retry") {
+          t.status = "pending"; t.claimed_by = ""; t.claim_id = "";
+          t.heartbeat_at = 0; t.finished_at = 0; t.input_request = null;
+          t.approved_at = now(); t.updated_at = now();
+          if (body.assigned_worker) t.assigned_worker =
+            String(body.assigned_worker);
+          this.record(events, "task_retried", id, "", { batch: true });
+        } else if (action === "reassign") {
+          t.assigned_worker = String(body.assigned_worker || "");
+          if (t.status === "running") { t.status = "pending";
+            t.claimed_by = ""; t.claim_id = ""; t.heartbeat_at = 0; }
+          t.updated_at = now();
+          this.record(events, "task_reassigned", id, "",
+            { assigned_worker: t.assigned_worker, batch: true });
+        }
+        done.push(id);
+      }
+      await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
+      return json({ ok: true, action, done, skipped });
+    }
+    const actionMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/(approve|cancel|ledger|retry|reassign|delete)$/);
     if (actionMatch) {
       if (!this.ownerAuthorized(principal))
         return json({ error: "owner token required" }, 403);
@@ -6854,6 +6925,34 @@ export class CoordinatorHub {
         // over budget (hard ceiling only).
         await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
         return json({ ok: true, status: t.status });
+      }
+      if (action === "retry") {
+        t.status = "pending"; t.claimed_by = ""; t.claim_id = "";
+        t.heartbeat_at = 0; t.finished_at = 0; t.input_request = null;
+        t.approved_at = now(); t.updated_at = now();
+        if (body.assigned_worker) t.assigned_worker =
+          String(body.assigned_worker);
+        this.record(events, "task_retried", t.id, "", {});
+        await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
+        return json({ ok: true, status: t.status });
+      }
+      if (action === "reassign") {
+        t.assigned_worker = String(body.assigned_worker || "");
+        if (t.status === "running") { t.status = "pending";
+          t.claimed_by = ""; t.claim_id = ""; t.heartbeat_at = 0; }
+        t.updated_at = now();
+        this.record(events, "task_reassigned", t.id, "",
+          { assigned_worker: t.assigned_worker });
+        await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
+        return json({ ok: true, assigned_worker: t.assigned_worker });
+      }
+      if (action === "delete") {
+        if (!["done","failed","canceled"].includes(t.status))
+          return json({ error: "only terminal tasks can be deleted; cancel first" }, 409);
+        tasks.splice(tasks.indexOf(t), 1);
+        this.record(events, "task_deleted", t.id, "", {});
+        await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
+        return json({ ok: true, deleted: t.id });
       }
       if (containsSecret(body, hubSecrets))
         return json({ error: "ledger appears to contain a credential; redact it" }, 422);
