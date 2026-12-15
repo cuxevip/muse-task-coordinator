@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.59
+
+- **Deploy-502 + claim-rollback fix**: `switch-hub.py` now generates its token locally and persists it (600, pending marker) BEFORE claiming, sending only the token's SHA-256; the claim/redeem endpoints (Python + Worker) are idempotent for the same `token_hash` -- if a deploy restart's 502/503 swallows the claim response, retrying or re-running the same command resumes successfully instead of consuming the window, holding the token only in memory, and rolling it back on whoami failure. Health/whoami/claim/report retry transient 502/503/504 and network drops with backoff; after a successful claim nothing rolls back local config or token. A different hash after the window is consumed is still refused.
+- **Atomic install.sh deploys**: new code is staged, permission-normalized (dirs 755/files 644, fixing tar-extracted 2770/660 modes that made code unreadable to the service user and caused 502s), import-checked, then rename-swapped atomically instead of deleting live code in place; the old version is kept until the health check passes and restored automatically on failure.
+
 ## v0.7.58
 
 - **Inbox cursor pagination (both hubs)**: `GET /api/chat/inbox` gains `?before=<ts>:<id>` (older page) and `?after=<ts>:<id>` (incremental new messages); responses carry `count/has_more/next_before/next_after`, (ts,id) ordering never skips or repeats same-timestamp messages, bad cursors get 400; no cursor keeps the legacy shape. The Python hub no longer caps reads at the newest 1000.

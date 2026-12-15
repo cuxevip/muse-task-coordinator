@@ -31,6 +31,9 @@ read it locally instead of depending on a credential vault; future
 hub moves then only change the host.
 """
 import argparse
+import hashlib
+import secrets
+import time
 import datetime
 import ipaddress
 import json
@@ -136,7 +139,10 @@ _OPENER = urllib.request.build_opener(
 
 
 class StepFailure(Exception):
-    def __init__(self, step, phenomenon, root_cause, evidence, next_step):
+    keep_local = False
+    def __init__(self, step, phenomenon, root_cause, evidence, next_step,
+                 keep_local=False):
+        self.keep_local = keep_local
         super().__init__(phenomenon)
         self.step = step
         self.phenomenon = phenomenon
@@ -188,6 +194,34 @@ def http(hub, method, path, token=None, body=None, timeout=15):
         return status, json.loads(raw or b"{}")
     except Exception:
         return status, raw.decode("utf-8", "replace")[:300]
+
+
+TRANSIENT = {502, 503, 504}
+
+
+def http_retry(hub, method, path, token=None, body=None, timeout=15,
+               attempts=5, retry_base=1.0):
+    """http() with backoff on transient gateway/network failure.
+
+    A deploy restart makes nginx answer 502/503 for a few
+    seconds; that must never abort a claim whose window the
+    server may already have consumed. Retrying the claim POST
+    is safe: it carries the hash of the locally persisted
+    token, and the server answers idempotently for that hash.
+    """
+    delay = retry_base
+    for i in range(attempts):
+        try:
+            status, resp = http(hub, method, path, token=token,
+                                body=body, timeout=timeout)
+        except StepFailure as e:
+            if e.step != "network" or i == attempts - 1:
+                raise
+            time.sleep(delay); delay = min(delay * 2, 8)
+            continue
+        if status not in TRANSIENT or i == attempts - 1:
+            return status, resp
+        time.sleep(delay); delay = min(delay * 2, 8)
 
 
 def atomic_write_json(path, obj, mode=0o600):
@@ -286,6 +320,8 @@ def main(argv=None):
                          "scripts read the token from here")
     ap.add_argument("--poll-seconds", type=int, default=60)
     ap.add_argument("--timeout", type=float, default=15)
+    ap.add_argument("--retry-base", type=float, default=1.0,
+                    help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if args.claim_code:
         args.claim = True
@@ -304,6 +340,7 @@ def main(argv=None):
     stamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
     backups = []
     redeemed = False
+    keep_local = False
     try:
         cfg_bak = backup(config_path, stamp)
         cred_bak = backup(cred_path, stamp)
@@ -324,8 +361,9 @@ def main(argv=None):
         # Probe first, write later (M18): until health + identity
         # pass, the local config still points at the old hub, so a
         # bad new address never strands the poller.
-        status, body = http(hub, "GET", "/health",
-                            timeout=args.timeout)
+        status, body = http_retry(hub, "GET", "/health",
+                                  timeout=args.timeout,
+                                  retry_base=args.retry_base)
         if status != 200 or not (isinstance(body, dict)
                                  and body.get("ok")):
             raise StepFailure(
@@ -336,71 +374,133 @@ def main(argv=None):
         print("[2/7] health 自测通过（尚未改本地配置）")
         who_status, who = (None, {})
         if token and not args.claim:
-            who_status, who = http(hub, "GET", "/api/whoami",
-                                   token=token, timeout=args.timeout)
+            who_status, who = http_retry(
+                hub, "GET", "/api/whoami", token=token,
+                timeout=args.timeout, retry_base=args.retry_base)
         if who_status == 200 and isinstance(who, dict) \
                 and who.get("name") == args.worker:
             print(f"[3/7] whoami 通过，原令牌有效，身份 {args.worker}，"
                   "不兑换新令牌")
-        elif args.claim:
-            # Preauthorized claim: the claim code from the owner's
-            # command is the secret that proves this worker is the
-            # intended recipient of the fresh token.
-            status, body = http(hub, "POST", "/api/enroll/claim",
-                                body={"worker": args.worker,
-                                      **({"claim_code":
-                                          args.claim_code}
-                                         if args.claim_code
-                                         else {})},
-                                timeout=args.timeout)
-            if status != 200 or not isinstance(body, dict) \
-                    or not body.get("token"):
+        elif args.claim or args.code:
+            # Idempotent enrollment (deploy-502 fix): generate
+            # the token locally and PERSIST config/credentials/
+            # token (600, pending marker) BEFORE the claim POST,
+            # sending only its SHA-256. If the response is lost
+            # to a 502/503/network drop after the server consumed
+            # the window, retrying (or re-running this command)
+            # with the same hash is recognised idempotently --
+            # the token is never only in memory, and a transient
+            # failure never rolls it back.
+            pending = old_creds.get("pending_claim") or {}
+            if (isinstance(pending, dict)
+                    and pending.get("hub_url") == hub
+                    and pending.get("worker") == args.worker
+                    and token):
+                print("[3/7] 续用上次未确认的本地令牌重试领取"
+                      "（幂等，不消耗新窗口）")
+            else:
+                token = secrets.token_hex(32)
+            token_hash = hashlib.sha256(token.encode()).hexdigest()
+            pend_config = dict(old_config)
+            pend_config.update({
+                "hub_url": hub, "worker": args.worker,
+                "poll_seconds": args.poll_seconds,
+                "token_file": token_path})
+            atomic_write_json(config_path, pend_config)
+            pend_creds = dict(old_creds)
+            pend_creds.update({
+                "hub_url": hub, "host": parsed.netloc,
+                "worker": args.worker, "token": token,
+                "pending_claim": {"hub_url": hub,
+                                  "worker": args.worker}})
+            atomic_write_json(cred_path, pend_creds)
+            atomic_write_text(token_path, token + "\n")
+            keep_local = True
+            if args.claim:
+                path = "/api/enroll/claim"
+                payload = {"worker": args.worker,
+                           "token_hash": token_hash,
+                           **({"claim_code": args.claim_code}
+                              if args.claim_code else {})}
+                fail_phenomenon = "预授权领取失败"
+                fail_cause = ("预授权窗口未开/已过期/已被他人领取/"
+                              "被撤销，或领取码不对")
+                fail_next = ("请主人重新预授权后再执行；"
+                             "不要自己生成令牌")
+            else:
+                path = "/api/enroll"
+                payload = {"code": args.code,
+                           "worker": args.worker,
+                           "token_hash": token_hash}
+                fail_phenomenon = "原令牌不可用且配对码兑换失败"
+                fail_cause = "配对码错误/已过期/已被使用，或 worker 名对不上"
+                fail_next = "请主人重新生成配对码备用包后再执行"
+            try:
+                status, body = http_retry(
+                    hub, "POST", path, body=payload,
+                    timeout=args.timeout,
+                    retry_base=args.retry_base)
+            except StepFailure as e:
+                # Network exhausted: server may have consumed
+                # the window. Keep the persisted token; re-running
+                # the same command resumes idempotently.
                 raise StepFailure(
-                    "claim", "预授权领取失败",
-                    "预授权窗口未开/已过期/已领取/被撤销，"
-                    "或领取码不对",
-                    f"POST /api/enroll/claim -> HTTP {status}: "
-                    f"{str(body)[:200]}",
-                    "请主人重新预授权生成带领取码的命令后再执行；"
-                    "不要自己生成令牌")
+                    "claim", "领取请求连不上中枢（已重试）",
+                    "部署重启/反代 502/网络中断，服务端可能已"
+                    "消耗窗口",
+                    e.evidence,
+                    "本地令牌已落盘保留，不要删；等中枢恢复后"
+                    "原样重跑本命令（幂等续领，不需新窗口）",
+                    keep_local=True)
+            if status in TRANSIENT:
+                raise StepFailure(
+                    "claim", "领取遇中枢瞬时错误（已重试）",
+                    "部署重启/反代 502/503，服务端可能已消耗窗口",
+                    f"POST {path} -> HTTP {status}",
+                    "本地令牌已落盘保留，不要删；等中枢恢复后"
+                    "原样重跑本命令（幂等续领，不需新窗口）",
+                    keep_local=True)
+            if status != 200 or not isinstance(body, dict) \
+                    or not body.get("ok", True):
+                # Definitive refusal: window not consumed by us,
+                # safe to roll back the pending files.
+                keep_local = False
+                raise StepFailure(
+                    "claim", fail_phenomenon, fail_cause,
+                    f"POST {path} -> HTTP {status}: "
+                    f"{str(body)[:200]}", fail_next)
             redeemed = True
-            token = body["token"]
-            who_status, who = http(hub, "GET", "/api/whoami",
-                                   token=token, timeout=args.timeout)
+            if body.get("token") and body["token"] != token:
+                # Older hub minted its own token: adopt and
+                # persist it immediately, before whoami.
+                token = body["token"]
+                pend_creds["token"] = token
+                atomic_write_json(cred_path, pend_creds)
+                atomic_write_text(token_path, token + "\n")
+            try:
+                who_status, who = http_retry(
+                    hub, "GET", "/api/whoami", token=token,
+                    timeout=args.timeout,
+                    retry_base=args.retry_base)
+            except StepFailure as e:
+                raise StepFailure(
+                    "whoami", "领取后 whoami 连不上（已重试）",
+                    "部署重启/反代 502/网络中断",
+                    e.evidence,
+                    "令牌已领取并落盘保留；等中枢恢复后原样"
+                    "重跑本命令完成自测，不要删本地令牌",
+                    keep_local=True)
             if who_status != 200 or not isinstance(who, dict) \
                     or who.get("name") != args.worker:
                 raise StepFailure(
                     "whoami", "领取后 whoami 身份自测未通过",
-                    "令牌绑定的 worker 与预期不一致",
+                    "瞬时错误或令牌绑定的 worker 与预期不一致",
                     f"GET /api/whoami -> HTTP {who_status}",
-                    "停下找主人核对 worker 名")
-            print(f"[3/7] 预授权领取成功，身份 {args.worker}")
-        elif args.code:
-            # Fallback only: token lost/invalid -> redeem pairing code.
-            status, body = http(hub, "POST", "/api/enroll", body={
-                "code": args.code, "worker": args.worker},
-                timeout=args.timeout)
-            if status != 200 or not isinstance(body, dict) \
-                    or not body.get("token"):
-                raise StepFailure(
-                    "redeem", "原令牌不可用且配对码兑换失败",
-                    "配对码错误/已过期/已被使用，或 worker 名对不上",
-                    f"POST /api/enroll -> HTTP {status}: "
-                    f"{str(body)[:200]}",
-                    "请主人重新生成配对码备用包后再执行")
-            redeemed = True
-            token = body["token"]
-            who_status, who = http(hub, "GET", "/api/whoami",
-                                   token=token, timeout=args.timeout)
-            if who_status != 200 or not isinstance(who, dict) \
-                    or who.get("name") != args.worker:
-                raise StepFailure(
-                    "whoami", "兑换后 whoami 身份自测未通过",
-                    "令牌绑定的 worker 与预期不一致",
-                    f"GET /api/whoami -> HTTP {who_status}",
-                    "停下找主人核对 worker 名")
-            print(f"[3/7] 原令牌不可用，已用配对码备用入驻，"
-                  f"身份 {args.worker}")
+                    "令牌已落盘保留；等中枢恢复后原样重跑，"
+                    "仍失败找主人核对 worker 名",
+                    keep_local=True)
+            print(f"[3/7] {'预授权领取' if args.claim else '配对码入驻'}"
+                  f"成功，身份 {args.worker}")
         else:
             raise StepFailure(
                 "whoami", "原令牌 whoami 未通过",
@@ -424,10 +524,12 @@ def main(argv=None):
             "worker": args.worker, "token": token,
             "switched_at": datetime.datetime.now(
                 datetime.timezone.utc).isoformat()})
+        new_creds.pop("pending_claim", None)
         if redeemed:
             new_creds["enrolled_at"] = new_creds["switched_at"]
         atomic_write_json(cred_path, new_creds)
         atomic_write_text(token_path, token + "\n")
+        keep_local = True  # switched: later failures never roll back
         print(f"[4/7] 配置已指向新中枢 {hub}（只换 host，"
               f"轮询间隔 {args.poll_seconds}s，{config_path}）")
         print(f"[5/7] 令牌已落本地文件 {token_path}（600，轮询读本地、"
@@ -436,10 +538,10 @@ def main(argv=None):
               f"令牌{'已换新' if redeemed else '原样保留'}）：{cred_path}")
         wake_note = "暂无待领唤醒任务"
         wake_task = None
-        status, body = http(hub, "POST", "/api/claim", token=token,
-                            body={"worker": args.worker,
-                                  "capabilities": []},
-                            timeout=args.timeout)
+        status, body = http_retry(
+            hub, "POST", "/api/claim", token=token,
+            body={"worker": args.worker, "capabilities": []},
+            timeout=args.timeout, retry_base=args.retry_base)
         if status == 200 and isinstance(body, dict) \
                 and isinstance(body.get("task"), dict):
             task = body["task"]
@@ -462,9 +564,10 @@ def main(argv=None):
                   f"{'预授权领取新令牌' if args.claim else '配对码备用入驻' if redeemed else '原令牌保留'}），"
                   f"health/whoami 自测通过，{wake_note}，"
                   f"开始每 {args.poll_seconds} 秒轮询。")
-        status, body = http(hub, "POST", "/api/chat", token=token,
-                            body={"to": "all", "text": report},
-                            timeout=args.timeout)
+        status, body = http_retry(
+            hub, "POST", "/api/chat", token=token,
+            body={"to": "all", "text": report},
+            timeout=args.timeout, retry_base=args.retry_base)
         if status not in (200, 201):
             raise StepFailure(
                 "report", "群聊报到失败",
@@ -488,20 +591,26 @@ def main(argv=None):
               + (f" backup={cfg_bak}" if cfg_bak else ""))
         return 0
     except StepFailure as e:
-        rollback(backups)
-        print(f"切换失败（步骤 {e.step}），旧配置已回滚。")
+        if keep_local or e.keep_local:
+            print(f"切换未完成（步骤 {e.step}），本地配置与令牌"
+                  "已保留，未回滚。")
+        else:
+            rollback(backups)
+            print(f"切换失败（步骤 {e.step}），旧配置已回滚。")
         print(f"现象：{e.phenomenon}")
         print(f"根因：{e.root_cause}")
         print(f"证据：{e.evidence}")
         print(f"下一步：{e.next_step}"
-              + ("（预授权已消耗，重新切换须主人重新预授权）"
-                 if redeemed and args.claim else
-                 "（配对码已消耗，重新切换必须用新码）"
+              + ("（令牌已领取落盘，原样重跑即可续完，"
+                 "不需重新预授权）"
                  if redeemed else ""))
         return 1
     except Exception as e:
-        rollback(backups)
-        print("切换失败，旧配置已回滚。")
+        if keep_local:
+            print("切换未完成，本地配置与令牌已保留，未回滚。")
+        else:
+            rollback(backups)
+            print("切换失败，旧配置已回滚。")
         print("现象：本地执行异常")
         print("根因：本地文件/权限问题")
         print(f"证据：{type(e).__name__}: {e}")

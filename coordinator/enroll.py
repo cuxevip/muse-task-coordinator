@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -93,6 +94,20 @@ def generate_claim_code():
 
 def normalize_claim_code(raw):
     return normalize_code(raw, CLAIM_CODE_LEN)
+
+
+def valid_token_hash(raw):
+    """Client-supplied SHA-256 of a locally generated token.
+
+    The switch script generates and persists its token BEFORE
+    claiming, then sends only the hash. If the claim response is
+    lost (502/503 during a deploy), retrying with the same hash
+    is idempotent: the server recognises the already-enrolled
+    hash and returns ok without minting or revealing a token.
+    A different hash after the window is consumed is refused.
+    """
+    return isinstance(raw, str) and bool(
+        re.fullmatch(r"[0-9a-f]{64}", raw))
 
 
 def parse_enroll_params(body):
@@ -225,7 +240,7 @@ class EnrollStore:
                     self._db.rollback()
             raise RuntimeError("could not mint a unique pairing code")
 
-    def redeem(self, raw_code, worker, now=None):
+    def redeem(self, raw_code, worker, now=None, token_hash=None):
         """-> (token, spec) on success, (None, reason) on failure.
 
         reason is for the owner's event trace only; the HTTP reply
@@ -236,6 +251,8 @@ class EnrollStore:
         code = normalize_code(raw_code)
         if code is None or not valid_worker_name(worker):
             return None, "invalid_code"
+        if token_hash is not None and not valid_token_hash(token_hash):
+            return None, "invalid_token_hash"
         code_hash = sha256_hex(code)
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
@@ -250,7 +267,24 @@ class EnrollStore:
                     return None, "invalid_code"
                 (code_worker, caps_json, mc, expires_at,
                  used_at, superseded_at) = row
-                if used_at is not None:
+                if used_at is not None and token_hash:
+                    # Idempotent retry: same locally persisted
+                    # token already enrolled by the lost response.
+                    enrolled = self._db.execute(
+                        "SELECT token_hash FROM enroll_workers "
+                        "WHERE worker=?", (code_worker,)).fetchone()
+                    if enrolled and hmac.compare_digest(
+                            enrolled[0], token_hash) \
+                            and code_worker == worker:
+                        self._db.rollback()
+                        return "", {"worker": worker,
+                            "capabilities": _caps_out(caps_json),
+                            "max_concurrency":
+                                floor_concurrency(mc),
+                            "enrolled_at": used_at,
+                            "idempotent": True}
+                    reason = "already_used"
+                elif used_at is not None:
                     reason = "already_used"
                 elif superseded_at is not None:
                     reason = "superseded"
@@ -263,7 +297,7 @@ class EnrollStore:
                 if reason:
                     self._db.rollback()
                     return None, reason
-                token = secrets.token_hex(32)  # 64 chars, shown once
+                token = "" if token_hash else secrets.token_hex(32)
                 self._db.execute(
                     "UPDATE enroll_codes SET used_at=? "
                     "WHERE code_hash=?", (now, code_hash))
@@ -278,7 +312,8 @@ class EnrollStore:
                     "capabilities=excluded.capabilities, "
                     "max_concurrency=excluded.max_concurrency, "
                     "enrolled_at=excluded.enrolled_at",
-                    (worker, sha256_hex(token), caps_json, mc, now))
+                    (worker, token_hash or sha256_hex(token),
+                     caps_json, mc, now))
                 self._db.commit()
             except Exception:
                 self._db.rollback()
@@ -374,7 +409,8 @@ class EnrollStore:
                 "preauth_revoked": preauth_revoked,
                 "codes_revoked": codes_revoked}
 
-    def claim(self, worker, claim_code=None, now=None):
+    def claim(self, worker, claim_code=None, now=None,
+              token_hash=None):
         """-> (token, spec) once inside a preauth window when the
         one-time claim code matches, else (None, reason) with
         reason for the audit trace only. A missing/wrong code is
@@ -382,6 +418,8 @@ class EnrollStore:
         now = time.time() if now is None else now
         if not valid_worker_name(worker) or is_reserved_worker(worker):
             return None, "invalid_worker"
+        if token_hash is not None and not valid_token_hash(token_hash):
+            return None, "invalid_token_hash"
         normalized = normalize_claim_code(claim_code)
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
@@ -406,7 +444,21 @@ class EnrollStore:
                             code_hash, sha256_hex(normalized))):
                     self._db.rollback()
                     return None, "invalid_claim_code"
-                if claimed_at is not None:
+                if claimed_at is not None and token_hash:
+                    enrolled = self._db.execute(
+                        "SELECT token_hash FROM enroll_workers "
+                        "WHERE worker=?", (worker,)).fetchone()
+                    if enrolled and hmac.compare_digest(
+                            enrolled[0], token_hash):
+                        self._db.rollback()
+                        return "", {"worker": worker,
+                            "capabilities": _caps_out(caps_json),
+                            "max_concurrency":
+                                floor_concurrency(mc),
+                            "enrolled_at": claimed_at,
+                            "idempotent": True}
+                    reason = "already_claimed"
+                elif claimed_at is not None:
                     reason = "already_claimed"
                 elif revoked_at is not None:
                     reason = "revoked"
@@ -417,7 +469,7 @@ class EnrollStore:
                 if reason:
                     self._db.rollback()
                     return None, reason
-                token = secrets.token_hex(32)
+                token = "" if token_hash else secrets.token_hex(32)
                 self._db.execute(
                     "UPDATE enroll_preauth SET claimed_at=? "
                     "WHERE worker=?", (now, worker))
@@ -429,7 +481,8 @@ class EnrollStore:
                     "capabilities=excluded.capabilities, "
                     "max_concurrency=excluded.max_concurrency, "
                     "enrolled_at=excluded.enrolled_at",
-                    (worker, sha256_hex(token), caps_json, mc, now))
+                    (worker, token_hash or sha256_hex(token),
+                     caps_json, mc, now))
                 self._db.commit()
             except Exception:
                 self._db.rollback()

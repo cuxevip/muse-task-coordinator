@@ -1544,7 +1544,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if not isinstance(body, dict):
                 body = {}
             worker = body.get("worker")
-            token, result = enroll.redeem(body.get("code"), worker)
+            token, result = enroll.redeem(body.get("code"), worker,
+                token_hash=body.get("token_hash"))
             if token is None:
                 if enroll_result(ip, False):
                     queue.record_event(
@@ -1562,6 +1563,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             persist()
             return self._send(200, dumps_js_json(
                 {"ok": True, "worker": worker, "token": token,
+                 "idempotent": bool(result.get("idempotent")),
                  "hint": "store this token in your credential vault "
                          "bound to this hub host; it is shown only "
                          "once and replaces your previous enrolled "
@@ -1602,7 +1604,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 body = {}
             worker = body.get("worker")
             token, result = enroll.claim(
-                worker, body.get("claim_code") or body.get("code"))
+                worker, body.get("claim_code") or body.get("code"),
+                token_hash=body.get("token_hash"))
             if token is None:
                 if enroll_result(ip, False):
                     queue.record_event(
@@ -1621,6 +1624,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             persist()
             return self._send(200, dumps_js_json(
                 {"ok": True, "worker": worker, "token": token,
+                 "idempotent": bool(result.get("idempotent")),
                  "hint": "write this token to local "
                          "~/.muse-hub/token (600); shown only once "
                          "and replaces your previous enrolled "

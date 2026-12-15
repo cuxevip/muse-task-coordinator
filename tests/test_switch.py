@@ -49,6 +49,8 @@ class StubHub:
                     "auth": self.headers.get("Authorization"),
                     "body": body})
                 route = outer.routes.get((self.command, self.path))
+                if isinstance(route, list):
+                    route = route.pop(0) if len(route) > 1 else route[0]
                 if route is None:
                     self.send_response(404)
                     self.end_headers(); self.wfile.write(b"{}")
@@ -437,9 +439,13 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
                 claim_hits = [h for h in stub.hits
                               if h["path"] == "/api/enroll/claim"]
                 self.assertEqual(len(claim_hits), 1)
-                self.assertEqual(claim_hits[0]["body"],
-                                 {"worker": "muse-2",
-                                  "claim_code": "ABCD-EFGH-IJKL"})
+                body = claim_hits[0]["body"]
+                self.assertEqual(body["worker"], "muse-2")
+                self.assertEqual(body["claim_code"],
+                                 "ABCD-EFGH-IJKL")
+                # locally generated token: only its hash is sent
+                self.assertRegex(body["token_hash"],
+                                 r"^[0-9a-f]{64}$")
                 self.assertNotIn("ABCD-EFGH-IJKL", r.stdout)
                 self.assertEqual(proxy.hits, [])
         finally:
@@ -452,6 +458,7 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
                 [sys.executable, SCRIPT,
                  "--hub", "https://hub.example.com/muse",
                  "--worker", "muse-2", "--claim",
+                 "--retry-base", "0",
                  "--config", config, "--credentials", creds,
                  "--token-file", token_file],
                 capture_output=True, text=True, timeout=60)
@@ -460,6 +467,78 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
             with open(config) as f:
                 self.assertEqual(json.load(f)["hub_url"],
                                  "https://old.example.com")
+
+    def test_claim_503_then_idempotent_retry_keeps_token(self):
+        # Deploy 502/503 regression: claim POST 503 twice, then
+        # ok; whoami 503 once. Token persisted before claim and
+        # never rolled back; same token_hash on every retry.
+        stub = StubHub({
+            ("GET", "/health"): (200, {"ok": True}),
+            ("POST", "/api/enroll/claim"): [
+                (503, {"error": "upstream"}),
+                (503, {"error": "upstream"}),
+                (200, {"ok": True, "token": ""})],
+            ("GET", "/api/whoami"): [
+                (503, {"error": "upstream"}),
+                (200, {"name": "muse-2"})],
+            ("POST", "/api/claim"): (200, {"task": None}),
+            ("POST", "/api/chat"): (201, {"ok": True})})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                config, creds, token_file = self._local_files(td)
+                r = subprocess.run(
+                    [sys.executable, SCRIPT, "--hub", stub.base,
+                     "--worker", "muse-2", "--claim",
+                     "--retry-base", "0",
+                     "--config", config, "--credentials", creds,
+                     "--token-file", token_file],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                hashes = {h["body"]["token_hash"]
+                          for h in stub.hits
+                          if h["path"] == "/api/enroll/claim"}
+                self.assertEqual(len(hashes), 1)
+                with open(token_file) as f:
+                    token = f.read().strip()
+                self.assertTrue(token)
+                import hashlib
+                self.assertEqual(
+                    hashlib.sha256(token.encode()).hexdigest(),
+                    hashes.pop())
+                with open(creds) as f:
+                    self.assertNotIn("pending_claim", json.load(f))
+        finally:
+            stub.close()
+
+    def test_claim_transient_exhausted_keeps_pending_token(self):
+        # All claim retries 503: exit 1 but token/config stay
+        # (pending), so re-running resumes idempotently instead
+        # of losing a possibly-consumed window.
+        stub = StubHub({
+            ("GET", "/health"): (200, {"ok": True}),
+            ("POST", "/api/enroll/claim"):
+            (503, {"error": "upstream"})})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                config, creds, token_file = self._local_files(td)
+                r = subprocess.run(
+                    [sys.executable, SCRIPT, "--hub", stub.base,
+                     "--worker", "muse-2", "--claim",
+                     "--retry-base", "0",
+                     "--config", config, "--credentials", creds,
+                     "--token-file", token_file],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("未回滚", r.stdout)
+                with open(token_file) as f:
+                    self.assertTrue(f.read().strip())
+                with open(creds) as f:
+                    self.assertIn("pending_claim", json.load(f))
+                with open(config) as f:
+                    self.assertEqual(json.load(f)["hub_url"],
+                                     stub.base)
+        finally:
+            stub.close()
 
     def test_poll_pushed_bad_hub_validated_before_probe(self):
         # new_hub carries userinfo pointing at a recording server:

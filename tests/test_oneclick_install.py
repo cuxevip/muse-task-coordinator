@@ -112,6 +112,42 @@ class OneClickInstallTest(unittest.TestCase):
                 proc.terminate(); proc.wait(timeout=10)
 
 
+class InstallPermissionTest(unittest.TestCase):
+    def test_tar_modes_normalized_and_no_staging_left(self):
+        # tar deploy left DST 2770 / files 660: service user
+        # could not read code -> nginx 502. Install must
+        # normalize modes and leave no staging/old dirs.
+        with tempfile.TemporaryDirectory() as td:
+            install_dir = Path(td) / "install"
+            install_dir.mkdir()
+            (install_dir / "VERSION").write_text("0.0.0\n")
+            os.chmod(install_dir, 0o2770)
+            os.chmod(install_dir / "VERSION", 0o660)
+            env_file = str(Path(td) / "env")
+            env = dict(os.environ,
+                       MUSE_INSTALL_DIR=str(install_dir),
+                       MUSE_ENV_FILE=env_file,
+                       MUSE_SKIP_SYSTEMD="1")
+            env.pop("COORDINATOR_TOKEN", None)
+            env.pop("COORDINATOR_OWNER_TOKEN", None)
+            r = subprocess.run(["sh", "deploy/install.sh"],
+                               cwd=ROOT, env=env,
+                               capture_output=True, text=True,
+                               timeout=120)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(
+                oct(install_dir.stat().st_mode)[-3:], "755")
+            self.assertEqual(
+                oct((install_dir / "VERSION").stat().st_mode)[-3:],
+                "644")
+            self.assertEqual(
+                oct((install_dir / "coordinator").stat().st_mode)[-3:],
+                "755")
+            leftovers = [x.name for x in install_dir.iterdir()
+                         if x.name.startswith((".staging", ".old"))]
+            self.assertEqual(leftovers, [])
+
+
 class EntryValidationTest(unittest.TestCase):
     """H7/M12: install.sh DST/token guardrails and bootstrap.sh
     entry validation, all fail-closed before any write/clone.
