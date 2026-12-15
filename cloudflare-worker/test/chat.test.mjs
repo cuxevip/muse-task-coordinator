@@ -307,7 +307,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
  assert.ok(/logo-version>v\d+\.\d+\.\d+</.test(board)); // version beside logo
- assert.ok(board.indexOf("id=menu-toggle")<board.indexOf("class=logo-mark")); // M_Bot topbar: hamburger, logo, name, version (v0.7.40)
+ assert.ok(board.indexOf("id=menu-toggle")<board.indexOf("class=logo-mark")); // M_Bot topbar: hamburger, logo, name, version (v0.7.41)
  assert.ok(board.indexOf("class=deploy-btn")>board.indexOf("<aside class=sidebar>")); // deploy button at sidebar foot
  assert.ok(board.includes("deploy.workers.cloudflare.com/?url="));
  assert.ok(board.includes("id=menu-toggle")&&board.includes("toggleMenu()")); // menu collapsible

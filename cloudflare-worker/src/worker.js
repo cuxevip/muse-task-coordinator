@@ -32,7 +32,7 @@ const READ_PAGE_MAX_BYTES = 4 * 1024 * 1024;
 const READ_PAGE_BATCH = 4;
 const BODY_MAX_BYTES = 1024 * 1024;  // 请求正文上限 1MiB，读取时按字节计数
 const EVENT_LIMIT = 10000;
-// Cold-load row budget (v0.7.40): a fresh DO instance must not scan
+// Cold-load row budget (v0.7.41): a fresh DO instance must not scan
 // whole history prefixes -- five workers polling every minute against
 // an evicted instance burned the 5M rows/day free tier on 2026-12-15.
 // Events: only the newest EVENT_COLD_TAIL records load cold (the API
@@ -339,7 +339,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.40";
+const VERSION = "0.7.41";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -2584,7 +2584,7 @@ export class CoordinatorHub {
     if (typeof this.state.storage.list === "function") {
       // Tail only: keys are zero-padded seqs, so reverse+limit
       // reads at most EVENT_COLD_TAIL rows on a cold load instead
-      // of every event ever recorded (v0.7.40; retention in storage
+      // of every event ever recorded (v0.7.41; retention in storage
       // stays EVENT_LIMIT, pruned by cleanupEvents' bounded scan).
       const listed = await this.state.storage.list(
         { prefix: "event:", reverse: true, limit: EVENT_COLD_TAIL });
@@ -3037,7 +3037,7 @@ export class CoordinatorHub {
       const n = (await this.state.storage.list(
         { prefix: "archived:" })).size;
       // Persist the fallback count: the full scan happens once
-      // ever, not on every maintenance response (v0.7.40).
+      // ever, not on every maintenance response (v0.7.41).
       try { await this.state.storage.put("archived_count", n); }
       catch { /* counter rebuilds next time */ }
       return n;
@@ -5892,7 +5892,7 @@ export class CoordinatorHub {
         typeof this.state.storage.list === "function") {
       // notified:<id> records are the delivery authority (written after
       // notify, outside the tasks snapshot); reflect them in outputs.
-      // Instance cache (v0.7.37, batch-get cold load v0.7.40):
+      // Instance cache (v0.7.37, batch-get cold load v0.7.41):
       // markers are fetched once per active task id, never by
       // listing the whole notified:/recovery: history; writes
       // through this instance update the cache.
@@ -6067,7 +6067,7 @@ export class CoordinatorHub {
       if (["1","true"].includes(url.searchParams.get("archived") || "")) {
         listTasks = tasks.filter(x => TERMINAL.includes(x.status));
         if (typeof this.state.storage.list === "function") {
-          // Bounded scan (v0.7.40): the page renderer can only
+          // Bounded scan (v0.7.41): the page renderer can only
           // return readPage.offset+limit rows, so never list the
           // whole archived: history for one page.
           listTotal = listTasks.length + await this.archivedTotal();

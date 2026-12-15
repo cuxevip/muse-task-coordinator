@@ -91,7 +91,7 @@ class TestCollaboration(unittest.TestCase):
         with urllib.request.urlopen(base + "/") as r:
             board = r.read().decode()
         self.assertIn("任务看板", board)
-        # M_Bot shell (v0.7.40): topbar hamburger/logo/version,
+        # M_Bot shell (v0.7.41): topbar hamburger/logo/version,
         # drawer sidebar + mask, dark toggle, github/settings/logout
         for needle in ("id=menu-toggle", "logo-mark", "logo-version",
                        "class=sidebar", "menu-mask", "id=theme-toggle",
@@ -168,7 +168,7 @@ class TestHubDeployment(unittest.TestCase):
             headers={"Content-Type": "application/x-www-form-urlencoded",
                      "X-Forwarded-Prefix": "/muse"})
         code, headers, _ = no_redirect(req)
-        self.assertEqual((code, headers["Location"]), (302, "/muse/"))
+        self.assertEqual((code, headers["Location"]), (302, "/"))
         cookie = headers["Set-Cookie"].split(";")[0]
         self.assertIn("Path=/muse", headers["Set-Cookie"])
         self.assertIn("HttpOnly", headers["Set-Cookie"])
