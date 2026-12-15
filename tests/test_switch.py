@@ -640,7 +640,7 @@ class PollCrossOriginMigration(unittest.TestCase):
                         (200, {"name": "muse-2"})})
         old = StubHub({
             ("GET", "/api/client-config"): (200, {
-                "version": 9, "poll_seconds": 60,
+                "version": 9, "poll_seconds": 60, "migrate": True,
                 "hub_url": evil.base}),
             ("GET", "/api/chat/inbox"): (200, {"messages": []}),
             ("POST", "/api/claim"): (200, {"task": None})})
@@ -664,7 +664,7 @@ class PollCrossOriginMigration(unittest.TestCase):
                        ("POST", "/api/claim"): (200, {"task": None})})
         old = StubHub({
             ("GET", "/api/client-config"): (200, {
-                "version": 9, "poll_seconds": 60,
+                "version": 9, "poll_seconds": 60, "migrate": True,
                 "hub_url": new.base})})
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -676,3 +676,63 @@ class PollCrossOriginMigration(unittest.TestCase):
                     h["path"] == "/api/whoami" for h in new.hits))
         finally:
             old.close(); new.close()
+
+
+class PollAlternateEntryAndRetry(unittest.TestCase):
+    """v0.7.61 xiaodou/muse-6: multi-entry cross-origin ack +
+    POST 503 retry (heartbeat/claim)."""
+
+    def _run(self, td, old):
+        config = os.path.join(td, "config.json")
+        token_file = os.path.join(td, "token")
+        with open(config, "w") as f:
+            json.dump({"hub_url": old.base, "worker": "muse-6",
+                       "poll_seconds": 300, "config_version": 0}, f)
+        with open(token_file, "w") as f:
+            f.write("poll-token-value\n")
+        r = subprocess.run(
+            [sys.executable, POLL, "--once", "--config", config,
+             "--token-file", token_file],
+            capture_output=True, text=True, timeout=60)
+        with open(config) as f:
+            return r, json.load(f)
+
+    def test_cross_origin_without_migrate_acks_keeps_entry(self):
+        other = StubHub({})
+        old = StubHub({
+            ("GET", "/api/client-config"): (200, {
+                "version": 1, "poll_seconds": 60,
+                "hub_url": other.base}),
+            ("POST", "/api/workers"): (201, {"ok": True}),
+            ("GET", "/api/chat/inbox?limit=50"):
+                (200, {"messages": []}),
+            ("POST", "/api/claim"): (200, {"task": None})})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                r, local = self._run(td, old)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("多入口", r.stdout)
+                self.assertEqual(other.hits, [])
+                self.assertEqual(local["hub_url"], old.base)
+                self.assertEqual(local["config_version"], 1)
+        finally:
+            old.close(); other.close()
+
+    def test_heartbeat_claim_retry_on_503(self):
+        old = StubHub({
+            ("GET", "/api/client-config"): (200, {
+                "version": 0, "poll_seconds": 60, "hub_url": ""}),
+            ("POST", "/api/workers"):
+                [(503, {}), (201, {"ok": True})],
+            ("GET", "/api/chat/inbox?limit=50"):
+                (200, {"messages": []}),
+            ("POST", "/api/claim"):
+                [(503, {}), (503, {}), (200, {"task": None})]})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                r, local = self._run(td, old)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("heartbeat HTTP 201", r.stdout)
+                self.assertIn("claim HTTP 200", r.stdout)
+        finally:
+            old.close()

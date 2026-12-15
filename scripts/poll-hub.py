@@ -265,6 +265,22 @@ def self_update(config, config_path, token, allow_migration=False):
     # old hub could harvest every poller's token by pushing its
     # own address. Cross-origin migration requires explicit local
     # confirmation; without it keep the old address untouched.
+    if _origin(new_hub) != _origin(hub) \
+            and pushed.get("migrate") is not True:
+        # Multi-entry hub (e.g. joined via a free secondary domain
+        # while the canonical hub_url is the main domain): the
+        # pushed address is informational, not a migration order.
+        # Keep the working entry, ack the version so this does not
+        # re-warn every round, never send the token cross-origin.
+        # A real migration push sets migrate=true (board does).
+        config = dict(config, config_version=version,
+                      poll_seconds=_clean_poll_seconds(
+                          pushed.get("poll_seconds")))
+        write_json600(config_path, config)
+        return config, (f"下发地址 {new_hub} 与当前入口 {hub} "
+                        "跨 origin 且未标记迁移，按多入口处理："
+                        "保持当前入口、未发送令牌，"
+                        f"配置版本确认 v{version}")
     if _origin(new_hub) != _origin(hub) and not _migration_allowed(
             config, allow_migration):
         return config, (
@@ -315,6 +331,24 @@ def _append_spool(path, obj):
     os.chmod(path, 0o600)
 
 
+
+def _post_retry(hub, path, token, body, left, tries=3):
+    """POST with bounded retry on transient gateway errors.
+
+    Heartbeat is idempotent; claim replay after a 502/503/504
+    (edge timeout, origin may never have seen it -- muse-6 /
+    xiaodou 2026-12-16) can at worst claim one more pending
+    task, which the spool/executor already handles. A single
+    5s shot on a slow link lost heartbeats and claims while
+    GET inbox on the same link succeeded."""
+    status, out = None, None
+    for i in range(tries):
+        status, out = http(hub, "POST", path, token=token,
+                           body=body, timeout=left(10))
+        if status not in (502, 503, 504, None) or i == tries - 1:
+            return status, out
+        time.sleep(min(2 * (i + 1), max(0, left(3) - 1)))
+
 def poll_once(config, config_path, token, allow_migration=False,
               mode="all", state_path=None, spool_dir=None,
               round_timeout=25):
@@ -344,8 +378,8 @@ def poll_once(config, config_path, token, allow_migration=False,
     # inbox/claim have nothing, so the hub offline watchdog
     # (>10 min, red alert) measures the poller, not the login.
     if worker:
-        hs, _hb = http(hub, "POST", "/api/workers", token=token,
-                       body={"worker": worker}, timeout=left(5))
+        hs, _hb = _post_retry(hub, "/api/workers", token,
+                              {"worker": worker}, left)
         print(f"heartbeat HTTP {hs}", flush=True)
     if mode in ("all", "inbox"):
         cursor = state.get("inbox_cursor") or ""
@@ -384,10 +418,9 @@ def poll_once(config, config_path, token, allow_migration=False,
         if time.monotonic() >= deadline:
             print("claim skipped: round deadline hit", flush=True)
         else:
-            status, claim = http(
-                hub, "POST", "/api/claim", token=token,
-                body={"worker": worker, "capabilities": []},
-                timeout=left(10))
+            status, claim = _post_retry(
+                hub, "/api/claim", token,
+                {"worker": worker, "capabilities": []}, left)
             task = claim.get("task") if isinstance(claim, dict) \
                 else None
             if task:

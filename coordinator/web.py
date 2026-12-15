@@ -2256,9 +2256,12 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     poll=body.get("poll_seconds",60)
                     if type(poll) is not int or not 10<=poll<=3600:
                         raise ValueError("poll_seconds must be an integer 10-3600")
+                    migrate=body.get("migrate",False)
+                    if type(migrate) is not bool:
+                        raise ValueError("migrate must be a boolean")
                 except ValueError as e:
                     return self._send(400, dumps_js_json({"error":str(e)}))
-                cfg=enroll.set_client_config(hub_url,poll)
+                cfg=enroll.set_client_config(hub_url,poll,migrate)
                 queue.record_event("client_config_updated",detail={"version":cfg["version"],"hub_url":hub_url,"poll_seconds":poll})
                 persist()
                 return self._send(200, dumps_js_json({"ok":True,**cfg},ensure_ascii=False))
