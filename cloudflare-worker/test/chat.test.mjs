@@ -307,7 +307,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
  assert.ok(/logo-version>v\d+\.\d+\.\d+</.test(board)); // version beside logo
- assert.ok(board.includes("logo-version>v0.7.55<")); // v0.7.53 topbar version
+ assert.ok(board.includes("logo-version>v0.7.56<")); // v0.7.53 topbar version
  assert.ok(!board.includes(".logo-version{display:none}")); // visible on mobile
  assert.ok(board.includes(".logo-version{display:inline-flex"));
  assert.ok(board.includes("maximum-scale=1,user-scalable=no")); // zoom locked
@@ -366,7 +366,7 @@ test("owner broadcast wakes every registered worker with directed task",async()=
    &&t.authorization.verify.some(v=>v.includes("from=owner"))
    &&t.authorization.intercept_flow.length===3));
  // worker broadcast creates no wake tasks; speaking dissolves the
- // speaker's own pending wake (v0.7.55), muse-3's stays pending
+ // speaker's own pending wake (v0.7.56), muse-3's stays pending
  await post(h,"/api/chat",{to:"all",text:"hi"},"worker2-token-0123456789abcdef0123");
  const after=(await(await get(h,"/api/tasks",owner)).json()).tasks
   .filter(t=>t.title.startsWith("主人群聊消息")&&t.status==="pending");
