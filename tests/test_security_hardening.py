@@ -72,12 +72,8 @@ class TestClaimCodeStore(unittest.TestCase):
             cols = {r[1] for r in store._db.execute(
                 "PRAGMA table_info(enroll_preauth)")}
             self.assertIn("claim_code_hash", cols)
-            # pre-upgrade window has no code: cannot be claimed
-            self.assertIsNone(store.claim("muse-2", WRONG)[0])
-            self.assertIsNone(store.claim("muse-2")[0])
-            # owner re-preauthorizes -> claimable with the new code
-            _, code = store.preauthorize("muse-2", 30, None, 5)
-            self.assertTrue(store.claim("muse-2", code)[0])
+            # no hash = code-free window (v0.7.57): claimable
+            self.assertTrue(store.claim("muse-2")[0])
 
 
 class TestClaimLockoutHttp(unittest.TestCase):
@@ -85,7 +81,7 @@ class TestClaimLockoutHttp(unittest.TestCase):
         hub = Hub(owner_token=OWNER)
         try:
             _, pre, _ = hub.call("POST", "/api/enroll/preauthorize",
-                                 {"worker": "muse-2"}, OWNER)
+                                 {"worker": "muse-2", "require_code": True}, OWNER)
             for _ in range(5):
                 self.assertEqual(hub.call(
                     "POST", "/api/enroll/claim",
@@ -108,7 +104,7 @@ class TestRevokeThorough(unittest.TestCase):
             token = body["token"]
             # pending preauth + unused pairing code + a held lock
             _, pre, _ = hub.call("POST", "/api/enroll/preauthorize",
-                                 {"worker": "muse-2"}, OWNER)
+                                 {"worker": "muse-2", "require_code": True}, OWNER)
             unused = hub.create()["code"]
             self.assertEqual(hub.call(
                 "POST", "/api/locks/claim",
@@ -144,7 +140,7 @@ class TestRevokeThorough(unittest.TestCase):
             _, body, _ = hub.redeem(hub.create()["code"])
             enrolled = body["token"]
             _, out, _ = hub.call("POST", "/api/enroll/revoke",
-                                 {"worker": "muse-2"}, OWNER)
+                                 {"worker": "muse-2", "require_code": True}, OWNER)
             self.assertTrue(out["revoked"])
             self.assertTrue(out["env_token_still_valid"])
             self.assertEqual(hub.call(
@@ -272,9 +268,10 @@ class TestHubUrlValidation(unittest.TestCase):
             self.assertEqual(argv[argv.index("--hub") + 1], evil_url)
             self.assertEqual(argv[argv.index("--worker") + 1],
                              evil_worker)
-        with self.assertRaises(ValueError):
-            switch_package("muse-2", "https://h.example", None,
-                           9999999999, mode="claim")
+        pkg = switch_package("muse-2", "https://h.example", None,
+                             9999999999, mode="claim")
+        self.assertIn("--claim --worker muse-2", pkg["command"])
+        self.assertNotIn("--claim-code", pkg["command"])
 
 
 class TestScheduleSecretScan(unittest.TestCase):

@@ -297,14 +297,6 @@ def main(argv=None):
         print(f"证据：hub={args.hub!r}")
         print("下一步：用主人一键切换包里的地址原样重试")
         return 1
-    if args.claim and not args.claim_code:
-        print("现象：--claim 缺少领取码，未发送任何请求")
-        print("根因：预授权领取必须带主人命令里内嵌的领取码"
-              "（--claim-code），无码领取已被关闭")
-        print("证据：未提供 --claim-code")
-        print("下一步：把主人给的那条完整命令原样执行（含 "
-              "--claim-code）；没有领取码请主人重新预授权生成命令")
-        return 1
     parsed = urlparse(hub)
     config_path = os.path.expanduser(args.config)
     cred_path = os.path.expanduser(args.credentials)
@@ -356,7 +348,10 @@ def main(argv=None):
             # intended recipient of the fresh token.
             status, body = http(hub, "POST", "/api/enroll/claim",
                                 body={"worker": args.worker,
-                                      "claim_code": args.claim_code},
+                                      **({"claim_code":
+                                          args.claim_code}
+                                         if args.claim_code
+                                         else {})},
                                 timeout=args.timeout)
             if status != 200 or not isinstance(body, dict) \
                     or not body.get("token"):

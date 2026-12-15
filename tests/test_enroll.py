@@ -277,7 +277,8 @@ class TestPreauthClaim(unittest.TestCase):
                                   {"worker": "muse-2"})[0], 401)
         status, body, _ = hub.call(
             "POST", "/api/enroll/preauthorize",
-            {"worker": "muse-2", "ttl_minutes": 1440}, OWNER)
+            {"worker": "muse-2", "ttl_minutes": 1440,
+             "require_code": True}, OWNER)
         self.assertEqual(status, 201, body)
         claim_code = body["claim_code"]
         self.assertRegex(
@@ -310,7 +311,7 @@ class TestPreauthClaim(unittest.TestCase):
             {"worker": "muse-2", "claim_code": claim_code})[0], 403)
         # revoke closes an unclaimed window
         _, pre3, _ = hub.call("POST", "/api/enroll/preauthorize",
-                              {"worker": "muse-3", "ttl_minutes": 60},
+                              {"worker": "muse-3", "ttl_minutes": 60, "require_code": True},
                               OWNER)
         status, body, _ = hub.call(
             "POST", "/api/enroll/preauthorize/revoke",
@@ -324,7 +325,8 @@ class TestPreauthClaim(unittest.TestCase):
         status, pkg, _ = hub.call(
             "POST", "/api/enroll/switch-package",
             {"worker": "muse-4", "hub_url": hub.base,
-             "mode": "claim", "ttl_minutes": 1440}, OWNER)
+             "mode": "claim", "ttl_minutes": 1440,
+             "require_code": True}, OWNER)
         self.assertEqual(status, 201, pkg)
         self.assertEqual(pkg["mode"], "claim")
         self.assertRegex(

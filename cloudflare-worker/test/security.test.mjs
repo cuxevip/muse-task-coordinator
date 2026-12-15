@@ -67,7 +67,7 @@ test("H1: claim needs the one-time code, only its hash stored",
   async () => {
     const h = hub();
     const pre = await (await post(h, "/api/enroll/preauthorize",
-      { worker: "muse-2" }, OWNER)).json();
+      { worker: "muse-2", require_code: true }, OWNER)).json();
     assert.match(pre.claim_code, CLAIM_RE);
     const stored = JSON.stringify([...h.store.values()]);
     assert.ok(!stored.includes(pre.claim_code));
@@ -99,7 +99,7 @@ test("H1: claim needs the one-time code, only its hash stored",
 test("H1: repeated wrong claim codes lock the IP out", async () => {
   const h = hub();
   const pre = await (await post(h, "/api/enroll/preauthorize",
-    { worker: "muse-2" }, OWNER)).json();
+    { worker: "muse-2", require_code: true }, OWNER)).json();
   for (let i = 0; i < 5; i++)
     assert.equal((await post(h, "/api/enroll/claim",
       { worker: "muse-2", claim_code: "AAAA-AAAA-AAAA-AAAA" }))
@@ -117,20 +117,20 @@ test("H2: revoke voids preauth + pairing code, releases locks",
     const h = hub();
     // Enrolled token via pairing code.
     const made = await (await post(h, "/api/enroll/codes",
-      { worker: "muse-2" }, OWNER)).json();
+      { worker: "muse-2", require_code: true }, OWNER)).json();
     const { token } = await (await post(h, "/api/enroll",
       { worker: "muse-2", code: made.code })).json();
     // Pending preauthorization + unused pairing code + locks.
     const pre = await (await post(h, "/api/enroll/preauthorize",
-      { worker: "muse-2" }, OWNER)).json();
+      { worker: "muse-2", require_code: true }, OWNER)).json();
     const code2 = await (await post(h, "/api/enroll/codes",
-      { worker: "muse-2" }, OWNER)).json();
+      { worker: "muse-2", require_code: true }, OWNER)).json();
     await post(h, "/api/locks/claim",
       { resource: "src/a.py", worker: "muse-2" }, OWNER);
     await post(h, "/api/locks/claim",
       { resource: "src/b.py", worker: "muse-3" }, OWNER);
     const rv = await (await post(h, "/api/enroll/revoke",
-      { worker: "muse-2" }, OWNER)).json();
+      { worker: "muse-2", require_code: true }, OWNER)).json();
     assert.equal(rv.revoked, true);
     assert.equal(rv.preauth_revoked, true);
     assert.equal(rv.codes_revoked, 1);
@@ -152,9 +152,9 @@ test("H2: revoke with only a preauthorization; env token flagged",
   async () => {
     const h = envHub();
     const pre = await (await post(h, "/api/enroll/preauthorize",
-      { worker: "muse-2" }, OWNER)).json();
+      { worker: "muse-2", require_code: true }, OWNER)).json();
     const rv = await (await post(h, "/api/enroll/revoke",
-      { worker: "muse-2" }, OWNER)).json();
+      { worker: "muse-2", require_code: true }, OWNER)).json();
     assert.equal(rv.revoked, false);
     assert.equal(rv.preauth_revoked, true);
     assert.equal(rv.env_token_still_valid, true);

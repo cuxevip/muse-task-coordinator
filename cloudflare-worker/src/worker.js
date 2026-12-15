@@ -2230,8 +2230,8 @@ function switchPackage(worker, hubUrl, code, expiresAt,
     const command = `curl -fsSL ${shellQuote(SWITCH_SCRIPT_URL)} ` +
       `-o /tmp/switch-hub.py && python3 /tmp/switch-hub.py ` +
       `--hub ${shellQuote(hubUrl)} --claim ` +
-      `--worker ${shellQuote(worker)} ` +
-      `--claim-code ${shellQuote(code)}`;
+      `--worker ${shellQuote(worker)}` +
+      (code ? ` --claim-code ${shellQuote(code)}` : "");
     const prompt =
       `【一键切换中枢·预授权领取】worker=${worker}\n` +
       `新中枢地址：${hubUrl}\n` +
@@ -5523,9 +5523,11 @@ export class CoordinatorHub {
         index.preauth.push(params.worker);
       // One-time claim code (H1): only the hash is stored; the
       // code itself appears in this response exactly once.
-      const claimCode = generateClaimCode();
-      const claimCodeHash =
-        await tokenHash(normalizeClaimCode(claimCode));
+      // no-code window by default (v0.7.57); require_code opts in.
+      const claimCode = body?.require_code
+        ? generateClaimCode() : null;
+      const claimCodeHash = claimCode
+        ? await tokenHash(normalizeClaimCode(claimCode)) : null;
       const entries = {
         ["enroll:preauth:" + params.worker]: {
           worker: params.worker, capabilities: params.capabilities,
@@ -5697,8 +5699,8 @@ export class CoordinatorHub {
     // every other refusal and counts toward the failure lockout.
     const claimCode = normalizeClaimCode(
       body.claim_code ?? body.code);
-    if (!claimCode) return fail("invalid_claim_code");
-    const claimCodeHash = await tokenHash(claimCode);
+    const claimCodeHash = claimCode
+      ? await tokenHash(claimCode) : null;
     return this.withEnrollLock(async () => {
       const rec = await this.state.storage.get("enroll:preauth:" + worker);
       const t = now();
@@ -5708,8 +5710,10 @@ export class CoordinatorHub {
       if (t >= rec.expires_at) return fail("expired");
       // Legacy preauthorizations minted before claim codes have
       // no hash: fail closed, owner re-preauthorizes.
-      if (!rec.claim_code_hash ||
-          !timingSafeEq(claimCodeHash, rec.claim_code_hash))
+      // null hash = code-free window; hash present requires code.
+      if (rec.claim_code_hash &&
+          (!claimCodeHash ||
+           !timingSafeEq(claimCodeHash, rec.claim_code_hash)))
         return fail("bad_claim_code");
       const bytes = new Uint8Array(32);
       crypto.getRandomValues(bytes);

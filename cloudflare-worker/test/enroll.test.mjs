@@ -252,7 +252,7 @@ test("preauth claim: window once, revoke, switch-package claim", async () => {
   assert.equal((await post(h, "/api/enroll/preauthorize",
     { worker: "muse-2" })).status, 401);
   const pre = await (await post(h, "/api/enroll/preauthorize",
-    { worker: "muse-2", ttl_minutes: 1440 }, OWNER)).json();
+    { worker: "muse-2", ttl_minutes: 1440, require_code: true }, OWNER)).json();
   assert.match(pre.claim_code,
     /^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$/);
   const st = await (await get(h, "/api/enroll/status", OWNER)).json();
@@ -271,7 +271,7 @@ test("preauth claim: window once, revoke, switch-package claim", async () => {
   assert.equal((await post(h, "/api/enroll/claim",
     { worker: "muse-2", claim_code: pre.claim_code })).status, 403);
   const pre3 = await (await post(h, "/api/enroll/preauthorize",
-    { worker: "muse-3", ttl_minutes: 60 }, OWNER)).json();
+    { worker: "muse-3", ttl_minutes: 60, require_code: true }, OWNER)).json();
   const rv = await (await post(h, "/api/enroll/preauthorize/revoke",
     { worker: "muse-3" }, OWNER)).json();
   assert.equal(rv.revoked, true);
@@ -279,7 +279,7 @@ test("preauth claim: window once, revoke, switch-package claim", async () => {
     { worker: "muse-3", claim_code: pre3.claim_code })).status, 403);
   const pkg = await (await post(h, "/api/enroll/switch-package",
     { worker: "muse-4", hub_url: "https://hub.example.com/muse",
-      mode: "claim", ttl_minutes: 1440 }, OWNER)).json();
+      mode: "claim", ttl_minutes: 1440, require_code: true }, OWNER)).json();
   assert.equal(pkg.mode, "claim");
   assert.match(pkg.code,
     /^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$/);
