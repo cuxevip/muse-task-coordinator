@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -74,6 +75,296 @@ class TestBoardCsp(unittest.TestCase):
             self.assertIn("default-src 'none'", csp)
             self.assertIn("frame-ancestors 'none'", csp)
             self.assertIn("添加新 Muse", body)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+
+class TestBoardSubpathPrefix(unittest.TestCase):
+    """Served under /muse/ (X-Forwarded-Prefix), board-internal
+    absolute URLs must stay under the prefix: clicking a task title
+    (e.g. a group-chat wake task) used to escape to /task/<id> at
+    the domain root and 404 (owner report 2026-12-16)."""
+
+    def _board(self, base_path):
+        task = {"id": "a" * 32, "title": "主人群聊消息：请查看并回复",
+                "status": "done", "claimed_by": "muse-5",
+                "assigned_worker": "muse-5", "result": "ok",
+                "updated_at": 1, "artifacts": []}
+        return render_board(
+            version="0", tasks=[task], counts={"done": 1}, workers=[],
+            worker_names=["muse-5"], events=[], messages=[],
+            threads=[], summary_md="", base_path=base_path)
+
+    def test_prefixed_board_links_stay_under_prefix(self):
+        html = self._board("/muse")
+        self.assertIn('href="/muse/task/' + "a" * 32 + '"', html)
+        self.assertIn('"/muse/api/chat"', html)
+        self.assertIn("action=/muse/logout", html)
+        self.assertNotIn('href="/task/', html)
+        self.assertNotIn('"/api/', html)
+        self.assertNotIn("action=/logout", html)
+        self.assertNotIn("/muse/muse/", html)
+
+    def test_root_board_unchanged(self):
+        html = self._board("")
+        self.assertIn('href="/task/' + "a" * 32 + '"', html)
+        self.assertIn('"/api/chat"', html)
+
+    def test_bad_prefix_ignored(self):
+        html = self._board("/../evil")
+        self.assertIn('href="/task/' + "a" * 32 + '"', html)
+        self.assertNotIn("evil", html)
+
+    def test_live_handler_honours_forwarded_prefix(self):
+        q = TaskQueue()
+        task = q.add("主人群聊消息：请查看并回复", "p")
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(q, owner_token=OWNER))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            headers = {"Authorization": "Bearer " + OWNER,
+                       "X-Forwarded-Prefix": "/muse"}
+            with urllib.request.urlopen(urllib.request.Request(
+                    base + "/", headers=headers)) as r:
+                body = r.read().decode()
+            self.assertIn(f'href="/muse/task/{task.id}"', body)
+            self.assertNotIn('href="/task/', body)
+            with urllib.request.urlopen(urllib.request.Request(
+                    base + "/task/" + task.id, headers=headers)) as r:
+                detail = r.read().decode()
+                self.assertEqual(r.status, 200)
+            self.assertIn("href='/muse/#tasks'", detail)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+
+class TestChatUploadEntry(unittest.TestCase):
+    """Group chat had no upload entry (owner report 2026-12-16):
+    attach button + paste image beside the input, upload via
+    /api/files, send with file_ids, image shows in the bubble."""
+
+    def test_upload_entry_and_image_roundtrip(self):
+        q = TaskQueue()
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(q, owner_token=OWNER))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            auth = {"Authorization": "Bearer " + OWNER}
+            with urllib.request.urlopen(urllib.request.Request(
+                    base + "/", headers=auth)) as r:
+                board = r.read().decode()
+                csp = r.headers.get("Content-Security-Policy", "")
+            for needle in ('id=chat-file', 'id=chat-pending',
+                           "chatAddFiles", "removeChatPending",
+                           "chat-attach-btn", "📎",
+                           'addEventListener("paste"'):
+                self.assertIn(needle, board)
+            self.assertIn("img-src 'self' blob:", csp)
+            png = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+            req = urllib.request.Request(
+                base + "/api/files?name=shot.png&to=all", data=png,
+                method="POST",
+                headers={**auth, "Content-Type": "image/png"})
+            with urllib.request.urlopen(req) as r:
+                up = json.loads(r.read())
+                self.assertEqual(r.status, 201)
+            fid = (up.get("file") or {}).get("id") or up.get("id")
+            self.assertTrue(fid)
+            req = urllib.request.Request(
+                base + "/api/chat", method="POST",
+                data=json.dumps({"to": "all", "text": "",
+                                 "file_ids": [fid]}).encode(),
+                headers={**auth, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req) as r:
+                self.assertEqual(r.status, 201)
+            with urllib.request.urlopen(urllib.request.Request(
+                    base + "/", headers=auth)) as r:
+                board = r.read().decode()
+            self.assertIn(f'<img class=wx-img src="/api/files/{fid}"',
+                          board)
+            self.assertIn("shot.png", board)
+            with urllib.request.urlopen(urllib.request.Request(
+                    base + "/api/files/" + fid, headers=auth)) as r:
+                self.assertEqual(r.read(), png)
+            # empty text + no files is refused (Worker parity)
+            req = urllib.request.Request(
+                base + "/api/chat", method="POST",
+                data=json.dumps({"to": "all", "text": ""}).encode(),
+                headers={**auth, "Content-Type": "application/json"})
+            try:
+                urllib.request.urlopen(req)
+                self.fail("empty chat message accepted")
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 400)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+
+class TestChatRecipients(unittest.TestCase):
+    """Selecting muse-2 on the board sent to all (owner report
+    2026-12-16): chips post {recipients:[...]} with no `to`, and
+    the Python hub defaulted `to` to "all"."""
+
+    def test_single_and_multi_recipients(self):
+        q = TaskQueue()
+        w2 = "worker2-token-0123456789abcdef01234"
+        w3 = "worker3-token-0123456789abcdef01234"
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(
+                q, owner_token=OWNER,
+                worker_tokens={"muse-2": w2, "muse-3": w3}))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+            def call(method, path, obj=None, tok=OWNER):
+                req = urllib.request.Request(
+                    base + path, method=method,
+                    data=json.dumps(obj).encode()
+                    if obj is not None else None,
+                    headers={"Authorization": "Bearer " + tok,
+                             "Content-Type": "application/json"})
+                with urllib.request.urlopen(req) as r:
+                    return r.status, json.loads(r.read() or b"{}")
+
+            code, out = call("POST", "/api/chat",
+                             {"recipients": ["muse-2"],
+                              "text": "只给老二"})
+            self.assertEqual(code, 201)
+            self.assertEqual(out["message"]["to"], "muse-2")
+            self.assertEqual(out["message"]["recipients"], ["muse-2"])
+            self.assertEqual(len(out["wake_tasks"]), 1)
+            _, inbox2 = call("GET", "/api/chat/inbox?worker=muse-2",
+                             tok=w2)
+            _, inbox3 = call("GET", "/api/chat/inbox?worker=muse-3",
+                             tok=w3)
+            self.assertTrue(any(m["text"] == "只给老二"
+                                for m in inbox2["messages"]))
+            self.assertFalse(any(m["text"] == "只给老二"
+                                 for m in inbox3["messages"]))
+            code, out = call("POST", "/api/chat",
+                             {"recipients": ["muse-2", "muse-3"],
+                              "text": "给老二老三"})
+            self.assertEqual(out["message"]["to"], "multi")
+            self.assertEqual(len(out["wake_tasks"]), 2)
+            code, out = call("POST", "/api/chat",
+                             {"to": "all", "text": "全体消息"})
+            self.assertEqual(out["message"]["to"], "all")
+            with urllib.request.urlopen(urllib.request.Request(
+                    base + "/", headers={
+                        "Authorization": "Bearer " + OWNER})) as r:
+                board = r.read().decode()
+            self.assertIn("→ 老二", board)
+            self.assertIn("→ 老二、老三", board)
+            _, feed = call("GET", "/api/chat/messages?since=0")
+            disp = {m["text"]: m["to_display"]
+                    for m in feed["messages"]}
+            self.assertEqual(disp["只给老二"], "老二")
+            self.assertEqual(disp["给老二老三"], "老二、老三")
+        finally:
+            srv.shutdown(); srv.server_close()
+
+
+class TestSettingsOwnerToken(unittest.TestCase):
+    """Top gear went to concurrency and mobile hid the language
+    toggle (owner report 2026-12-16). Gear opens Settings with
+    owner-token change; stored hash wins over env bootstrap."""
+
+    def test_settings_page_and_token_rotation(self):
+        q = TaskQueue()
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(q, owner_token=OWNER))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+            def call(method, path, obj=None, tok=OWNER):
+                req = urllib.request.Request(
+                    base + path, method=method,
+                    data=json.dumps(obj).encode()
+                    if obj is not None else None,
+                    headers={"Authorization": "Bearer " + tok,
+                             "Content-Type": "application/json"})
+                try:
+                    with urllib.request.urlopen(req) as r:
+                        return r.status, json.loads(r.read() or b"{}"), r.headers
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read() or b"{}"), e.headers
+
+            with urllib.request.urlopen(urllib.request.Request(
+                    base + "/", headers={
+                        "Authorization": "Bearer " + OWNER})) as r:
+                board = r.read().decode()
+            self.assertIn('href="#settings" title="设置', board)
+            self.assertIn('id=settings', board)
+            self.assertIn('id=set-cur-token', board)
+            self.assertIn('changeOwnerToken', board)
+            self.assertIn('#lang-toggle{display:inline-flex', board)
+            code, out, _ = call("GET", "/api/settings")
+            self.assertEqual(out["owner_token_source"], "env")
+            new = "new-owner-token-0123456789abcdef0123456789"
+            code, out, _ = call(
+                "POST", "/api/settings/owner-token",
+                {"current_token": "wrong", "new_token": new})
+            self.assertEqual(code, 403)
+            code, out, hdrs = call(
+                "POST", "/api/settings/owner-token",
+                {"current_token": OWNER, "new_token": new})
+            self.assertEqual(code, 200)
+            self.assertIn("hub_session=", hdrs.get("Set-Cookie", ""))
+            code, _, _ = call("GET", "/api/whoami", tok=OWNER)
+            self.assertEqual(code, 401)
+            code, out, _ = call("GET", "/api/whoami", tok=new)
+            self.assertEqual(code, 200)
+            code, out, _ = call("GET", "/api/settings", tok=new)
+            self.assertEqual(out["owner_token_source"], "stored")
+        finally:
+            srv.shutdown(); srv.server_close()
+
+
+class TestPresenceWatchdog(unittest.TestCase):
+    """muse-2 request: polling must not depend on connector login,
+    offline members alert red, unclaimed wakes escalate."""
+
+    def test_offline_alert_and_wake_escalation(self):
+        import time as _time
+        q = TaskQueue()
+        w2 = "worker2-token-0123456789abcdef01234"
+        q.touch_worker("muse-2")
+        q._workers["muse-2"]["last_seen"] = _time.time() - 900
+        wake = q.add("主人群聊消息：请查看并回复", "x",
+                     assigned_worker="muse-2",
+                     context="owner_chat_wake msg=abc")
+        wake.created_at = _time.time() - 600
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(
+                q, owner_token=OWNER,
+                worker_tokens={"muse-2": w2}))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            auth = {"Authorization": "Bearer " + OWNER}
+            with urllib.request.urlopen(urllib.request.Request(
+                    base + "/api/workers", headers=auth)) as r:
+                workers = json.loads(r.read())["workers"]
+            card = [w for w in workers if w["name"] == "muse-2"][0]
+            self.assertEqual(card["presence"], "alert")
+            self.assertGreater(card["offline_seconds"], 600)
+            with urllib.request.urlopen(urllib.request.Request(
+                    base + "/api/chat/messages?since=0",
+                    headers=auth)) as r:
+                texts = [m["text"] for m in
+                         json.loads(r.read())["messages"]]
+            self.assertTrue(any("成员离线告警" in x and "muse-2" in x
+                                for x in texts))
+            self.assertTrue(any("唤醒未领取升级" in x for x in texts))
+            with urllib.request.urlopen(urllib.request.Request(
+                    base + "/", headers=auth)) as r:
+                board = r.read().decode()
+            self.assertIn("🔴", board)
+            self.assertIn("离线告警", board)
         finally:
             srv.shutdown(); srv.server_close()
 

@@ -229,9 +229,12 @@ location $HUB_PATH/ {
     add_header Referrer-Policy no-referrer always;
     sub_filter_once off;
     sub_filter '"/api/' '"$HUB_PATH/api/';
+    sub_filter '"/task/' '"$HUB_PATH/task/';
     sub_filter '"/logout"' '"$HUB_PATH/logout"';
     sub_filter '"/login"' '"$HUB_PATH/login"';
     sub_filter 'action=/logout' 'action=$HUB_PATH/logout';
+    sub_filter 'action=/login' 'action=$HUB_PATH/login';
+    sub_filter 'action=/setup' 'action=$HUB_PATH/setup';
 }
 # muse-hub end
 EOF

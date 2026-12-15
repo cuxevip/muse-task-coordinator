@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.51";
+const VERSION = "0.7.52";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -354,10 +354,11 @@ const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=n
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
   "referrer-policy": "no-referrer" };
-const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
-  status, headers: { "content-type": "application/json; charset=utf-8",
-                     ...SEC_HEADERS },
-});
+const json = (obj, status = 200, extra = {}) =>
+  new Response(JSON.stringify(obj), {
+    status, headers: { "content-type": "application/json; charset=utf-8",
+                       ...SEC_HEADERS, ...extra },
+  });
 // For responses assembled chunk by chunk (byte-budgeted pages,
 // where each batch's payload is released as soon as its chunk is
 // rendered): the caller supplies the finished JSON text.
@@ -608,8 +609,8 @@ const BOARD_CSS =
 `border-radius:.375rem;padding:9px 12px;font-size:13px;margin:1.2rem 0 0}` +
 `.login-note{color:#e5e7eb;font-size:12.5px;line-height:1.7;margin:1.4rem 0 0;overflow-wrap:anywhere}` +
 `@media(max-width:480px){.login-card{padding:1.5rem}.login-title{font-size:1.35rem}}` +
-`.topbar{height:54px;gap:clamp(6px,1.5vw,12px);padding:0 clamp(10px,2vw,16px);z-index:50}body.has-topbar{padding-top:54px}.logo-mark{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,var(--accent),#7c3aed);font-size:18px}.logo-text{font-size:clamp(16px,2.5vw,19px);letter-spacing:.5px}.logo-version{font-size:clamp(10px,1.5vw,11px)}.icon-btn{width:34px;height:34px;min-width:34px;padding:0;border:1px solid var(--border);border-radius:12px;color:var(--text-muted);font-size:14px}.icon-btn:hover{color:var(--text)}.icon-btn svg{width:17px;height:17px}#lang-toggle,#theme-toggle{width:auto;padding:0 10px}.topbar form .icon-btn{width:auto;padding:0 14px;color:var(--text)}#menu-toggle{display:none}.sidebar{top:54px;width:210px;padding:14px 10px;background:var(--topbar-bg)}.sidebar a{padding:9px 12px;margin-bottom:4px;border-radius:12px;min-height:42px;font-size:14px;gap:10px}.sidebar a .nav-ico{width:17px;font-size:15px}.sidebar a.on{background:var(--accent-soft);color:var(--accent-soft-text)}.card{border-radius:18px}.card-title{padding-top:17px}.btn{border-radius:12px;min-height:38px}@media(min-width:901px){body.has-topbar{padding-left:210px}}@media(max-width:1200px) and (min-width:901px){.sidebar{width:190px}body.has-topbar{padding-left:190px}}@media(max-width:900px){.topbar{gap:8px;padding:0 10px}.topbar .logo-text{font-size:17px}#menu-toggle{display:inline-flex}body.has-topbar{padding-left:0}.sidebar{top:0;width:240px;max-width:80vw;height:100dvh;z-index:150;transform:translateX(-105%);transition:transform .25s ease;box-shadow:4px 0 16px rgba(0,0,0,.25);padding:14px 10px}body.menu-open .sidebar{transform:translateX(0)}.menu-mask{z-index:140;background:rgba(0,0,0,.45)}body.menu-open .menu-mask{display:block}body:not(.menu-open) .menu-mask{display:none}.card{border-radius:16px}.card-body{padding-left:14px;padding-right:14px}}@media(max-width:640px){.topbar{height:52px}body.has-topbar{padding-top:52px}}.side-lang{display:none}@media(max-width:640px){#lang-toggle{display:none}.side-lang{display:inline-flex;justify-content:center}.topbar{gap:5px;padding:0 8px}.icon-btn{width:32px;height:32px;min-width:32px}#theme-toggle{width:32px;padding:0}.topbar form .icon-btn{padding:0 10px}.logo{gap:6px}.topbar .logo-text{font-size:15px}.logo-version{font-size:10px}}` +
-`body{background:linear-gradient(160deg,var(--bg),var(--accent-soft) 140%) fixed}.topbar{background:color-mix(in srgb,var(--topbar-bg) 82%,transparent);backdrop-filter:blur(14px);border-bottom:1px solid var(--border);box-shadow:0 6px 24px rgb(37 99 235/.10)}.sidebar{background:color-mix(in srgb,var(--topbar-bg) 88%,transparent);backdrop-filter:blur(14px)}.logo-mark{background:linear-gradient(135deg,#06b6d4,#2563eb 55%,#7c3aed);box-shadow:0 4px 14px rgb(37 99 235/.45);color:#fff}.logo-text{background:linear-gradient(90deg,var(--text),var(--accent));-webkit-background-clip:text;background-clip:text;color:transparent}.card{border:1px solid color-mix(in srgb,var(--accent) 16%,var(--border));box-shadow:0 8px 28px rgb(37 99 235/.08),var(--shadow)}.stat{background:linear-gradient(150deg,var(--surface),var(--accent-soft));border:1px solid color-mix(in srgb,var(--accent) 22%,var(--border));box-shadow:0 6px 18px rgb(37 99 235/.10);transition:transform .15s ease,box-shadow .15s ease}.stat:hover{transform:translateY(-2px);box-shadow:0 10px 24px rgb(37 99 235/.22)}.stat b{background:linear-gradient(90deg,#0891b2,#2563eb,#7c3aed);-webkit-background-clip:text;background-clip:text;color:transparent}.btn-primary{background:linear-gradient(135deg,#0891b2,#2563eb 60%,#7c3aed);border:0;color:#fff;box-shadow:0 6px 16px rgb(37 99 235/.35)}.btn-primary:hover{filter:brightness(1.08)}.sidebar a.on{background:linear-gradient(90deg,var(--accent-soft),transparent);box-shadow:inset 3px 0 0 var(--accent)}.chip.on{background:linear-gradient(135deg,#0891b2,#2563eb);color:#fff;border-color:transparent;box-shadow:0 4px 12px rgb(37 99 235/.35)}.wx-bubble{box-shadow:0 4px 14px rgb(15 23 42/.08)}.wx-row.me .wx-bubble{background:linear-gradient(135deg,#22c55e,#16a34a);color:#fff}input:focus,select:focus,textarea:focus{outline:2px solid color-mix(in srgb,var(--accent) 55%,transparent);outline-offset:1px}:root[data-theme=dark]{--bg:#070d1f;--surface:#0e1730;--surface-hover:#16224a;--surface-muted:#0a1226;--border:#1e2c52;--text:#e6efff;--text-muted:#8fa8d8;--accent:#38bdf8;--accent-soft:#0c2a4a;--accent-soft-text:#bae6fd;--topbar-bg:#0b1430;--input-bg:#0a1226}@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#070d1f;--surface:#0e1730;--surface-hover:#16224a;--surface-muted:#0a1226;--border:#1e2c52;--text:#e6efff;--text-muted:#8fa8d8;--accent:#38bdf8;--accent-soft:#0c2a4a;--accent-soft-text:#bae6fd;--topbar-bg:#0b1430;--input-bg:#0a1226}}`;
+`.topbar{height:54px;gap:clamp(6px,1.5vw,12px);padding:0 clamp(10px,2vw,16px);z-index:50}body.has-topbar{padding-top:54px}.logo-mark{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,var(--accent),#7c3aed);font-size:18px}.logo-text{font-size:clamp(16px,2.5vw,19px);letter-spacing:.5px}.logo-version{font-size:clamp(10px,1.5vw,11px)}.icon-btn{width:34px;height:34px;min-width:34px;padding:0;border:1px solid var(--border);border-radius:12px;color:var(--text-muted);font-size:14px}.icon-btn:hover{color:var(--text)}.icon-btn svg{width:17px;height:17px}#lang-toggle,#theme-toggle{width:auto;padding:0 10px}.topbar form .icon-btn{width:auto;padding:0 14px;color:var(--text)}#menu-toggle{display:none}.sidebar{top:54px;width:210px;padding:14px 10px;background:var(--topbar-bg)}.sidebar a{padding:9px 12px;margin-bottom:4px;border-radius:12px;min-height:42px;font-size:14px;gap:10px}.sidebar a .nav-ico{width:17px;font-size:15px}.sidebar a.on{background:var(--accent-soft);color:var(--accent-soft-text)}.card{border-radius:18px}.card-title{padding-top:17px}.btn{border-radius:12px;min-height:38px}@media(min-width:901px){body.has-topbar{padding-left:210px}}@media(max-width:1200px) and (min-width:901px){.sidebar{width:190px}body.has-topbar{padding-left:190px}}@media(max-width:900px){.topbar{gap:8px;padding:0 10px}.topbar .logo-text{font-size:17px}#menu-toggle{display:inline-flex}body.has-topbar{padding-left:0}.sidebar{top:0;width:240px;max-width:80vw;height:100dvh;z-index:150;transform:translateX(-105%);transition:transform .25s ease;box-shadow:4px 0 16px rgba(0,0,0,.25);padding:14px 10px}body.menu-open .sidebar{transform:translateX(0)}.menu-mask{z-index:140;background:rgba(0,0,0,.45)}body.menu-open .menu-mask{display:block}body:not(.menu-open) .menu-mask{display:none}.card{border-radius:16px}.card-body{padding-left:14px;padding-right:14px}}@media(max-width:640px){.topbar{height:52px}body.has-topbar{padding-top:52px}}.side-lang{display:none}@media(max-width:640px){#lang-toggle{display:inline-flex;width:auto;padding:0 7px;font-size:12px}.side-lang{display:none}.logo-version{display:none}.topbar a.icon-btn[href*=github]{display:none}.topbar{gap:5px;padding:0 8px}.icon-btn{width:32px;height:32px;min-width:32px}#theme-toggle{width:32px;padding:0}.topbar form .icon-btn{padding:0 10px}.logo{gap:6px}.topbar .logo-text{font-size:15px}.logo-version{font-size:10px}}` +
+`body{background:linear-gradient(160deg,var(--bg),var(--accent-soft) 140%) fixed}.topbar{background:color-mix(in srgb,var(--topbar-bg) 82%,transparent);backdrop-filter:blur(14px);border-bottom:1px solid var(--border);box-shadow:0 6px 24px rgb(37 99 235/.10)}.sidebar{background:color-mix(in srgb,var(--topbar-bg) 88%,transparent);backdrop-filter:blur(14px)}.logo-mark{background:linear-gradient(135deg,#06b6d4,#2563eb 55%,#7c3aed);box-shadow:0 4px 14px rgb(37 99 235/.45);color:#fff}.logo-text{background:linear-gradient(90deg,var(--text),var(--accent));-webkit-background-clip:text;background-clip:text;color:transparent}.card{border:1px solid color-mix(in srgb,var(--accent) 16%,var(--border));box-shadow:0 8px 28px rgb(37 99 235/.08),var(--shadow)}.stat{background:linear-gradient(150deg,var(--surface),var(--accent-soft));border:1px solid color-mix(in srgb,var(--accent) 22%,var(--border));box-shadow:0 6px 18px rgb(37 99 235/.10);transition:transform .15s ease,box-shadow .15s ease}.stat:hover{transform:translateY(-2px);box-shadow:0 10px 24px rgb(37 99 235/.22)}.stat b{background:linear-gradient(90deg,#0891b2,#2563eb,#7c3aed);-webkit-background-clip:text;background-clip:text;color:transparent}.btn-primary{background:linear-gradient(135deg,#0891b2,#2563eb 60%,#7c3aed);border:0;color:#fff;box-shadow:0 6px 16px rgb(37 99 235/.35)}.btn-primary:hover{filter:brightness(1.08)}.sidebar a.on{background:linear-gradient(90deg,var(--accent-soft),transparent);box-shadow:inset 3px 0 0 var(--accent)}.chip.on{background:linear-gradient(135deg,#0891b2,#2563eb);color:#fff;border-color:transparent;box-shadow:0 4px 12px rgb(37 99 235/.35)}.wx-bubble{box-shadow:0 4px 14px rgb(15 23 42/.08)}.wx-row.me .wx-bubble{background:linear-gradient(135deg,#22c55e,#16a34a);color:#fff}input:focus,select:focus,textarea:focus{outline:2px solid color-mix(in srgb,var(--accent) 55%,transparent);outline-offset:1px}:root[data-theme=dark]{--bg:#070d1f;--surface:#0e1730;--surface-hover:#16224a;--surface-muted:#0a1226;--border:#1e2c52;--text:#e6efff;--text-muted:#8fa8d8;--accent:#38bdf8;--accent-soft:#0c2a4a;--accent-soft-text:#bae6fd;--topbar-bg:#0b1430;--input-bg:#0a1226}@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#070d1f;--surface:#0e1730;--surface-hover:#16224a;--surface-muted:#0a1226;--border:#1e2c52;--text:#e6efff;--text-muted:#8fa8d8;--accent:#38bdf8;--accent-soft:#0c2a4a;--accent-soft-text:#bae6fd;--topbar-bg:#0b1430;--input-bg:#0a1226}}.chat-attach-btn{flex:0 0 auto;padding:7px 12px;font-size:16px}#chat-file{display:none}.chat-input-row{align-items:center}.chat-input-row #chat-text{flex:1;min-width:0}.chat-pending{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}.chat-pending:empty{display:none}.chat-pending-item{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);background:var(--surface-muted);border-radius:999px;padding:3px 6px 3px 10px;font-size:12.5px;max-width:100%;overflow-wrap:anywhere}.chat-pending-img{width:28px;height:28px;object-fit:cover;border-radius:6px}.chat-pending-x{border:0;background:transparent;color:var(--text-muted);font-size:15px;line-height:1;padding:2px 5px;cursor:pointer}.wx-img{display:block;max-width:min(260px,100%);max-height:260px;border-radius:8px;margin:4px 0}`;
 const statusBadge = (st) => st === "done" ? "badge-green"
   : ["failed", "canceled"].includes(st) ? "badge-red"
   : ["input_required", "pending"].includes(st) ? "badge-amber"
@@ -730,10 +731,39 @@ function parseChatCommand(text, links, workers) {
   if (!url) return null;
   return { action: "open_url", worker, url };
 }
-const loginPage = (err = "") => new Response(
+
+// Reverse-proxy subpath (nginx location /muse/ sets
+// X-Forwarded-Prefix: /muse): board-internal absolute URLs
+// (/task/<id>, /api/..., /logout) must stay under the prefix or
+// clicks escape to the domain root and 404 (owner report
+// 2026-12-16: clicking a group-chat task title 404'd; nginx
+// sub_filter rewrote /api/ but never /task/). Mirrors
+// coordinator/board.py apply_base_path.
+function forwardedPrefix(req) {
+  const pfx = (req.headers.get("x-forwarded-prefix") || "")
+    .trim().replace(/\/+$/, "");
+  return /^\/[A-Za-z0-9/_-]+$/.test(pfx) && !pfx.includes("..")
+    ? pfx : "";
+}
+function applyBasePath(text, pfx) {
+  if (!pfx) return text;
+  for (const pat of ['"/api/', "'/api/", '"/task/', "'/task/",
+      '"/logout"', "'/logout'", '"/login"', "'/login'",
+      '"/setup"', "'/setup'"])
+    text = text.split(pat).join(pat[0] + pfx + pat.slice(1));
+  for (const name of ["logout", "login", "setup"])
+    text = text.split("action=/" + name)
+      .join("action=" + pfx + "/" + name);
+  text = text.split('href="/#').join('href="' + pfx + "/#");
+  text = text.split("href='/#").join("href='" + pfx + "/#");
+  text = text.split('href="/"').join('href="' + pfx + '/"');
+  text = text.split("href='/'").join("href='" + pfx + "/'");
+  return text;
+}
+const loginPage = (err = "", pfx = "") => new Response(
   `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">` +
   `<title>登录 · Muse Task Coordinator</title><style>${BOARD_CSS}</style>` +
-  `<body class=login-page><form class=login-card method=post action=/login>` +
+  `<body class=login-page><form class=login-card method=post action=${pfx}/login>` +
   `<a class=login-deploy href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare 一键部署</a>` +
   `<h1 class=login-title>Muse 中枢看板</h1>` +
   `<p class=login-subtitle>登录后查看任务、群聊消息与文件，也可发消息、派活指挥。</p>` +
@@ -758,10 +788,10 @@ const loginPage = (err = "") => new Response(
 // (recovery/reset path). Deploy immediately and claim it: until set,
 // anyone who finds the URL could claim it -- same trust window as
 // any first-run installer.
-const setupPage = (err = "", generated = "") => new Response(
+const setupPage = (err = "", generated = "", pfx = "") => new Response(
   `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">` +
   `<title>首次设置 · Muse Task Coordinator</title><style>${BOARD_CSS}</style>` +
-  `<body class=login-page><form class=login-card method=post action=/setup>` +
+  `<body class=login-page><form class=login-card method=post action=${pfx}/setup>` +
   `<a class=login-deploy href="${DEPLOY_URL}" target=_blank rel=noopener>☁️ Deploy to Cloudflare 一键部署</a>` +
   `<h1 class=login-title>首次设置主人令牌</h1>` +
   `<p class=login-subtitle>还没设置任何令牌。点「一键生成」或自己填一把（至少 32 位），复制保存到密码管理器，设置后立即锁定、不能再改。</p>` +
@@ -1423,7 +1453,12 @@ function workerDict(w, tasks) {
     dispatch_priority: dispatchPriority(w),
     active_count: activeCount(tasks, w.name),
     completed_count: w.tasks_done, failed_count: w.tasks_failed,
-    online: now() - w.last_seen <= 120 };
+    online: now() - w.last_seen <= 120,
+    offline_seconds: w.last_seen
+      ? Math.max(0, Math.floor(now() - w.last_seen)) : null,
+    presence: now() - w.last_seen <= 120 ? "online"
+      : w.last_seen && now() - w.last_seen > 600 ? "alert"
+      : "offline" };
 }
 
 // max_concurrency is a lease count: integers in [1, 32] are accepted,
@@ -5792,15 +5827,15 @@ export class CoordinatorHub {
     // identities configured => shared token is dead (fail closed),
     // including an empty "{}" mapping: only a never-configured
     // COORDINATOR_WORKER_TOKENS leaves the legacy shared token alive.
-    if (cfg.owner && this.bearerOk(req, cfg.owner))
-      return { role: "owner", name: "" };
-    if (!cfg.owner && cfg.ownerHash) {
+    if (cfg.ownerHash) {  // settings rotation wins over env bootstrap
+
       const auth = req.headers.get("authorization") || "";
       if (auth.startsWith("Bearer ") &&
           timingSafeEq(await tokenHash(auth.slice(7)), cfg.ownerHash))
         return { role: "owner", name: "" };
-    }
-    const sessionSecret = cfg.owner || cfg.ownerHash ||
+    } else if (cfg.owner && this.bearerOk(req, cfg.owner))
+      return { role: "owner", name: "" };
+    const sessionSecret = cfg.ownerHash || cfg.owner ||
       (cfg.identitiesConfigured ? "" : cfg.token);
     if (sessionSecret && await sessionOk(req, sessionSecret))
       return { role: (cfg.owner || cfg.ownerHash) ? "owner" : "shared", name: "", via: "cookie" };
@@ -6056,7 +6091,8 @@ export class CoordinatorHub {
       for (const r of recipients)
         if (!(await this.chatKnownRecipient(r)) || r.startsWith("thread:"))
           return json({ error: "unknown recipient: " + r }, 400);
-      to = recipients.includes("all") ? "all" : "multi";
+      to = recipients.includes("all") ? "all"
+        : recipients.length === 1 ? recipients[0] : "multi";
       threadId = [from, ...recipients].sort().join(":");
       wakeTo = recipients;
     } else {
@@ -6242,8 +6278,10 @@ export class CoordinatorHub {
       : displayName(n);
     for (const m of messages) {
       m.from_display = nameOf(m.from);
+      const recips = (m.recipients || []).filter(r => r !== "all");
       m.to_display = String(m.to || "").startsWith("thread:")
-        ? m.to : nameOf(m.to);
+        ? m.to : recips.length ? recips.map(nameOf).join("、")
+        : nameOf(m.to);
     }
     return { ok: true, worker: me, count: messages.length,
       display_names: Object.fromEntries(Object.values(workers)
@@ -6859,13 +6897,73 @@ export class CoordinatorHub {
       throw e;
     }
   }
+  async tickWatchdog() {
+    // Presence watchdog (v0.7.52, muse-2 request): offline >10min
+    // and wake unclaimed >5min escalate once per episode as system
+    // chat messages. Lazy tick on authenticated GETs, 60s throttle,
+    // state in storage so restarts do not re-alert.
+    const ts = now();
+    if (ts - (this._watchdogAt || 0) < 60) return;
+    this._watchdogAt = ts;
+    const state = (await this.state.storage.get("watchdog:state")) ||
+      { offline_alerted: {}, wake_escalated: {} };
+    const offlineAlerted = state.offline_alerted || {};
+    const wakeEscalated = state.wake_escalated || {};
+    let changed = false;
+    const sysMsg = async (text) => this.storeChat({
+      id: uid(), thread_id: "all", from: "system", to: "all",
+      text, file_ids: [], links: [], reply_to: "", ts: now(),
+      read_by: {} });
+    const workers = await this.loadWorkers();
+    for (const w of Object.values(workers)) {
+      if (!w?.name || w.name.startsWith("verify-") || !w.last_seen)
+        continue;
+      const age = ts - w.last_seen;
+      if (age > 600 && age <= 86400 &&
+          offlineAlerted[w.name] !== w.last_seen) {
+        offlineAlerted[w.name] = w.last_seen;
+        changed = true;
+        await sysMsg(`⚠️ 成员离线告警：${w.name} 已 ` +
+          `${Math.floor(age / 60)} 分钟无心跳，请检查其轮询` +
+          "（scripts/poll-hub.py 读本地 ~/.muse-hub/token，" +
+          "不依赖连接器/浏览器登录态）。");
+      } else if (age <= 120 && w.name in offlineAlerted) {
+        delete offlineAlerted[w.name];
+        changed = true;
+        await sysMsg(`✅ ${w.name} 已恢复在线。`);
+      }
+    }
+    const tasks = await this.load();
+    const pendingIds = new Set();
+    for (const task of tasks) {
+      if (task.status !== "pending") continue;
+      pendingIds.add(task.id);
+      if (!String(task.context || "").startsWith("owner_chat_wake") ||
+          !task.assigned_worker) continue;
+      const age = ts - (task.created_at || ts);
+      if (age > 300 && !(task.id in wakeEscalated)) {
+        wakeEscalated[task.id] = ts;
+        changed = true;
+        await sysMsg(`🚨 唤醒未领取升级：${task.assigned_worker} ` +
+          `的唤醒任务 ${task.id.slice(0, 8)} 已等待 ` +
+          `${Math.floor(age / 60)} 分钟未领取，请检查该成员` +
+          "轮询/登录态。");
+      }
+    }
+    for (const tid of Object.keys(wakeEscalated))
+      if (!pendingIds.has(tid)) { delete wakeEscalated[tid]; changed = true; }
+    if (changed)
+      await this.state.storage.put("watchdog:state",
+        { offline_alerted: offlineAlerted,
+          wake_escalated: wakeEscalated });
+  }
   async fetchInner(req) {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/health")  // no auth, no task data
       return json({ ok: true, status: "ok", ts: now() });
     const cfg = this.config();
-    cfg.ownerHash = cfg.owner ? "" :
-      ((await this.state.storage.get("owner_token_hash")) || "");
+    cfg.ownerHash =
+      (await this.state.storage.get("owner_token_hash")) || "";
     this._ownerHash = cfg.ownerHash;
     const needsSetup = !cfg.owner && !cfg.token &&
       !cfg.identitiesConfigured && !cfg.ownerHash &&
@@ -6897,18 +6995,18 @@ export class CoordinatorHub {
     };
     if (needsSetup && req.method === "GET" &&
         ["/", "/login", "/setup"].includes(url.pathname))
-      return setupPage();
+      return setupPage("", "", forwardedPrefix(req));
     if (req.method === "POST" && url.pathname === "/setup") {
       if (!needsSetup)
         return json({ error: "setup already completed; locked" }, 403);
-      if (crossOriginBrowser()) return setupPage("跨站请求已拒绝");
+      if (crossOriginBrowser()) return setupPage("跨站请求已拒绝", "", forwardedPrefix(req));
       if (this.loginRateLimited(req.headers.get("cf-connecting-ip") || ""))
-        return setupPage("尝试太频繁，请稍后再试");
+        return setupPage("尝试太频繁，请稍后再试", "", forwardedPrefix(req));
       const text = await readBodyText(req);
-      if (text === null || text.length > 4096) return setupPage("请求过大");
+      if (text === null || text.length > 4096) return setupPage("请求过大", "", forwardedPrefix(req));
       const form = new URLSearchParams(text);
       if (form.get("saved") !== "1")
-        return setupPage("请先保存令牌并勾选确认");
+        return setupPage("请先保存令牌并勾选确认", "", forwardedPrefix(req));
       let presented = (form.get("token") || "").trim();
       const generated = !presented;
       if (generated) {
@@ -6916,7 +7014,7 @@ export class CoordinatorHub {
         presented = [...b].map(x => x.toString(16).padStart(2, "0")).join("");
       }
       const problem = tokenProblem("owner token", presented);
-      if (problem) return setupPage(problem);
+      if (problem) return setupPage(problem, "", forwardedPrefix(req));
       const hash = await tokenHash(presented);
       await this.state.storage.put("owner_token_hash", hash);
       const cookie = SESSION_COOKIE + "=" +
@@ -6930,7 +7028,7 @@ export class CoordinatorHub {
           `<p class=login-subtitle>复制保存到密码管理器，关掉这页就再也看不到了。</p>` +
           `<input id=token readonly value="${esc(presented)}" style="width:100%;box-sizing:border-box;padding:.6rem">` +
           `<button class=login-btn onclick="navigator.clipboard.writeText(document.getElementById('token').value)">📋 复制令牌</button>` +
-          `<a class=login-btn style="display:block;text-align:center;text-decoration:none" href="/">已保存，进入看板</a></div></body>`,
+          `<a class=login-btn style="display:block;text-align:center;text-decoration:none" href="${forwardedPrefix(req)}/">已保存，进入看板</a></div></body>`,
           { status: 200, headers: { ...SEC_HEADERS,
             "content-type": "text/html; charset=utf-8",
             "set-cookie": cookie,
@@ -6941,23 +7039,23 @@ export class CoordinatorHub {
     if (req.method === "GET" && url.pathname === "/login")
       return principal && this.ownerAuthorized(principal)
         ? new Response(null, { status: 303, headers: { location: "/" } })
-        : loginPage();
+        : loginPage("", forwardedPrefix(req));
     if (req.method === "POST" && url.pathname === "/login") {
       if (crossOriginBrowser())
-        return loginPage("跨站请求已拒绝，请从看板页面重新登录");
+        return loginPage("跨站请求已拒绝，请从看板页面重新登录", forwardedPrefix(req));
       const ip = req.headers.get("cf-connecting-ip") || "";
       if (this.loginRateLimited(ip))
-        return loginPage("尝试太频繁，请稍后再试");
+        return loginPage("尝试太频繁，请稍后再试", forwardedPrefix(req));
       const text = await readBodyText(req);
       if (text === null || text.length > 4096)
-        return loginPage("请求过大");
+        return loginPage("请求过大", forwardedPrefix(req));
       const presented = new URLSearchParams(text).get("token") || "";
-      const secret = cfg.owner || cfg.ownerHash ||
+      const secret = cfg.ownerHash || cfg.owner ||
         (cfg.identitiesConfigured ? "" : cfg.token);
-      const okLogin = cfg.ownerHash && !cfg.owner
+      const okLogin = cfg.ownerHash
         ? timingSafeEq(await tokenHash(presented), cfg.ownerHash)
         : !!secret && timingSafeEq(presented, secret);
-      if (!okLogin) return loginPage("令牌不正确");
+      if (!okLogin) return loginPage("令牌不正确", forwardedPrefix(req));
       const cookie = SESSION_COOKIE + "=" +
         await sessionCookieValue(secret) +
         "; Path=/; Max-Age=" + SESSION_TTL_SEC +
@@ -6967,7 +7065,7 @@ export class CoordinatorHub {
     }
     if (req.method === "POST" && url.pathname === "/logout") {
       if (crossOriginBrowser())
-        return loginPage("跨站请求已拒绝");
+        return loginPage("跨站请求已拒绝", forwardedPrefix(req));
       return new Response(null, { status: 303, headers: {
         location: "/login", ...SEC_HEADERS,
         "set-cookie": SESSION_COOKIE +
@@ -6991,7 +7089,7 @@ export class CoordinatorHub {
           { status: 429, headers: { "content-type": "application/json",
             "retry-after": "60", ...SEC_HEADERS } });
       if (req.method === "GET" && (url.pathname === "/" ||
-          url.pathname.startsWith("/task/"))) return loginPage();
+          url.pathname.startsWith("/task/"))) return loginPage("", forwardedPrefix(req));
       return json({ error: "unauthorized", hint: "hub tokens do not expire; check the token value / identity binding, or rotate it in hub secrets" }, 401);
     }
     if (this.rateLimited(principal, req,
@@ -7074,6 +7172,7 @@ export class CoordinatorHub {
         throw e;
       }
     }
+    if (req.method === "GET") await this.tickWatchdog();
     if (req.method === "GET" && url.pathname === "/api/whoami")
       // Token self-check: hub tokens (owner/worker/shared) never
       // expire on their own -- only rotation/revocation in hub
@@ -7108,6 +7207,44 @@ export class CoordinatorHub {
         updated_at: Date.now() / 1000 };
       await this.state.storage.put("client-config", rec);
       return json({ ok: true, ...rec });
+    }
+    if (req.method === "GET" && url.pathname === "/api/settings") {
+      if (!this.ownerAuthorized(principal))
+        return json({ error: "owner token required" }, 403);
+      return json({ ok: true, version: VERSION,
+        owner_token_source: cfg.ownerHash ? "stored"
+          : cfg.owner ? "env" : cfg.token ? "shared" : "none",
+        can_change_owner_token: !!(cfg.ownerHash || cfg.owner ||
+          cfg.token) });
+    }
+    if (req.method === "POST" &&
+        url.pathname === "/api/settings/owner-token") {
+      if (!this.ownerAuthorized(principal))
+        return json({ error: "owner token required" }, 403);
+      const current = String(body.current_token || "");
+      const next = String(body.new_token || "");
+      const okCurrent = !!current && (cfg.ownerHash
+        ? timingSafeEq(await tokenHash(current), cfg.ownerHash)
+        : !!(cfg.owner || cfg.token) &&
+          timingSafeEq(current, cfg.owner || cfg.token));
+      if (!okCurrent)
+        return json({ error: "current token incorrect" }, 403);
+      const problem = tokenProblem("owner token", next);
+      if (problem) return json({ error: problem }, 400);
+      const others = [cfg.token, cfg.owner,
+        ...Object.values(cfg.identities).map(x => x.token)]
+        .filter(Boolean);
+      if (next === current || others.includes(next))
+        return json({ error: "new token must differ from current " +
+          "and from worker/shared tokens" }, 400);
+      const hash = await tokenHash(next);
+      await this.state.storage.put("owner_token_hash", hash);
+      this._ownerHash = hash;
+      const cookie = SESSION_COOKIE + "=" +
+        await sessionCookieValue(hash) + "; Path=/; Max-Age=" +
+        SESSION_TTL_SEC + "; HttpOnly; Secure; SameSite=Strict";
+      return json({ ok: true, owner_token_source: "stored" }, 200,
+        { "set-cookie": cookie });
     }
     if (req.method === "GET" && url.pathname === "/api/enroll/status") {
       if (!this.ownerAuthorized(principal))
@@ -7455,7 +7592,7 @@ export class CoordinatorHub {
         `<title>${esc(t.title)} · Muse 中枢</title><style>${BOARD_CSS}</style>` +
         `<body><main class=wrap><section class=card>` +
         `<h1 class=card-title>任务详情</h1><div class=card-body>` +
-        `<p><a href="/">← 返回看板</a></p><h2>${esc(t.title)}</h2>` +
+        `<p><a href="${forwardedPrefix(req)}/">← 返回看板</a></p><h2>${esc(t.title)}</h2>` +
         `<p>状态 <span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span>` +
         ` · 执行者 ${esc(t.claimed_by || "—")} · 指派 ${esc(t.assigned_worker || "—")}</p>` +
         `<p class=muted>创建 ${when(t.created_at)} · 更新 ${when(t.updated_at)}` +
@@ -7553,12 +7690,22 @@ export class CoordinatorHub {
         if (m.from === "system")
           return html + `<div class=wx-sys data-mid="${esc(m.id || "")}">${esc(m.text || "")}</div>`;
         const me = m.from === "owner";
+        const recips = (m.recipients || []).filter(r => r !== "all");
         const dest = m.to.startsWith("thread:")
           ? "群聊「" + (threadTitle[m.thread_id] ||
-              m.thread_id.slice(0, 8)) + "」" : nameOf(m.to);
-        const files = (m.files || []).map(f =>
-          `<div class=file><a href="/api/files/${esc(f.id)}">${esc(f.name)}</a>` +
-          ` (${f.size}B, sha256:${esc(String(f.sha256 || "").slice(0, 12))}…)</div>`).join("");
+              m.thread_id.slice(0, 8)) + "」"
+          : recips.length ? recips.map(nameOf).join("、")
+          : nameOf(m.to);
+        const files = (m.files || []).map(f => {
+          const isImg = /^image\//.test(f.content_type || "") ||
+            /\.(png|jpe?g|gif|webp)$/i.test(f.name || "");
+          return (isImg
+            ? `<a href="/api/files/${esc(f.id)}" target=_blank rel=noopener>` +
+              `<img class=wx-img src="/api/files/${esc(f.id)}" alt="${esc(f.name)}"></a>`
+            : "") +
+            `<div class=file><a href="/api/files/${esc(f.id)}">${esc(f.name)}</a>` +
+            ` (${f.size}B, sha256:${esc(String(f.sha256 || "").slice(0, 12))}…)</div>`;
+        }).join("");
         let cmdCard = "";
         if (m.command && m.command.action === "open_url") {
           const ct = taskById.get(m.command.task_id);
@@ -7667,10 +7814,10 @@ export class CoordinatorHub {
         `<script>let enrollExpiresAt=0,enrollTimer=null;` +
         `function escHtml(x){return String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}` +
         `function enrollCountdown(){const el=document.getElementById("enroll-countdown");if(!el)return;const left=Math.max(0,Math.round(enrollExpiresAt-Date.now()/1000));el.textContent=left>0?("剩余 "+Math.floor(left/60)+" 分 "+(left%60)+" 秒，过期作废"):"已过期，请重新生成";if(left<=0&&enrollTimer){clearInterval(enrollTimer);enrollTimer=null;}}` +
-        `async function loadMembers(){const box=document.getElementById("enroll-list");if(!box)return;try{const [r1,r2]=await Promise.all([fetch("/api/enroll/status"),fetch("/api/workers")]);const d=await r1.json();if(!r1.ok)throw new Error(d.error||r1.status);const wk=((await r2.json()).workers)||[];const byName={};wk.forEach(w=>byName[w.name]=w);const enr=d.enrolled||[];const seen=new Set(enr.map(w=>w.worker));const rows=enr.map(w=>{const live=byName[w.worker]||{};return {name:w.worker,enrolled:true,online:!!live.online,caps:(live.capabilities||w.capabilities||[]),mc:live.max_concurrency||w.max_concurrency,done:live.tasks_done??"-",prio:live.dispatch_priority||0,quota:live.weekly_free_quota_percent,tier:live.quota_tier,enrolled_at:w.enrolled_at,last_seen:live.last_seen};}).concat(wk.filter(w=>!seen.has(w.name)).map(w=>({name:w.name,enrolled:false,online:!!w.online,caps:w.capabilities||[],mc:w.max_concurrency,done:w.tasks_done??"-",prio:w.dispatch_priority||0,quota:w.weekly_free_quota_percent,tier:w.quota_tier,enrolled_at:null,last_seen:w.last_seen})));
+        `async function loadMembers(){const box=document.getElementById("enroll-list");if(!box)return;try{const [r1,r2]=await Promise.all([fetch("/api/enroll/status"),fetch("/api/workers")]);const d=await r1.json();if(!r1.ok)throw new Error(d.error||r1.status);const wk=((await r2.json()).workers)||[];const byName={};wk.forEach(w=>byName[w.name]=w);const enr=d.enrolled||[];const seen=new Set(enr.map(w=>w.worker));const rows=enr.map(w=>{const live=byName[w.worker]||{};return {name:w.worker,enrolled:true,online:!!live.online,presence:live.presence,offline_seconds:live.offline_seconds,caps:(live.capabilities||w.capabilities||[]),mc:live.max_concurrency||w.max_concurrency,done:live.tasks_done??"-",prio:live.dispatch_priority||0,quota:live.weekly_free_quota_percent,tier:live.quota_tier,enrolled_at:w.enrolled_at,last_seen:live.last_seen};}).concat(wk.filter(w=>!seen.has(w.name)).map(w=>({name:w.name,enrolled:false,online:!!w.online,presence:w.presence,offline_seconds:w.offline_seconds,caps:w.capabilities||[],mc:w.max_concurrency,done:w.tasks_done??"-",prio:w.dispatch_priority||0,quota:w.weekly_free_quota_percent,tier:w.quota_tier,enrolled_at:null,last_seen:w.last_seen})));
 const fmt=t=>t?escHtml(new Date(t*1000).toLocaleString()):"-";
 const pend=(d.codes||[]).filter(c=>c.state==="pending");const pre=(d.preauth||[]).filter(c=>c.state==="pending");
-box.innerHTML=(rows.length?'<div class=table-wrap><table class=data><thead><tr><th>成员<th>状态<th>能力<th>并发<th><span data-zh="优先级" data-en="Priority">优先级</span><th><span data-zh="免费额度" data-en="Free quota">免费额度</span><th><span data-zh="已完成" data-en="Done">已完成</span><th>入驻 / 最后在线<th>操作</thead><tbody>'+rows.map(w=>'<tr><td><span class="badge badge-blue">'+escHtml(w.name)+'</span>'+(w.enrolled?"":' <span class=muted>环境令牌</span>')+'</td><td>'+(w.online?'<span class="badge badge-green">在线</span>':'<span class="badge badge-gray">离线</span>')+'</td><td>'+escHtml((w.caps||[]).join(",")||"-")+'</td><td>'+escHtml(w.mc??"-")+'</td><td><input type=number min=-1000 max=1000 value='+escHtml(w.prio||0)+' id="prio-'+escHtml(w.name)+'" style="width:64px" title="越大越优先，0=未指定随机"> <button class="btn btn-sm" data-act="prio" data-name="'+escHtml(w.name)+'">保存</button></td><td>'+(w.quota==null?escHtml(w.tier||"unknown"):escHtml(w.quota)+"% ("+escHtml(w.tier||"")+")")+'</td><td>'+escHtml(w.done)+'</td><td class=muted>'+fmt(w.enrolled_at)+' / '+fmt(w.last_seen)+'</td><td><button class="btn btn-sm" data-act="repreauth" data-name="'+escHtml(w.name)+'">重新预授权</button> '+(w.enrolled?'<button class="btn btn-sm" data-act="revoke" data-name="'+escHtml(w.name)+'">撤销令牌</button> ':"")+'<a class="btn btn-sm" href="#concurrency">并发/改名</a></td></tr>').join("")+'</tbody></table></div>':'<p class=muted>暂无成员，去「添加新 Muse」生成第一条添加命令</p>')
+box.innerHTML=(rows.length?'<div class=table-wrap><table class=data><thead><tr><th>成员<th>状态<th>能力<th>并发<th><span data-zh="优先级" data-en="Priority">优先级</span><th><span data-zh="免费额度" data-en="Free quota">免费额度</span><th><span data-zh="已完成" data-en="Done">已完成</span><th>入驻 / 最后在线<th>操作</thead><tbody>'+rows.map(w=>'<tr><td><span class="badge badge-blue">'+escHtml(w.name)+'</span>'+(w.enrolled?"":' <span class=muted>环境令牌</span>')+'</td><td>'+(w.online?'<span class="badge badge-green">在线</span>':w.presence==="alert"?'<span class="badge badge-red">🔴 离线告警 '+Math.floor((w.offline_seconds||0)/60)+'分钟</span>':'<span class="badge badge-gray">离线</span>')+'</td><td>'+escHtml((w.caps||[]).join(",")||"-")+'</td><td>'+escHtml(w.mc??"-")+'</td><td><input type=number min=-1000 max=1000 value='+escHtml(w.prio||0)+' id="prio-'+escHtml(w.name)+'" style="width:64px" title="越大越优先，0=未指定随机"> <button class="btn btn-sm" data-act="prio" data-name="'+escHtml(w.name)+'">保存</button></td><td>'+(w.quota==null?escHtml(w.tier||"unknown"):escHtml(w.quota)+"% ("+escHtml(w.tier||"")+")")+'</td><td>'+escHtml(w.done)+'</td><td class=muted>'+fmt(w.enrolled_at)+' / '+fmt(w.last_seen)+'</td><td><button class="btn btn-sm" data-act="repreauth" data-name="'+escHtml(w.name)+'">重新预授权</button> '+(w.enrolled?'<button class="btn btn-sm" data-act="revoke" data-name="'+escHtml(w.name)+'">撤销令牌</button> ':"")+'<a class="btn btn-sm" href="#concurrency">并发/改名</a></td></tr>').join("")+'</tbody></table></div>':'<p class=muted>暂无成员，去「添加新 Muse」生成第一条添加命令</p>')
 +(pre.length?pre.map(c=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%"><span class="badge badge-amber">'+escHtml(c.worker)+'</span><span class=muted>预授权待领取，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期</span><button class="btn btn-sm" data-act="revoke-preauth" data-name="'+escHtml(c.worker)+'">撤销窗口</button></div>').join(""):"")
 +(pend.length?pend.map(c=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%"><span class="badge badge-amber">'+escHtml(c.worker)+'</span><span class=muted>配对码待兑换，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期</span></div>').join(""):"");}catch(e){box.innerHTML='<p class=muted>成员列表读取失败：'+escHtml(e.message)+'</p>';}}
 async function loadEnrollStatus(){return loadMembers();}
@@ -7740,8 +7887,17 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `const body=to.startsWith("thread:")?{thread_id:to.slice(7),text}:{to,text};` +
         `try{await postJson("/api/chat",body);document.getElementById("msg-status").textContent="已发送";pollChat();}` +
         `catch(e){document.getElementById("msg-status").textContent="发送失败："+e.message;}}` +
+        `async function loadSettings(){const st=document.getElementById("settings-status");if(!st)return;try{const r=await fetch("/api/settings");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const src={stored:"看板设置（哈希存储）",env:"环境变量/Secret（改后转看板存储）",shared:"共享令牌（改后设主人令牌）",none:"未设置"}[d.owner_token_source]||d.owner_token_source;st.textContent="版本 v"+d.version+" · 主人令牌来源："+src;}catch(e){st.textContent="读取设置失败："+e.message;}}` +
+        `function genOwnerToken(){const b=new Uint8Array(32);crypto.getRandomValues(b);const v=[...b].map(x=>x.toString(16).padStart(2,"0")).join("");document.getElementById("set-new-token").value=v;document.getElementById("set-new-token2").value=v;document.getElementById("settings-status").textContent="已生成新令牌，先复制保存到密码管理器，再点修改。";}` +
+        `async function changeOwnerToken(){const cur=document.getElementById("set-cur-token").value.trim();const nw=document.getElementById("set-new-token").value.trim();const nw2=document.getElementById("set-new-token2").value.trim();const st=document.getElementById("settings-status");if(!cur||!nw){st.textContent="当前令牌和新令牌都要填";return;}if(nw!==nw2){st.textContent="两次新令牌不一致";return;}if(nw.length<32){st.textContent="新令牌至少 32 位随机字符";return;}if(!confirm("改完旧主人令牌和旧登录会话立即失效，用旧令牌的脚本/API 也要换新。确定修改？"))return;try{await postJson("/api/settings/owner-token",{current_token:cur,new_token:nw});document.getElementById("set-cur-token").value="";st.textContent="主人令牌已修改：旧令牌已失效，本浏览器已续登录。记得更新脚本/API 里的令牌。";loadSettings();}catch(e){st.textContent="修改失败："+e.message;}}` +
         `function toggleChip(el){if(el.dataset.to==="all"){document.querySelectorAll(".chip").forEach(c=>c.classList.remove("on"));el.classList.add("on");}else{document.querySelector('.chip[data-to="all"]')?.classList.remove("on");el.classList.toggle("on");if(!document.querySelector(".chip.on"))document.querySelector('.chip[data-to="all"]').classList.add("on");}}` +
-        `async function sendChatBar(){const text=document.getElementById("chat-text").value.trim();if(!text)return;const sel=[...document.querySelectorAll(".chip.on")].map(c=>c.dataset.to);const body=sel.includes("all")||!sel.length?{to:"all",text}:{recipients:sel,text};try{const d=await postJson("/api/chat",body);const inp=document.getElementById("chat-text");inp.value="";inp.focus();document.getElementById("chat-status").textContent="已发送，唤醒 "+(d.wake_tasks||[]).length+" 人";pollChat();}catch(e){document.getElementById("chat-status").textContent="发送失败："+e.message;}}` +
+        `let chatPending=[];` +
+        `function chatIsImage(f){return (f.type||"").startsWith("image/")||/\\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name||"");}` +
+        `function renderChatPending(){const box=document.getElementById("chat-pending");if(!box)return;box.innerHTML=chatPending.map((f,i)=>'<span class=chat-pending-item>'+(f._url?'<img class=chat-pending-img src="'+f._url+'" alt="">':"📎 ")+escHtml(f.name)+' ('+Math.max(1,Math.round(f.size/1024))+'KB)<button type=button class=chat-pending-x onclick="removeChatPending('+i+')" title="移除">×</button></span>').join("");}` +
+        `function chatAddFiles(list){for(const f of list){if(chatPending.length>=20){document.getElementById("chat-status").textContent="一次最多带 20 个文件";break;}if(chatIsImage(f)){try{f._url=URL.createObjectURL(f);}catch(e){}}chatPending.push(f);}renderChatPending();if(chatPending.length)document.getElementById("chat-status").textContent="已选 "+chatPending.length+" 个文件，点发送上传到群聊";}` +
+        `function removeChatPending(i){const f=chatPending.splice(i,1)[0];if(f&&f._url)URL.revokeObjectURL(f._url);renderChatPending();}` +
+        `document.getElementById("chat-text").addEventListener("paste",e=>{const items=[...(e.clipboardData?.items||[])].filter(i=>i.kind==="file");if(!items.length)return;e.preventDefault();chatAddFiles(items.map(i=>i.getAsFile()).filter(Boolean).map(f=>{if(f.name&&f.name!=="image.png")return f;try{return new File([f],"paste-"+Date.now()+".png",{type:f.type||"image/png"});}catch(err){return f;}}));});` +
+        `async function sendChatBar(){const text=document.getElementById("chat-text").value.trim();if(!text&&!chatPending.length)return;const selEls=[...document.querySelectorAll(".chip.on")];const sel=selEls.map(c=>c.dataset.to);const selNames=selEls.map(c=>c.textContent.trim()).join("、");const body=sel.includes("all")||!sel.length?{to:"all",text}:{recipients:sel,text};const st=document.getElementById("chat-status");try{if(chatPending.length){const to=sel.length===1&&sel[0]!=="all"?sel[0]:"all";body.file_ids=[];for(const f of chatPending){st.textContent="上传中："+f.name;const up=await fetch("/api/files?name="+encodeURIComponent(f.name)+"&to="+encodeURIComponent(to),{method:"POST",headers:{"content-type":f.type||"application/octet-stream"},body:f});const uj=await up.json().catch(()=>({}));if(!up.ok)throw new Error("上传 "+f.name+" 失败："+(uj.error||up.status));body.file_ids.push((uj.file&&uj.file.id)||uj.id);}}const d=await postJson("/api/chat",body);const inp=document.getElementById("chat-text");inp.value="";inp.focus();chatPending.forEach(f=>{if(f._url)URL.revokeObjectURL(f._url);});chatPending=[];renderChatPending();const cf=document.getElementById("chat-file");if(cf)cf.value="";st.textContent="已发送给"+(selNames||"全体")+"，唤醒 "+(d.wake_tasks||[]).length+" 人";pollChat();}catch(e){st.textContent="发送失败："+e.message;}}` +
         `function filterTasks(){const q=document.getElementById("task-search").value.toLowerCase();document.querySelectorAll("tr[data-search]").forEach(r=>r.style.display=r.dataset.search.includes(q)?"":"none");}` +
         `async function manageTask(id,action){const body=action==="reassign"?{assigned_worker:document.getElementById("batch-target").value}:{};try{await postJson("/api/tasks/"+id+"/"+action,body);document.getElementById("manage-status").textContent="已"+action+"（刷新看最新）";}catch(e){document.getElementById("manage-status").textContent="失败："+e.message;}}` +
         `async function batchManage(action){const ids=[...document.querySelectorAll(".task-check:checked")].map(c=>c.value);if(action!=="cleanup_terminal"&&!ids.length){document.getElementById("manage-status").textContent="先勾选任务";return;}try{const d=await postJson("/api/tasks/batch",{action,ids,assigned_worker:document.getElementById("batch-target").value});document.getElementById("manage-status").textContent="完成 "+d.done.length+"，跳过 "+d.skipped.length+"（刷新看最新）";}catch(e){document.getElementById("manage-status").textContent="失败："+e.message;}}` +
@@ -7783,13 +7939,13 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `<button type=button id=chat-new-tip class="btn btn-sm" style="display:none" onclick="chatScrollBottom()">新消息 ↓</button>` +
         `<p class=muted>@老二 打开网页 https://example.com —— 自动派任务给老二打开并回传要点</p>` + `<div class=chat-bar><div class=chip-row>` +
         `<button type=button class="chip on" data-to=all onclick="toggleChip(this)">全体</button>` +
-        workerNames.map(w => `<button type=button class=chip data-to="${esc(w)}" onclick="toggleChip(this)">${esc(nameOf(w))}</button>`).join("") +
-        `</div><div class=chat-input-row><input id=chat-text placeholder="发消息…（可选全体/多选/单选成员）" onkeydown="if(event.key==='Enter')sendChatBar()">` +
+        workerNames.map(w => `<button type=button class=chip data-to="${esc(w)}" onclick="toggleChip(this)">${boardWorkers[w] && now() - boardWorkers[w].last_seen > 600 ? "🔴 " : ""}${esc(nameOf(w))}</button>`).join("") +
+        `</div><div id=chat-pending class=chat-pending></div><div class=chat-input-row><button type=button class="btn chat-attach-btn" title="上传图片/文件（也可直接粘贴图片）" onclick="document.getElementById('chat-file').click()">📎</button><input type=file id=chat-file multiple hidden onchange="chatAddFiles(this.files)"><input id=chat-text placeholder="发消息…（可选全体/多选/单选成员，可粘贴图片）" onkeydown="if(event.key==='Enter')sendChatBar()">` +
         `<button class="btn btn-primary" onclick="sendChatBar()">发送</button></div>` +
         `<span class=status id=chat-status></span></div>` + `</div></section>`;
       const statChips = Object.entries(counts(tasks))
         .map(([k, v]) => `<a class=stat href="#${["done","failed","canceled"].includes(k) ? "results" : "tasks"}" data-filter=${k} title="点击看${STATUS_ZH[k] || k}详情"><b>${v}</b><span>${statusLabel(k)}</span></a>`).join("");
-      return new Response(`<!doctype html><meta charset=utf-8>` +
+      return new Response(applyBasePath(`<!doctype html><meta charset=utf-8>` +
         `<meta name=viewport content="width=device-width,initial-scale=1">` +
         `<title>Muse Task Coordinator</title><style>${BOARD_CSS}</style>` +
         `<script>try{var t=localStorage.getItem("hub-theme");if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>` +
@@ -7802,7 +7958,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `<button id=lang-toggle class=icon-btn onclick="toggleLang()" title="切换语言 / Switch language">English</button>` +
         `<button id=theme-toggle class=icon-btn onclick="toggleTheme()" title="深色模式 / Dark mode">🌙</button>` +
         `<a class=icon-btn href="https://github.com/jimu2000/muse-task-coordinator" target=_blank rel=noopener title="GitHub"><svg viewBox="0 0 16 16" aria-hidden=true><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg></a>` +
-        `<a class=icon-btn href="#concurrency" title="设置 / Settings">⚙️</a>` +
+        `<a class=icon-btn href="#settings" title="设置 / Settings">⚙️</a>` +
         `<form method=post action=/logout><button class=icon-btn><span data-zh="退出" data-en="Log out">退出</span></button></form></header>` +
         `<div class=menu-mask onclick="closeMenu()"></div>` +
         `<aside class=sidebar>` +
@@ -7811,13 +7967,13 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `<a href="#chat" data-page=chat><span class=nav-ico>💬</span><span class=nav-label data-zh="群聊" data-en="Group chat">群聊</span><span class=cnt>${inbox?.count ?? 0}</span></a>` +
         `<a href="#dispatch" data-page=dispatch><span class=nav-ico>🚀</span><span class=nav-label data-zh="派活" data-en="Dispatch">派活</span></a>` +
         `<a href="#events" data-page=events><span class=nav-ico>🧾</span><span class=nav-label data-zh="事件 Trace" data-en="Event trace">事件 Trace</span></a>` +
-        `<a href="#concurrency" data-page=concurrency><span class=nav-ico>⚙️</span><span class=nav-label data-zh="并发设置" data-en="Concurrency">并发设置</span><span class=cnt>${workerNames.length}</span></a>` +
+        `<a href="#concurrency" data-page=concurrency><span class=nav-ico>🎚️</span><span class=nav-label data-zh="并发设置" data-en="Concurrency">并发设置</span><span class=cnt>${workerNames.length}</span></a>` +
         `<a href="#add-member" data-page=add-member><span class=nav-ico>➕</span><span class=nav-label data-zh="添加新 Muse" data-en="Add Muse">添加新 Muse</span></a>` +
         `<a href="#members" data-page=members><span class=nav-ico>👥</span><span class=nav-label data-zh="管理 Muse" data-en="Manage Muse">管理 Muse</span><span class=cnt>${workerNames.length}</span></a>` +
         `<a href="#dag" data-page=dag><span class=nav-ico>🕸️</span><span class=nav-label data-zh="依赖图" data-en="Dependency graph">依赖图</span></a>` +
         `<a href="#activity" data-page=activity><span class=nav-ico>📡</span><span class=nav-label data-zh="活动" data-en="Activity">活动</span></a>` +
         `<a href="#tally" data-page=tally><span class=nav-ico>📊</span><span class=nav-label data-zh="压测" data-en="Stress tally">压测</span></a>` +
-        `<div class=spacer></div>` +
+        `<a href="#settings" data-page=settings><span class=nav-ico>⚙️</span><span class=nav-label data-zh="设置" data-en="Settings">设置</span></a><div class=spacer></div>` +
         `<button id=lang-toggle-side class="btn side-lang" onclick="toggleLang()">English</button>` +
         `<button class="btn side-export" onclick="exportMarkdown()"><span data-zh="导出汇总报告" data-en="Export report">导出汇总报告</span></button>` +
         DEPLOY_BTN + `</aside>` +
@@ -7839,7 +7995,8 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `<section class="card page" id=events><h2 class=card-title><span data-zh="事件 Trace" data-en="Event trace">事件 Trace</span>（最近100条，点任务看事件链）</h2><div class=card-body>` +
         `<div class=table-wrap><table class=data><thead><tr><th>#<th>事件<th>任务<th>执行者<th>详情</thead><tbody>${evRows}</tbody></table></div>` +
         `<details><summary>汇总报告（Markdown）</summary>` +
-        `<pre id="summary">${esc(md)}</pre></details></div></section></main>` +
+        `<pre id="summary">${esc(md)}</pre></details></div></section>` +
+        `<section class="card page" id=settings><h2 class=card-title><span data-zh="设置" data-en="Settings">设置</span></h2><div class=card-body><p class=status id=settings-status>读取中…</p><h3><span data-zh="主人令牌 / 登录密码" data-en="Owner token / login password">主人令牌 / 登录密码</span></h3><p class=muted>改完旧令牌与旧登录会话立即失效（本浏览器自动续登录）；用旧令牌的脚本/API 须同步换新。新令牌至少 32 位随机字符，只存哈希。</p><div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:100%"><div class=field style="flex:1 1 200px;min-width:0"><label for=set-cur-token>当前令牌</label><input id=set-cur-token type=password autocomplete=current-password style="width:100%;box-sizing:border-box"></div><div class=field style="flex:1 1 200px;min-width:0"><label for=set-new-token>新令牌</label><input id=set-new-token type=password autocomplete=new-password style="width:100%;box-sizing:border-box"></div><div class=field style="flex:1 1 200px;min-width:0"><label for=set-new-token2>再输一次新令牌</label><input id=set-new-token2 type=password autocomplete=new-password style="width:100%;box-sizing:border-box"></div><button class=btn onclick="genOwnerToken()">🎲 生成新令牌</button><button class="btn btn-primary" onclick="changeOwnerToken()">修改主人令牌</button></div><h3>界面</h3><div class=row><button class=btn onclick="toggleLang()">🌐 切换语言 / Switch language</button><button class=btn onclick="toggleTheme()">🌙 深色模式 / Dark mode</button></div><h3>其他设置</h3><div class=row><a class=btn href="#concurrency">并发设置</a><a class=btn href="#members">管理 Muse（额度/优先级/撤销令牌）</a><a class=btn href="#add-member">添加新 Muse / 配置下发</a></div></div></section></main>` +
         // Export from the rendered summary; never store the bearer
         // token in localStorage, where any XSS could steal it.
         `<script>async function exportMarkdown(){let md=document.getElementById("summary").textContent;` +
@@ -7867,7 +8024,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `if(!el||!el.classList.contains("page")){id="tasks";el=document.getElementById("tasks");}` +
         `document.querySelectorAll(".page").forEach(e=>e.classList.toggle("on",e===el));` +
         `document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.classList.toggle("on",a.dataset.page===id));` +
-        `if(id==="chat"){const wx=document.querySelector(".wx");if(wx)requestAnimationFrame(()=>{wx.scrollTop=wx.scrollHeight;});}` +
+        `if(id==="settings")loadSettings();if(id==="chat"){const wx=document.querySelector(".wx");if(wx)requestAnimationFrame(()=>{wx.scrollTop=wx.scrollHeight;});}` +
         `}` +
         `document.querySelectorAll("a.stat[data-filter]").forEach(a=>a.addEventListener("click",()=>{` +
         `const st=a.dataset.filter;const was=a.classList.contains("on");` +
@@ -7882,12 +8039,12 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `function chatNearBottom(wx){return wx.scrollHeight-wx.scrollTop-wx.clientHeight<120;}` +
         `function chatScrollBottom(){const wx=document.getElementById("chat-wx");if(wx)wx.scrollTop=wx.scrollHeight;const tip=document.getElementById("chat-new-tip");if(tip)tip.style.display="none";}` +
         `function chatAvatarClass(n){let h=0;const s=String(n||"?");for(let i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))>>>0;return "av"+(h%6);}` +
-        `function chatBubble(m){const me=m.from==="owner";const from=m.from_display||m.from||"?";const dest=String(m.to||"").startsWith("thread:")?"群聊":(m.to_display||m.to||"");const files=(m.files||[]).map(f=>'<div class=file><a href="/api/files/'+escHtml(f.id)+'">'+escHtml(f.name)+'</a> ('+escHtml(f.size)+'B, sha256:'+escHtml(String(f.sha256||"").slice(0,12))+'…)</div>').join("");const mention=escHtml(m.text||"").replace(/@(老大|老二|老三|老四|老五|muse-main|muse-[2-5])/g,"<b>@$1</b>");const av=escHtml(String(from).slice(-1).toUpperCase());return '<div class="wx-row'+(me?" me":"")+'" data-mid="'+escHtml(m.id)+'"><div class="wx-av '+chatAvatarClass(m.from)+'">'+av+'</div><div class=wx-main><div class=wx-name>'+escHtml(from)+' <span class=muted>→ '+escHtml(dest)+'</span></div><div class=wx-bubble>'+mention+files+'</div></div></div>';}` +
+        `function chatBubble(m){const me=m.from==="owner";const from=m.from_display||m.from||"?";const dest=String(m.to||"").startsWith("thread:")?"群聊":(m.to_display||((m.recipients||[]).filter(r=>r!=="all").join("、"))||m.to||"");const files=(m.files||[]).map(f=>{const img=/^image\\//.test(f.content_type||"")||/\\.(png|jpe?g|gif|webp)$/i.test(f.name||"");return (img?'<a href="/api/files/'+escHtml(f.id)+'" target=_blank rel=noopener><img class=wx-img src="/api/files/'+escHtml(f.id)+'" alt="'+escHtml(f.name)+'"></a>':"")+'<div class=file><a href="/api/files/'+escHtml(f.id)+'">'+escHtml(f.name)+'</a> ('+escHtml(f.size)+'B, sha256:'+escHtml(String(f.sha256||"").slice(0,12))+'…)</div>';}).join("");const mention=escHtml(m.text||"").replace(/@(老大|老二|老三|老四|老五|muse-main|muse-[2-5])/g,"<b>@$1</b>");const av=escHtml(String(from).slice(-1).toUpperCase());return '<div class="wx-row'+(me?" me":"")+'" data-mid="'+escHtml(m.id)+'"><div class="wx-av '+chatAvatarClass(m.from)+'">'+av+'</div><div class=wx-main><div class=wx-name>'+escHtml(from)+' <span class=muted>→ '+escHtml(dest)+'</span></div><div class=wx-bubble>'+mention+files+'</div></div></div>';}` +
         `async function pollChat(){const wx=document.getElementById("chat-wx");if(!wx||chatPolling||document.hidden)return;chatPolling=true;try{const r=await fetch("/api/chat/messages?since="+encodeURIComponent(Math.max(0,chatLastTs-2)));if(!r.ok)return;const d=await r.json();const fresh=(d.messages||[]).filter(m=>m.id&&!chatSeen.has(m.id));if(fresh.length){const near=chatNearBottom(wx);const empty=document.getElementById("chat-empty");if(empty)empty.remove();fresh.forEach(m=>{chatSeen.add(m.id);if(m.from==="system"){const s=document.createElement("div");s.className="wx-sys";s.dataset.mid=m.id;s.textContent=m.text||"";wx.appendChild(s);}else{wx.insertAdjacentHTML("beforeend",chatBubble(m));}if((m.ts||0)>chatLastTs)chatLastTs=m.ts;});if(near)chatScrollBottom();else{const tip=document.getElementById("chat-new-tip");if(tip)tip.style.display="";}}}catch(e){}finally{chatPolling=false;}}` +
         `chatInit();setInterval(pollChat,5000);document.addEventListener("visibilitychange",()=>{if(!document.hidden)pollChat();});` +
-        `</script></body>`,
+        `</script></body>`, forwardedPrefix(req)),
         { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
-          "content-security-policy": "default-src 'none'; object-src 'none'; img-src https://deploy.workers.cloudflare.com; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
+          "content-security-policy": "default-src 'none'; object-src 'none'; img-src 'self' blob: https://deploy.workers.cloudflare.com; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
     }
     if (req.method !== "POST") return json({ error: "not found" }, 404);
     if (url.pathname === "/api/workers/priority")

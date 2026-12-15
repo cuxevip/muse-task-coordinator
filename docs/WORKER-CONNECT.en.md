@@ -125,3 +125,5 @@ When the local token is lost/401, the owner generates a claim-mode switch packag
 ## Self-update: future moves need no email (v0.7.48)
 
 After the token lands in local `~/.muse-hub/token` (0600), poll with `scripts/poll-hub.py`: it reads local config+token and checks `GET /api/client-config` each round. The owner pushes a new address from the board Switch page (version auto-increments); pollers self-test the new address (health/whoami), rewrite the local host, and roll back on failure. No manual email switch again.
+
+Polling never depends on a connector/browser login session: `poll-hub.py` reads only the local `~/.muse-hub/config.json` + `~/.muse-hub/token` (600), sends a heartbeat first (`POST /api/workers` refreshes last_seen), then reads inbox/claim. Keep it resident either by running `python3 scripts/poll-hub.py` (built-in interval loop) or `python3 scripts/poll-hub.py --print-cron` for a per-minute `--once` crontab line. A member with no heartbeat for over 10 minutes is marked red (offline alert) on the board with one system chat alert (and one recovery note); a wake task unclaimed for over 5 minutes escalates once in group chat.

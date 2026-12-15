@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS resource_locks(
  claimed_at REAL, expires_at REAL);
 CREATE TABLE IF NOT EXISTS schedules(
  id TEXT PRIMARY KEY, data TEXT);
+CREATE TABLE IF NOT EXISTS hub_settings(
+ key TEXT PRIMARY KEY, value TEXT);
 """
 LOCK_TTL_MIN, LOCK_TTL_MAX, LOCK_TTL_DEFAULT = 10, 86400, 300
 SCHEDULE_INTERVAL_MIN, SCHEDULE_INTERVAL_MAX = 1, 10080  # minutes
@@ -52,6 +54,35 @@ class ExtrasStore:
             self._db = sqlite3.connect(":memory:", check_same_thread=False)
         self._db.executescript(_SCHEMA)
         self._db.commit()
+
+    # ---- hub settings (owner token hash, v0.7.52) ------------------
+    def owner_token_hash(self):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT value FROM hub_settings "
+                "WHERE key='owner_token_hash'").fetchone()
+            return row[0] if row else ""
+
+    def get_setting(self, key):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT value FROM hub_settings WHERE key=?",
+                (key,)).fetchone()
+            return row[0] if row else ""
+
+    def set_setting(self, key, value):
+        with self._lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO hub_settings VALUES(?,?)",
+                (key, value))
+            self._db.commit()
+
+    def set_owner_token_hash(self, value):
+        with self._lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO hub_settings VALUES"
+                "('owner_token_hash',?)", (value,))
+            self._db.commit()
 
     # ---- resource locks -------------------------------------------
     def _purge(self, now):

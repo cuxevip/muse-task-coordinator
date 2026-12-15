@@ -279,6 +279,15 @@ def poll_once(config, config_path, token, allow_migration=False):
     print(note, flush=True)
     hub = (config.get("hub_url") or "").rstrip("/")
     worker = config.get("worker") or ""
+    # Heartbeat first (v0.7.52): presence must not depend on a
+    # connector/browser login session -- the local token file is
+    # the only credential, and this refreshes last_seen even when
+    # inbox/claim have nothing, so the hub offline watchdog
+    # (>10 min, red alert) measures the poller, not the login.
+    if worker:
+        hs, _hb = http(hub, "POST", "/api/workers", token=token,
+                       body={"worker": worker})
+        print(f"heartbeat HTTP {hs}", flush=True)
     status, inbox = http(hub, "GET", "/api/chat/inbox", token=token)
     msgs = inbox.get("messages") if isinstance(inbox, dict) else None
     print(f"inbox HTTP {status} messages={len(msgs or [])}",
@@ -300,10 +309,18 @@ def main(argv=None):
     ap.add_argument("--token-file",
                     default=os.path.expanduser("~/.muse-hub/token"))
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--print-cron", action="store_true",
+                    help="只打印 crontab 一行（每分钟 --once，"
+                         "不依赖连接器/浏览器登录态）后退出")
     ap.add_argument("--allow-migration", action="store_true",
                     help="本地确认：允许下发配置把 poller 迁到"
                          "跨 origin 新地址（令牌会发往新地址）")
     args = ap.parse_args(argv)
+    if args.print_cron:
+        script = os.path.abspath(__file__)
+        print(f"* * * * * /usr/bin/python3 {script} --once "
+              f">> ~/.muse-hub/poll.log 2>&1")
+        return 0
     config_path = os.path.expanduser(args.config)
     token_path = os.path.expanduser(args.token_file)
     try:

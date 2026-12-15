@@ -8083,3 +8083,159 @@ test("cold load uses chat-tail index and batch-gets notif markers", async () => 
   assert.equal(tail.length, 3);
   assert.equal(store.get("chat:" + tail.at(-1)).text, "fresh");
 });
+
+test("v0.7.52 board subpath prefix: task links stay under /muse", async () => {
+  const h = hub();
+  const a = await (await post(h, "/api/tasks",
+    { title: "主人群聊消息：请查看并回复", prompt: "p" })).json();
+  const headers = { "x-forwarded-prefix": "/muse" };
+  const board = await (await get(h, "/", headers)).text();
+  assert.ok(board.includes(`href="/muse/task/${a.task.id}"`));
+  assert.ok(board.includes('"/muse/api/chat"'));
+  assert.ok(board.includes("action=/muse/logout"));
+  assert.ok(!board.includes('href="/task/'));
+  assert.ok(!board.includes('"/api/'));
+  assert.ok(!board.includes("/muse/muse/"));
+  const detail = await (await get(h, "/task/" + a.task.id, headers)).text();
+  assert.ok(detail.includes('href="/muse/"'));
+  const root = await (await get(h, "/")).text();
+  assert.ok(root.includes(`href="/task/${a.task.id}"`));
+  const evil = await (await get(h, "/",
+    { "x-forwarded-prefix": "/../evil" })).text();
+  assert.ok(!evil.includes("evil"));
+  assert.ok(evil.includes(`href="/task/${a.task.id}"`));
+});
+
+test("v0.7.52 group chat upload entry: attach, paste, image bubble", async () => {
+  const h = hub({ COORDINATOR_OWNER_TOKEN:
+    "owner-token-0123456789abcdef0123456789" });
+  const auth = { authorization:
+    "Bearer owner-token-0123456789abcdef0123456789" };
+  const board = await (await get(h, "/", auth)).text();
+  for (const needle of ["id=chat-file", "id=chat-pending",
+      "chatAddFiles", "removeChatPending", "chat-attach-btn",
+      'addEventListener("paste"', "body.file_ids"])
+    assert.ok(board.includes(needle), needle);
+  const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
+  const up = await h.fetch(new Request(
+    "https://localhost/api/files?name=shot.png&to=all",
+    { method: "POST", headers: { ...auth, "content-type": "image/png" },
+      body: png }));
+  assert.equal(up.status, 201);
+  const uj = await up.json();
+  const fid = uj.file?.id || uj.id;
+  assert.ok(fid);
+  const sent = await post(h, "/api/chat",
+    { to: "all", text: "", file_ids: [fid] }, auth);
+  assert.equal(sent.status, 201);
+  const board2 = await (await get(h, "/", auth)).text();
+  assert.ok(board2.includes(`<img class=wx-img src="/api/files/${fid}"`));
+  assert.ok(board2.includes("shot.png"));
+  const dl = await get(h, "/api/files/" + fid, auth);
+  assert.equal(dl.status, 200);
+  assert.deepEqual(new Uint8Array(await dl.arrayBuffer()), png);
+});
+
+test("v0.7.52 chat recipients: single muse-2 is not all", async () => {
+  const h = hub({ COORDINATOR_OWNER_TOKEN:
+      "owner-token-0123456789abcdef0123456789",
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({
+      "muse-2": { token: "worker2-token-0123456789abcdef01234" },
+      "muse-3": { token: "worker3-token-0123456789abcdef01234" } }) });
+  const auth = { authorization:
+    "Bearer owner-token-0123456789abcdef0123456789" };
+  const w2 = { authorization:
+    "Bearer worker2-token-0123456789abcdef01234" };
+  const w3 = { authorization:
+    "Bearer worker3-token-0123456789abcdef01234" };
+  const one = await (await post(h, "/api/chat",
+    { recipients: ["muse-2"], text: "只给老二" }, auth)).json();
+  assert.equal(one.message.to, "muse-2");
+  assert.deepEqual(one.message.recipients, ["muse-2"]);
+  assert.equal(one.wake_tasks.length, 1);
+  const inbox2 = await (await get(h,
+    "/api/chat/inbox?worker=muse-2", w2)).json();
+  const inbox3 = await (await get(h,
+    "/api/chat/inbox?worker=muse-3", w3)).json();
+  assert.ok(inbox2.messages.some(m => m.text === "只给老二"));
+  assert.ok(!inbox3.messages.some(m => m.text === "只给老二"));
+  const multi = await (await post(h, "/api/chat",
+    { recipients: ["muse-2", "muse-3"], text: "给老二老三" },
+    auth)).json();
+  assert.equal(multi.message.to, "multi");
+  assert.equal(multi.wake_tasks.length, 2);
+  const board = await (await get(h, "/", auth)).text();
+  assert.ok(board.includes("→ 老二"));
+  assert.ok(board.includes("→ 老二、老三"));
+  const feed = await (await get(h,
+    "/api/chat/messages?since=0", auth)).json();
+  const disp = Object.fromEntries(
+    feed.messages.map(m => [m.text, m.to_display]));
+  assert.equal(disp["只给老二"], "老二");
+  assert.equal(disp["给老二老三"], "老二、老三");
+});
+
+test("v0.7.52 settings: gear page, owner token rotation, top lang", async () => {
+  const h = hub({ COORDINATOR_OWNER_TOKEN:
+    "owner-token-0123456789abcdef0123456789" });
+  const auth = { authorization:
+    "Bearer owner-token-0123456789abcdef0123456789" };
+  const board = await (await get(h, "/", auth)).text();
+  assert.ok(board.includes('href="#settings" title="设置'));
+  assert.ok(board.includes("id=settings"));
+  assert.ok(board.includes("id=set-cur-token"));
+  assert.ok(board.includes("changeOwnerToken"));
+  assert.ok(board.includes("#lang-toggle{display:inline-flex"));
+  const s0 = await (await get(h, "/api/settings", auth)).json();
+  assert.equal(s0.owner_token_source, "env");
+  const next = "new-owner-token-0123456789abcdef0123456789";
+  const bad = await post(h, "/api/settings/owner-token",
+    { current_token: "wrong", new_token: next }, auth);
+  assert.equal(bad.status, 403);
+  const ok = await post(h, "/api/settings/owner-token",
+    { current_token: "owner-token-0123456789abcdef0123456789",
+      new_token: next }, auth);
+  assert.equal(ok.status, 200);
+  assert.ok((ok.headers.get("set-cookie") || "").includes("hub_session="));
+  assert.equal((await get(h, "/api/whoami", auth)).status, 401);
+  const auth2 = { authorization: "Bearer " + next };
+  assert.equal((await get(h, "/api/whoami", auth2)).status, 200);
+  const s1 = await (await get(h, "/api/settings", auth2)).json();
+  assert.equal(s1.owner_token_source, "stored");
+});
+
+test("v0.7.52 watchdog: offline alert red + wake escalation", async () => {
+  const h = hub({ COORDINATOR_OWNER_TOKEN:
+      "owner-token-0123456789abcdef0123456789",
+    COORDINATOR_WORKER_TOKENS: JSON.stringify({
+      "muse-2": { token: "worker2-token-0123456789abcdef01234" } }) });
+  const auth = { authorization:
+    "Bearer owner-token-0123456789abcdef0123456789" };
+  const w2 = { authorization:
+    "Bearer worker2-token-0123456789abcdef01234" };
+  await post(h, "/api/workers", { worker: "muse-2" }, w2);
+  const workers = h.store.get("workers");
+  workers["muse-2"].last_seen = Date.now() / 1000 - 900;
+  h.store.set("workers", workers);
+  const sent = await (await post(h, "/api/chat",
+    { recipients: ["muse-2"], text: "醒醒" }, auth)).json();
+  assert.equal(sent.wake_tasks.length, 1);
+  const tasks = h.store.get("tasks");
+  const wake = tasks.find(x => x.id === sent.wake_tasks[0]);
+  wake.created_at = Date.now() / 1000 - 600;
+  h.store.set("tasks", tasks);
+  h._watchdogAt = 0;
+  const list = await (await get(h, "/api/workers", auth)).json();
+  const card = list.workers.find(w => w.name === "muse-2");
+  assert.equal(card.presence, "alert");
+  assert.ok(card.offline_seconds > 600);
+  const feed = await (await get(h,
+    "/api/chat/messages?since=0", auth)).json();
+  const texts = feed.messages.map(m => m.text);
+  assert.ok(texts.some(x => x.includes("成员离线告警") &&
+    x.includes("muse-2")));
+  assert.ok(texts.some(x => x.includes("唤醒未领取升级")));
+  const board = await (await get(h, "/", auth)).text();
+  assert.ok(board.includes("🔴"));
+  assert.ok(board.includes("离线告警"));
+});

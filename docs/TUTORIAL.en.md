@@ -31,7 +31,7 @@
 
 - First-run setup appears only while **no token is configured at all**, locks immediately after, and only the SHA-256 hash is stored.
 - ⚠️ Open the board and finish setup **right after deploying**; do not leave an unclaimed URL sitting around.
-- **Forgot it / reset**: Cloudflare dashboard → Worker → Settings → Variables and Secrets → set `COORDINATOR_OWNER_TOKEN` (new random value, overrides the first-run token), or `npx wrangler secret put COORDINATOR_OWNER_TOKEN`. Old sessions die; sign in with the new token.
+- **Change the owner token**: board top gear → Settings → Owner token (current token verified, new token stored as a hash only, old token dies immediately). **Forgot it / reset**: the stored hash wins over the Secret, so first delete `owner_token_hash` from the Durable Object (or the matching `hub_settings` row in the VPS database), then set a new random `COORDINATOR_OWNER_TOKEN` Secret/env value and restart; sign in with the new token.
 - Tokens never expire; only rotation/reset ends them. The board cookie lasts 7 days.
 
 ![Board home with deploy button top-left](images/tutorial/03-board.png)

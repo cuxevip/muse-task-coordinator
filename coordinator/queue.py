@@ -3,6 +3,7 @@ MAX_RETRIES = 2
 HEARTBEAT_TIMEOUT_SEC = 300  # running task with older heartbeat is requeued
 STALL_TIMEOUT_SEC = 900      # running task with no update this long is stalled
 WORKER_ONLINE_SEC = 120
+OFFLINE_ALERT_SEC = 600  # 10 min no heartbeat -> red alert
 EVENT_LIMIT = 10000          # append-only trace kept in memory / store
 EVENT_DETAIL_MAX_BYTES = 4096  # one event detail cap (Worker parity)
 MAX_TASKS = 10000            # stored-task quota; creation past it -> 429
@@ -4026,6 +4027,11 @@ class TaskQueue:
         out["display_name"] = effective_display(w)
         out["active_count"]=active_counts.get(w["name"], 0)
         out["online"]=now-w.get("last_seen",0)<=WORKER_ONLINE_SEC
+        out["offline_seconds"]=max(0,int(now-w.get("last_seen",0))) \
+            if w.get("last_seen") else None
+        out["presence"]=("online" if out["online"] else
+            "alert" if w.get("last_seen") and
+            now-w["last_seen"]>OFFLINE_ALERT_SEC else "offline")
         return out
     def get_worker(self, name):
         with self._lock:

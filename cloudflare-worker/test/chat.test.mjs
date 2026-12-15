@@ -318,7 +318,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  assert.ok(board.includes('addEventListener("paste"')&&board.includes("pastedArtifacts")); // dispatch paste image uploads to hub
  assert.ok(board.includes("menu-mask")&&board.includes("closeMenu()")); // phone drawer + mask
  assert.ok(board.includes("id=theme-toggle")&&board.includes("hub-theme")); // dark mode persisted
- assert.ok(board.includes("github.com/jimu2000/muse-task-coordinator")&&board.includes('href="#concurrency" title="设置')); // github + settings pills
+ assert.ok(board.includes("github.com/jimu2000/muse-task-coordinator")&&board.includes('href="#settings" title="设置')); // github + settings pills
  assert.ok(board.includes("☰")&&!board.includes("›")); // hamburger icon, no arrow
  assert.ok(board.includes("@media(max-width:900px)")&&board.includes("if(innerWidth>900)return")); // M_Bot 900 breakpoint, desktop resident
  assert.ok(board.includes("position:sticky")&&board.includes("a.stat.on")); // stats persistent + highlight
@@ -409,7 +409,7 @@ test("task management: retry/reassign/batch/cleanup owner-only",async()=>{
  assert.ok(board.includes(".toolbar #task-search,.toolbar #batch-target{flex:1 1 100%"));
  assert.ok(board.includes("table.tasks-table .task-title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"));
 });
-test("first-run setup: set once, locked, hash only, env overrides",async()=>{
+test("first-run setup: set once, locked, hash only, stored wins",async()=>{
  const store=new Map();const h=new CoordinatorHub(makeState(store),{});
  const page=await(await h.fetch(new Request("https://x/"))).text();
  assert.ok(page.includes("首次设置主人令牌")&&page.includes("一键生成"));
@@ -421,10 +421,12 @@ test("first-run setup: set once, locked, hash only, env overrides",async()=>{
  assert.equal((await get(h,"/api/whoami",tok)).status,200);
  const again=await h.fetch(new Request("https://x/setup",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({token:"b".repeat(48),saved:"1"})}));
  assert.equal(again.status,403); // locked after setup
- // env secret overrides stored hash (recovery)
+ // stored hash (settings rotation) wins over env bootstrap;
  const h2=new CoordinatorHub(makeState(store),{COORDINATOR_OWNER_TOKEN:"c".repeat(48)});
+ assert.equal((await get(h2,"/api/whoami",tok)).status,200);
+ assert.equal((await get(h2,"/api/whoami","c".repeat(48))).status,401);
+ store.delete("owner_token_hash"); // recovery: env works again
  assert.equal((await get(h2,"/api/whoami","c".repeat(48))).status,200);
- assert.equal((await get(h2,"/api/whoami",tok)).status,401);
  // configured env => no setup page
  const h3=new CoordinatorHub(makeState(new Map()),env);
  assert.ok(!(await(await h3.fetch(new Request("https://x/"))).text()).includes("首次设置"));
