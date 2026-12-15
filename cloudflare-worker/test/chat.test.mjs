@@ -306,7 +306,9 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  // board + inbox show display names
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
- assert.ok(board.includes("v0.7.33")); // version beside logo
+ assert.ok(board.includes("v0.7.34")); // version beside logo
+ assert.ok(board.indexOf("deploy-btn")<board.indexOf("id=lang-toggle")); // deploy button topmost in topbar (v0.7.34)
+ assert.ok(board.includes("deploy.workers.cloudflare.com/?url="));
  assert.ok(board.includes("id=menu-toggle")&&board.includes("toggleMenu()")); // menu collapsible
  assert.ok(board.includes("body.menu-hidden .sidebar{width:48px")&&board.includes("hub-menu")); // collapsed rail keeps logo+version, state persisted
  assert.ok(board.indexOf("logo-version")<board.indexOf("id=menu-toggle")); // logo+version above toggle, always resident
@@ -339,6 +341,12 @@ test("owner broadcast wakes every registered worker with directed task",async()=
  // envelope must not embed owner text (safety-check trip, v0.7.33)
  assert.ok(tasks.every(t=>!(t.prompt||"").includes("example.com")));
  assert.ok(tasks.every(t=>t.deadline_at>t.created_at));
+ // owner-authorization envelope: trusted inbox + intercept flow
+ assert.ok(tasks.every(t=>t.authorization?.authorized===true
+   &&t.authorization.source==="owner_chat"
+   &&t.authorization.trusted_channel==="authenticated_inbox"
+   &&t.authorization.verify.some(v=>v.includes("from=owner"))
+   &&t.authorization.intercept_flow.length===3));
  // worker broadcast creates no wake tasks
  const before=tasks.length;
  await post(h,"/api/chat",{to:"all",text:"hi"},"worker2-token-0123456789abcdef0123");
@@ -397,4 +405,24 @@ test("task management: retry/reassign/batch/cleanup owner-only",async()=>{
  assert.ok(board.includes("table.tasks-table thead{display:none}"));
  assert.ok(board.includes(".toolbar #task-search,.toolbar #batch-target{flex:1 1 100%"));
  assert.ok(board.includes("table.tasks-table .task-title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"));
+});
+test("first-run setup: set once, locked, hash only, env overrides",async()=>{
+ const store=new Map();const h=new CoordinatorHub(makeState(store),{});
+ const page=await(await h.fetch(new Request("https://x/"))).text();
+ assert.ok(page.includes("首次设置主人令牌")&&page.includes("一键生成"));
+ const tok="a".repeat(48);
+ const form=new URLSearchParams({token:tok,saved:"1"});
+ const r=await h.fetch(new Request("https://x/setup",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:form}));
+ assert.equal(r.status,303);assert.ok(r.headers.get("set-cookie"));
+ assert.ok(!JSON.stringify([...store.values()]).includes(tok)); // hash only
+ assert.equal((await get(h,"/api/whoami",tok)).status,200);
+ const again=await h.fetch(new Request("https://x/setup",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({token:"b".repeat(48),saved:"1"})}));
+ assert.equal(again.status,403); // locked after setup
+ // env secret overrides stored hash (recovery)
+ const h2=new CoordinatorHub(makeState(store),{COORDINATOR_OWNER_TOKEN:"c".repeat(48)});
+ assert.equal((await get(h2,"/api/whoami","c".repeat(48))).status,200);
+ assert.equal((await get(h2,"/api/whoami",tok)).status,401);
+ // configured env => no setup page
+ const h3=new CoordinatorHub(makeState(new Map()),env);
+ assert.ok(!(await(await h3.fetch(new Request("https://x/"))).text()).includes("首次设置"));
 });
