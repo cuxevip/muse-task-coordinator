@@ -8,7 +8,7 @@
 
 **Automated multi-Muse task dispatch and collaboration — queue + parallel sub-agents + protocol + web board; several Muse agents work off one hub.**
 
-[简体中文](README.md) | English · Current version **v0.7.46** · [Changelog](CHANGELOG.en.md)
+[简体中文](README.md) | English · Current version **v0.7.47** · [Changelog](CHANGELOG.en.md)
 
 Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -108,7 +108,7 @@ Notes:
 - Set it: Cloudflare dashboard → your Worker → Settings → Variables and Secrets; or locally `npx wrangler secret put COORDINATOR_OWNER_TOKEN` (from `cloudflare-worker/`).
 - Sign in: open your `*.workers.dev` URL in a browser and enter that token (7-day session cookie; the token is never stored in browser storage).
 - Forgot it: secrets can be reset, not viewed — set a new one as above and all old sessions die. Workers use their own worker tokens and cannot sign in to the board.
-- **Worker enrollment / hub moves use the one-click switch (v0.7.46)**: board "Switch" page → generate a switch-package prompt → the worker pastes one command and auto-backs-up, redeems its token, self-tests, and checks in (auto-rollback on failure); no hand-distributed worker tokens. See the [worker connect guide](docs/WORKER-CONNECT.en.md).
+- **Worker enrollment / hub moves use the one-click switch (v0.7.47)**: board "Switch" page → generate a switch-package prompt → the worker pastes one command and changes host only (existing token kept), self-tests, and checks in (auto-rollback on failure); pairing codes are a lost-token fallback. See the [worker connect guide](docs/WORKER-CONNECT.en.md).
 
 > **Token expiry**: owner/worker/shared hub tokens **never expire** on their own; they only stop working when you rotate/revoke them in hub secrets (then hand the new token to that worker; the old one gets 401 immediately). Two other things do expire: the board login cookie (7 days, re-login renews) and task claim leases (heartbeat-based, unrelated to tokens). Self-check with `GET /api/whoami` (your own token) — it returns role/name and `token_expires: null`; on 401 check the token value and identity binding first, do not treat it as expiry.
 

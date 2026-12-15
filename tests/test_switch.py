@@ -1,4 +1,4 @@
-"""One-click switch package + scripts/switch-hub.py (v0.7.46)."""
+"""One-click switch package + scripts/switch-hub.py (v0.7.47 host-only default)."""
 import json
 import os
 import subprocess
@@ -33,13 +33,23 @@ class TestSwitchPackage(unittest.TestCase):
             {"worker": "muse-2", "hub_url": hub.base + "/"}, OWNER)
         self.assertEqual(status, 201, pkg)
         self.assertEqual(pkg["hub_url"], hub.base)
-        for needle in ("一键切换中枢", hub.base, pkg["code"],
-                       pkg["expires_at_iso"], "switch-hub.py",
-                       "--worker muse-2", "不要贴进聊天"):
+        # default is host-only: no code minted, command has no --code
+        self.assertEqual(pkg["mode"], "host")
+        self.assertIsNone(pkg["code"])
+        self.assertNotIn("--code", pkg["command"])
+        for needle in ("一键切换中枢", "只换 host", hub.base,
+                       "switch-hub.py", "--worker muse-2",
+                       "不要贴进聊天"):
             self.assertIn(needle, pkg["prompt"])
-        self.assertIn(pkg["code"], pkg["command"])
         self.assertIn("--hub " + hub.base, pkg["command"])
-        # the packed code redeems like any pairing code
+        # pairing fallback is explicit
+        status, pkg, _ = hub.call(
+            "POST", "/api/enroll/switch-package",
+            {"worker": "muse-2", "hub_url": hub.base,
+             "mode": "pairing"}, OWNER)
+        self.assertEqual(status, 201, pkg)
+        self.assertEqual(pkg["mode"], "pairing")
+        self.assertIn(pkg["code"], pkg["command"])
         self.assertEqual(hub.redeem(pkg["code"])[0], 200)
 
 
@@ -61,12 +71,14 @@ class TestSwitchScript(unittest.TestCase):
         self.hub.close()
         self.td.cleanup()
 
-    def run_script(self, code):
-        return subprocess.run(
-            [sys.executable, SCRIPT, "--hub", self.hub.base,
-             "--code", code, "--worker", "muse-2",
-             "--config", self.config, "--credentials", self.creds],
-            capture_output=True, text=True, timeout=60)
+    def run_script(self, code=None):
+        argv = [sys.executable, SCRIPT, "--hub", self.hub.base,
+                "--worker", "muse-2",
+                "--config", self.config, "--credentials", self.creds]
+        if code:
+            argv += ["--code", code]
+        return subprocess.run(argv, capture_output=True, text=True,
+                              timeout=60)
 
     def test_full_switch_flow(self):
         hub = self.hub
@@ -79,7 +91,8 @@ class TestSwitchScript(unittest.TestCase):
         wake_id = env["task"]["id"]
         _, pkg, _ = hub.call(
             "POST", "/api/enroll/switch-package",
-            {"worker": "muse-2", "hub_url": hub.base}, OWNER)
+            {"worker": "muse-2", "hub_url": hub.base,
+             "mode": "pairing"}, OWNER)
         proc = self.run_script(pkg["code"])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("切换完成", proc.stdout)
@@ -113,6 +126,41 @@ class TestSwitchScript(unittest.TestCase):
         texts = [m["text"] for m in inbox["messages"]]
         self.assertTrue(any("已切换到新中枢" in t for t in texts),
                         texts)
+
+    def test_host_only_keeps_existing_token(self):
+        hub = self.hub
+        # existing valid token (enrolled once, as before the move)
+        _, made, _ = hub.call("POST", "/api/enroll/codes",
+                              {"worker": "muse-2"}, OWNER)
+        _, redeemed, _ = hub.redeem(made["code"])
+        token = redeemed["token"]
+        with open(self.creds, "w") as f:
+            json.dump({"hub_url": "https://old.example.com",
+                       "host": "old.example.com", "worker": "muse-2",
+                       "token": token}, f)
+        status, env, _ = hub.call("POST", "/api/tasks", {
+            "title": "wake", "prompt": "wake", "priority": 950,
+            "assigned_worker": "muse-2",
+            "context": "owner_chat_wake msg=test"}, OWNER)
+        wake_id = env["task"]["id"]
+        proc = self.run_script()  # no code: host-only
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("令牌原样保留", proc.stdout)
+        self.assertNotIn(token, proc.stdout)
+        with open(self.creds) as f:
+            creds = json.load(f)
+        self.assertEqual(creds["token"], token)  # unchanged
+        self.assertEqual(creds["host"], hub.base.split("://", 1)[1])
+        _, task, _ = hub.call("GET", f"/api/tasks/{wake_id}", tok=OWNER)
+        self.assertEqual(task["task"]["status"], "done")
+
+    def test_host_only_bad_token_no_code_rolls_back(self):
+        proc = self.run_script()  # creds hold an invalid old token
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("配对码备用", proc.stdout)
+        with open(self.config) as f:
+            self.assertEqual(json.load(f)["hub_url"],
+                             "https://old.example.com")
 
     def test_failure_rolls_back_with_four_elements(self):
         proc = self.run_script("AAAA-AAAA")

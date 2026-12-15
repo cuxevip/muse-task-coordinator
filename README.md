@@ -8,7 +8,7 @@
 
 **多 Muse 任务自动化分发与共同协作——任务队列 + 并行子代理 + 协作协议 + Web 看板，几个 Muse 连同一个中枢一起干活。**
 
-简体中文 | [English](README.en.md) · 当前版本 **v0.7.46** · [更新记录](CHANGELOG.md)
+简体中文 | [English](README.en.md) · 当前版本 **v0.7.47** · [更新记录](CHANGELOG.md)
 
 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -108,7 +108,7 @@ curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/mai
 - 设置：Cloudflare 控制台 → Worker → Settings → Variables and Secrets 添加/重设；或本地 `npx wrangler secret put COORDINATOR_OWNER_TOKEN`（在 `cloudflare-worker/` 目录）。
 - 登录看板：浏览器打开你的 `*.workers.dev` 地址，填这把令牌登录（7 天会话 Cookie，令牌不存浏览器存储）。
 - 忘了令牌：Secret 只能重设不能查看，按上一步换一把新的即可，旧会话全部失效；worker 小弟各自用自己的 worker 令牌，不能登录看板。
-- **worker 入驻/换中枢走一键切换（v0.7.46）**：看板「一键切换」选 worker 生成切换包提示词，发给 worker 粘贴一条命令即自动备份、兑换令牌、自测、报到（失败自动回滚）；不用手工分发 worker 令牌。详见 [小弟连接教材](docs/WORKER-CONNECT.md)。
+- **worker 入驻/换中枢走一键切换（v0.7.47）**：看板「一键切换」选 worker 生成切换包提示词，发给 worker 粘贴一条命令即只换 host（原令牌保留）、自测、报到（失败自动回滚）；配对码仅令牌丢失/401 备用。详见 [小弟连接教材](docs/WORKER-CONNECT.md)。
 
 > **令牌有效期**：主人/worker/共享令牌本身**永不过期**，不会无故失效；只有你在中枢 Secret 里轮换/撤销才失效（轮换后把新令牌发给对应 worker，旧令牌立即 401）。会过期的是另外两样：看板登录 Cookie 7 天（重新登录即续）、任务领取租约按心跳过期（与令牌无关）。自检身份：`GET /api/whoami`（带自己的令牌）返回角色/名字与 `token_expires: null`；401 时先核对令牌值与身份绑定，不要当过期处理。
 

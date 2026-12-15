@@ -1209,8 +1209,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 {"ok": True, "code": code, "worker": worker,
                  "expires_at": expires_at}, ensure_ascii=False))
         def _enroll_switch_package(self, principal, body):
-            """POST /api/enroll/switch-package: mint a code and pack
-            the one-click switch prompt the owner pastes to the
+            """POST /api/enroll/switch-package: pack the one-click
+            switch prompt (host-only by default) the owner pastes to the
             worker (new address + code + expiry + one command)."""
             if not self._owner_authorized(principal):
                 return self._send(403, '{"error":"owner token required"}')
@@ -1233,6 +1233,17 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 {"capabilities": caps}, "enrollment")
             if rejection:
                 return self._send(422, json.dumps({"error": rejection}))
+            mode = body.get("mode") or "host"
+            if mode not in ("host", "pairing"):
+                return self._send(400, dumps_js_json(
+                    {"error": "mode must be host or pairing"}))
+            if mode == "host":
+                # Default: only the address changes, existing token
+                # kept; no pairing code is minted at all.
+                pkg = switch_package(worker, hub_url, mode="host")
+                return self._send(201, dumps_js_json(
+                    {"ok": True, "worker": worker, "code": None,
+                     "hub_url": hub_url, **pkg}, ensure_ascii=False))
             code, expires_at = enroll.create_code(worker, ttl, caps, mc)
             queue.record_event(
                 "enroll_code_created", worker=worker,
@@ -1240,7 +1251,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         "max_concurrency": mc,
                         "switch_package": True})
             persist()
-            pkg = switch_package(worker, hub_url, code, expires_at)
+            pkg = switch_package(worker, hub_url, code, expires_at,
+                                 mode="pairing")
             return self._send(201, dumps_js_json(
                 {"ok": True, "worker": worker, "code": code,
                  "hub_url": hub_url, **pkg}, ensure_ascii=False))

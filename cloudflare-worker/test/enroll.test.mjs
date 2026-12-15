@@ -206,13 +206,21 @@ test("switch-package: prompt, command, owner gate, redeemable", async () => {
   assert.equal(r.status, 201);
   const pkg = await r.json();
   assert.equal(pkg.hub_url, "https://hub.example.com/muse");
-  for (const needle of ["一键切换中枢", pkg.hub_url, pkg.code,
-      pkg.expires_at_iso, "switch-hub.py", "--worker muse-2",
-      "不要贴进聊天"])
+  // default host-only: no code, command carries no --code
+  assert.equal(pkg.mode, "host");
+  assert.equal(pkg.code, null);
+  assert.ok(!pkg.command.includes("--code"));
+  for (const needle of ["一键切换中枢", "只换 host", pkg.hub_url,
+      "switch-hub.py", "--worker muse-2", "不要贴进聊天"])
     assert.ok(pkg.prompt.includes(needle), needle);
-  assert.ok(pkg.command.includes(pkg.code));
   assert.ok(pkg.command.includes("--hub " + pkg.hub_url));
-  assert.equal((await redeem(h, pkg.code)).status, 200);
+  const r2 = await post(h, "/api/enroll/switch-package",
+    { worker: "muse-2", hub_url: "https://hub.example.com/muse",
+      mode: "pairing" }, OWNER);
+  const pkg2 = await r2.json();
+  assert.equal(pkg2.mode, "pairing");
+  assert.ok(pkg2.command.includes(pkg2.code));
+  assert.equal((await redeem(h, pkg2.code)).status, 200);
   const board = await (await get(h, "/", OWNER)).text();
   for (const needle of ["一键切换包", "createSwitchPackage",
                         "enroll-prompt", "copyEnrollPrompt"])
