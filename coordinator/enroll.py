@@ -1,4 +1,4 @@
-"""Pairing-code enrollment (v0.7.46).
+"""Pairing-code enrollment (v0.7.46; host-only switch v0.7.47).
 
 The owner mints a short single-use code for one worker name
 (POST /api/enroll/codes); the worker redeems it once
@@ -331,35 +331,53 @@ def validate_hub_url(raw):
     return url
 
 
-def switch_package(worker, hub_url, code, expires_at):
+def switch_package(worker, hub_url, code=None, expires_at=None,
+                   mode="host"):
     """One-click switch prompt + command for the worker to paste.
 
-    The prompt is the whole handoff: new address, pairing code,
-    expiry, and one command that downloads and runs
-    scripts/switch-hub.py (backup -> redeem -> self-test -> wake
-    claim -> report, auto-rollback on failure). The token itself
-    never appears here; it is issued at redeem time and stored
-    only in the worker's local credential file.
+    Default mode="host": only the hub address changes, the
+    worker's existing token is kept (no code minted, nothing to
+    redeem). mode="pairing" is the fallback for a lost/invalid
+    token and carries a single-use pairing code.
     """
     import datetime
-    expires_iso = datetime.datetime.fromtimestamp(
-        expires_at, datetime.timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ")
+    if mode == "pairing":
+        expires_iso = datetime.datetime.fromtimestamp(
+            expires_at, datetime.timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+        command = (
+            f"curl -fsSL {SWITCH_SCRIPT_URL} -o /tmp/switch-hub.py && "
+            f"python3 /tmp/switch-hub.py --hub {hub_url} "
+            f"--code {code} --worker {worker}")
+        prompt = (
+            f"【一键切换中枢·配对码备用】worker={worker}\n"
+            f"新中枢地址：{hub_url}\n"
+            f"配对码：{code}（{expires_iso} 前有效，单次使用；"
+            f"仅原令牌丢失/401 时用）\n"
+            f"请执行这一条命令完成切换（自动备份旧配置→改地址→"
+            f"原令牌先自测、不可用才兑换新令牌→health/whoami 自测→"
+            f"领取唤醒任务→群聊报到；任一步失败自动回滚旧配置并"
+            f"输出四要素）：\n{command}\n"
+            f"注意：令牌只存本机凭据文件，不要贴进聊天/群聊；切换成功后"
+            f"恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素"
+            f"（现象/根因/证据/下一步）回报，不要退回旧地址乱试、"
+            f"不要自己生成令牌。")
+        return {"prompt": prompt, "command": command, "mode": mode,
+                "expires_at": expires_at,
+                "expires_at_iso": expires_iso}
     command = (
         f"curl -fsSL {SWITCH_SCRIPT_URL} -o /tmp/switch-hub.py && "
         f"python3 /tmp/switch-hub.py --hub {hub_url} "
-        f"--code {code} --worker {worker}")
+        f"--worker {worker}")
     prompt = (
         f"【一键切换中枢】worker={worker}\n"
         f"新中枢地址：{hub_url}\n"
-        f"配对码：{code}（{expires_iso} 前有效，单次使用）\n"
-        f"请执行这一条命令完成切换（自动备份旧配置→改地址→"
-        f"兑换令牌存本地凭据文件→health/whoami 自测→领取唤醒任务→"
-        f"群聊报到；任一步失败自动回滚旧配置并输出四要素）：\n"
-        f"{command}\n"
+        f"只换 host：原令牌原样保留，不兑换、不重绑。\n"
+        f"请执行这一条命令完成切换（自动备份旧配置→只改中枢地址→"
+        f"health/whoami 用原令牌自测→领取唤醒任务→群聊报到；"
+        f"任一步失败自动回滚旧配置并输出四要素）：\n{command}\n"
         f"注意：令牌只存本机凭据文件，不要贴进聊天/群聊；切换成功后"
-        f"恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素"
-        f"（现象/根因/证据/下一步）回报，不要退回旧地址乱试、"
-        f"不要自己生成令牌。")
-    return {"prompt": prompt, "command": command,
-            "expires_at": expires_at, "expires_at_iso": expires_iso}
+        f"恢复每 60 秒轮询收件箱与任务；whoami 401 说明原令牌不可用，"
+        f"把四要素回报主人走配对码备用，不要自己生成令牌。")
+    return {"prompt": prompt, "command": command, "mode": "host",
+            "expires_at": None, "expires_at_iso": None}

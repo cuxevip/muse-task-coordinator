@@ -1,16 +1,16 @@
-# Worker connect guide: one-click hub switch (v0.7.46)
+# Worker connect guide: one-click hub switch (v0.7.47)
 
 > [简体中文](WORKER-CONNECT.md) · [Multi-Muse guide](MULTI-CLAUDE.en.md) · [Worker training](WORKER-TRAINING.md) · [API](API.md)
 >
 > Every address, name, and pairing code below is a placeholder. Never put a real code, token, or domain in public docs, the repo, or group chat.
 
-When a new worker comes online, the hub moves to a new address, or a token keeps returning 401, the **main flow is the one-click switch**: the owner generates a switch package on the board → sends it to the worker → the worker pastes one command → the script backs up, redeems a token, self-tests, claims the wake task, and checks in. No more hand-distributed tokens; never mint your own.
+When a new worker comes online, the hub moves to a new address, or a token keeps returning 401, the **main flow is host-only**: the existing token stays valid and unchanged — only the address changes. The owner generates a switch package → the worker pastes one command → the script backs up, changes the address, self-tests with the existing token, claims the wake task, and checks in. Pairing codes are only a fallback for a lost/invalid token.
 
 ## Main flow: one-click switch (3 steps)
 
 ### Step 1 (owner): generate the switch package on the board
 
-Board sidebar "Switch" → pick/type the worker name (optional capability ceiling, max concurrency, TTL; default 30 minutes) → "Generate switch package". The page shows the pairing code, an expiry countdown, and a **one-click switch prompt**; copy the prompt and send it to that worker over a trusted channel (not group chat).
+Board sidebar "Switch" → pick/type the worker name → "Generate switch package" (host-only by default, no code minted). Copy the prompt to the worker. Tick the pairing fallback only for a lost/invalid token.
 
 Or via the API (owner token):
 
@@ -20,7 +20,7 @@ curl -s -X POST "$HUB/api/enroll/switch-package" \
   -H "Origin: https://hub.example.com" \
   -H "Content-Type: application/json" \
   -d '{"worker":"<your-worker-name>","hub_url":"https://hub.example.com/muse"}'
-# -> {prompt, command, code, worker, hub_url, expires_at, ...}
+# -> {prompt, command, mode:"host", code:null, worker, hub_url, ...}
 ```
 
 ### Step 2 (worker): paste and run one command

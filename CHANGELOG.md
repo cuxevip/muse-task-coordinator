@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.47
+- **一键切换简化为只换 host（双端）**：原令牌服务端有效时不再兑换新令牌。`scripts/switch-hub.py` 的 `--code` 改可选，默认只改中枢地址、原令牌原样保留，health/whoami 自测→领唤醒→群聊报到，失败回滚四要素；whoami 401 且带 `--code` 时才走配对码备用入驻。`POST /api/enroll/switch-package` 默认 `mode:"host"`（不生成配对码，`code:null`，命令不带 `--code`），`mode:"pairing"` 为令牌丢失/401 备用；看板默认只换 host、勾选才生成配对码。教材中英主流程同步改只换 host。
 ## v0.7.46
 - **一键切换 + 配对码入驻（双端）**：主人看板新增「一键切换」页（选 worker → 生成一键切换包 → 复制提示词发给 worker，含新地址+配对码+过期倒计时+一条命令；已入驻/待兑换列表实时读）。新增 API：`POST /api/enroll/switch-package`（主人，`{worker,hub_url,ttl_minutes?,capabilities?,max_concurrency?}` → `{prompt,command,code,expires_at}`）、`POST /api/enroll/codes`（主人，生成 8 位 Crockford base32 单次配对码 `XXXX-XXXX`，哈希存储、默认 30 分钟过期、同 worker 新码使旧未用码失效）、`POST /api/enroll`（免鉴权兑换，签发 >=32 字符令牌只回一次、哈希存储；同 IP 10 次/分钟限速、连续失败 5 次锁 10 分钟；错/过期/已用/名不对统一 401 不泄露 worker 是否存在）、`GET /api/enroll/status`（主人，码状态+已入驻列表，不含哈希/令牌）。兑换新令牌替换该 worker 旧入驻令牌（旧的立即失效），环境变量令牌并存不受影响；入驻身份与环境身份同等受身份门约束（能力上限/并发上限生成时定，默认 5 下限 5）。事件 Trace 记 `enroll_code_created`/`enroll_redeemed`/`enroll_failed`（无码/令牌明文，失败事件同 IP 每分钟至多一条防刷爆）。存储：Python 端 hub SQLite 自动新建 `enroll_codes`/`enroll_workers` 两表（无迁移步骤，重启不丢）；Worker 端 DO `enroll:*` 键，principal 按令牌哈希单 key 查询（实例缓存，禁止 list 全表，护行读额度）。
 - 新增 `scripts/switch-hub.py`（标准库跨平台）：`--hub/--code/--worker` 一条命令完成备份旧配置（时间戳）→改地址→兑换→令牌存 600 凭据文件绑 host（不打印明文）→写 60 秒轮询→health/whoami 自测→领唤醒→群聊报到；任一步失败自动回滚并输出四要素。

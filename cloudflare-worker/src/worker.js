@@ -339,7 +339,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.46";
+const VERSION = "0.7.47";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -2007,7 +2007,7 @@ function parseWorkerTokens(raw) {
   return { identities, error: null, configured: true };
 }
 
-// Pairing-code enrollment (v0.7.46): the owner mints a short
+// Pairing-code enrollment (v0.7.47): the owner mints a short
 // single-use code for one worker (POST /api/enroll/codes); the
 // worker redeems it once (POST /api/enroll, unauthenticated but
 // rate-limited + failure-locked) for a fresh bearer token shown
@@ -2074,30 +2074,48 @@ function validateHubUrl(raw) {
     return null;
   return raw.trim().replace(/\/+$/, "");
 }
-function switchPackage(worker, hubUrl, code, expiresAt) {
-  // One-click switch handoff (Python parity): the prompt carries
-  // the new address, pairing code, expiry and one command that
-  // downloads and runs scripts/switch-hub.py. The token never
-  // appears here; it is issued at redeem time.
-  const expiresIso = new Date(expiresAt * 1000).toISOString()
-    .replace(/\.\d{3}Z$/, "Z");
+function switchPackage(worker, hubUrl, code, expiresAt,
+                       mode = "host") {
+  // One-click switch handoff (Python parity). Default host-only:
+  // only the address changes, existing token kept, no code.
+  // mode "pairing" is the lost/invalid-token fallback.
+  if (mode === "pairing") {
+    const expiresIso = new Date(expiresAt * 1000).toISOString()
+      .replace(/\.\d{3}Z$/, "Z");
+    const command = `curl -fsSL ${SWITCH_SCRIPT_URL} ` +
+      `-o /tmp/switch-hub.py && python3 /tmp/switch-hub.py ` +
+      `--hub ${hubUrl} --code ${code} --worker ${worker}`;
+    const prompt =
+      `【一键切换中枢·配对码备用】worker=${worker}\n` +
+      `新中枢地址：${hubUrl}\n` +
+      `配对码：${code}（${expiresIso} 前有效，单次使用；` +
+      `仅原令牌丢失/401 时用）\n` +
+      `请执行这一条命令完成切换（自动备份旧配置→改地址→` +
+      `原令牌先自测、不可用才兑换新令牌→health/whoami 自测→` +
+      `领取唤醒任务→群聊报到；任一步失败自动回滚旧配置并` +
+      `输出四要素）：\n${command}\n` +
+      `注意：令牌只存本机凭据文件，不要贴进聊天/群聊；切换成功后` +
+      `恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素` +
+      `（现象/根因/证据/下一步）回报，不要退回旧地址乱试、` +
+      `不要自己生成令牌。`;
+    return { prompt, command, mode, expires_at: expiresAt,
+             expires_at_iso: expiresIso };
+  }
   const command = `curl -fsSL ${SWITCH_SCRIPT_URL} ` +
     `-o /tmp/switch-hub.py && python3 /tmp/switch-hub.py ` +
-    `--hub ${hubUrl} --code ${code} --worker ${worker}`;
+    `--hub ${hubUrl} --worker ${worker}`;
   const prompt =
     `【一键切换中枢】worker=${worker}\n` +
     `新中枢地址：${hubUrl}\n` +
-    `配对码：${code}（${expiresIso} 前有效，单次使用）\n` +
-    `请执行这一条命令完成切换（自动备份旧配置→改地址→` +
-    `兑换令牌存本地凭据文件→health/whoami 自测→领取唤醒任务→` +
-    `群聊报到；任一步失败自动回滚旧配置并输出四要素）：\n` +
-    `${command}\n` +
+    `只换 host：原令牌原样保留，不兑换、不重绑。\n` +
+    `请执行这一条命令完成切换（自动备份旧配置→只改中枢地址→` +
+    `health/whoami 用原令牌自测→领取唤醒任务→群聊报到；` +
+    `任一步失败自动回滚旧配置并输出四要素）：\n${command}\n` +
     `注意：令牌只存本机凭据文件，不要贴进聊天/群聊；切换成功后` +
-    `恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素` +
-    `（现象/根因/证据/下一步）回报，不要退回旧地址乱试、` +
-    `不要自己生成令牌。`;
-  return { prompt, command, expires_at: expiresAt,
-           expires_at_iso: expiresIso };
+    `恢复每 60 秒轮询收件箱与任务；whoami 401 说明原令牌不可用，` +
+    `把四要素回报主人走配对码备用，不要自己生成令牌。`;
+  return { prompt, command, mode: "host", expires_at: null,
+           expires_at_iso: null };
 }
 const enrollCodeState = (rec, t) => rec.used_at != null ? "used"
   : rec.superseded_at != null ? "superseded"
@@ -5045,7 +5063,7 @@ export class CoordinatorHub {
     }
     return { confirmed, skipped, pending };
   }
-  // --- Pairing-code enrollment (v0.7.46) -------------------------
+  // --- Pairing-code enrollment (v0.7.47) -------------------------
   withEnrollLock(fn) {
     // Serialize create/redeem inside this DO instance (the only
     // writer) so index read-modify-write and single-use marking
@@ -5180,13 +5198,26 @@ export class CoordinatorHub {
     if (!hubUrl)
       return json({ error: "hub_url must be an http(s) URL " +
         "without credentials, query or fragment" }, 400);
+    const mode = body?.mode || "host";
+    if (!["host", "pairing"].includes(mode))
+      return json({ error: "mode must be host or pairing" }, 400);
+    if (mode === "host") {
+      if (!this.ownerAuthorized(principal))
+        return json({ error: "owner token required" }, 403);
+      const params = parseEnrollParams(body);
+      if (params.error) return json({ error: params.error }, 400);
+      return json({ ok: true, worker: params.worker, code: null,
+        hub_url: hubUrl,
+        ...switchPackage(params.worker, hubUrl, null, null,
+                         "host") }, 201);
+    }
     const res = await this.handleEnrollCreate(principal, body, cfg, true);
     if (res.status !== 201) return res;
     const made = await res.json();
     return json({ ok: true, worker: made.worker, code: made.code,
       hub_url: hubUrl,
       ...switchPackage(made.worker, hubUrl, made.code,
-                       made.expires_at) }, 201);
+                       made.expires_at, "pairing") }, 201);
   }
   async handleEnrollRedeem(req, crossOrigin) {
     // Unauthenticated by design; one generic refusal for wrong /
@@ -6783,12 +6814,12 @@ export class CoordinatorHub {
         `try{const d=await postJson("/api/workers/rename",{worker:name,display_name:inp.value});` +
         `st.textContent="已改名："+d.display_name;}` +
         `catch(e){st.textContent="改名失败："+e.message;}}</script>`;
-      // 配对入驻（主人令，v0.7.46）：生成短码发给 worker 兑换，
+      // 配对入驻（主人令，v0.7.47）：生成短码发给 worker 兑换，
       // 已入驻/待兑换列表走 GET /api/enroll/status 实时读。
       const enrollHtml =
         `<section class="card page" id=enroll><h2 class=card-title>` +
         `<span data-zh="一键切换包" data-en="One-click switch package">一键切换包</span>` +
-        `（选 worker 生成提示词，发给它粘贴一条命令即完成切换）</h2>` +
+        `（默认只换 host、原令牌保留；勾选配对码备用才生成码）</h2>` +
         `<div class=card-body>` +
         `<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:100%">` +
         `<div class=field style="flex:1 1 160px;min-width:0"><label for=enroll-worker>worker 名</label>` +
@@ -6802,7 +6833,7 @@ export class CoordinatorHub {
         `<input id=enroll-caps placeholder="留空不限" style="width:100%;box-sizing:border-box"></div>` +
         `<div class=field style="flex:1 1 220px;min-width:0"><label for=enroll-hub>新中枢地址</label>` +
         `<input id=enroll-hub style="width:100%;box-sizing:border-box"></div>` +
-        `<button class="btn btn-primary" onclick="createSwitchPackage()">生成一键切换包</button></div>` +
+        `<label class=muted><input type=checkbox id=enroll-pairing> 配对码备用（令牌丢失/401）</label><button class="btn btn-primary" onclick="createSwitchPackage()">生成一键切换包</button></div>` +
         `<div id=enroll-code-box style="display:none;flex-wrap:wrap;gap:12px;align-items:center;margin-top:14px;padding:14px;border:1px dashed var(--accent);border-radius:14px;max-width:100%;box-sizing:border-box">` +
         `<span id=enroll-code style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:30px;font-weight:700;letter-spacing:3px;overflow-wrap:anywhere"></span>` +
         `<button class=btn onclick="copyEnrollCode()">复制</button>` +
@@ -6813,13 +6844,13 @@ export class CoordinatorHub {
         `<button class=btn onclick="copyEnrollPrompt()">复制提示词</button></div>` +
         `<p class=status id=enroll-status></p><h3>已入驻 / 待兑换</h3>` +
         `<div id=enroll-list><p class=muted>读取中…</p></div>` +
-        `<p class=muted>配对码单次使用、过期作废；同一 worker 生成新码会使旧码失效。兑换签发的新令牌替换该 worker 旧的入驻令牌；环境变量里配置的令牌不受影响、继续可用。</p>` +
+        `<p class=muted>默认只换 host：原令牌有效就不要兑换。配对码备用仅令牌丢失/401 时勾选生成，单次使用、过期作废。</p>` +
         `</div></section>` +
         `<script>let enrollExpiresAt=0,enrollTimer=null;` +
         `function escHtml(x){return String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}` +
         `function enrollCountdown(){const el=document.getElementById("enroll-countdown");if(!el)return;const left=Math.max(0,Math.round(enrollExpiresAt-Date.now()/1000));el.textContent=left>0?("剩余 "+Math.floor(left/60)+" 分 "+(left%60)+" 秒，过期作废"):"已过期，请重新生成";if(left<=0&&enrollTimer){clearInterval(enrollTimer);enrollTimer=null;}}` +
         `async function loadEnrollStatus(){const box=document.getElementById("enroll-list");if(!box)return;try{const r=await fetch("/api/enroll/status");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const enr=d.enrolled||[];const pend=(d.codes||[]).filter(c=>c.state==="pending");const row=(badge,txt)=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%">'+badge+'<span class=muted>'+txt+'</span></div>';box.innerHTML=(enr.length?enr.map(w=>row('<span class="badge badge-blue">'+escHtml(w.worker)+'</span>','已入驻 '+escHtml(new Date(w.enrolled_at*1000).toLocaleString())+' · 并发 '+escHtml(w.max_concurrency))).join(""):'<p class=muted>暂无已入驻 worker</p>')+(pend.length?pend.map(c=>row('<span class="badge badge-amber">'+escHtml(c.worker)+'</span>','配对码待兑换，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期')).join(""):"");}catch(e){box.innerHTML='<p class=muted>入驻状态读取失败：'+escHtml(e.message)+'</p>';}}` +
-        `async function createSwitchPackage(){const worker=document.getElementById("enroll-worker").value.trim();const st=document.getElementById("enroll-status");if(!worker){st.textContent="先填 worker 名";return;}const body={worker,hub_url:document.getElementById("enroll-hub").value.trim(),ttl_minutes:Number(document.getElementById("enroll-ttl").value)||30,max_concurrency:Number(document.getElementById("enroll-mc").value)||5};const caps=document.getElementById("enroll-caps").value.trim();if(caps)body.capabilities=caps.split(",").map(x=>x.trim()).filter(Boolean);try{const d=await postJson("/api/enroll/switch-package",body);document.getElementById("enroll-code").textContent=d.code;document.getElementById("enroll-code-box").style.display="flex";document.getElementById("enroll-prompt").value=d.prompt;document.getElementById("enroll-prompt-box").style.display="block";enrollExpiresAt=d.expires_at;enrollCountdown();if(enrollTimer)clearInterval(enrollTimer);enrollTimer=setInterval(enrollCountdown,1000);st.textContent="一键切换包已生成，复制提示词发给 "+d.worker+" 粘贴执行";loadEnrollStatus();}catch(e){st.textContent="生成失败："+e.message;}}` +
+        `async function createSwitchPackage(){const worker=document.getElementById("enroll-worker").value.trim();const st=document.getElementById("enroll-status");if(!worker){st.textContent="先填 worker 名";return;}const body={worker,mode:(document.getElementById("enroll-pairing")||{}).checked?"pairing":"host",hub_url:document.getElementById("enroll-hub").value.trim(),ttl_minutes:Number(document.getElementById("enroll-ttl").value)||30,max_concurrency:Number(document.getElementById("enroll-mc").value)||5};const caps=document.getElementById("enroll-caps").value.trim();if(caps)body.capabilities=caps.split(",").map(x=>x.trim()).filter(Boolean);try{const d=await postJson("/api/enroll/switch-package",body);document.getElementById("enroll-code").textContent=d.code||"只换 host，无配对码";document.getElementById("enroll-code-box").style.display="flex";document.getElementById("enroll-prompt").value=d.prompt;document.getElementById("enroll-prompt-box").style.display="block";enrollExpiresAt=d.expires_at;enrollCountdown();if(enrollTimer)clearInterval(enrollTimer);enrollTimer=setInterval(enrollCountdown,1000);st.textContent="一键切换包已生成，复制提示词发给 "+d.worker+" 粘贴执行";loadEnrollStatus();}catch(e){st.textContent="生成失败："+e.message;}}` +
         `async function copyEnrollPrompt(){const st=document.getElementById("enroll-status");try{await navigator.clipboard.writeText(document.getElementById("enroll-prompt").value);st.textContent="一键切换提示词已复制";}catch(e){document.getElementById("enroll-prompt").select();st.textContent="复制失败，已选中提示词请手动复制";}}` +
         `async function copyEnrollCode(){const code=document.getElementById("enroll-code").textContent;const st=document.getElementById("enroll-status");try{await navigator.clipboard.writeText(code);st.textContent="配对码已复制";}catch(e){st.textContent="复制失败，请手动抄写："+code;}}` +
         `document.getElementById("enroll-hub").value=location.origin;loadEnrollStatus();</script>`;

@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""One-click hub switch for a worker (v0.7.46, stdlib only).
+"""One-click hub switch for a worker (v0.7.47, stdlib only).
 
   python3 switch-hub.py --hub https://hub.example.com/muse \
-      --code XXXX-XXXX --worker muse-2
+      --worker muse-2 [--code XXXX-XXXX]
 
-Steps, in order: back up the old config (timestamped) -> point
-the config at the new hub -> redeem the pairing code
-(POST /api/enroll) -> store the issued token in the credential
-file (0600, bound to the hub host; the token is never printed)
--> write the 60s poll interval -> health + whoami self-test ->
-claim the directed wake task if one is waiting -> report in
-group chat. Any failure rolls the config and credential files
-back to their pre-switch contents and prints the four-element
-failure report (现象/根因/证据/下一步); exit code 1.
+Default is host-only: the existing token is kept as-is and only
+the hub address changes. Steps: back up -> point config at the
+new hub -> health + whoami with the existing token -> update the
+credential host binding (token unchanged) -> claim wake task ->
+group-chat report. A pairing code (--code) is only a fallback
+for a lost/invalid token (whoami 401): then it is redeemed for
+a fresh token. Any failure rolls back and prints the
+four-element report; exit code 1.
 
 Paths are parameters: --config (default ~/.muse-hub/config.json)
 and --credentials (default ~/.muse-hub/credentials.json).
@@ -123,7 +122,9 @@ def rollback(pairs):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--hub", required=True, help="new hub base URL")
-    ap.add_argument("--code", required=True, help="pairing code XXXX-XXXX")
+    ap.add_argument("--code", default="",
+                    help="pairing code fallback (only if the "
+                         "existing token is lost/invalid)")
     ap.add_argument("--worker", required=True, help="worker name")
     ap.add_argument("--config",
                     default=os.path.expanduser("~/.muse-hub/config.json"))
@@ -147,14 +148,19 @@ def main(argv=None):
     backups = []
     redeemed = False
     try:
-        # 1. Back up old config + credentials (timestamped).
         cfg_bak = backup(config_path, stamp)
         cred_bak = backup(cred_path, stamp)
         backups = [(config_path, cfg_bak), (cred_path, cred_bak)]
         old_config = read_json(config_path)
+        old_creds = read_json(cred_path)
         print(f"[1/7] 已备份旧配置"
               + (f"：{cfg_bak}" if cfg_bak else "（无旧配置）"))
-        # 2. Point the config at the new hub, 60s poll interval.
+        # Existing token sources, in order. Host-only switch keeps it.
+        token = (old_creds.get("token") or old_config.get("token")
+                 or os.environ.get("MUSE_HUB_TOKEN")
+                 or os.environ.get("COORDINATOR_TOKEN") or "")
+        if not isinstance(token, str):
+            token = ""
         new_config = dict(old_config)
         new_config.update({
             "hub_url": hub, "worker": args.worker,
@@ -162,33 +168,8 @@ def main(argv=None):
             "switched_at": datetime.datetime.now(
                 datetime.timezone.utc).isoformat()})
         atomic_write_json(config_path, new_config)
-        print(f"[2/7] 配置已指向新中枢 {hub}，轮询间隔 "
-              f"{args.poll_seconds}s（{config_path}）")
-        # 3. Redeem the pairing code for a fresh token.
-        status, body = http(hub, "POST", "/api/enroll", body={
-            "code": args.code, "worker": args.worker},
-            timeout=args.timeout)
-        if status != 200 or not isinstance(body, dict) \
-                or not body.get("token"):
-            raise StepFailure(
-                "redeem", "配对码兑换失败",
-                "配对码错误/已过期/已被使用，或 worker 名对不上",
-                f"POST /api/enroll -> HTTP {status}: "
-                f"{str(body)[:200]}",
-                "请主人重新生成一键切换包（新码）后再执行；"
-                "不要自己生成令牌")
-        redeemed = True
-        token = body["token"]
-        print("[3/7] 配对码兑换成功，新令牌已签发")
-        # 4. Store the token bound to this hub host, 0600, unprinted.
-        atomic_write_json(cred_path, {
-            "hub_url": hub, "host": parsed.netloc,
-            "worker": args.worker, "token": token,
-            "enrolled_at": datetime.datetime.now(
-                datetime.timezone.utc).isoformat()})
-        print(f"[4/7] 令牌已存凭据文件（600，绑定 host "
-              f"{parsed.netloc}）：{cred_path}")
-        # 5. health + whoami self-test.
+        print(f"[2/7] 配置已指向新中枢 {hub}（只换 host，令牌原样保留），"
+              f"轮询间隔 {args.poll_seconds}s（{config_path}）")
         status, body = http(hub, "GET", "/health",
                             timeout=args.timeout)
         if status != 200 or not (isinstance(body, dict)
@@ -197,21 +178,61 @@ def main(argv=None):
                 "health", "health 自测未通过",
                 "中枢进程或反代路径未就绪",
                 f"GET /health -> HTTP {status}: {str(body)[:200]}",
-                "等主人确认中枢装好后重新生成切换包再试")
-        status, body = http(hub, "GET", "/api/whoami", token=token,
-                            timeout=args.timeout)
-        if status != 200 or not isinstance(body, dict) \
-                or body.get("name") != args.worker:
+                "等主人确认中枢装好后再试")
+        print("[3/7] health 自测通过")
+        who_status, who = (None, {})
+        if token:
+            who_status, who = http(hub, "GET", "/api/whoami",
+                                   token=token, timeout=args.timeout)
+        if who_status == 200 and isinstance(who, dict) \
+                and who.get("name") == args.worker:
+            print(f"[4/7] whoami 通过，原令牌有效，身份 {args.worker}，"
+                  "不兑换新令牌")
+        elif args.code:
+            # Fallback only: token lost/invalid -> redeem pairing code.
+            status, body = http(hub, "POST", "/api/enroll", body={
+                "code": args.code, "worker": args.worker},
+                timeout=args.timeout)
+            if status != 200 or not isinstance(body, dict) \
+                    or not body.get("token"):
+                raise StepFailure(
+                    "redeem", "原令牌不可用且配对码兑换失败",
+                    "配对码错误/已过期/已被使用，或 worker 名对不上",
+                    f"POST /api/enroll -> HTTP {status}: "
+                    f"{str(body)[:200]}",
+                    "请主人重新生成配对码备用包后再执行")
+            redeemed = True
+            token = body["token"]
+            who_status, who = http(hub, "GET", "/api/whoami",
+                                   token=token, timeout=args.timeout)
+            if who_status != 200 or not isinstance(who, dict) \
+                    or who.get("name") != args.worker:
+                raise StepFailure(
+                    "whoami", "兑换后 whoami 身份自测未通过",
+                    "令牌绑定的 worker 与预期不一致",
+                    f"GET /api/whoami -> HTTP {who_status}",
+                    "停下找主人核对 worker 名")
+            print(f"[4/7] 原令牌不可用，已用配对码备用入驻，"
+                  f"身份 {args.worker}")
+        else:
             raise StepFailure(
-                "whoami", "whoami 身份自测未通过",
-                "令牌绑定的 worker 与预期不一致",
-                f"GET /api/whoami -> HTTP {status}: "
-                f"role={body.get('role') if isinstance(body, dict) else '?'} "
-                f"name={body.get('name') if isinstance(body, dict) else '?'}",
-                "停下找主人核对 worker 名，不要用错身份领任务；"
-                "配对码已消耗，需重新生成切换包")
-        print(f"[5/7] health/whoami 自测通过，身份 {args.worker}")
-        # 6. Claim the directed wake task if one is waiting.
+                "whoami", "原令牌 whoami 未通过",
+                "本地令牌丢失/旧值/与身份对不上（只换 host 的前提"
+                "是原令牌有效）",
+                f"GET /api/whoami -> HTTP {who_status}",
+                "请主人生成配对码备用包（带 --code）再执行；"
+                "不要自己生成令牌")
+        new_creds = dict(old_creds)
+        new_creds.update({
+            "hub_url": hub, "host": parsed.netloc,
+            "worker": args.worker, "token": token,
+            "switched_at": datetime.datetime.now(
+                datetime.timezone.utc).isoformat()})
+        if redeemed:
+            new_creds["enrolled_at"] = new_creds["switched_at"]
+        atomic_write_json(cred_path, new_creds)
+        print(f"[5/7] 凭据已更新 host 绑定 {parsed.netloc}（600，"
+              f"令牌{'已换新' if redeemed else '原样保留'}）：{cred_path}")
         wake_note = "暂无待领唤醒任务"
         wake_task = None
         status, body = http(hub, "POST", "/api/claim", token=token,
@@ -234,11 +255,12 @@ def main(argv=None):
                 "claim 接口拒绝（身份/能力/并发）",
                 f"POST /api/claim -> HTTP {status}: "
                 f"{str(body)[:200]}",
-                "把本报告发给主人；配对码已消耗，重新切换需新包")
+                "把本报告发给主人")
         print(f"[6/7] {wake_note}")
-        # 7. Report in group chat; complete the wake task if claimed.
-        report = (f"已切换到新中枢 {hub}，health/whoami 自测通过，"
-                  f"{wake_note}，开始每 {args.poll_seconds} 秒轮询。")
+        report = (f"已切换到新中枢 {hub}（只换 host，"
+                  f"{'配对码备用入驻' if redeemed else '原令牌保留'}），"
+                  f"health/whoami 自测通过，{wake_note}，"
+                  f"开始每 {args.poll_seconds} 秒轮询。")
         status, body = http(hub, "POST", "/api/chat", token=token,
                             body={"to": "all", "text": report},
                             timeout=args.timeout)
@@ -248,7 +270,7 @@ def main(argv=None):
                 "chat 接口拒绝（身份/收件人）",
                 f"POST /api/chat -> HTTP {status}: "
                 f"{str(body)[:200]}",
-                "把本报告发给主人；令牌已存本地，可先手动报到")
+                "把本报告发给主人；可先手动报到")
         if wake_task and (wake_task.get("assigned_worker")
                           == args.worker):
             http(hub, "POST", "/api/message", token=token, body={
@@ -273,13 +295,13 @@ def main(argv=None):
               + ("（配对码已消耗，重新切换必须用新码）"
                  if redeemed else ""))
         return 1
-    except Exception as e:  # local IO etc.
+    except Exception as e:
         rollback(backups)
         print("切换失败，旧配置已回滚。")
         print("现象：本地执行异常")
         print("根因：本地文件/权限问题")
         print(f"证据：{type(e).__name__}: {e}")
-        print("下一步：修好本地路径/权限后，用新切换包重试")
+        print("下一步：修好本地路径/权限后重试")
         return 1
 
 
