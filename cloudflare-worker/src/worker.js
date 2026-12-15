@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.35";
+const VERSION = "0.7.36";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;

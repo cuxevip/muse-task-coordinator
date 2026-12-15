@@ -698,7 +698,17 @@ async function exportMarkdown() {{
                 return self._send(429, '{"error":"rate limited"}',
                                   headers={"Retry-After": "60"})
             try:
-                if not 0 <= int(self.headers.get("Content-Length", 0)) <= BODY_MAX_BYTES:
+                _n = int(self.headers.get("Content-Length", 0))
+                if not 0 <= _n <= BODY_MAX_BYTES:
+                    # Drain a bounded oversize body before replying:
+                    # closing with unread bytes RSTs the socket and
+                    # the client sees BrokenPipe instead of the 413
+                    # (flaky in full-function round 8).
+                    _left = min(max(_n, 0), 8 * BODY_MAX_BYTES)
+                    while _left > 0:
+                        _chunk = self.rfile.read(min(_left, 65536))
+                        if not _chunk: break
+                        _left -= len(_chunk)
                     return self._send(413, '{"error":"bad or oversized request body"}')
             except (TypeError, ValueError):
                 return self._send(400, '{"error":"bad content-length"}')
