@@ -43,6 +43,14 @@ def valid_worker_name(name):
     return isinstance(name, str) and bool(WORKER_NAME_RE.match(name))
 
 
+def is_reserved_worker(name):
+    """Case-insensitive reserved check (GPT audit P2): every
+    enrollment/identity path uses this one helper, so "Owner" /
+    "ALL" / "System" can never slip past one check that compares
+    case-sensitively while another lowercases."""
+    return isinstance(name, str) and name.lower() in RESERVED_WORKERS
+
+
 def check_token_strength(name, value):
     """Raise ValueError for placeholder/short tokens (fail closed)."""
     if not value:
@@ -80,7 +88,7 @@ def parse_worker_tokens(raw):
     for name, spec in raw.items():
         if not valid_worker_name(name):
             raise ValueError(f"invalid worker name in COORDINATOR_WORKER_TOKENS: {name!r}")
-        if name.lower() in RESERVED_WORKERS:
+        if is_reserved_worker(name):
             raise ValueError(
                 f"worker name {name!r} in COORDINATOR_WORKER_TOKENS is "
                 "reserved (owner/all/system name the owner, the "

@@ -454,3 +454,35 @@ test("chat messages incremental owner feed, board polls without reload",async()=
  assert.ok(!board.includes("location.reload"));
  assert.ok(!board.includes("不自动刷新"));
 });
+
+test("file total quota 429 member/total, delete frees (GPT P1)", async () => {
+  const qenv = { ...env,
+    COORDINATOR_FILE_QUOTA_MEMBER_BYTES: "10",
+    COORDINATOR_FILE_QUOTA_TOTAL_BYTES: "15",
+    COORDINATOR_FILE_QUOTA_MEMBER_COUNT: "5",
+    COORDINATOR_FILE_QUOTA_TOTAL_COUNT: "5" };
+  const h = new CoordinatorHub(makeState(new Map()), qenv);
+  await post(h, "/api/workers", { worker: "muse-2" },
+    "worker2-token-0123456789abcdef0123");
+  await post(h, "/api/workers", { worker: "muse-3" },
+    "worker3-token-0123456789abcdef0123");
+  const up = (tok, n) => h.fetch(new Request(
+    "https://x/api/files?name=f.bin&to=owner",
+    { method: "POST", headers: { ...H(tok),
+      "content-type": "application/octet-stream" },
+      body: new Uint8Array(n) }));
+  const a = await up("worker2-token-0123456789abcdef0123", 8);
+  assert.equal(a.status, 201);
+  const over = await up("worker2-token-0123456789abcdef0123", 8);
+  assert.equal(over.status, 429);
+  assert.equal((await over.json()).scope, "member_bytes");
+  const total = await up("worker3-token-0123456789abcdef0123", 8);
+  assert.equal(total.status, 429);
+  assert.equal((await total.json()).scope, "total_bytes");
+  const fid = (await a.clone().json()).file.id;
+  assert.equal((await h.fetch(new Request(
+    "https://x/api/files/" + fid,
+    { method: "DELETE",
+      headers: H("worker2-token-0123456789abcdef0123") }))).status, 200);
+  assert.equal((await up("worker3-token-0123456789abcdef0123", 8)).status, 201);
+});

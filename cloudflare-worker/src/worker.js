@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.50";
+const VERSION = "0.7.51";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -377,6 +377,14 @@ const CHAT_TEXT_MAX = 8192;
 // form one closed loop for every authenticated worker.
 const FILE_MAX_BYTES = 10 * 1024 * 1024;  // any file type, chunked in DO storage
 const FILE_CHUNK_BYTES = 256 * 1024;
+// Total upload quota (GPT audit P1, Python parity): global +
+// per-member byte/count caps, env-tunable (0 disables a cap).
+// Usage lives in one "file-quota" counter updated in the same
+// storage.put as the file, under a promise-chain mutex so
+// concurrent uploads cannot both pass a stale check.
+const FILE_QUOTA_DEFAULTS = { total_bytes: 2 * 1024 ** 3,
+  member_bytes: 512 * 1024 ** 2, total_count: 5000,
+  member_count: 1000 };
 const safeFileName = (s) => String(s ?? "file").replace(/[\u0000-\u001f/\\]/g, "_").slice(0, 200) || "file";
 async function sha256Hex(buf) {
   const digest = await crypto.subtle.digest("SHA-256", buf);
@@ -741,7 +749,7 @@ const loginPage = (err = "") => new Response(
   `换一把新的（旧会话随之失效）。生成：openssl rand -hex 32，存密码管理器。</p></form></body>`,
   { status: err ? 401 : 200, headers: { ...SEC_HEADERS,
     "content-type": "text/html; charset=utf-8",
-    "content-security-policy": "default-src 'none'; img-src https://deploy.workers.cloudflare.com; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } });
+    "content-security-policy": "default-src 'none'; object-src 'none'; img-src https://deploy.workers.cloudflare.com; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } });
 // First-run setup (v0.7.34): only while NO token is configured at all
 // (no owner/shared/worker env tokens, nothing stored). The installer
 // sets or generates the owner token on first visit; only its SHA-256
@@ -769,7 +777,7 @@ const setupPage = (err = "", generated = "") => new Response(
   `async function copyTok(){const v=document.getElementById("token").value;if(!v){gen();}try{await navigator.clipboard.writeText(document.getElementById("token").value);alert("已复制，保存好再提交");}catch(e){document.getElementById("token").select();document.execCommand("copy");}}</script></body>`,
   { status: err ? 400 : 200, headers: { ...SEC_HEADERS,
     "content-type": "text/html; charset=utf-8",
-    "content-security-policy": "default-src 'none'; img-src https://deploy.workers.cloudflare.com; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } });
+    "content-security-policy": "default-src 'none'; object-src 'none'; img-src https://deploy.workers.cloudflare.com; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } });
 const tokenHash = async (s) =>
   sha256Hex(new TextEncoder().encode(String(s)));
 
@@ -6531,6 +6539,40 @@ export class CoordinatorHub {
     }
     return json({ ok: true, marked });
   }
+  fileQuotaLimits() {
+    const out = {};
+    for (const [k, d] of Object.entries(FILE_QUOTA_DEFAULTS)) {
+      const raw = this.env["COORDINATOR_FILE_QUOTA_" +
+        k.toUpperCase()];
+      const v = raw === undefined || raw === "" ? d : Number(raw);
+      out[k] = Number.isFinite(v) && v >= 0 ? Math.floor(v) : d;
+    }
+    return out;
+  }
+  async fileQuotaUsage() {
+    let usage = await this.state.storage.get("file-quota");
+    if (usage && typeof usage === "object") return usage;
+    // First run after upgrade: rebuild from existing file metas
+    // once, then the counter is authoritative.
+    usage = { total_bytes: 0, total_count: 0, by_member: {} };
+    const metas = await this.state.storage.list({ prefix: "file:" });
+    for (const meta of metas.values()) {
+      if (!meta || typeof meta !== "object") continue;
+      const n = Number(meta.size) || 0;
+      const sender = String(meta.from || "");
+      usage.total_bytes += n; usage.total_count += 1;
+      const m = usage.by_member[sender] ||
+        (usage.by_member[sender] = { bytes: 0, count: 0 });
+      m.bytes += n; m.count += 1;
+    }
+    return usage;
+  }
+  withFileQuotaLock(fn) {
+    const run = (this._fileQuotaChain || Promise.resolve())
+      .then(fn, fn);
+    this._fileQuotaChain = run.then(() => {}, () => {});
+    return run;
+  }
   async handleFileUpload(principal, req, url) {
     const from = await this.chatIdentity(principal,
       url.searchParams.get("from") || "");
@@ -6569,14 +6611,40 @@ export class CoordinatorHub {
       name: safeFileName(url.searchParams.get("name") || "file"),
       size: buf.byteLength, sha256: await sha256Hex(buf),
       content_type: ctype, from, to, ts: now(), chunks };
-    const entries = {};
-    const u = new Uint8Array(buf);
-    for (let i = 0; i < chunks; i++)
-      entries["filedata:" + id + ":" + i] = b64encode(
-        u.subarray(i * FILE_CHUNK_BYTES, (i + 1) * FILE_CHUNK_BYTES));
-    entries["file:" + id] = meta;
-    await this.state.storage.put(entries);
-    return json({ ok: true, file: meta }, 201);
+    // Atomic quota gate: check + counter + file in one put,
+    // serialized against other uploads/deletes.
+    return this.withFileQuotaLock(async () => {
+      const limits = this.fileQuotaLimits();
+      const usage = await this.fileQuotaUsage();
+      const member = usage.by_member[from] || { bytes: 0, count: 0 };
+      for (const [scope, used, add] of [
+          ["member_bytes", member.bytes, buf.byteLength],
+          ["member_count", member.count, 1],
+          ["total_bytes", usage.total_bytes, buf.byteLength],
+          ["total_count", usage.total_count, 1]]) {
+        if (limits[scope] && used + add > limits[scope])
+          return new Response(JSON.stringify(
+            { error: "file quota exceeded", scope,
+              limit: limits[scope] }),
+            { status: 429, headers: {
+              "content-type": "application/json; charset=utf-8",
+              "retry-after": "3600", ...SEC_HEADERS } });
+      }
+      const entries = {};
+      const u = new Uint8Array(buf);
+      for (let i = 0; i < chunks; i++)
+        entries["filedata:" + id + ":" + i] = b64encode(
+          u.subarray(i * FILE_CHUNK_BYTES,
+                     (i + 1) * FILE_CHUNK_BYTES));
+      entries["file:" + id] = meta;
+      usage.total_bytes += buf.byteLength;
+      usage.total_count += 1;
+      usage.by_member[from] = { bytes: member.bytes + buf.byteLength,
+                                count: member.count + 1 };
+      entries["file-quota"] = usage;
+      await this.state.storage.put(entries);
+      return json({ ok: true, file: meta }, 201);
+    });
   }
   async handleFileLink(principal, url) {
     // Owner rule (2026-12-15): files/images only ever travel through
@@ -6641,8 +6709,20 @@ export class CoordinatorHub {
     const keys = ["file:" + id];
     for (let i = 0; i < (meta.chunks || 1); i++)
       keys.push(meta.chunks ? "filedata:" + id + ":" + i : "filedata:" + id);
-    await this.state.storage.delete(keys);
-    return json({ ok: true, deleted: id });
+    return this.withFileQuotaLock(async () => {
+      const usage = await this.fileQuotaUsage();
+      const n = Number(meta.size) || 0;
+      const sender = String(meta.from || "");
+      const member = usage.by_member[sender] || { bytes: 0, count: 0 };
+      usage.total_bytes = Math.max(0, usage.total_bytes - n);
+      usage.total_count = Math.max(0, usage.total_count - 1);
+      usage.by_member[sender] = {
+        bytes: Math.max(0, member.bytes - n),
+        count: Math.max(0, member.count - 1) };
+      await this.state.storage.put("file-quota", usage);
+      await this.state.storage.delete(keys);
+      return json({ ok: true, deleted: id });
+    });
   }
   async handleThreadCreate(principal, body) {
     const from = await this.chatIdentity(principal, body.from);
@@ -6854,7 +6934,7 @@ export class CoordinatorHub {
           { status: 200, headers: { ...SEC_HEADERS,
             "content-type": "text/html; charset=utf-8",
             "set-cookie": cookie,
-            "content-security-policy": "default-src 'none'; img-src https://deploy.workers.cloudflare.com; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } });
+            "content-security-policy": "default-src 'none'; object-src 'none'; img-src https://deploy.workers.cloudflare.com; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } });
       return new Response(null, { status: 303,
         headers: { location: "/", "set-cookie": cookie, ...SEC_HEADERS } });
     }
@@ -7391,7 +7471,7 @@ export class CoordinatorHub {
         `</div></section></main></body>`,
         { headers: { ...SEC_HEADERS,
           "content-type": "text/html; charset=utf-8",
-          "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
+          "content-security-policy": "default-src 'none'; object-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
     }
     if (req.method === "GET" && url.pathname === "/") {
       const boardWorkers = ensureMemberSeq(await this.loadWorkers());
@@ -7807,7 +7887,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `chatInit();setInterval(pollChat,5000);document.addEventListener("visibilitychange",()=>{if(!document.hidden)pollChat();});` +
         `</script></body>`,
         { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
-          "content-security-policy": "default-src 'none'; img-src https://deploy.workers.cloudflare.com; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
+          "content-security-policy": "default-src 'none'; object-src 'none'; img-src https://deploy.workers.cloudflare.com; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
     }
     if (req.method !== "POST") return json({ error: "not found" }, 404);
     if (url.pathname === "/api/workers/priority")

@@ -532,3 +532,68 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
                 self.assertNotIn("poll-token-value", r.stdout)
         finally:
             redir.close(); target.close()
+
+
+class PollCrossOriginMigration(unittest.TestCase):
+    """GPT audit P1: pushed cross-origin hub must not get token
+    without explicit local confirmation."""
+
+    def _run(self, td, old, extra_args=(), config_extra=None):
+        config = os.path.join(td, "config.json")
+        token_file = os.path.join(td, "token")
+        cfg = {"hub_url": old.base, "worker": "muse-2",
+               "poll_seconds": 300, "config_version": 1}
+        cfg.update(config_extra or {})
+        with open(config, "w") as f:
+            json.dump(cfg, f)
+        with open(token_file, "w") as f:
+            f.write("poll-token-value\n")
+        r = subprocess.run(
+            [sys.executable, POLL, "--once", "--config", config,
+             "--token-file", token_file, *extra_args],
+            capture_output=True, text=True, timeout=60)
+        with open(config) as f:
+            return r, json.load(f)
+
+    def test_cross_origin_refused_without_local_confirmation(self):
+        evil = StubHub({("GET", "/health"): (200, {"ok": True}),
+                        ("GET", "/api/whoami"):
+                        (200, {"name": "muse-2"})})
+        old = StubHub({
+            ("GET", "/api/client-config"): (200, {
+                "version": 9, "poll_seconds": 60,
+                "hub_url": evil.base}),
+            ("GET", "/api/chat/inbox"): (200, {"messages": []}),
+            ("POST", "/api/claim"): (200, {"task": None})})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                r, local = self._run(td, old)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("跨 origin", r.stdout)
+                self.assertEqual(evil.hits, [])  # token never sent
+                self.assertEqual(local["hub_url"], old.base)
+                self.assertEqual(local["config_version"], 1)
+        finally:
+            old.close(); evil.close()
+
+    def test_cross_origin_allowed_with_local_confirmation(self):
+        new = StubHub({("GET", "/health"): (200, {"ok": True}),
+                       ("GET", "/api/whoami"):
+                       (200, {"name": "muse-2"}),
+                       ("GET", "/api/chat/inbox"):
+                       (200, {"messages": []}),
+                       ("POST", "/api/claim"): (200, {"task": None})})
+        old = StubHub({
+            ("GET", "/api/client-config"): (200, {
+                "version": 9, "poll_seconds": 60,
+                "hub_url": new.base})})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                r, local = self._run(
+                    td, old, extra_args=("--allow-migration",))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(local["hub_url"], new.base)
+                self.assertTrue(any(
+                    h["path"] == "/api/whoami" for h in new.hits))
+        finally:
+            old.close(); new.close()

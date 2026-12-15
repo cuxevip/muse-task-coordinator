@@ -17,6 +17,35 @@ import time
 
 CHAT_TEXT_MAX = 8192
 FILE_MAX_BYTES = 10 * 1024 * 1024
+# Total upload quota (GPT audit P1): a per-file cap alone lets any
+# member fill the disk / DO storage with repeated 10 MiB uploads.
+# Global + per-member byte and count caps, checked atomically with
+# the insert under the store lock; over quota -> 429. Env-tunable
+# for bigger hubs (0 disables that cap).
+def _quota_env(name, default):
+    try:
+        v = int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+    return v if v >= 0 else default
+
+
+FILE_QUOTA_TOTAL_BYTES = _quota_env(
+    "COORDINATOR_FILE_QUOTA_TOTAL_BYTES", 2 * 1024 ** 3)
+FILE_QUOTA_MEMBER_BYTES = _quota_env(
+    "COORDINATOR_FILE_QUOTA_MEMBER_BYTES", 512 * 1024 ** 2)
+FILE_QUOTA_TOTAL_COUNT = _quota_env(
+    "COORDINATOR_FILE_QUOTA_TOTAL_COUNT", 5000)
+FILE_QUOTA_MEMBER_COUNT = _quota_env(
+    "COORDINATOR_FILE_QUOTA_MEMBER_COUNT", 1000)
+
+
+class FileQuotaExceeded(Exception):
+    """Upload would exceed a total quota cap (-> HTTP 429)."""
+    def __init__(self, scope, limit):
+        super().__init__(f"file quota exceeded: {scope} limit {limit}")
+        self.scope = scope
+        self.limit = limit
 _ID_RE = re.compile(r"^[a-f0-9]{32}$")
 
 _SCHEMA = """
@@ -112,8 +141,49 @@ class ChatStore:
         return msgs
 
     # -- files -------------------------------------------------------
+    def _file_usage(self):
+        rows = self._db.execute(
+            "SELECT size, data FROM hub_files").fetchall()
+        total_bytes = total_count = 0
+        by_member = {}
+        for size, data in rows:
+            try:
+                sender = json.loads(data).get("from") or ""
+            except Exception:
+                sender = ""
+            n = int(size or 0)
+            total_bytes += n
+            total_count += 1
+            b, c = by_member.get(sender, (0, 0))
+            by_member[sender] = (b + n, c + 1)
+        return total_bytes, total_count, by_member
+
     def put_file(self, meta, body):
         with self._lock:
+            # Atomic quota gate: usage read + insert share the lock,
+            # so concurrent uploads cannot both pass a stale check.
+            size = int(meta.get("size") or len(body))
+            sender = meta.get("from") or ""
+            old = self.get_file_meta(meta["id"])
+            total_bytes, total_count, by_member = self._file_usage()
+            if old:  # replacing same id: its old bytes free up
+                total_bytes -= int(old.get("size") or 0)
+                total_count -= 1
+                ob, oc = by_member.get(old.get("from") or "", (0, 0))
+                by_member[old.get("from") or ""] = (
+                    ob - int(old.get("size") or 0), oc - 1)
+            member_bytes, member_count = by_member.get(sender, (0, 0))
+            for scope, used, add, limit in (
+                    ("member_bytes", member_bytes, size,
+                     FILE_QUOTA_MEMBER_BYTES),
+                    ("member_count", member_count, 1,
+                     FILE_QUOTA_MEMBER_COUNT),
+                    ("total_bytes", total_bytes, size,
+                     FILE_QUOTA_TOTAL_BYTES),
+                    ("total_count", total_count, 1,
+                     FILE_QUOTA_TOTAL_COUNT)):
+                if limit and used + add > limit:
+                    raise FileQuotaExceeded(scope, limit)
             if self.files_dir:
                 path = os.path.join(self.files_dir, meta["id"])
                 with open(path, "wb") as f:
