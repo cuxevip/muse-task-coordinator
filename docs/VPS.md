@@ -153,11 +153,17 @@ server {
 **自动反代/适配（推荐）**：一键安装（bootstrap）装完会自动跑 `deploy/nginx-auto.sh`：未装 nginx 时自动安装并生成 `/muse/` 反代；已装 nginx 时不重装、不覆盖现有站点——目标域名已有 server 块就把反代片段 include 插入/更新到该块，没有才新建独立站点文件；改前带时间戳备份，`nginx -t` 失败自动回滚。带域名安装：
 
 ```bash
+# 交互安装会二选一：绑定域名（自动正式证书）或用 IP（IP 证书/自签回落），
+# 装完问添加几个新 Muse 并弹出快速添加命令（预授权已开，逐条发给对应 Muse）
 MUSE_DOMAIN=hub.example.com sudo -E sh bootstrap.sh
+# 非交互预设：MUSE_USE_IP=1 用 IP；MUSE_QUICK_ADD_COUNT=5 生成 5 条；
+# MUSE_QUICK_ADD="muse-1 muse-2" 显式名单优先；数量 0 不生成
 # 或装完后单独跑：MUSE_DOMAIN=hub.example.com sudo -E sh deploy/nginx-auto.sh
 ```
 
-参数：`MUSE_DOMAIN` 对外域名（不填只生成片段并提示）、`MUSE_PATH` 子路径（默认 `/muse`）、`MUSE_EMAIL` certbot 邮箱、`MUSE_NGINX=off` 跳过、`MUSE_CERTBOT=off` 不自动签证书。有域名无证书时自动尝试 certbot 签发，失败不中断安装并打印手动步骤。重跑幂等，不重复添加。防火墙只开放 SSH 与 HTTPS，不要直接开放 `9529` 到公网。看板与 API 同等敏感；不要把令牌放进 URL，长期浏览器访问应另加访问控制。
+参数：`MUSE_DOMAIN` 对外域名（交互安装时会问，留空走 IP 自签回落）、`MUSE_PATH` 子路径（默认 `/muse`）、`MUSE_EMAIL` certbot 邮箱、`MUSE_NGINX=off` 跳过、`MUSE_CERTBOT=off` 不自动签证书、`MUSE_SELF_SIGNED=off` 没域名时只出片段。
+
+**自动证书三路（照搬 M_Bot 套路）**：①有域名 + Cloudflare 凭据（`CF_API_TOKEN`，或 `CF_API_KEY`+`CF_EMAIL`）→ certbot DNS-01 自动申请（凭据文件 600 临时落盘、用后删除，不依赖 80 端口）；②有域名无 CF 凭据 → `certbot certonly --webroot` http-01（不用 `--nginx` 插件，443 vhost 脚本自己写，续期 deploy hook 自动重载 nginx；80 被非 nginx 进程占时先检测并四要素提示）；③没域名 → 自签证书 IP 访问（`https://<服务器IP>/muse/`，浏览器提示不受信任属预期；`MUSE_IP_CERT=on` 且本机有 lego + `MUSE_PUBLIC_IP` 时尝试 Let's Encrypt IP 证书 shortlived，失败回落自签）。装完自检证书颁发者/有效期/域名匹配 + health。失败不中断中枢，修好后重跑幂等。防火墙只开放 SSH 与 HTTPS，不要直接开放 `9529` 到公网。看板与 API 同等敏感；不要把令牌放进 URL，长期浏览器访问应另加访问控制。
 
 ## 5. 创建任务与接入协作者
 
@@ -281,6 +287,8 @@ Python/SQLite 中枢与 Worker 中枢口径一致：不支持归档的旧代码�
 |---|---|
 | 服务起不来 | `journalctl -u muse-coordinator` 或 `docker compose logs coordinator`；常见原因是 env 文件缺失、令牌未改、端口被占用、数据库目录不可写 |
 | `/health` 正常但 API 未授权 | 请求头是否为 `Authorization: Bearer <token>`，令牌是否与 env 文件一致，改后是否重启 |
+**换域名/换主地址（不用重装）**：新域名 DNS 指过来 → `MUSE_DOMAIN=新域名 sudo -E sh deploy/nginx-auto.sh` 自动证书写新站点 → 看板「配置下发」填新地址，worker 轮询自动跟随（离线成员回来后 `switch-hub.py --hub https://新域名/muse --worker <名字>` 只换 host）→ 令牌/数据不变。IP 版换域名同理。
+
 | 外网打不开 | 中枢只监听本机是预期行为；检查 HTTPS 反代、域名解析、证书与防火墙，不要直接开放 `9529` |
 | 领取返回 `204` | 没有满足依赖与能力的待领取任务，或协作者并发已满 |
 | 任务反复重派 | 协作者未发心跳、执行超时，或结果被护栏拒绝；查看 `/api/events` 与任务状态 |

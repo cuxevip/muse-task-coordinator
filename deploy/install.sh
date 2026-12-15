@@ -12,9 +12,163 @@
 # MUSE_INSTALL_DIR / MUSE_ENV_FILE 覆盖路径；MUSE_SKIP_SYSTEMD=1 测试模式。
 set -eu
 umask 077
-DST="${MUSE_INSTALL_DIR:-/opt/muse-task-coordinator}"
-ENV_FILE="${MUSE_ENV_FILE:-/etc/muse-coordinator.env}"
+# 显式设空也拒绝（不用 :- 默认值吞掉空串）：DST 会进 rm -rf/
+# chown/sed，空值或系统目录是灾难级误操作（M12）。
+DST="${MUSE_INSTALL_DIR-/opt/muse-task-coordinator}"
+ENV_FILE="${MUSE_ENV_FILE-/etc/muse-coordinator.env}"
 SKIP_SYSTEMD="${MUSE_SKIP_SYSTEMD:-0}"
+
+# ---- 入口校验 fail-closed（H7/M12）：写任何文件之前 ----
+die_invalid() {
+  echo "入口校验未通过：$1 $2，拒绝继续（未做任何修改）" >&2
+  exit 1
+}
+valid_domain() {
+  [ -n "$1" ] && [ "${#1}" -le 253 ] || return 1
+  case "$1" in
+    *[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*) return 1 ;;
+  esac
+  _vd_oldifs=$IFS; IFS=.; set -f; set -- $1; IFS=$_vd_oldifs; set +f
+  for _vd_label in "$@"; do
+    [ "${#_vd_label}" -ge 1 ] && [ "${#_vd_label}" -le 63 ] \
+      || return 1
+  done
+  case "${_vd_label}" in *[!0-9]*) : ;; *) return 1 ;; esac
+  return 0
+}
+valid_ipv4() {
+  case "$1" in *[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+  _vi_oldifs=$IFS; IFS=.; set -f; set -- $1; IFS=$_vi_oldifs; set +f
+  [ "$#" -eq 4 ] || return 1
+  for _vi_octet in "$@"; do
+    case "$_vi_octet" in ""|*[!0-9]*|0?*) return 1 ;; esac
+    [ "${#_vi_octet}" -le 3 ] && [ "$_vi_octet" -le 255 ] \
+      || return 1
+  done
+  [ "$1" -ge 1 ] && [ "$1" -le 223 ] || return 1
+  return 0
+}
+valid_hub_path() {
+  [ "${#1}" -ge 2 ] && [ "${#1}" -le 128 ] || return 1
+  case "$1" in /*) : ;; *) return 1 ;; esac
+  case "$1" in
+    *[!A-Za-z0-9._~/-]*|*//*|*/|*/./*|*/../*|*/.|*/..) return 1 ;;
+  esac
+  return 0
+}
+valid_port() {
+  case "$1" in ""|*[!0-9]*|0*) return 1 ;; esac
+  [ "${#1}" -le 5 ] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+valid_no_ws() {  # 令牌含换行/空白/控制字符一律拒绝（防 env 注入）
+  case "$1" in *[[:space:]]*|*[[:cntrl:]]*) return 1 ;; esac
+  return 0
+}
+valid_install_dir() {  # DST 防呆：非空、绝对、非系统目录、至少两级
+  [ -n "$1" ] && [ "${#1}" -le 256 ] || return 1
+  case "$1" in /*) : ;; *) return 1 ;; esac
+  case "$1" in
+    *[!A-Za-z0-9._/-]*|*//*|*/|*/../*|*/..) return 1 ;;
+    /|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|\
+    /lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/sys|/sys/*|\
+    /dev|/dev/*|/boot|/boot/*|/root|/home|/opt|/srv|/var|/tmp)
+      return 1 ;;
+  esac
+  case "${1#/}" in */*) : ;; *) return 1 ;; esac
+  return 0
+}
+valid_env_file() {  # 绝对路径、字符白名单、不是系统关键文件
+  [ -n "$1" ] && [ "${#1}" -le 256 ] || return 1
+  case "$1" in /*) : ;; *) return 1 ;; esac
+  case "$1" in
+    *[!A-Za-z0-9._/-]*|*//*|*/|*/../*|*/..) return 1 ;;
+    /etc/passwd|/etc/shadow|/etc/group|/etc/gshadow|/etc/hosts|\
+    /etc/sudoers|/etc/fstab|/etc/crontab|/bin/*|/sbin/*|\
+    /usr/bin/*|/usr/sbin/*|/proc/*|/sys/*|/dev/*) return 1 ;;
+  esac
+  case "${1#/}" in */*) : ;; *) return 1 ;; esac
+  return 0
+}
+valid_hub_url() {  # https（http 仅回环）、无 userinfo/query/fragment
+  valid_no_ws "$1" || return 1
+  case "$1" in *[\?\#]*) return 1 ;; esac
+  case "$1" in
+    https://*) _vh_rest="${1#https://}"; _vh_scheme=https ;;
+    http://*) _vh_rest="${1#http://}"; _vh_scheme=http ;;
+    *) return 1 ;;
+  esac
+  _vh_auth="${_vh_rest%%/*}"
+  case "$_vh_auth" in ""|*@*) return 1 ;; esac
+  _vh_loopback=0
+  case "$_vh_auth" in
+    \[*\]*)
+      _vh_host="${_vh_auth#\[}"; _vh_host="${_vh_host%%\]*}"
+      case "$_vh_host" in ""|*[!0-9A-Fa-f:]*) return 1 ;; esac
+      [ "$_vh_host" = "::1" ] && _vh_loopback=1
+      _vh_tail="${_vh_auth#*\]}"
+      case "$_vh_tail" in
+        "") : ;;
+        :*) valid_port "${_vh_tail#:}" || return 1 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *)
+      _vh_host="${_vh_auth%%:*}"
+      case "$_vh_auth" in
+        *:*)
+          case "${_vh_auth#*:}" in *:*) return 1 ;; esac
+          valid_port "${_vh_auth##*:}" || return 1 ;;
+      esac
+      if [ "$_vh_host" = "localhost" ] \
+         || valid_ipv4 "$_vh_host"; then
+        case "$_vh_host" in localhost|127.*) _vh_loopback=1 ;; esac
+      else
+        valid_domain "$_vh_host" || return 1
+      fi
+      ;;
+  esac
+  [ "$_vh_scheme" = "https" ] || [ "$_vh_loopback" -eq 1 ] \
+    || return 1
+  case "$_vh_rest" in
+    */*)
+      _vh_path="/${_vh_rest#*/}"
+      _vh_path="$(printf '%s' "$_vh_path" | sed 's:/*$::')"
+      [ -z "$_vh_path" ] || valid_hub_path "$_vh_path" \
+        || return 1
+      ;;
+  esac
+  return 0
+}
+
+valid_install_dir "$DST" \
+  || die_invalid "MUSE_INSTALL_DIR" \
+       "必须是至少两级的绝对路径且不在系统目录下（拒绝 /、空、系统目录）"
+valid_env_file "$ENV_FILE" \
+  || die_invalid "MUSE_ENV_FILE" \
+       "必须是至少两级的绝对路径且不是系统关键文件"
+[ -z "${COORDINATOR_TOKEN:-}" ] || valid_no_ws "$COORDINATOR_TOKEN" \
+  || die_invalid "COORDINATOR_TOKEN" "含空白/控制字符（令牌不许含换行）"
+[ -z "${COORDINATOR_OWNER_TOKEN:-}" ] \
+  || valid_no_ws "$COORDINATOR_OWNER_TOKEN" \
+  || die_invalid "COORDINATOR_OWNER_TOKEN" "含空白/控制字符（令牌不许含换行）"
+[ -z "${MUSE_DOMAIN:-}" ] || valid_domain "$MUSE_DOMAIN" \
+  || die_invalid "MUSE_DOMAIN" "不是合法 LDH 域名"
+if [ -n "${MUSE_PATH:-}" ]; then
+  _path="$MUSE_PATH"
+  case "$_path" in /*) : ;; *) _path="/$_path" ;; esac
+  _path="$(printf '%s' "$_path" | sed 's:/*$::')"
+  [ -n "$_path" ] || _path="/muse"
+  valid_hub_path "$_path" \
+    || die_invalid "MUSE_PATH" "不是合法子路径（段字符 [A-Za-z0-9._~-]）"
+  MUSE_PATH="$_path"; export MUSE_PATH
+fi
+if [ -n "${MUSE_HUB_URL:-}" ]; then
+  _hub_url="$(printf '%s' "$MUSE_HUB_URL" | sed 's:/*$::')"
+  valid_hub_url "$_hub_url" \
+    || die_invalid "MUSE_HUB_URL" \
+         "只许 https（http 仅回环）、无 userinfo/query/fragment、路径白名单"
+  MUSE_HUB_URL="$_hub_url"; export MUSE_HUB_URL
+fi
 
 # Refuse symlinks on every path root will write/chown: data/ is writable
 # by the service user, so a planted link (data/coordinator.db ->
@@ -123,6 +277,10 @@ if [ ! -f "$ENV_FILE" ]; then
   sed -i "s|^DB_PATH=.*|DB_PATH=$DST/data/coordinator.db|" "$ENV_FILE"
 fi
 chmod 600 "$ENV_FILE"
+# env 文件里的 PORT 提前校验（别等服务重启后才发现非法）。
+_env_port="$(get_env PORT)"
+[ -z "$_env_port" ] || valid_port "$_env_port" \
+  || die_invalid "PORT" "不是 1-65535 的端口数字（见 $ENV_FILE）"
 
 # 旧版数据库在 $DST/coordinator.db：迁到 data/（代码目录将变只读）
 db_path="$(get_env DB_PATH)"
@@ -176,6 +334,18 @@ while [ "$i" -lt 15 ]; do
     echo "部署完成：muse-coordinator 已启动，http://127.0.0.1:$port/health 正常"
     echo "看板默认只监听本机；对外请按 docs/VPS.md 配 HTTPS 反向代理，不要直接开放 $port"
     echo "协作者用 COORDINATOR_TOKEN 领取/回传；建任务/看板/汇总用 COORDINATOR_OWNER_TOKEN"
+    # 快速添加新 Muse（有对外地址时）：开预授权 + 打印命令。
+    # bootstrap 路线会在 nginx/证书后带域名或 IP 地址再跑一次；
+    # 单独跑 install.sh 时设 MUSE_HUB_URL 或 MUSE_DOMAIN 即打印。
+    _hub_url="${MUSE_HUB_URL:-}"
+    if [ -z "$_hub_url" ] && [ -n "${MUSE_DOMAIN:-}" ]; then
+      _hub_url="https://$MUSE_DOMAIN${MUSE_PATH:-/muse}"
+    fi
+    if [ -n "$_hub_url" ] && [ -f deploy/quick-add.sh ]; then
+      MUSE_HUB_URL="$_hub_url" MUSE_ENV_FILE="$ENV_FILE" \
+        MUSE_HUB_LOCAL="http://127.0.0.1:$port" \
+        sh deploy/quick-add.sh || true
+    fi
     exit 0
   fi
   i=$((i + 1)); sleep 1

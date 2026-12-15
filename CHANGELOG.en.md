@@ -1,4 +1,7 @@
 # Changelog
+## v0.7.50
+- Security hardening (both hubs): preauthorized claim now needs a one-time claim code (hashed, embedded as `--claim-code`); revoke also voids pending preauthorizations/pairing codes and releases locks; Worker locks/schedules/priority serialized; reserved names owner/all/system rejected as workers; switch/poll forbid redirect token leak and validate hub URLs; generated commands shell-quoted; install inputs strictly validated fail-closed.
+- Add/manage Muse board pages, batch add, member priority (default random), free-quota no-starvation, resource locks, dependency graph, activity stream, scheduled dispatch templates, chat incremental auto-refresh, install auto-certificate and quick-add.
 ## v0.7.49
 - **Preauthorized claim (code-free enrollment, both hubs)**: pairing-code delivery can be blocked by mail/vault placeholders, so the owner now opens a claim window instead: `POST /api/enroll/preauthorize` (owner, `{worker,ttl_minutes?}`), `POST /api/enroll/preauthorize/revoke`, and `POST /api/enroll/claim` (unauthenticated, `{worker}`, one-time token inside the window, same rate limit + lockout, generic 403 outside). `switch-package` gains `mode:"claim"` (preauthorizes on generate, code-free prompt); `scripts/switch-hub.py --claim` claims into local `~/.muse-hub/token`, self-tests, claims the wake task, checks in, rolls back on failure. Board Switch page gains the claim checkbox, pending list and revoke. Events: `enroll_preauthorized`/`enroll_claimed`/`enroll_claim_failed`/`enroll_preauth_revoked`.
 ## v0.7.48

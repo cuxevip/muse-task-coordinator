@@ -22,6 +22,13 @@ WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PLACEHOLDERS = {"change-me", "changeme", "replace-me", "your-token",
                 "your_token", "example-token", "placeholder"}
 MIN_TOKEN_LEN = 32
+# Names that mean someone else in chat/routing: a worker identity
+# called "owner" would post as the owner (and trigger owner wake
+# dispatch), "all" is the broadcast address, "system" the hub
+# itself. Enroll already refuses them; env identities must too.
+# Worker names are case-sensitive, but case variants are refused
+# as well -- "Owner" in a member list reads as the owner.
+RESERVED_WORKERS = {"owner", "all", "system"}
 DEFAULT_MAX_CONCURRENCY = 5  # owner-set: five task lines per worker
 MIN_MAX_CONCURRENCY = 5  # owner floor: values 1-4 are raised to 5
 MAX_MAX_CONCURRENCY = 32
@@ -73,6 +80,11 @@ def parse_worker_tokens(raw):
     for name, spec in raw.items():
         if not valid_worker_name(name):
             raise ValueError(f"invalid worker name in COORDINATOR_WORKER_TOKENS: {name!r}")
+        if name.lower() in RESERVED_WORKERS:
+            raise ValueError(
+                f"worker name {name!r} in COORDINATOR_WORKER_TOKENS is "
+                "reserved (owner/all/system name the owner, the "
+                "broadcast address and the hub); rename that worker")
         if isinstance(spec, str):
             spec = {"token": spec}
         if not isinstance(spec, dict):

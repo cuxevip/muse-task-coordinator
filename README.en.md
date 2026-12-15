@@ -8,7 +8,7 @@
 
 **Automated multi-Muse task dispatch and collaboration — queue + parallel sub-agents + protocol + web board; several Muse agents work off one hub.**
 
-[简体中文](README.md) | English · Current version **v0.7.49** · [Changelog](CHANGELOG.en.md)
+[简体中文](README.md) | English · Current version **v0.7.50** · [Changelog](CHANGELOG.en.md)
 
 Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -62,7 +62,7 @@ The script automatically:
 - installs dependencies (git / python3) and clones the source;
 - generates a random token (shown once — store it in a password manager);
 - installs and starts the `muse-coordinator` systemd service and runs a `/health` check;
-- Automatic nginx reverse proxy / adaptation: `MUSE_DOMAIN=your-domain sudo -E sh bootstrap.sh` configures the `/muse/` proxy + certbot HTTPS after install; an existing nginx is adapted, never overwritten (snippet insert/update, backup, rollback on failure); `MUSE_NGINX=off` skips it;
+- Automatic nginx reverse proxy / adaptation + automatic certificates: the interactive installer asks for a domain and issues a real cert automatically (Cloudflare DNS-01 when CF credentials are present, otherwise certbot webroot; renewal reloads nginx), or falls back to a self-signed IP site when left blank; `MUSE_DOMAIN=your-domain sudo -E sh bootstrap.sh` does the same non-interactively; an existing nginx is adapted, never overwritten (snippet insert/update, backup, rollback on failure); `MUSE_NGINX=off` skips it;
 - **rerunning the same command updates** without overwriting your token or database.
 
 Notes:

@@ -1,4 +1,15 @@
 # 更新日志
+## v0.7.50
+- **安全审计高危修复（双端）**：①预授权领取加一次性领取码（16 字符、只存哈希、内嵌在添加命令 `--claim-code`，无码/错码统一拒绝+失败锁定，旧无码窗口失效须重新预授权）；②撤销连带作废待领取预授权/配对码并释放占用锁，响应明示 `env_token_still_valid`；③Worker 端锁/定时/优先级串行互斥；④保留名 owner/all/system 不可作 worker 身份；⑤switch/poll 禁重定向带令牌、hub 地址强校验（仅 https、http 仅回环）、配置下发地址校验；⑥生成命令全面 shell 引用、名单校验；⑦安装脚本入口输入严格校验 fail-closed。顺手修中文文件名下载、CSP form-action、定时 prompt 密钥扫描。
+- **补齐竞品好功能（双端）**：①资源占用锁 `POST /api/locks/claim`、`/api/locks/release`、`GET /api/locks`——同一文件/资源被占时冲突回报占用者/关联任务/过期时间，租约过期自动释放、重占续租，worker 只能锁放自己的、主人可强制释放，看板「管理 Muse」显示占用表，事件 `lock_claimed/lock_released/lock_conflict`；②看板「依赖图」页用现有 `depends_on` 渲染 SVG 节点图（状态着色、点节点跳详情、移动端横滚）；③看板「活动」页实时活动流每 5 秒增量追加事件（不整页刷新、不可见暂停）；④定时派活：主人设周期模板（每 N 分钟），到点自动建任务（请求触发 tick，成员每分钟轮询延迟约 1 分钟内），`GET/POST /api/schedules`、`/api/schedules/delete`，看板「活动」页可创建/删除。
+- **成员优先级（默认随机）**：看板「管理 Muse」可设成员优先级（`POST /api/workers/priority` owner-only，越大越优先，默认 0）；派活顺序定向 > 指定优先级 > 额度档位 > 同档随机（去掉按名字固定偏向），低优先级同受 60 秒防饿死窗口。
+- **免费额度不饿死**：`exhausted`（0%）由硬拦改为最低优先让行（双端）——有有资格的非 exhausted 成员时让行、同样受 60 秒防饿死窗口约束；只剩自己/全部用完/其他离线并发满能力不匹配时立即可领；定向任务与急任务照旧绕过。额度只是优先顺序。
+- **添加新 Muse 一步到位（教程定版）**：`docs/TUTORIAL.md` 第 3 节、`README.md` 与 `docs/MULTI-MUSE.md` 第 2–3 步统一改预授权领取为主流程——主人看板勾「预授权领取」发一条命令，新 Muse 粘贴执行即入驻（领令牌落本地 600、自测、报到、每 60 秒轮询）；手动生成令牌/`COORDINATOR_WORKER_TOKENS` 绑定/二维码交接降为备用。实测依据：muse-2 换新中枢时安全页重填 6 小时仍 401，预授权一条命令 2 秒恢复。
+- **`worker_client.py` 读本地入驻配置**：`--hub`/`--worker`/令牌默认从 `~/.muse-hub/config.json` + `~/.muse-hub/token`（switch-hub.py 写入）读取，`--config`/`--token-file` 可改路径，环境变量/参数仍优先；入驻后不用再设 `COORDINATOR_TOKEN`。新增 `tests/test_worker_client_config.py` 4 项。
+- **Web 菜单：添加新 Muse / 管理 Muse（双端）**：看板侧栏新增「添加新 Muse」（默认勾预授权领取，填名字生成添加命令）与「管理 Muse」（成员表：在线/能力/并发/已完成/入驻·最后在线，重新预授权、撤销令牌、并发/改名入口）；新增 owner-only `POST /api/enroll/revoke` 撤销已入驻令牌（双端，事件 `enroll_revoked`，环境令牌不受影响）。旧 `#enroll` 链接自动跳添加页。
+- **安装自动证书照搬 M_Bot 套路**：`deploy/nginx-auto.sh` 证书段重写——CF 凭据在场走 DNS-01（凭据文件 600、用后删），否则 `certbot certonly --webroot`（不用 `--nginx` 插件，443 vhost 自己写，续期 deploy hook 重载 nginx，80 被占先检测四要素提示），没域名自签 IP 回落（`MUSE_IP_CERT=on`+lego 可试 LE IP 证书）；`bootstrap.sh` 交互问域名/邮箱、装完自检 health+证书；Worker 路线文档写明 CF 自动证书。隔离测试扩展至 9 项。
+- **安装弹出快速新增命令 + 选数量 + 域名/IP 二选一**：新增 `deploy/quick-add.sh`，bootstrap 装完问添加几个新 Muse（默认 3，0 不生成，上限 20；`MUSE_QUICK_ADD_COUNT`/`MUSE_QUICK_ADD` 预设），为每个名字开预授权窗口并逐条打印 `--claim` 命令（`--hub` 随域名/IP 选择自动填）；访问方式交互二选一绑定域名/用 IP（`MUSE_USE_IP=1` 预设，IP 自动探测）；Web「添加新 Muse」支持批量（起始编号+数量，双端）；文档补「换域名不用重装」。
+- **Web 群聊自动刷新（双端，不整页刷新）**：新增 owner-only `GET /api/chat/messages?since=<ts>` 增量端点；看板群聊每 5 秒增量拉新消息只 append 气泡，输入框内容/焦点/已选成员原样保留，在底部才自动滚底、看历史时显示「新消息 ↓」，页面不可见暂停、回来立即拉，失败静默重试，发送后立即拉一次。测试 `tests/test_chat_poll.py` + Worker chat 测试。
 ## v0.7.49
 - **预授权领取（无码入驻，双端）**：配对码交付会被邮件/安全库占位符卡住，新增主人预授权窗口：`POST /api/enroll/preauthorize`（主人，`{worker,ttl_minutes?}` 开单次领取窗口）、`POST /api/enroll/preauthorize/revoke`（撤销未领取窗口）、`POST /api/enroll/claim`（免鉴权，`{worker}` 窗口内一次性领取新令牌，限速+失败锁定同兑换，窗口外统一 403）。`switch-package` 新增 `mode:"claim"`（生成即预授权，提示词无码）；`scripts/switch-hub.py --claim` 无码领取写本地 `~/.muse-hub/token`、自测领唤醒报到回滚。看板「一键切换」加预授权领取勾选、待领取列表与撤销。事件记 `enroll_preauthorized`/`enroll_claimed`/`enroll_claim_failed`/`enroll_preauth_revoked`。
 ## v0.7.48

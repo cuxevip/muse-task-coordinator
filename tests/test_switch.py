@@ -1,16 +1,83 @@
 """One-click switch package + scripts/switch-hub.py (v0.7.47 host-only default)."""
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, ".")
 from tests.test_enroll import Hub, OWNER
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "..",
                       "scripts", "switch-hub.py")
+POLL = os.path.join(os.path.dirname(__file__), "..",
+                    "scripts", "poll-hub.py")
+
+
+def load_script(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class StubHub:
+    """Recording stub: routes = {(method, path): (status, obj)}
+    or ("redirect", location). Every hit is recorded with its
+    Authorization header so tests can prove a token never reached
+    a second hop."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.hits = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def _handle(self):
+                n = int(self.headers.get("Content-Length", 0))
+                raw = self.rfile.read(n) if n else b""
+                try:
+                    body = json.loads(raw or b"{}")
+                except Exception:
+                    body = {}
+                outer.hits.append({
+                    "method": self.command, "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "body": body})
+                route = outer.routes.get((self.command, self.path))
+                if route is None:
+                    self.send_response(404)
+                    self.end_headers(); self.wfile.write(b"{}")
+                    return
+                if route[0] == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", route[1])
+                    self.end_headers()
+                    return
+                status, obj = route
+                payload = json.dumps(obj).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers(); self.wfile.write(payload)
+
+            do_GET = _handle
+            do_POST = _handle
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever,
+                         daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def close(self):
+        self.srv.shutdown(); self.srv.server_close()
 
 
 class TestSwitchPackage(unittest.TestCase):
@@ -72,7 +139,7 @@ class TestSwitchScript(unittest.TestCase):
         self.hub.close()
         self.td.cleanup()
 
-    def run_script(self, code=None, claim=False):
+    def run_script(self, code=None, claim=False, claim_code=None):
         argv = [sys.executable, SCRIPT, "--hub", self.hub.base,
                 "--worker", "muse-2",
                 "--config", self.config, "--credentials", self.creds,
@@ -81,6 +148,8 @@ class TestSwitchScript(unittest.TestCase):
             argv += ["--code", code]
         if claim:
             argv += ["--claim"]
+            if claim_code:
+                argv += ["--claim-code", claim_code]
         return subprocess.run(argv, capture_output=True, text=True,
                               timeout=60)
 
@@ -137,11 +206,13 @@ class TestSwitchScript(unittest.TestCase):
         self.assertTrue(any("已切换到新中枢" in t for t in texts),
                         texts)
 
-    def test_claim_no_code_writes_local_token(self):
+    def test_claim_with_code_writes_local_token(self):
         hub = self.hub
-        hub.call("POST", "/api/enroll/preauthorize",
-                 {"worker": "muse-2", "ttl_minutes": 1440}, OWNER)
-        r = self.run_script(claim=True)
+        _, pre, _ = hub.call("POST", "/api/enroll/preauthorize",
+                             {"worker": "muse-2",
+                              "ttl_minutes": 1440}, OWNER)
+        r = self.run_script(claim=True,
+                            claim_code=pre["claim_code"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("预授权领取成功", r.stdout)
         with open(self.token_file) as f:
@@ -150,8 +221,10 @@ class TestSwitchScript(unittest.TestCase):
         self.assertEqual(os.stat(self.token_file).st_mode & 0o777, 0o600)
         status, me, _ = hub.call("GET", "/api/whoami", tok=token)
         self.assertEqual((status, me["name"]), (200, "muse-2"))
-        # window consumed: second claim rolls back
-        r = self.run_script(claim=True)
+        # window consumed: second claim with the same code
+        # rolls back
+        r = self.run_script(claim=True,
+                            claim_code=pre["claim_code"])
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("四要素", r.stdout + "四要素")
 
@@ -257,3 +330,205 @@ class TestClientConfigSelfUpdate(unittest.TestCase):
             local = json.load(f)
         self.assertEqual(local["config_version"], 1)
         self.assertEqual(local["poll_seconds"], 60)
+
+
+class TestHubUrlAndRedirectSafety(unittest.TestCase):
+    """H5: check_hub_url, no-redirect/no-proxy token requests,
+    claim-code passthrough, poller pushed-address validation."""
+
+    def test_check_hub_url_rejects_injection_and_plaintext(self):
+        for path, name in ((SCRIPT, "switch_hub"),
+                           (POLL, "poll_hub")):
+            mod = load_script(path, name)
+            for good in ("https://hub.example.com/muse",
+                         "https://hub.example.com",
+                         "http://127.0.0.1:9529",
+                         "http://localhost:9529/muse",
+                         "http://[::1]:9529/muse",
+                         "https://192.0.2.10/muse",
+                         "https://[2001:db8::1]/muse"):
+                self.assertEqual(mod.check_hub_url(good), good,
+                                 (name, good))
+            for bad in ("http://hub.example.com/muse",
+                        "https://user:pass@hub.example.com/muse",
+                        "https://hub.example.com/muse?x=1",
+                        "https://hub.example.com/muse#frag",
+                        "https://hub_example.com/muse",
+                        "https://hub.example.com/$(id)",
+                        "https://hub.example.com/a b",
+                        "https://hub.example.com/a//b",
+                        "https://hub.example.com/../etc",
+                        "https://hub.example.com/%2e%2e/etc",
+                        "https://999.999.999.999/muse",
+                        "https://hub.example.com:99999/muse",
+                        "https://hub.example.com:0/muse",
+                        "ftp://hub.example.com/muse",
+                        "https://hub.example.com\\@evil.example.com",
+                        "", None):
+                with self.assertRaises(ValueError, msg=(name, bad)):
+                    mod.check_hub_url(bad)
+
+    def _local_files(self, td):
+        config = os.path.join(td, "config.json")
+        creds = os.path.join(td, "credentials.json")
+        token_file = os.path.join(td, "token")
+        with open(config, "w") as f:
+            json.dump({"hub_url": "https://old.example.com",
+                       "worker": "muse-2"}, f)
+        with open(creds, "w") as f:
+            json.dump({"hub_url": "https://old.example.com",
+                       "worker": "muse-2",
+                       "token": "existing-token-value"}, f)
+        return config, creds, token_file
+
+    def test_switch_redirect_never_carries_token_to_second_hop(self):
+        target = StubHub({("GET", "/health"): (200, {"ok": True}),
+                          ("GET", "/api/whoami"):
+                          (200, {"name": "muse-2"})})
+        redir = StubHub({
+            ("GET", "/health"): ("redirect", target.base + "/health"),
+            ("GET", "/api/whoami"):
+            ("redirect", target.base + "/api/whoami")})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                config, creds, token_file = self._local_files(td)
+                r = subprocess.run(
+                    [sys.executable, SCRIPT, "--hub", redir.base,
+                     "--worker", "muse-2", "--config", config,
+                     "--credentials", creds,
+                     "--token-file", token_file],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("302", r.stdout)
+                # second hop never contacted, token never left
+                self.assertEqual(target.hits, [])
+                # probe-before-write: config still points at old hub
+                with open(config) as f:
+                    self.assertEqual(json.load(f)["hub_url"],
+                                     "https://old.example.com")
+        finally:
+            redir.close(); target.close()
+
+    def test_claim_code_passthrough_and_proxy_env_ignored(self):
+        stub = StubHub({
+            ("GET", "/health"): (200, {"ok": True}),
+            ("POST", "/api/enroll/claim"):
+            (200, {"token": "fresh-token-value-0123456789"}),
+            ("GET", "/api/whoami"): (200, {"name": "muse-2"}),
+            ("POST", "/api/claim"): (200, {"task": None}),
+            ("POST", "/api/chat"): (201, {"ok": True})})
+        proxy = StubHub({})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                config, creds, token_file = self._local_files(td)
+                env = dict(os.environ,
+                           http_proxy=proxy.base,
+                           https_proxy=proxy.base,
+                           HTTP_PROXY=proxy.base)
+                r = subprocess.run(
+                    [sys.executable, SCRIPT, "--hub", stub.base,
+                     "--worker", "muse-2", "--claim",
+                     "--claim-code", "ABCD-EFGH-IJKL",
+                     "--config", config, "--credentials", creds,
+                     "--token-file", token_file],
+                    capture_output=True, text=True, timeout=60,
+                    env=env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                claim_hits = [h for h in stub.hits
+                              if h["path"] == "/api/enroll/claim"]
+                self.assertEqual(len(claim_hits), 1)
+                self.assertEqual(claim_hits[0]["body"],
+                                 {"worker": "muse-2",
+                                  "claim_code": "ABCD-EFGH-IJKL"})
+                self.assertNotIn("ABCD-EFGH-IJKL", r.stdout)
+                self.assertEqual(proxy.hits, [])
+        finally:
+            stub.close(); proxy.close()
+
+    def test_claim_without_claim_code_refuses(self):
+        with tempfile.TemporaryDirectory() as td:
+            config, creds, token_file = self._local_files(td)
+            r = subprocess.run(
+                [sys.executable, SCRIPT,
+                 "--hub", "https://hub.example.com/muse",
+                 "--worker", "muse-2", "--claim",
+                 "--config", config, "--credentials", creds,
+                 "--token-file", token_file],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("领取码", r.stdout)
+            with open(config) as f:
+                self.assertEqual(json.load(f)["hub_url"],
+                                 "https://old.example.com")
+
+    def test_poll_pushed_bad_hub_validated_before_probe(self):
+        # new_hub carries userinfo pointing at a recording server:
+        # validation must reject it before any probe, so the token
+        # never reaches that server and the old address is kept.
+        evil = StubHub({("GET", "/health"): (200, {"ok": True}),
+                        ("GET", "/api/whoami"):
+                        (200, {"name": "muse-2"})})
+        old = StubHub({
+            ("GET", "/api/client-config"): (200, {
+                "version": 9, "poll_seconds": 60,
+                "hub_url": evil.base.replace(
+                    "http://", "http://user:pass@")}),
+            ("GET", "/api/chat/inbox"): (200, {"messages": []}),
+            ("POST", "/api/claim"): (200, {"task": None})})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                config = os.path.join(td, "config.json")
+                token_file = os.path.join(td, "token")
+                with open(config, "w") as f:
+                    json.dump({"hub_url": old.base,
+                               "worker": "muse-2",
+                               "poll_seconds": 300,
+                               "config_version": 1}, f)
+                with open(token_file, "w") as f:
+                    f.write("poll-token-value\n")
+                r = subprocess.run(
+                    [sys.executable, POLL, "--once",
+                     "--config", config,
+                     "--token-file", token_file],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("校验未通过", r.stdout)
+                self.assertIn("保持旧地址", r.stdout)
+                self.assertEqual(evil.hits, [])
+                with open(config) as f:
+                    local = json.load(f)
+                self.assertEqual(local["hub_url"], old.base)
+                self.assertEqual(local["config_version"], 1)
+        finally:
+            old.close(); evil.close()
+
+    def test_poll_redirect_never_carries_token_to_second_hop(self):
+        target = StubHub({})
+        redir = StubHub({
+            ("GET", "/api/client-config"):
+            ("redirect", target.base + "/api/client-config"),
+            ("GET", "/api/chat/inbox"):
+            ("redirect", target.base + "/api/chat/inbox"),
+            ("POST", "/api/claim"):
+            ("redirect", target.base + "/api/claim")})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                config = os.path.join(td, "config.json")
+                token_file = os.path.join(td, "token")
+                with open(config, "w") as f:
+                    json.dump({"hub_url": redir.base,
+                               "worker": "muse-2",
+                               "config_version": 1}, f)
+                with open(token_file, "w") as f:
+                    f.write("poll-token-value\n")
+                r = subprocess.run(
+                    [sys.executable, POLL, "--once",
+                     "--config", config,
+                     "--token-file", token_file],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("302", r.stdout)
+                self.assertEqual(target.hits, [])
+                self.assertNotIn("poll-token-value", r.stdout)
+        finally:
+            redir.close(); target.close()

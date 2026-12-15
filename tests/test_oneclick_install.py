@@ -112,5 +112,106 @@ class OneClickInstallTest(unittest.TestCase):
                 proc.terminate(); proc.wait(timeout=10)
 
 
+class EntryValidationTest(unittest.TestCase):
+    """H7/M12: install.sh DST/token guardrails and bootstrap.sh
+    entry validation, all fail-closed before any write/clone.
+    Only invalid inputs are exercised, so these are safe even
+    when the test runner is root."""
+
+    def run_script(self, script, **env):
+        e = dict(os.environ)
+        for k in ("MUSE_DOMAIN", "MUSE_PATH", "MUSE_EMAIL",
+                  "MUSE_PUBLIC_IP", "MUSE_HUB_URL", "MUSE_BRANCH",
+                  "MUSE_REPO_URL", "MUSE_SRC_DIR",
+                  "COORDINATOR_TOKEN", "COORDINATOR_OWNER_TOKEN",
+                  "CF_API_TOKEN", "CF_API_KEY", "CF_EMAIL"):
+            e.pop(k, None)
+        e.update(env)
+        return subprocess.run(["sh", script], cwd=ROOT, env=e,
+                              capture_output=True, text=True,
+                              timeout=60, stdin=subprocess.DEVNULL)
+
+    def test_install_rejects_dangerous_dst(self):
+        for dst in ("/", "", "/etc", "/usr", "/opt", "/tmp",
+                    "relative/path", "/tmp/x;rm", "/tmp/../etc/x",
+                    "/etc/muse", "/usr/local/muse", "/a b/c",
+                    "/tmp/$(id)"):
+            with tempfile.TemporaryDirectory() as td:
+                env_file = str(Path(td) / "env")
+                r = self.run_script(
+                    "deploy/install.sh", MUSE_INSTALL_DIR=dst,
+                    MUSE_ENV_FILE=env_file, MUSE_SKIP_SYSTEMD="1")
+                self.assertNotEqual(r.returncode, 0, (dst, r.stdout))
+                self.assertIn("MUSE_INSTALL_DIR", r.stderr, dst)
+                self.assertFalse(Path(env_file).exists(), dst)
+
+    def test_install_rejects_system_env_file_and_bad_tokens(self):
+        with tempfile.TemporaryDirectory() as td:
+            dst = str(Path(td) / "install")
+            for env_file in ("/etc/passwd", "/etc/shadow", "",
+                             "relative/env"):
+                r = self.run_script(
+                    "deploy/install.sh", MUSE_INSTALL_DIR=dst,
+                    MUSE_ENV_FILE=env_file, MUSE_SKIP_SYSTEMD="1")
+                self.assertNotEqual(r.returncode, 0, env_file)
+                self.assertIn("MUSE_ENV_FILE", r.stderr, env_file)
+            # token with a newline would inject extra env lines
+            env_file = str(Path(td) / "env")
+            r = self.run_script(
+                "deploy/install.sh", MUSE_INSTALL_DIR=dst,
+                MUSE_ENV_FILE=env_file, MUSE_SKIP_SYSTEMD="1",
+                COORDINATOR_TOKEN="a" * 32 + "\nEVIL=1")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("COORDINATOR_TOKEN", r.stderr)
+            self.assertFalse(Path(env_file).exists())
+            self.assertFalse(Path(dst).exists())
+
+    def test_install_rejects_bad_domain_path_hub_url(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = {"MUSE_INSTALL_DIR": str(Path(td) / "install"),
+                    "MUSE_ENV_FILE": str(Path(td) / "env"),
+                    "MUSE_SKIP_SYSTEMD": "1"}
+            for extra in ({"MUSE_DOMAIN": "hub.example.com;id"},
+                          {"MUSE_PATH": "/muse/$(id)"},
+                          {"MUSE_HUB_URL":
+                           "http://hub.example.com/muse"},
+                          {"MUSE_HUB_URL":
+                           "https://user:pass@hub.example.com"}):
+                r = self.run_script("deploy/install.sh",
+                                    **{**base, **extra})
+                self.assertNotEqual(r.returncode, 0, extra)
+                self.assertIn("入口校验未通过", r.stderr, extra)
+                self.assertFalse(
+                    (Path(td) / "install").exists(), extra)
+
+    def test_bootstrap_rejects_injection_samples(self):
+        samples = [
+            {"MUSE_DOMAIN": "hub.example.com; } evil {"},
+            {"MUSE_DOMAIN": "hub.example.com\n} evil {"},
+            {"MUSE_PATH": "/muse;}"},
+            {"MUSE_PATH": "/muse/$(id)"},
+            {"MUSE_EMAIL": "ops@example.com\n17 3 * * * root id"},
+            {"MUSE_PUBLIC_IP": "999.999.999.999"},
+            {"MUSE_PUBLIC_IP": "192.0.2.1;id"},
+            {"MUSE_BRANCH": "--upload-pack=id"},
+            {"MUSE_BRANCH": "main;id"},
+            {"MUSE_BRANCH": "../main"},
+            {"MUSE_REPO_URL": "ext::sh -c id"},
+            {"MUSE_REPO_URL": "--upload-pack=id"},
+            {"MUSE_REPO_URL": "http://hub.example.com/repo.git"},
+            {"MUSE_REPO_URL":
+             "https://user:pass@hub.example.com/repo.git"},
+            {"MUSE_SRC_DIR": "/"},
+            {"MUSE_SRC_DIR": "/etc"},
+            {"MUSE_SRC_DIR": "relative/src"},
+            {"COORDINATOR_TOKEN": "a" * 32 + "\nEVIL=1"},
+        ]
+        for extra in samples:
+            r = self.run_script("deploy/bootstrap.sh", **extra)
+            self.assertNotEqual(r.returncode, 0,
+                                (extra, r.stdout, r.stderr))
+            self.assertIn("入口校验未通过", r.stderr, extra)
+
+
 if __name__ == "__main__":
     unittest.main()

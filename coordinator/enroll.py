@@ -15,6 +15,7 @@ working alongside the enrolled one until the operator removes it
 from the environment.
 """
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -30,6 +31,11 @@ from .queue import normalize_lone_surrogates
 # hand cannot be confused. 8 chars = 40 bits, grouped XXXX-XXXX.
 CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 CODE_LEN = 8
+# One-time claim code for a preauthorization window (H1): 16
+# Crockford chars = 80 bits, grouped XXXX-XXXX-XXXX-XXXX. The
+# window alone must never mint a token -- whoever claims proves
+# possession of this code, shown once to the owner.
+CLAIM_CODE_LEN = 16
 DEFAULT_TTL_MINUTES = 30
 MAX_TTL_MINUTES = 1440
 RESERVED_WORKERS = {"owner", "all", "system"}
@@ -51,7 +57,8 @@ CREATE TABLE IF NOT EXISTS enroll_workers(
 CREATE TABLE IF NOT EXISTS enroll_preauth(
  worker TEXT PRIMARY KEY, capabilities TEXT,
  max_concurrency INTEGER NOT NULL, created_at REAL NOT NULL,
- expires_at REAL NOT NULL, claimed_at REAL, revoked_at REAL);
+ expires_at REAL NOT NULL, claimed_at REAL, revoked_at REAL,
+ claim_code_hash TEXT);
 """
 
 
@@ -59,7 +66,7 @@ def sha256_hex(text):
     return hashlib.sha256(str(text).encode()).hexdigest()
 
 
-def normalize_code(raw):
+def normalize_code(raw, length=CODE_LEN):
     """Canonical code form for hashing, or None when malformed.
 
     Accepts the grouped/lowercase spelling and the usual Crockford
@@ -69,7 +76,7 @@ def normalize_code(raw):
         return None
     code = raw.strip().upper().replace("-", "").replace(" ", "")
     code = code.replace("O", "0").replace("I", "1").replace("L", "1")
-    if len(code) != CODE_LEN or any(c not in CODE_ALPHABET for c in code):
+    if len(code) != length or any(c not in CODE_ALPHABET for c in code):
         return None
     return code
 
@@ -77,6 +84,16 @@ def normalize_code(raw):
 def generate_code():
     raw = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
     return raw[:4] + "-" + raw[4:]
+
+
+def generate_claim_code():
+    raw = "".join(secrets.choice(CODE_ALPHABET)
+                  for _ in range(CLAIM_CODE_LEN))
+    return "-".join(raw[i:i + 4] for i in range(0, CLAIM_CODE_LEN, 4))
+
+
+def normalize_claim_code(raw):
+    return normalize_code(raw, CLAIM_CODE_LEN)
 
 
 def parse_enroll_params(body):
@@ -147,6 +164,15 @@ class EnrollStore:
             self._db = sqlite3.connect(":memory:", check_same_thread=False)
         with self._lock:
             self._db.executescript(_SCHEMA)
+            # Old DBs predate the claim code: add the column in
+            # place. Rows without a hash fail closed at claim
+            # time; the owner re-preauthorizes to mint a code.
+            cols = {r[1] for r in self._db.execute(
+                "PRAGMA table_info(enroll_preauth)")}
+            if "claim_code_hash" not in cols:
+                self._db.execute(
+                    "ALTER TABLE enroll_preauth "
+                    "ADD COLUMN claim_code_hash TEXT")
             self._db.commit()
 
     def client_config(self):
@@ -267,29 +293,37 @@ class EnrollStore:
                      max_concurrency, now=None):
         """Owner pre-authorizes one claim for this worker (v0.7.49).
 
-        No code is delivered anywhere: the worker runs
-        switch-hub.py --claim inside the window and receives a
-        fresh token once; the preauth then dies. Re-preauthorizing
-        replaces any unclaimed/revoked row.
+        -> (expires_at, claim_code). The claim code is the secret
+        that proves the claim: only its hash is stored, it is
+        returned exactly once here, and claiming without it (or
+        with a wrong one) is refused even inside the window --
+        worker names are predictable, so the window alone must
+        never mint a token. Re-preauthorizing replaces any
+        unclaimed/revoked row and rotates the code.
         """
         now = time.time() if now is None else now
         expires_at = now + ttl_minutes * 60
+        claim_code = generate_claim_code()
+        code_hash = sha256_hex(normalize_claim_code(claim_code))
         caps_json = (json.dumps(capabilities, ensure_ascii=False)
                      if capabilities is not None else None)
         with self._lock:
             self._db.execute(
                 "INSERT INTO enroll_preauth(worker, capabilities, "
                 "max_concurrency, created_at, expires_at, "
-                "claimed_at, revoked_at) VALUES(?,?,?,?,?,NULL,NULL) "
+                "claimed_at, revoked_at, claim_code_hash) "
+                "VALUES(?,?,?,?,?,NULL,NULL,?) "
                 "ON CONFLICT(worker) DO UPDATE SET "
                 "capabilities=excluded.capabilities, "
                 "max_concurrency=excluded.max_concurrency, "
                 "created_at=excluded.created_at, "
                 "expires_at=excluded.expires_at, "
-                "claimed_at=NULL, revoked_at=NULL",
-                (worker, caps_json, max_concurrency, now, expires_at))
+                "claimed_at=NULL, revoked_at=NULL, "
+                "claim_code_hash=excluded.claim_code_hash",
+                (worker, caps_json, max_concurrency, now, expires_at,
+                 code_hash))
             self._db.commit()
-        return expires_at
+        return expires_at, claim_code
 
     def revoke_preauth(self, worker, now=None):
         now = time.time() if now is None else now
@@ -301,24 +335,74 @@ class EnrollStore:
             self._db.commit()
             return cur.rowcount > 0
 
-    def claim(self, worker, now=None):
-        """-> (token, spec) once inside a preauth window, else
-        (None, reason) with reason for the audit trace only."""
+    def revoke_enrolled(self, worker, now=None):
+        """Owner revokes a worker, thoroughly, in one transaction:
+        delete the enrolled token hash (token dies immediately),
+        void any pending preauthorization and supersede any unused
+        pairing codes -- otherwise an anonymous claim/redeem right
+        after revocation would mint a fresh token and resurrect
+        the worker. Env-configured tokens
+        (COORDINATOR_WORKER_TOKENS) are not here and keep working;
+        the web layer reports that separately.
+        -> {"revoked": bool, "preauth_revoked": bool,
+            "codes_revoked": int}"""
+        now = time.time() if now is None else now
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._db.execute(
+                    "DELETE FROM enroll_workers WHERE worker=?",
+                    (worker,))
+                revoked = cur.rowcount > 0
+                cur = self._db.execute(
+                    "UPDATE enroll_preauth SET revoked_at=? "
+                    "WHERE worker=? AND claimed_at IS NULL "
+                    "AND revoked_at IS NULL", (now, worker))
+                preauth_revoked = cur.rowcount > 0
+                cur = self._db.execute(
+                    "UPDATE enroll_codes SET superseded_at=? "
+                    "WHERE worker=? AND used_at IS NULL "
+                    "AND superseded_at IS NULL", (now, worker))
+                codes_revoked = cur.rowcount
+                self._db.commit()
+            except Exception:
+                self._db.rollback()
+                raise
+        return {"revoked": revoked,
+                "preauth_revoked": preauth_revoked,
+                "codes_revoked": codes_revoked}
+
+    def claim(self, worker, claim_code=None, now=None):
+        """-> (token, spec) once inside a preauth window when the
+        one-time claim code matches, else (None, reason) with
+        reason for the audit trace only. A missing/wrong code is
+        refused exactly like no window at all."""
         now = time.time() if now is None else now
         if not valid_worker_name(worker) or worker in RESERVED_WORKERS:
             return None, "invalid_worker"
+        normalized = normalize_claim_code(claim_code)
+        if normalized is None:
+            return None, "invalid_claim_code"
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 row = self._db.execute(
                     "SELECT capabilities, max_concurrency, "
-                    "expires_at, claimed_at, revoked_at FROM "
+                    "expires_at, claimed_at, revoked_at, "
+                    "claim_code_hash FROM "
                     "enroll_preauth WHERE worker=?",
                     (worker,)).fetchone()
                 if row is None:
                     self._db.rollback()
                     return None, "not_preauthorized"
-                caps_json, mc, expires_at, claimed_at, revoked_at = row
+                (caps_json, mc, expires_at, claimed_at, revoked_at,
+                 code_hash) = row
+                # Constant-time hash compare; a pre-upgrade row
+                # with no hash fails closed (re-preauthorize).
+                if not code_hash or not hmac.compare_digest(
+                        code_hash, sha256_hex(normalized)):
+                    self._db.rollback()
+                    return None, "invalid_claim_code"
                 if claimed_at is not None:
                     reason = "already_claimed"
                 elif revoked_at is not None:
@@ -451,18 +535,88 @@ SWITCH_SCRIPT_URL = ("https://raw.githubusercontent.com/jimu2000/"
 
 
 def validate_hub_url(raw):
-    """Normalize an owner-supplied hub base URL or raise ValueError."""
+    """Normalize an owner-supplied hub base URL or raise ValueError.
+
+    Strict on purpose (H6): this URL is interpolated into a shell
+    command the worker pastes, pushed to every poller via
+    client-config, and carries bearer tokens -- so https only
+    (http only for loopback/localhost), no userinfo/query/
+    fragment, host is an LDH name or an IP literal, port is a
+    real port, and the path is [A-Za-z0-9._~/-] with no "..".
+    Anything shell-shaped ($(id), spaces, --code tricks, ;) is
+    refused here, and switch_package additionally shell-quotes.
+    The returned URL is rebuilt from parsed parts (lowercased
+    scheme/host), never the raw string.
+    """
+    import ipaddress
+    import re
     from urllib.parse import urlparse
     if not isinstance(raw, str) or not raw.strip() or len(raw) > 512:
-        raise ValueError("hub_url must be an http(s) URL")
-    url = raw.strip().rstrip("/")
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc \
-            or parsed.username or parsed.password \
-            or parsed.query or parsed.fragment:
-        raise ValueError("hub_url must be an http(s) URL without "
+        raise ValueError("hub_url must be an https URL")
+    url = raw.strip()
+    # Whole-string charset first: urlparse would otherwise hide
+    # a ";params" tail or %-escapes from the path check below.
+    if not re.fullmatch(r"[A-Za-z0-9:/?#._~\[\]-]+", url) \
+            or "?" in url or "#" in url:
+        raise ValueError("hub_url must be an https URL without "
                          "credentials, query or fragment")
-    return url
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc \
+            or "@" in parsed.netloc or parsed.query \
+            or parsed.fragment:
+        raise ValueError("hub_url must be an https URL without "
+                         "credentials, query or fragment")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("hub_url must include a host")
+    host = host.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("hub_url port must be 1-65535")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("hub_url port must be 1-65535")
+    # An explicit but empty/non-numeric port ("host:", "host:8x")
+    # slips past urlparse in some shapes; check the netloc tail.
+    netloc = parsed.netloc
+    tail = netloc.rsplit("]", 1)[-1] if netloc.startswith("[") \
+        else netloc
+    if ":" in tail:
+        port_text = tail.rsplit(":", 1)[1]
+        if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+            raise ValueError("hub_url port must be 1-65535")
+    is_loopback = host == "localhost" or host.endswith(".localhost")
+    ip = None
+    if ":" in host or re.fullmatch(r"[0-9.]+", host):
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            raise ValueError("hub_url host must be a domain name "
+                             "or IP address")
+        is_loopback = is_loopback or ip.is_loopback
+        host_out = f"[{host}]" if ip.version == 6 else host
+    else:
+        if len(host) > 253 or host.endswith(".") \
+                or not re.fullmatch(
+                    r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
+                    r"(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*", host):
+            raise ValueError("hub_url host must be a domain name "
+                             "or IP address")
+        host_out = host
+    if scheme == "http" and not is_loopback:
+        raise ValueError("hub_url must be https "
+                         "(http only for loopback/localhost)")
+    path = parsed.path or ""
+    if path and (not re.fullmatch(r"[A-Za-z0-9._~/-]+", path)
+                 or ".." in path or "//" in path
+                 or any(seg.startswith("-")
+                        for seg in path.split("/"))):
+        raise ValueError("hub_url path may only contain "
+                         "letters/digits/._~/- and no '..'")
+    path = path.rstrip("/")
+    return (f"{scheme}://{host_out}"
+            + (f":{port}" if port is not None else "") + path)
 
 
 def switch_package(worker, hub_url, code=None, expires_at=None,
@@ -471,28 +625,37 @@ def switch_package(worker, hub_url, code=None, expires_at=None,
 
     Default mode="host": only the hub address changes, the
     worker's existing token is kept (no code minted, nothing to
-    redeem). mode="pairing" is the fallback for a lost/invalid
-    token and carries a single-use pairing code.
+    redeem). mode="claim" carries the one-time claim code for a
+    preauthorization window; mode="pairing" is the fallback for a
+    lost/invalid token and carries a single-use pairing code.
+    Every interpolated value in the command is shell-quoted: the
+    command runs in the worker's shell, so an unquoted hub_url /
+    worker / code would be cross-machine command injection.
     """
     import datetime
+    import shlex
+    q = lambda v: shlex.quote(str(v))
     if mode == "claim":
+        if not code:
+            raise ValueError("claim mode requires the one-time "
+                             "claim code")
         expires_iso = datetime.datetime.fromtimestamp(
             expires_at, datetime.timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ")
         command = (
-            f"curl -fsSL {SWITCH_SCRIPT_URL} -o /tmp/switch-hub.py && "
-            f"python3 /tmp/switch-hub.py --hub {hub_url} "
-            f"--claim --worker {worker}")
+            f"curl -fsSL {q(SWITCH_SCRIPT_URL)} -o /tmp/switch-hub.py && "
+            f"python3 /tmp/switch-hub.py --hub {q(hub_url)} "
+            f"--claim --claim-code {q(code)} --worker {q(worker)}")
         prompt = (
             f"【一键切换中枢·预授权领取】worker={worker}\n"
             f"新中枢地址：{hub_url}\n"
             f"主人已预授权你领取新令牌（{expires_iso} 前有效，"
-            f"单次领取，无配对码）。\n"
+            f"单次领取，一次性领取码：{code}）。\n"
             f"请执行这一条命令完成切换（自动备份旧配置→改地址→"
-            f"无码领取新令牌写本地 ~/.muse-hub/token（600）→"
+            f"带领取码领取新令牌写本地 ~/.muse-hub/token（600）→"
             f"health/whoami 自测→领取唤醒任务→群聊报到；"
             f"任一步失败自动回滚并输出四要素）：\n{command}\n"
-            f"注意：令牌不要贴进聊天/群聊；切换成功后恢复每 60 秒"
+            f"注意：令牌和领取码不要贴进聊天/群聊；切换成功后恢复每 60 秒"
             f"轮询；预授权过期/已领取把四要素回报主人重新预授权，"
             f"不要自己生成令牌。")
         return {"prompt": prompt, "command": command, "mode": mode,
@@ -503,9 +666,9 @@ def switch_package(worker, hub_url, code=None, expires_at=None,
             expires_at, datetime.timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ")
         command = (
-            f"curl -fsSL {SWITCH_SCRIPT_URL} -o /tmp/switch-hub.py && "
-            f"python3 /tmp/switch-hub.py --hub {hub_url} "
-            f"--code {code} --worker {worker}")
+            f"curl -fsSL {q(SWITCH_SCRIPT_URL)} -o /tmp/switch-hub.py && "
+            f"python3 /tmp/switch-hub.py --hub {q(hub_url)} "
+            f"--code {q(code)} --worker {q(worker)}")
         prompt = (
             f"【一键切换中枢·配对码备用】worker={worker}\n"
             f"新中枢地址：{hub_url}\n"
@@ -523,9 +686,9 @@ def switch_package(worker, hub_url, code=None, expires_at=None,
                 "expires_at": expires_at,
                 "expires_at_iso": expires_iso}
     command = (
-        f"curl -fsSL {SWITCH_SCRIPT_URL} -o /tmp/switch-hub.py && "
-        f"python3 /tmp/switch-hub.py --hub {hub_url} "
-        f"--worker {worker}")
+        f"curl -fsSL {q(SWITCH_SCRIPT_URL)} -o /tmp/switch-hub.py && "
+        f"python3 /tmp/switch-hub.py --hub {q(hub_url)} "
+        f"--worker {q(worker)}")
     prompt = (
         f"【一键切换中枢】worker={worker}\n"
         f"新中枢地址：{hub_url}\n"

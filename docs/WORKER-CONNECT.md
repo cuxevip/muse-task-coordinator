@@ -121,8 +121,12 @@ curl -s -X POST "$HUB/api/enroll" \
 
 ## 预授权领取：令牌丢了不用传码（v0.7.49）
 
-本地令牌丢失/401 时主人勾「预授权领取」生成切换包（或 `POST /api/enroll/preauthorize` 开窗口，默认 30 分钟、可到 24 小时、可撤销），worker 执行无码命令 `switch-hub.py --hub <地址> --claim --worker <名>`：窗口内一次性领取新令牌写本地 `~/.muse-hub/token`（600），自测领唤醒报到，失败回滚四要素。窗口过期/已领取/被撤销统一拒绝，请主人重新预授权。
+本地令牌丢失/401 时主人勾「预授权领取」生成切换包（或 `POST /api/enroll/preauthorize` 开窗口，默认 30 分钟、可到 24 小时、可撤销），worker 执行带一次性领取码的命令 `switch-hub.py --hub <地址> --claim-code <一次性领取码> --worker <名>`：窗口内一次性领取新令牌写本地 `~/.muse-hub/token`（600），自测领唤醒报到，失败回滚四要素。窗口过期/已领取/被撤销统一拒绝，请主人重新预授权。
 
 ## 自更新：以后换地址不用再发邮件（v0.7.48）
 
 令牌落本地 `~/.muse-hub/token`（600）后，轮询用 `scripts/poll-hub.py`：读本地 config+token，每轮先查 `GET /api/client-config`。主人在看板「一键切换」页「配置下发」改新地址（版本自动 +1），worker 轮询发现新版本就自测新地址 health/whoami、自动改本地 host，失败回滚保持旧地址。不用人再发邮件手动切换。
+
+## 换域名 / 换主地址（不用重装）
+
+换主地址直接换域名即可，令牌与数据不变：新域名 DNS 指到中枢机器 → `MUSE_DOMAIN=新域名 sudo -E sh deploy/nginx-auto.sh` 自动证书写新站点 → 看板「配置下发」填新地址，在线 worker 轮询自动跟随改 host（自测失败回滚）→ 离线成员回来后执行 `switch-hub.py --hub https://新域名/muse --worker <名字>` 只换 host（不带 `--claim`，原令牌保留）。IP 版换域名同理。

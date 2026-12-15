@@ -4,9 +4,16 @@ run a command with the task envelope on stdin, post the result back.
 
   COORDINATOR_TOKEN=... python3 worker_client.py --hub https://hub.example.com \
       --worker muse-2 --caps research,coding --command 'my-agent-runner' [--once]
-Token comes from COORDINATOR_TOKEN env (preferred; --token argv is visible
-in ps/history) -- with independent identities (v0.7) this is YOUR worker
-token from COORDINATOR_WORKER_TOKENS and --worker must be your bound name.
+Token resolution, first hit wins: --token / COORDINATOR_TOKEN env, then
+the local token file written by switch-hub.py onboarding
+(~/.muse-hub/token, mode 600; --token-file to override). Hub URL and
+worker name likewise default from ~/.muse-hub/config.json (--config to
+override), so after the one-command preauthorization claim
+(switch-hub.py --claim) this client runs with no env setup at all:
+  worker_client.py --caps research,coding --command 'my-agent-runner'
+--token argv is visible in ps/history; prefer env or the token file.
+With independent identities (v0.7) this is YOUR worker token and
+--worker must be your bound name.
 Hub must be https (http only for loopback / --allow-http);
 redirects are refused so the token never leaks to another host.
 --caps declares capabilities; only tasks whose required_capabilities are
@@ -21,8 +28,10 @@ past its reset) instead of being kept fresh forever; re-check usage
 and restart with a fresh value to update it as it burns down. The
 hub dispatches to high-quota (>=50%) collaborators first,
 low/unknown workers yield tasks a fresh high-quota worker can take,
-and an exhausted (0%) worker claims nothing non-urgent, so free
-quota is spent before anyone's paid quota.
+and an exhausted (0%) worker is lowest priority, yielding to any
+eligible non-exhausted worker -- but quota is priority order only,
+never starvation: yielding is capped at a 60s window and an
+exhausted worker with no eligible candidate claims at once.
 Exit code 0 alone does NOT attest acceptance: acceptance_passed is sent
 only when the command's JSON output declares it, or the operator passes
 --attest-acceptance asserting the command itself verifies the criteria.
@@ -689,16 +698,58 @@ def run_once(hub, token, worker, command, capabilities=None,
             reason += f"; sanitized failure submission failed ({e})"
     raise ResultSubmissionError(reason)
 
+
+def load_local_hub_config(config_path=None, token_file=None):
+    """Defaults from switch-hub.py onboarding (~/.muse-hub/).
+
+    Returns {"hub", "worker", "token"} with "" for anything missing.
+    config.json carries hub_url/worker/token_file; the token itself
+    lives in the 600 token file and is never printed here.
+    """
+    config_path = os.path.expanduser(
+        config_path or "~/.muse-hub/config.json")
+    cfg = {}
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            cfg = data
+    except (OSError, ValueError):
+        pass
+    token_path = os.path.expanduser(
+        token_file or cfg.get("token_file") or "~/.muse-hub/token")
+    token = ""
+    try:
+        with open(token_path, encoding="utf-8") as f:
+            token = f.read().strip()
+    except OSError:
+        pass
+    return {"hub": (cfg.get("hub_url") or "").rstrip("/"),
+            "worker": cfg.get("worker") or "",
+            "token": token}
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--hub", required=True)
+    ap.add_argument("--hub", default="",
+                    help="hub base URL; default from ~/.muse-hub/config.json "
+                         "(written by switch-hub.py onboarding)")
+    ap.add_argument("--config", default="",
+                    help="local hub config path "
+                         "(default ~/.muse-hub/config.json)")
+    ap.add_argument("--token-file", default="",
+                    help="local token file path "
+                         "(default ~/.muse-hub/token, mode 600)")
     ap.add_argument("--token", default=os.environ.get("COORDINATOR_TOKEN", ""),
                     help="bearer token; prefer COORDINATOR_TOKEN env var "
+                         "or the local token file "
                          "(argv is visible in ps/history)")
     ap.add_argument("--allow-http", action="store_true",
                     help="allow plaintext http hub (token sent unencrypted; "
                          "trusted LAN only)")
-    ap.add_argument("--worker", default="muse-worker")
+    ap.add_argument("--worker", default="",
+                    help="worker name; default from local hub config, "
+                         "else muse-worker")
     ap.add_argument("--caps", default="",
                     help="capability labels, comma separated, e.g. research,coding")
     ap.add_argument("--tools", default="",
@@ -725,6 +776,13 @@ def main():
                          "acceptance_passed=true")
     ap.add_argument("--once", action="store_true"); ap.add_argument("--interval", type=float, default=5)
     a = ap.parse_args()
+    local = load_local_hub_config(a.config or None, a.token_file or None)
+    a.hub = (a.hub or local["hub"]).rstrip("/")
+    a.worker = a.worker or local["worker"] or "muse-worker"
+    a.token = a.token or local["token"]
+    if not a.hub:
+        ap.error("--hub is required (no hub_url in local config; "
+                 "run switch-hub.py onboarding first or pass --hub)")
     try:
         check_hub_url(a.hub, a.allow_http)
     except ValueError as e:

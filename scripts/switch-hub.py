@@ -3,15 +3,25 @@
 
   python3 switch-hub.py --hub https://hub.example.com/muse \
       --worker muse-2 [--code XXXX-XXXX]
+  python3 switch-hub.py --hub https://hub.example.com/muse \
+      --worker muse-2 --claim --claim-code XXXX-XXXX
 
 Default is host-only: the existing token is kept as-is and only
-the hub address changes. Steps: back up -> point config at the
-new hub -> health + whoami with the existing token -> update the
-credential host binding (token unchanged) -> claim wake task ->
-group-chat report. A pairing code (--code) is only a fallback
-for a lost/invalid token (whoami 401): then it is redeemed for
-a fresh token. Any failure rolls back and prints the
-four-element report; exit code 1.
+the hub address changes. Steps: back up -> health + whoami probe
+against the new hub (config untouched until the probe passes) ->
+write config/credentials/token -> claim wake task -> group-chat
+report. A pairing code (--code) is only a fallback for a
+lost/invalid token (whoami 401): then it is redeemed for a fresh
+token. --claim redeems an owner preauthorization and requires the
+claim code from the owner's command (--claim-code); without it the
+script refuses before sending anything. Any failure rolls back
+and prints the four-element report; exit code 1.
+
+Security: the hub URL is strictly validated (https only, http
+only for loopback/localhost, no userinfo/query/fragment, LDH or
+IP host, whitelisted path segments) and every request uses an
+opener that never follows redirects and never uses proxy env, so
+the bearer token cannot be bounced to a second hop.
 
 Paths are parameters: --config (default ~/.muse-hub/config.json),
 --credentials (default ~/.muse-hub/credentials.json) and
@@ -22,8 +32,10 @@ hub moves then only change the host.
 """
 import argparse
 import datetime
+import ipaddress
 import json
 import os
+import re
 import shutil
 import sys
 import urllib.error
@@ -32,6 +44,95 @@ from urllib.parse import urlparse
 
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+
+_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
+                       r"[A-Za-z0-9])?$")
+_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._~-]+$")
+
+
+def check_hub_url(hub):
+    """Validate a hub base URL; return it normalized (no trailing
+    slash) or raise ValueError with a human-readable reason.
+
+    Only https (http solely for loopback/localhost), no userinfo,
+    query or fragment, host must be an LDH hostname or an IP
+    literal, path segments whitelisted. This is the single gate
+    every token-bearing request goes through: a compromised or
+    mistyped address must not harvest worker tokens.
+    """
+    if not isinstance(hub, str) or not hub or len(hub) > 512:
+        raise ValueError("hub 地址为空或过长")
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in hub):
+        raise ValueError("hub 地址含空白/控制字符")
+    if "?" in hub or "#" in hub:
+        raise ValueError("hub 地址不许带 query/fragment")
+    parsed = urlparse(hub)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("hub 地址只许 https（http 仅限本机回环）")
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        raise ValueError("hub 地址不许带 userinfo（user:pass@）")
+    host = parsed.hostname
+    if not host or "%" in host:
+        raise ValueError("hub 地址缺少合法 host")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("hub 地址端口非法")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("hub 地址端口超出 1-65535")
+    loopback = False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        loopback = ip.is_loopback
+        host_part = f"[{host}]" if ip.version == 6 else host
+    else:
+        name = host[:-1] if host.endswith(".") else host
+        labels = name.split(".")
+        if len(name) > 253 or not all(
+                _LABEL_RE.match(label) for label in labels):
+            raise ValueError("hub host 不是合法 LDH 域名（国际域名"
+                             "请用 punycode）")
+        if all(label.isdigit() for label in labels):
+            raise ValueError("hub host 是非法 IP 形式")
+        loopback = name.lower() == "localhost"
+        host_part = host
+    if parsed.scheme == "http" and not loopback:
+        raise ValueError("公网 hub 只许 https（http 仅限 "
+                         "loopback/localhost）")
+    netloc = host_part + (f":{port}" if port is not None else "")
+    if parsed.netloc.lower() != netloc.lower():
+        raise ValueError("hub 地址 authority 部分非法")
+    path = parsed.path.rstrip("/")
+    if path:
+        if not path.startswith("/") or "//" in path:
+            raise ValueError("hub 路径非法")
+        for segment in path[1:].split("/"):
+            if segment in (".", "..") \
+                    or not _SEGMENT_RE.match(segment):
+                raise ValueError("hub 路径含非法字符段")
+    return f"{parsed.scheme}://{netloc}{path}"
+
+
+class _RedirectRefused(Exception):
+    def __init__(self, code):
+        super().__init__(f"HTTP {code} redirect refused")
+        self.code = code
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # urllib would resend Authorization to the redirect target;
+    # refuse every 3xx instead of following it with the token.
+    def redirect_request(self, req, fp, code, msg, headers,
+                         newurl):
+        raise _RedirectRefused(code)
+
+
+# No proxy env either: a stray http_proxy must not see the token.
+_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirect())
 
 
 class StepFailure(Exception):
@@ -45,7 +146,18 @@ class StepFailure(Exception):
 
 
 def http(hub, method, path, token=None, body=None, timeout=15):
-    """-> (status, parsed_json_or_text). Never raises for HTTP errors."""
+    """-> (status, parsed_json_or_text). Never raises for HTTP errors.
+
+    The hub URL is re-validated here so no caller can send the
+    token to an unchecked address; redirects are refused (3xx is
+    returned as the status, never followed)."""
+    try:
+        hub = check_hub_url(hub)
+    except ValueError as e:
+        raise StepFailure(
+            "hub-url", "中枢地址校验未通过，拒绝发送任何请求",
+            str(e), f"hub={hub!r}",
+            "用主人一键切换包里的地址原样重试")
     origin = "{0.scheme}://{0.netloc}".format(urlparse(hub))
     headers = {"Origin": origin, "User-Agent": UA}
     data = None
@@ -57,9 +169,11 @@ def http(hub, method, path, token=None, body=None, timeout=15):
     req = urllib.request.Request(hub + path, data=data, method=method,
                                  headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read()
             status = resp.status
+    except _RedirectRefused as e:
+        return e.code, "重定向被拒绝（不跟随，避免令牌外送第二跳）"
     except urllib.error.HTTPError as e:
         raw = e.read()
         status = e.code
@@ -154,7 +268,12 @@ def main(argv=None):
                          "existing token is lost/invalid)")
     ap.add_argument("--claim", action="store_true",
                     help="claim a fresh token inside an owner "
-                         "preauthorization window (no code)")
+                         "preauthorization window (requires "
+                         "--claim-code from the owner's command)")
+    ap.add_argument("--claim-code", default="",
+                    help="one-time claim code embedded in the "
+                         "owner's preauthorization command; "
+                         "implies --claim")
     ap.add_argument("--worker", required=True, help="worker name")
     ap.add_argument("--config",
                     default=os.path.expanduser("~/.muse-hub/config.json"))
@@ -168,14 +287,25 @@ def main(argv=None):
     ap.add_argument("--poll-seconds", type=int, default=60)
     ap.add_argument("--timeout", type=float, default=15)
     args = ap.parse_args(argv)
-    hub = args.hub.rstrip("/")
-    parsed = urlparse(hub)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        print("现象：--hub 不是 http(s) 地址")
-        print("根因：参数错误")
-        print(f"证据：hub={hub!r}")
+    if args.claim_code:
+        args.claim = True
+    try:
+        hub = check_hub_url(args.hub.rstrip("/"))
+    except ValueError as e:
+        print("现象：--hub 地址校验未通过，拒绝切换")
+        print(f"根因：{e}")
+        print(f"证据：hub={args.hub!r}")
         print("下一步：用主人一键切换包里的地址原样重试")
         return 1
+    if args.claim and not args.claim_code:
+        print("现象：--claim 缺少领取码，未发送任何请求")
+        print("根因：预授权领取必须带主人命令里内嵌的领取码"
+              "（--claim-code），无码领取已被关闭")
+        print("证据：未提供 --claim-code")
+        print("下一步：把主人给的那条完整命令原样执行（含 "
+              "--claim-code）；没有领取码请主人重新预授权生成命令")
+        return 1
+    parsed = urlparse(hub)
     config_path = os.path.expanduser(args.config)
     cred_path = os.path.expanduser(args.credentials)
     token_path = os.path.expanduser(args.token_file)
@@ -199,16 +329,9 @@ def main(argv=None):
                  or os.environ.get("COORDINATOR_TOKEN") or "")
         if not isinstance(token, str):
             token = ""
-        new_config = dict(old_config)
-        new_config.update({
-            "hub_url": hub, "worker": args.worker,
-            "poll_seconds": args.poll_seconds,
-            "token_file": token_path,
-            "switched_at": datetime.datetime.now(
-                datetime.timezone.utc).isoformat()})
-        atomic_write_json(config_path, new_config)
-        print(f"[2/7] 配置已指向新中枢 {hub}（只换 host，令牌原样保留），"
-              f"轮询间隔 {args.poll_seconds}s（{config_path}）")
+        # Probe first, write later (M18): until health + identity
+        # pass, the local config still points at the old hub, so a
+        # bad new address never strands the poller.
         status, body = http(hub, "GET", "/health",
                             timeout=args.timeout)
         if status != 200 or not (isinstance(body, dict)
@@ -218,29 +341,33 @@ def main(argv=None):
                 "中枢进程或反代路径未就绪",
                 f"GET /health -> HTTP {status}: {str(body)[:200]}",
                 "等主人确认中枢装好后再试")
-        print("[3/7] health 自测通过")
+        print("[2/7] health 自测通过（尚未改本地配置）")
         who_status, who = (None, {})
         if token and not args.claim:
             who_status, who = http(hub, "GET", "/api/whoami",
                                    token=token, timeout=args.timeout)
         if who_status == 200 and isinstance(who, dict) \
                 and who.get("name") == args.worker:
-            print(f"[4/7] whoami 通过，原令牌有效，身份 {args.worker}，"
+            print(f"[3/7] whoami 通过，原令牌有效，身份 {args.worker}，"
                   "不兑换新令牌")
         elif args.claim:
-            # Preauthorized claim: no code delivered anywhere; the
-            # owner opened a one-time window for this worker name.
+            # Preauthorized claim: the claim code from the owner's
+            # command is the secret that proves this worker is the
+            # intended recipient of the fresh token.
             status, body = http(hub, "POST", "/api/enroll/claim",
-                                body={"worker": args.worker},
+                                body={"worker": args.worker,
+                                      "claim_code": args.claim_code},
                                 timeout=args.timeout)
             if status != 200 or not isinstance(body, dict) \
                     or not body.get("token"):
                 raise StepFailure(
                     "claim", "预授权领取失败",
-                    "预授权窗口未开/已过期/已领取/被撤销",
+                    "预授权窗口未开/已过期/已领取/被撤销，"
+                    "或领取码不对",
                     f"POST /api/enroll/claim -> HTTP {status}: "
                     f"{str(body)[:200]}",
-                    "请主人重新预授权后再执行；不要自己生成令牌")
+                    "请主人重新预授权生成带领取码的命令后再执行；"
+                    "不要自己生成令牌")
             redeemed = True
             token = body["token"]
             who_status, who = http(hub, "GET", "/api/whoami",
@@ -252,7 +379,7 @@ def main(argv=None):
                     "令牌绑定的 worker 与预期不一致",
                     f"GET /api/whoami -> HTTP {who_status}",
                     "停下找主人核对 worker 名")
-            print(f"[4/7] 预授权领取成功，身份 {args.worker}")
+            print(f"[3/7] 预授权领取成功，身份 {args.worker}")
         elif args.code:
             # Fallback only: token lost/invalid -> redeem pairing code.
             status, body = http(hub, "POST", "/api/enroll", body={
@@ -277,7 +404,7 @@ def main(argv=None):
                     "令牌绑定的 worker 与预期不一致",
                     f"GET /api/whoami -> HTTP {who_status}",
                     "停下找主人核对 worker 名")
-            print(f"[4/7] 原令牌不可用，已用配对码备用入驻，"
+            print(f"[3/7] 原令牌不可用，已用配对码备用入驻，"
                   f"身份 {args.worker}")
         else:
             raise StepFailure(
@@ -287,6 +414,15 @@ def main(argv=None):
                 f"GET /api/whoami -> HTTP {who_status}",
                 "请主人生成配对码备用包（带 --code）再执行；"
                 "不要自己生成令牌")
+        # Probe passed: only now point local files at the new hub.
+        new_config = dict(old_config)
+        new_config.update({
+            "hub_url": hub, "worker": args.worker,
+            "poll_seconds": args.poll_seconds,
+            "token_file": token_path,
+            "switched_at": datetime.datetime.now(
+                datetime.timezone.utc).isoformat()})
+        atomic_write_json(config_path, new_config)
         new_creds = dict(old_creds)
         new_creds.update({
             "hub_url": hub, "host": parsed.netloc,
@@ -297,6 +433,8 @@ def main(argv=None):
             new_creds["enrolled_at"] = new_creds["switched_at"]
         atomic_write_json(cred_path, new_creds)
         atomic_write_text(token_path, token + "\n")
+        print(f"[4/7] 配置已指向新中枢 {hub}（只换 host，"
+              f"轮询间隔 {args.poll_seconds}s，{config_path}）")
         print(f"[5/7] 令牌已落本地文件 {token_path}（600，轮询读本地、"
               f"不再依赖安全库；以后只换 host）；凭据已更新 host 绑定 "
               f"{parsed.netloc}（600，"

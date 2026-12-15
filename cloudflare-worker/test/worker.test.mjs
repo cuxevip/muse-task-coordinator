@@ -3668,12 +3668,15 @@ test("quota yield window: 60s from first yield, then low/unknown may claim",
     assert.equal((await claim(h, "unknown")).status, 200);
     assert.equal(store.get("tasks")[0].quota_yield_since, 0);
 
-    // exhausted still claims nothing non-urgent after the
-    // window, and its attempt does not restamp the task
-    ({ store, h } = scenario(3600, "empty", 0));
+    // exhausted is lowest priority, not starved: yields
+    // inside the window (stamp kept), claims once it passes
+    ({ store, h } = scenario(59, "empty", 0));
     assert.equal((await claim(h, "empty")).status, 204);
     assert.equal(store.get("tasks")[0].quota_yield_since,
-      fakeSec() - 3600);
+      fakeSec() - 59);
+    ({ store, h } = scenario(3600, "empty", 0));
+    assert.equal((await claim(h, "empty")).status, 200);
+    assert.equal(store.get("tasks")[0].quota_yield_since, 0);
 
     // urgent bypasses yielding entirely, window or not
     ({ store, h } = scenario(0, "low", 10, { priority: 900 }));
@@ -7147,15 +7150,19 @@ test("rate limit buckets isolate role and bound name", async () => {
   const W2 = "worker2-token-0123456789abcdef012";
   const h = hub({ COORDINATOR_OWNER_TOKEN: OWNER,
     COORDINATOR_WORKER_TOKENS: JSON.stringify(
-      { owner: W1, unauth: W2 }) });
+      // "owner" itself is a reserved name now (H4); "shared"
+      // exercises the same role/name bucket collision.
+      { shared: W1, unauth: W2 }) });
   const nowMs = Date.now();
   const full = Array.from({ length: 1200 }, () => nowMs);
   // owner principal bucket and unauthenticated bucket exhausted
   h._rate.set("principal|owner|", [...full]);
   h._rate.set("owner||", [...full]);
+  h._rate.set("principal|shared|", [...full]);
+  h._rate.set("shared||", [...full]);
   h._rate.set("principal|unauth|", [...full]);
   h._rate.set("unauth||", [...full]);
-  // workers named owner/unauth keep their own quota
+  // workers named shared/unauth keep their own quota
   assert.equal((await post(h, "/api/workers", {},
     { authorization: `Bearer ${W1}` })).status, 201);
   assert.equal((await post(h, "/api/workers", {},

@@ -4,17 +4,28 @@
 Reads ~/.muse-hub/config.json + ~/.muse-hub/token (600, local
 file, no credential vault). Every round: GET /api/client-config;
 when the hub pushes a newer version / new hub_url, the poller
-self-tests the new address (health + whoami with the local
-token), rewrites the local config host, and rolls back on
-failure. Then it polls inbox + claim and prints what arrived.
-Future hub moves need no email and no manual switch: the owner
-pushes the new address from the board and pollers follow.
+validates the new address first (https only, http only for
+loopback/localhost, no userinfo/query/fragment, LDH or IP host,
+whitelisted path), then self-tests it (health + whoami with the
+local token), rewrites the local config host, and keeps the old
+address on any failure. Then it polls inbox + claim and prints
+what arrived. Future hub moves need no email and no manual
+switch: the owner pushes the new address from the board and
+pollers follow.
+
+Security: every request uses an opener that never follows
+redirects and never uses proxy env, and the hub URL (local or
+pushed) is validated before the token is sent anywhere, so a
+compromised old hub cannot repoint pollers at a fake hub or
+harvest their tokens via a 302.
 
   python3 poll-hub.py [--once] [--config PATH] [--token-file PATH]
 """
 import argparse
+import ipaddress
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -24,8 +35,99 @@ from urllib.parse import urlparse
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
+_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
+                       r"[A-Za-z0-9])?$")
+_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._~-]+$")
+
+
+def check_hub_url(hub):
+    """Validate a hub base URL; return it normalized (no trailing
+    slash) or raise ValueError. Same rules as switch-hub.py:
+    https only (http solely for loopback/localhost), no userinfo,
+    query or fragment, LDH or IP host, whitelisted path."""
+    if not isinstance(hub, str) or not hub or len(hub) > 512:
+        raise ValueError("hub 地址为空或过长")
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in hub):
+        raise ValueError("hub 地址含空白/控制字符")
+    if "?" in hub or "#" in hub:
+        raise ValueError("hub 地址不许带 query/fragment")
+    parsed = urlparse(hub)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("hub 地址只许 https（http 仅限本机回环）")
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        raise ValueError("hub 地址不许带 userinfo（user:pass@）")
+    host = parsed.hostname
+    if not host or "%" in host:
+        raise ValueError("hub 地址缺少合法 host")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("hub 地址端口非法")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("hub 地址端口超出 1-65535")
+    loopback = False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        loopback = ip.is_loopback
+        host_part = f"[{host}]" if ip.version == 6 else host
+    else:
+        name = host[:-1] if host.endswith(".") else host
+        labels = name.split(".")
+        if len(name) > 253 or not all(
+                _LABEL_RE.match(label) for label in labels):
+            raise ValueError("hub host 不是合法 LDH 域名（国际域名"
+                             "请用 punycode）")
+        if all(label.isdigit() for label in labels):
+            raise ValueError("hub host 是非法 IP 形式")
+        loopback = name.lower() == "localhost"
+        host_part = host
+    if parsed.scheme == "http" and not loopback:
+        raise ValueError("公网 hub 只许 https（http 仅限 "
+                         "loopback/localhost）")
+    netloc = host_part + (f":{port}" if port is not None else "")
+    if parsed.netloc.lower() != netloc.lower():
+        raise ValueError("hub 地址 authority 部分非法")
+    path = parsed.path.rstrip("/")
+    if path:
+        if not path.startswith("/") or "//" in path:
+            raise ValueError("hub 路径非法")
+        for segment in path[1:].split("/"):
+            if segment in (".", "..") \
+                    or not _SEGMENT_RE.match(segment):
+                raise ValueError("hub 路径含非法字符段")
+    return f"{parsed.scheme}://{netloc}{path}"
+
+
+class _RedirectRefused(Exception):
+    def __init__(self, code):
+        super().__init__(f"HTTP {code} redirect refused")
+        self.code = code
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # urllib would resend Authorization to the redirect target;
+    # refuse every 3xx instead of following it with the token.
+    def redirect_request(self, req, fp, code, msg, headers,
+                         newurl):
+        raise _RedirectRefused(code)
+
+
+# No proxy env either: a stray http_proxy must not see the token.
+_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirect())
+
 
 def http(hub, method, path, token=None, body=None, timeout=15):
+    """-> (status_or_None, parsed_json_or_text). The hub URL is
+    validated before anything is sent; redirects are refused and
+    reported as their 3xx status, never followed."""
+    try:
+        hub = check_hub_url(hub)
+    except ValueError as e:
+        return None, f"hub 地址校验未通过，拒绝发送：{e}"
     origin = "{0.scheme}://{0.netloc}".format(urlparse(hub))
     headers = {"Origin": origin, "User-Agent": UA}
     data = None
@@ -37,8 +139,10 @@ def http(hub, method, path, token=None, body=None, timeout=15):
     req = urllib.request.Request(hub + path, data=data, method=method,
                                  headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:
             raw, status = resp.read(), resp.status
+    except _RedirectRefused as e:
+        return e.code, "重定向被拒绝（不跟随，避免令牌外送第二跳）"
     except urllib.error.HTTPError as e:
         raw, status = e.read(), e.code
     except Exception as e:
@@ -74,20 +178,47 @@ def write_json600(path, obj):
     os.chmod(path, 0o600)
 
 
+def _clean_poll_seconds(value, default=60):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value if 10 <= value <= 3600 else default
+
+
 def self_update(config, config_path, token):
     """Apply hub-pushed config; return (config, note)."""
-    hub = (config.get("hub_url") or "").rstrip("/")
-    if not hub or not token:
+    raw_hub = config.get("hub_url") or ""
+    try:
+        hub = check_hub_url(raw_hub.rstrip("/")
+                              if isinstance(raw_hub, str) else "")
+    except ValueError as e:
+        return config, (f"本地 hub 地址校验未通过（{e}），"
+                        "拒绝带令牌请求，保持旧配置")
+    if not token:
         return config, "本地配置/令牌缺失，跳过自更新"
     status, pushed = http(hub, "GET", "/api/client-config",
                           token=token)
     if status != 200 or not isinstance(pushed, dict):
         return config, f"配置下发读取失败 HTTP {status}，保持旧配置"
     version = pushed.get("version") or 0
-    new_hub = (pushed.get("hub_url") or "").rstrip("/")
-    if version <= (config.get("config_version") or 0) or not new_hub:
+    if isinstance(version, bool) or not isinstance(version, int):
+        return config, "下发配置 version 非法，保持旧配置"
+    current_version = config.get("config_version") or 0
+    if isinstance(current_version, bool) \
+            or not isinstance(current_version, int):
+        current_version = 0
+    raw_new = pushed.get("hub_url") or ""
+    if version <= current_version or not raw_new:
         return config, f"配置已最新 v{version}"
-    if new_hub == hub and pushed.get("poll_seconds") == \
+    # Validate the pushed address BEFORE probing it: an unchecked
+    # new_hub must never receive the token, not even for whoami.
+    try:
+        new_hub = check_hub_url(
+            raw_new.rstrip("/") if isinstance(raw_new, str) else "")
+    except ValueError as e:
+        return config, (f"下发新地址校验未通过（{e}），未探活、"
+                        f"未发送令牌，保持旧地址 {hub}")
+    poll_seconds = _clean_poll_seconds(pushed.get("poll_seconds"))
+    if new_hub == hub and poll_seconds == \
             config.get("poll_seconds"):
         config = dict(config, config_version=version)
         write_json600(config_path, config)
@@ -102,7 +233,7 @@ def self_update(config, config_path, token):
                         f"（health {hs}/whoami {ws}），回滚保持 {hub}")
     old = dict(config)
     config = dict(config, hub_url=new_hub, config_version=version,
-                  poll_seconds=pushed.get("poll_seconds") or 60)
+                  poll_seconds=poll_seconds)
     try:
         write_json600(config_path, config)
     except OSError as e:
@@ -156,7 +287,8 @@ def main(argv=None):
         config = poll_once(config, config_path, token)
         if args.once:
             return 0
-        time.sleep(max(10, int(config.get("poll_seconds") or 60)))
+        time.sleep(max(10, _clean_poll_seconds(
+            config.get("poll_seconds"))))
 
 
 if __name__ == "__main__":

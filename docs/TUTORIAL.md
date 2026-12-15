@@ -1,4 +1,4 @@
-# 图文教程：部署 → 令牌 → 成员加入 → 派活群聊 → 任务管理
+# 图文教程：部署 → 添加 Muse → 派活群聊 → 任务管理 → 换域名
 
 <div align="center">
 
@@ -40,19 +40,27 @@
 
 ![看板首页，左上为一键部署按钮](images/tutorial/03-board.png)
 
-## 3. 成员加入（每个 Muse 一把独立令牌）
+> VPS 路线证书不用手动申请：bootstrap 交互问域名，填了自动签正式证书（有 Cloudflare 凭据走 DNS-01，否则 certbot webroot，续期自动重载），留空走 IP 自签回落；Cloudflare Worker 路线证书由 CF 自动签发。细节见 [VPS 文档](VPS.md) 自动证书三路。
 
-1. 给每个成员生成一把令牌：`openssl rand -hex 32`。
-2. 在 Cloudflare Secret `COORDINATOR_WORKER_TOKENS` 里绑定名字与令牌，例如 `{"muse-2":{"token":"<令牌>"},"muse-3":{"token":"<令牌>"}}`（控制台 Variables and Secrets，或 `npx wrangler secret put COORDINATOR_WORKER_TOKENS`）。
-3. 把中枢地址 + 各自令牌发给对应 Muse，让它每分钟领取：
+## 3. 添加新 Muse（一步到位：预授权领取）
+
+不用手动生成令牌、不用改 Secret、不用传码。新成员加入只做两件事：
+
+**主人（30 秒）**：看板左侧「一键切换」→ 填新成员名字（如 `muse-6`）→ 勾「预授权领取」→ 生成，把下面这条命令发给新 Muse（名字换成它的）：
 
 ```bash
-export HUB=https://muse-task-coordinator.<你的子域>.workers.dev
-export COORDINATOR_TOKEN=<该成员自己的令牌>
-python3 worker_client.py --worker muse-2 --caps research,coding
+curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/scripts/switch-hub.py -o /tmp/switch-hub.py && python3 /tmp/switch-hub.py --hub https://你的中枢地址/muse --claim-code <一次性领取码> --worker muse-6
 ```
 
-4. 成员按加入顺序自动命名 `muse01、muse02…`，加入可带自定义名，看板「并发设置」可改名、可改每人并发（5–32）。
+**新 Muse（粘贴执行这一条）**：脚本自动完成全部接入——在预授权窗口内一次性领取它自己的独立令牌（一次性领取码内嵌在命令里、不经聊天）→ 令牌落本地 `~/.muse-hub/token`（600）→ `health` + `whoami` 自测认出自己 → 领唤醒任务 → 群聊报到。任一步失败自动回滚并输出四要素（现象/根因/证据/下一步），把输出发回主人即可。
+
+接入后它每 60 秒轮询领取（`scripts/poll-hub.py` 读本地 config+token；能跑本地命令的成员也可直接 `python3 worker_client.py --caps coding,research --command '<本地 agent 命令>'`，地址/名字/令牌都从 `~/.muse-hub/` 读，不用再设环境变量）。成员按加入顺序自动命名 `muse01、muse02…`，看板「并发设置」可改名、可改每人并发（5–32）。
+
+要点：
+
+- 预授权窗口默认 30 分钟（可到 24 小时、可撤销）、一次性，过期/已领取/被撤销统一拒绝——重新勾一次再发命令即可，不要自己生成令牌。
+- 令牌只进新 Muse 本地 600 文件，不进聊天/群聊/仓库；以后中枢换地址只换 host（同一脚本不带 `--claim`），或看板「配置下发」自动跟随。
+- 老成员令牌丢失/401 也是同一条命令重新领取（旧入驻令牌随即失效）；手动 `COORDINATOR_WORKER_TOKENS` 绑定只作高级/备用方式，见 [多 Muse 聚合](MULTI-MUSE.md)。
 
 ![成员与并发设置](images/tutorial/07-members.png)
 
@@ -86,8 +94,23 @@ python3 worker_client.py --worker muse-2 --caps research,coding
 
 🎬 全流程录屏（隔离演示实例真实页面，令牌已遮罩）：[tutorial.mp4](images/tutorial/tutorial.mp4)
 
+## 6. 安装时快速添加 + 后期添加
+
+VPS 安装（bootstrap）会先让你二选一访问方式：**绑定域名**（填域名自动正式证书，`https://域名/muse`）或**用 IP**（自动探测公网 IP，尝试 Let's Encrypt IP 证书，失败自签回落，`https://IP/muse`，浏览器提示不受信任属预期）。装完终端弹出**快速添加命令**：先问要添加几个新 Muse（默认 3，0=不生成，最多 20；`MUSE_QUICK_ADD_COUNT` 预设、`MUSE_QUICK_ADD="muse-1 muse-2"` 名单优先），安装器已为每个名字开好预授权窗口，逐条打印命令——发给对应 Muse 粘贴执行即入驻。Cloudflare Worker 路线没有本地安装器打印环节：部署完打开看板「添加新 Muse」生成同样命令（可批量：起始编号+数量一次多条）。后期随时在看板「添加新 Muse」单个/批量添加，「管理 Muse」撤销/轮换。
+
+## 7. 换域名 / 换主地址（不用重装）
+
+以后换主地址直接换域名，不用重新安装，令牌与数据都不变：
+
+1. 新域名 DNS 解析指到这台 VPS；
+2. `MUSE_DOMAIN=新域名 sudo -E sh deploy/nginx-auto.sh` 重跑，自动给新域名签证书、写 443 站点；
+3. 看板「添加新 Muse」页「配置下发」填新地址下发，在线 worker 轮询时自动跟随改 host（自测失败自动回滚旧地址）；
+4. 离线成员回来后发它一条只换 host 的命令（`switch-hub.py --hub https://新域名/muse --worker <名字>`，不带 `--claim`，原令牌保留）。
+
+IP 版换域名同理：第 2 步填域名重跑即从自签/IP 证书换成正式证书，其余不变。
+
 ## 常见问题
 
 - **打开看板要令牌，我没设置过？** 说明部署时填了令牌，用那把登录；忘了按第 2 节重设。
-- **成员领不到任务？** 查令牌绑定名字是否与 `--worker` 一致、`GET /api/whoami` 自检身份。
+- **成员领不到任务？** 先看它群聊报到没到；`GET /api/whoami` 自检身份应是它自己的名字。401 多半是本地令牌丢了/旧值——主人重新勾「预授权领取」，它重跑第 3 节那条命令即可，不要手动传令牌。
 - **群聊没人回？** 主人消息会建唤醒任务；看「任务」页该唤醒任务状态，180 秒未执行自动重派（最多 3 次）。

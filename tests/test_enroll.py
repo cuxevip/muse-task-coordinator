@@ -279,38 +279,65 @@ class TestPreauthClaim(unittest.TestCase):
             "POST", "/api/enroll/preauthorize",
             {"worker": "muse-2", "ttl_minutes": 1440}, OWNER)
         self.assertEqual(status, 201, body)
-        status, out, _ = hub.call("GET", "/api/enroll/status", tok=OWNER)
+        claim_code = body["claim_code"]
+        self.assertRegex(
+            claim_code,
+            r"^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$")
+        status, out, raw = hub.call("GET", "/api/enroll/status",
+                                    tok=OWNER)
         self.assertEqual(out["preauth"][0]["state"], "pending")
-        # claim once, token works, second claim refused
-        status, body, _ = hub.call("POST", "/api/enroll/claim",
-                                   {"worker": "muse-2"})
+        self.assertNotIn(claim_code, raw)  # hash only, never re-shown
+        # old codeless claim and a wrong code: same generic 403
+        for payload in ({"worker": "muse-2"},
+                        {"worker": "muse-2",
+                         "claim_code": "AAAA-AAAA-AAAA-AAAA"}):
+            status, out, _ = hub.call("POST", "/api/enroll/claim",
+                                      payload)
+            self.assertEqual(status, 403)
+            self.assertEqual(out, {"error": "invalid or expired "
+                                            "preauthorization claim"})
+        # claim once with the code, token works, second refused
+        status, body, _ = hub.call(
+            "POST", "/api/enroll/claim",
+            {"worker": "muse-2", "claim_code": claim_code})
         self.assertEqual(status, 200, body)
         token = body["token"]
         self.assertGreaterEqual(len(token), 32)
         status, me, _ = hub.call("GET", "/api/whoami", tok=token)
         self.assertEqual((status, me["name"]), (200, "muse-2"))
-        self.assertEqual(hub.call("POST", "/api/enroll/claim",
-                                  {"worker": "muse-2"})[0], 403)
+        self.assertEqual(hub.call(
+            "POST", "/api/enroll/claim",
+            {"worker": "muse-2", "claim_code": claim_code})[0], 403)
         # revoke closes an unclaimed window
-        hub.call("POST", "/api/enroll/preauthorize",
-                 {"worker": "muse-3", "ttl_minutes": 60}, OWNER)
+        _, pre3, _ = hub.call("POST", "/api/enroll/preauthorize",
+                              {"worker": "muse-3", "ttl_minutes": 60},
+                              OWNER)
         status, body, _ = hub.call(
             "POST", "/api/enroll/preauthorize/revoke",
             {"worker": "muse-3"}, OWNER)
         self.assertTrue(body["revoked"])
-        self.assertEqual(hub.call("POST", "/api/enroll/claim",
-                                  {"worker": "muse-3"})[0], 403)
-        # switch-package claim mode preauthorizes + no code in prompt
+        self.assertEqual(hub.call(
+            "POST", "/api/enroll/claim",
+            {"worker": "muse-3",
+             "claim_code": pre3["claim_code"]})[0], 403)
+        # switch-package claim mode embeds the one-time claim code
         status, pkg, _ = hub.call(
             "POST", "/api/enroll/switch-package",
             {"worker": "muse-4", "hub_url": hub.base,
              "mode": "claim", "ttl_minutes": 1440}, OWNER)
         self.assertEqual(status, 201, pkg)
         self.assertEqual(pkg["mode"], "claim")
-        self.assertIsNone(pkg["code"])
-        self.assertIn("--claim", pkg["command"])
+        self.assertRegex(
+            pkg["code"],
+            r"^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$")
+        self.assertIn("--claim --claim-code " + pkg["code"],
+                      pkg["command"])
         self.assertEqual(hub.call("POST", "/api/enroll/claim",
-                                  {"worker": "muse-4"})[0], 200)
+                                  {"worker": "muse-4"})[0], 403)
+        # the code field spelling is accepted too
+        self.assertEqual(hub.call(
+            "POST", "/api/enroll/claim",
+            {"worker": "muse-4", "code": pkg["code"]})[0], 200)
 
 
 class TestEnrollStoreUnit(unittest.TestCase):

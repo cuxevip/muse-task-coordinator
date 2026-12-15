@@ -23,13 +23,46 @@ class TestWeeklyQuotaDispatch(unittest.TestCase):
         self.assertIsNone(q.claim_next("unknown"))
         self.assertIsNone(q.claim_next("zero"))
         self.assertEqual(q.claim_next("high").claimed_by, "high")
-    def test_exhausted_blocked_even_alone_urgent_bypasses(self):
+    def test_exhausted_alone_claims_urgent_bypasses(self):
+        # Quota is priority order, never starvation: the last
+        # worker standing claims even at 0% free quota.
         q = TaskQueue()
         q.register_worker("zero", ["coding"], weekly_free_quota_percent=0)
         q.add("A", "p", required_capabilities=["coding"])
-        self.assertIsNone(q.claim_next("zero"))
+        self.assertEqual(q.claim_next("zero").title, "A")
         q.add("U", "p", priority=900, required_capabilities=["coding"])
         self.assertEqual(q.claim_next("zero").title, "U")
+    def test_exhausted_yields_then_window_releases(self):
+        # Eligible non-exhausted candidate exists: exhausted
+        # yields, but only within the 60s anti-starvation window.
+        q = self._q()
+        task = q.add("A", "p", required_capabilities=["coding"])
+        self.assertIsNone(q.claim_next("zero"))
+        self.assertGreater(task.quota_yield_since, 0)
+        task.quota_yield_since = time.time() - 61
+        self.assertEqual(q.claim_next("zero").id, task.id)
+        self.assertEqual(task.quota_yield_since, 0)
+    def test_exhausted_no_eligible_candidate_claims_at_once(self):
+        # Everyone exhausted / incapable / stale: no yield.
+        q = TaskQueue()
+        q.register_worker("zero", ["coding"], weekly_free_quota_percent=0)
+        q.register_worker("zero2", ["coding"], weekly_free_quota_percent=0)
+        q.register_worker("reviewer", ["review"],
+                          weekly_free_quota_percent=90)
+        q.add("A", "p", required_capabilities=["coding"])
+        self.assertEqual(q.claim_next("zero").title, "A")
+        # A stale high card does not attract a yield either.
+        q = TaskQueue()
+        q.register_worker("zero", ["coding"], weekly_free_quota_percent=0)
+        q.register_worker("high", ["coding"], weekly_free_quota_percent=90)
+        q._workers["high"]["last_seen"] = time.time() - 3600
+        q.add("B", "p", required_capabilities=["coding"])
+        self.assertEqual(q.claim_next("zero").title, "B")
+    def test_exhausted_directed_task_claims(self):
+        q = self._q()
+        q.add("D", "p", required_capabilities=["coding"],
+              assigned_worker="zero")
+        self.assertEqual(q.claim_next("zero").title, "D")
     def test_low_claims_task_high_ineligible_for(self):
         q = self._q(); q.add("R", "p", required_capabilities=["review"])
         self.assertEqual(q.claim_next("low", ["coding", "review"]).title, "R")
@@ -207,8 +240,8 @@ class TestWeeklyQuotaDispatch(unittest.TestCase):
 
     def test_quota_yield_window_urgent_exhausted_terminal(self):
         # Urgent bypasses even inside the window (and clears
-        # on claim); exhausted is hard-blocked, neither
-        # starting nor released by the window; terminal
+        # on claim); exhausted yields like everyone else,
+        # starting the window and released by it; terminal
         # transitions clear the stamp.
         q = self._q()
         urgent = q.add("U", "p", priority=900,
@@ -217,10 +250,12 @@ class TestWeeklyQuotaDispatch(unittest.TestCase):
         self.assertEqual(q.claim_next("zero").id, urgent.id)
         self.assertEqual(urgent.quota_yield_since, 0)
         task = q.add("A", "p", required_capabilities=["coding"])
-        self.assertIsNone(q.claim_next("zero"))
-        self.assertEqual(task.quota_yield_since, 0)  # not started
+        self.assertIsNone(q.claim_next("zero"))  # yields to high
+        self.assertGreater(task.quota_yield_since, 0)  # window starts
         task.quota_yield_since = time.time() - 3600
-        self.assertIsNone(q.claim_next("zero"))  # not released
+        self.assertEqual(q.claim_next("zero").id, task.id)  # released
+        task = q.add("B", "p", required_capabilities=["coding"])
+        self.assertIsNone(q.claim_next("zero"))
         q.cancel_task(task.id)
         self.assertEqual(task.quota_yield_since, 0)  # terminal
         # Cascade failure is terminal too.
@@ -298,3 +333,49 @@ class TestWeeklyQuotaDispatch(unittest.TestCase):
             self.assertNotIn("weekly_free_quota_resets_at", claim)
 if __name__ == "__main__":
     unittest.main()
+
+class TestDispatchPriority(unittest.TestCase):
+    def _pair(self):
+        q = TaskQueue()
+        q.register_worker("boss", ["coding"],
+                          weekly_free_quota_percent=0)
+        q.register_worker("hand", ["coding"],
+                          weekly_free_quota_percent=90)
+        return q
+
+    def test_priority_beats_quota_then_window_releases(self):
+        q = self._pair()
+        q.set_worker_priority("boss", 10)
+        task = q.add("A", "p", required_capabilities=["coding"])
+        # Higher priority claims first even exhausted vs high.
+        self.assertIsNone(q.claim_next("hand"))
+        self.assertEqual(q.claim_next("boss").id, task.id)
+        # Low priority is not starved: window passes, may claim.
+        task = q.add("B", "p", required_capabilities=["coding"])
+        self.assertIsNone(q.claim_next("hand"))
+        task.quota_yield_since = time.time() - 61
+        self.assertEqual(q.claim_next("hand").id, task.id)
+
+    def test_default_zero_random_no_name_bias(self):
+        import random as _random
+        q = TaskQueue()
+        for name in ("aaa", "bbb"):
+            q.register_worker(name, ["coding"],
+                              weekly_free_quota_percent=90)
+        firsts = set()
+        for seed in range(40):
+            _random.seed(seed)
+            firsts.add(q.workers()[0]["name"])
+        self.assertEqual(firsts, {"aaa", "bbb"})
+        # Equal priority+quota: neither yields, first poll wins.
+        q.add("A", "p", required_capabilities=["coding"])
+        self.assertIsNotNone(q.claim_next("bbb"))
+
+    def test_worker_cannot_self_set_priority(self):
+        q = self._pair()
+        q.set_worker_priority("boss", 7)
+        q.register_worker("boss", ["coding"],
+                          weekly_free_quota_percent=50)
+        self.assertEqual(q.get_worker("boss")["dispatch_priority"], 7)
+        with self.assertRaises(ValueError):
+            q.set_worker_priority("boss", "high")

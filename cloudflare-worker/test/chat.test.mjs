@@ -429,3 +429,28 @@ test("first-run setup: set once, locked, hash only, env overrides",async()=>{
  const h3=new CoordinatorHub(makeState(new Map()),env);
  assert.ok(!(await(await h3.fetch(new Request("https://x/"))).text()).includes("首次设置"));
 });
+test("chat messages incremental owner feed, board polls without reload",async()=>{
+ const h=new CoordinatorHub(makeState(new Map()),env);
+ const owner="owner-token-0123456789abcdef0123456789";
+ await post(h,"/api/chat",{to:"all",text:"第一条"},owner);
+ const feed=await(await get(h,"/api/chat/messages?since=0",owner)).json();
+ assert.ok(feed.messages.some(m=>m.text==="第一条"));
+ const lastTs=Math.max(...feed.messages.map(m=>m.ts));
+ const empty=await(await get(h,"/api/chat/messages?since="+lastTs,owner)).json();
+ assert.equal(empty.messages.length,0);
+ await post(h,"/api/chat",{to:"owner",text:"第二条"},"worker2-token-0123456789abcdef0123");
+ const inc=await(await get(h,"/api/chat/messages?since="+lastTs,owner)).json();
+ assert.deepEqual(inc.messages.map(m=>m.text),["第二条"]);
+ // worker token refused: owner-only board feed
+ assert.equal((await get(h,"/api/chat/messages?since=0","worker2-token-0123456789abcdef0123")).status,403);
+ // board html: incremental poll, append-only, no page reload
+ const board=await(await get(h,"/",owner)).text();
+ assert.ok(board.includes("id=chat-wx"));
+ assert.ok(board.includes("/api/chat/messages?since="));
+ assert.ok(board.includes("setInterval(pollChat,5000)"));
+ assert.ok(board.includes("visibilitychange"));
+ assert.ok(board.includes("insertAdjacentHTML"));
+ assert.ok(board.includes("chat-new-tip"));
+ assert.ok(!board.includes("location.reload"));
+ assert.ok(!board.includes("不自动刷新"));
+});

@@ -57,11 +57,19 @@ POST /api/enroll    no auth (rate-limited + failure lockout):
                     token shown once, replaces the worker's previous
                     enrolled token (env tokens keep working)
 POST /api/enroll/preauthorize owner-only: open a one-time claim
-                    window {worker, ttl_minutes?, ...} (v0.7.49);
+                    window {worker, ttl_minutes?, ...} (v0.7.49)
+                    -> {claim_code, expires_at}; the 16-char code
+                    is shown once, only its hash is stored;
                     POST .../preauthorize/revoke closes it
 POST /api/enroll/claim no auth (rate-limited + failure lockout):
-                    {worker} -> {ok, worker, token} once inside a
-                    preauthorization window; no code delivered
+                    {worker, claim_code} -> {ok, worker, token}
+                    once inside a preauthorization window; a
+                    missing/wrong code gets the generic refusal
+POST /api/enroll/revoke owner-only: {worker} revoke enrolled
+                    token + void pending preauth/unused pairing
+                    codes + release the worker's locks
+                    -> {revoked, preauth_revoked, codes_revoked,
+                    env_token_still_valid, locks_released}
 GET  /api/enroll/status owner-only: code states + enrolled workers
                     + preauth windows (no hashes, no tokens)
 GET  /api/client-config any authenticated principal: hub-pushed
@@ -99,7 +107,7 @@ per-principal rate limits return 429. Bodies over 1 MiB get 413.
 """
 import contextlib, hashlib, hmac, html, json, math, re, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, parse_qsl
+from urllib.parse import urlparse, parse_qs, parse_qsl, quote as url_quote
 from . import __version__
 from .protocol import (task_envelope, authorization_info, apply_message_outcome,
                        ResultRejected, InvalidTransition, contains_secret,
@@ -114,12 +122,23 @@ from .notify import (deliver_task_finished_detailed,
 
 BODY_MAX_BYTES = 1024 * 1024  # request body cap, same as the Worker hub
 _CHAT_ID_RE = re.compile(r"^[a-f0-9]{32}$")
+def _attachment_disposition(name):
+    """Content-Disposition for a download (M9): RFC 5987
+    filename* carries the real (possibly non-ASCII) name UTF-8
+    percent-encoded; filename= is an ASCII fallback. A raw
+    Chinese filename in the header crashes send_header
+    (latin-1) and 500s the download."""
+    name = re.sub(r'[\r\n"]', "", str(name or "file")) or "file"
+    fallback = re.sub(r"[^A-Za-z0-9._-]", "_", name) or "file"
+    return ("attachment; filename=\"" + fallback + "\"; "
+            "filename*=UTF-8''" + url_quote(name, safe=""))
 from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
                     MAX_UPSTREAM_ENVELOPE_BYTES, sanitize_text_value,
                     channel_identity, has_lone_surrogate,
                     normalize_lone_surrogates, dumps_js_json,
                     normalize_js_number, designated_worker)
 from .summary import summarize, summary_dict
+from .extras import ExtrasStore
 from .chatstore import (ChatStore, CHAT_TEXT_MAX, FILE_MAX_BYTES,
                         file_meta, uid as chat_uid)
 
@@ -417,6 +436,36 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
     # hashes live in the hub DB (new tables, auto-created);
     # in-memory hubs keep them for the process lifetime.
     enroll = EnrollStore(getattr(store, "path", None) if store else None)
+    extras = ExtrasStore(getattr(store, "path", None) if store else None)
+    _sched_tick = {"at": 0.0}
+    def tick_schedules():
+        """Materialize due interval templates (lazy tick on
+        authenticated requests; members poll every minute)."""
+        now = time.time()
+        if now - _sched_tick["at"] < 20:
+            return
+        _sched_tick["at"] = now
+        try:
+            due = extras.due_schedules(now)
+        except Exception:
+            return
+        for rec, slot in due:
+            try:
+                t = queue.add(
+                    rec["title"], rec["prompt"],
+                    context="定时派活模板 " + rec["id"],
+                    idempotency_key=f"schedule:{rec['id']}:{int(slot)}",
+                    required_capabilities=rec["required_capabilities"],
+                    created_by="schedule",
+                    assigned_worker=rec["assigned_worker"])
+                queue.record_event(
+                    "schedule_dispatched", task_id=t.id,
+                    detail={"schedule_id": rec["id"],
+                            "interval_minutes": rec["interval_minutes"]})
+            except Exception:
+                pass
+        if due:
+            persist()
     # Redeem guard, per client IP: 10 attempts/min, and 5
     # consecutive failures lock the IP out for 10 minutes. The
     # 8-char code is 40 bits; this makes online guessing hopeless
@@ -588,8 +637,11 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     headers and "Content-Security-Policy" in headers):
                 self.send_header("Content-Security-Policy",
                     "default-src 'none'; script-src 'unsafe-inline'; "
-                    "style-src 'unsafe-inline'; base-uri 'none'; "
-                    "frame-ancestors 'none'; form-action 'none'")
+                    "connect-src 'self'; style-src 'unsafe-inline'; "
+                    "base-uri 'none'; "
+                    # form-action 'self', not 'none': the board's
+                    # logout form posts to /logout on this origin.
+                    "frame-ancestors 'none'; form-action 'self'")
             for k, v in (headers or {}).items(): self.send_header(k, v)
             self.send_header("Content-Length", str(len(data))); self.end_headers()
             self.wfile.write(data)
@@ -865,6 +917,40 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 out.append({**m, "files": [f for f in files if f]})
             return self._send(200, dumps_js_json(
                 {"ok": True, "messages": out}, ensure_ascii=False))
+        def _chat_messages(self, qs):
+            # Owner-only incremental board feed (the GET gate above
+            # already requires owner for non-whitelisted paths):
+            # messages after `since` (unix seconds), client dedupes
+            # by id and appends bubbles without a page reload.
+            try:
+                since = float(qs.get("since") or 0)
+            except ValueError:
+                since = 0
+            if since > 1e11:
+                since /= 1000
+            try:
+                limit = int(float(qs.get("limit") or 200))
+            except ValueError:
+                limit = 200
+            limit = min(200, max(1, limit))
+            from .board import display_name as _dn
+            _workers = {w["name"]: w for w in queue.workers()}
+
+            def _name(n):
+                w = _workers.get(n)
+                return (w.get("display_name") if w else None) or _dn(n)
+            out = []
+            for m in chat.list_messages(since=since)[-limit:]:
+                files = [chat.get_file_meta(fid)
+                         for fid in m.get("file_ids") or []]
+                out.append({**m, "files": [f for f in files if f],
+                            "from_display": _name(m.get("from")),
+                            "to_display": (m.get("to") if str(
+                                m.get("to") or "").startswith("thread:")
+                                else _name(m.get("to")))})
+            return self._send(200, dumps_js_json(
+                {"ok": True, "count": len(out), "messages": out},
+                ensure_ascii=False))
         def _thread_list(self, principal, qs):
             me = self._chat_identity(principal, qs.get("worker", ""))
             if not me:
@@ -909,9 +995,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 200, body,
                 meta.get("content_type") or "application/octet-stream",
                 headers={"Content-Disposition":
-                    'attachment; filename="'
-                    + re.sub(r'["\r\n]', "", meta.get("name", "file"))
-                    + '"', "X-Sha256": meta.get("sha256", "")})
+                    _attachment_disposition(meta.get("name", "file")),
+                    "X-Sha256": meta.get("sha256", "")})
         def _chat_send(self, principal, body):
             sender = self._chat_identity(principal, body.get("from"))
             if not sender:
@@ -1200,8 +1285,10 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                          "token"}, ensure_ascii=False))
         def _enroll_claim(self):
             """POST /api/enroll/claim: unauthenticated claim inside
-            an owner preauthorization window (v0.7.49). No code is
-            delivered; one generic refusal outside the window."""
+            an owner preauthorization window (v0.7.49), proven by
+            the one-time claim code. Missing/wrong code, no
+            window, expired, already claimed: one generic 403,
+            and every failure counts toward the lockout."""
             ip = self._client_ip()
             retry = enroll_attempt(ip)
             if retry:
@@ -1231,7 +1318,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if not isinstance(body, dict):
                 body = {}
             worker = body.get("worker")
-            token, result = enroll.claim(worker)
+            token, result = enroll.claim(
+                worker, body.get("claim_code") or body.get("code"))
             if token is None:
                 if enroll_result(ip, False):
                     queue.record_event(
@@ -1241,8 +1329,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         detail={"reason": result})
                     persist()
                 return self._send(403, dumps_js_json(
-                    {"error": "no active preauthorization for "
-                              "this worker"}))
+                    {"error": "invalid or expired "
+                              "preauthorization claim"}))
             enroll_result(ip, True)
             queue.record_event("enroll_claimed", worker=worker,
                                detail={"max_concurrency":
@@ -1267,15 +1355,19 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 {"capabilities": caps}, "enrollment")
             if rejection:
                 return self._send(422, json.dumps({"error": rejection}))
-            expires_at = enroll.preauthorize(worker, ttl, caps, mc)
+            expires_at, claim_code = enroll.preauthorize(
+                worker, ttl, caps, mc)
             queue.record_event(
                 "enroll_preauthorized", worker=worker,
                 detail={"ttl_minutes": ttl,
                         "expires_at": expires_at,
                         "max_concurrency": mc})
             persist()
+            # claim_code appears in this response only; it is
+            # never stored in plaintext, logged, or re-shown.
             return self._send(201, dumps_js_json(
                 {"ok": True, "worker": worker,
+                 "claim_code": claim_code,
                  "expires_at": expires_at}, ensure_ascii=False))
         def _enroll_preauth_revoke(self, principal, body):
             if not self._owner_authorized(principal):
@@ -1290,6 +1382,33 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 persist()
             return self._send(200, dumps_js_json(
                 {"ok": True, "worker": worker, "revoked": revoked}))
+        def _enroll_revoke(self, principal, body):
+            """POST /api/enroll/revoke: owner revokes a worker
+            thoroughly -- enrolled token deleted, pending
+            preauthorization and unused pairing codes voided (no
+            anonymous resurrection), locks released. An env token
+            for the same name is NOT revoked by this and the
+            response says so (env_token_still_valid)."""
+            if not self._owner_authorized(principal):
+                return self._send(403, '{"error":"owner token required"}')
+            worker = body.get("worker")
+            if not valid_worker_name(worker):
+                return self._send(400, '{"error":"worker required"}')
+            result = enroll.revoke_enrolled(worker)
+            locks_released = extras.release_all(worker)
+            env_still = worker in identities
+            if result["revoked"] or result["preauth_revoked"] \
+                    or result["codes_revoked"] or locks_released:
+                queue.record_event(
+                    "enroll_revoked", worker=worker,
+                    detail={**result,
+                            "locks_released": locks_released,
+                            "env_token_still_valid": env_still})
+                persist()
+            return self._send(200, dumps_js_json(
+                {"ok": True, "worker": worker, **result,
+                 "env_token_still_valid": env_still,
+                 "locks_released": locks_released}))
         def _enroll_create_code(self, principal, body):
             """POST /api/enroll/codes: owner mints a pairing code."""
             if not self._owner_authorized(principal):
@@ -1341,7 +1460,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._send(400, dumps_js_json(
                     {"error": "mode must be host, pairing or claim"}))
             if mode == "claim":
-                expires_at = enroll.preauthorize(worker, ttl, caps, mc)
+                expires_at, claim_code = enroll.preauthorize(
+                    worker, ttl, caps, mc)
                 queue.record_event(
                     "enroll_preauthorized", worker=worker,
                     detail={"ttl_minutes": ttl,
@@ -1349,10 +1469,11 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                             "max_concurrency": mc,
                             "switch_package": True})
                 persist()
-                pkg = switch_package(worker, hub_url, None,
+                pkg = switch_package(worker, hub_url, claim_code,
                                      expires_at, mode="claim")
                 return self._send(201, dumps_js_json(
-                    {"ok": True, "worker": worker, "code": None,
+                    {"ok": True, "worker": worker, "code": claim_code,
+                     "claim_code": claim_code,
                      "hub_url": hub_url, **pkg}, ensure_ascii=False))
             if mode == "host":
                 # Default: only the address changes, existing token
@@ -1373,6 +1494,67 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             return self._send(201, dumps_js_json(
                 {"ok": True, "worker": worker, "code": code,
                  "hub_url": hub_url, **pkg}, ensure_ascii=False))
+        def _lock_op(self, principal, body, path):
+            owner = self._owner_authorized(principal)
+            worker = body.get("worker") or (
+                principal[1] if principal[0] == "worker" else "")
+            if principal[0] == "worker" and worker != principal[1]:
+                return self._send(403, dumps_js_json(
+                    {"error": "worker can only lock/release its own"}))
+            if not worker or not isinstance(worker, str):
+                return self._send(400, dumps_js_json(
+                    {"error": "worker is required"}))
+            try:
+                if path == "/api/locks/claim":
+                    ok, info = extras.claim_lock(
+                        body.get("resource") or body.get("path"),
+                        worker, body.get("task_id") or "",
+                        body.get("ttl"))
+                    if not ok:
+                        queue.record_event(
+                            "lock_conflict",
+                            task_id=info.get("task_id") or "",
+                            worker=worker,
+                            detail={"resource": info["resource"],
+                                    "holder": info["worker"],
+                                    "expires_at": info["expires_at"]})
+                        persist()
+                        return self._send(409, dumps_js_json(
+                            {"ok": False, "error": "resource locked",
+                             "holder": info}, ensure_ascii=False))
+                    queue.record_event(
+                        "lock_claimed", task_id=info["task_id"],
+                        worker=worker,
+                        detail={"resource": info["resource"],
+                                "expires_at": info["expires_at"],
+                                "renewed": info["renewed"]})
+                    persist()
+                    return self._send(200, dumps_js_json(
+                        {"ok": True, "lock": info}, ensure_ascii=False))
+                released, holder = extras.release_lock(
+                    body.get("resource") or body.get("path"),
+                    worker, force=owner)
+                if holder and not released:
+                    return self._send(403, dumps_js_json(
+                        {"ok": False,
+                         "error": "locked by another worker",
+                         "holder": holder}, ensure_ascii=False))
+                if released:
+                    queue.record_event(
+                        "lock_released",
+                        task_id=holder.get("task_id") or "",
+                        worker=worker,
+                        detail={"resource": holder["resource"],
+                                "holder": holder["worker"],
+                                "forced": bool(owner and
+                                               holder["worker"] != worker)})
+                    persist()
+                return self._send(200, dumps_js_json(
+                    {"ok": True, "released": released},
+                    ensure_ascii=False))
+            except ValueError as e:
+                return self._send(400, dumps_js_json({"error": str(e)}))
+
         def do_GET(self):
             parsed = urlparse(self.path); path = parsed.path
             qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
@@ -1399,14 +1581,25 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._send(429, '{"error":"rate limited"}',
                                   headers={"Retry-After": "60"})
             if path not in ("/api/templates", "/api/whoami",
-                            "/api/client-config",
+                            "/api/client-config", "/api/locks",
                             "/api/chat/inbox", "/api/threads") \
                     and not path.startswith("/api/files/") \
                     and not self._owner_authorized(principal):
                 return self._send(403, '{"error":"owner token required"}')
             queue.reap_stale(heartbeat_timeout)
-            if path == "/api/chat/inbox":
+            tick_schedules()
+            if path == "/api/locks":
+                return self._send(200, dumps_js_json(
+                    {"ok": True, "locks": extras.list_locks()},
+                    ensure_ascii=False))
+            elif path == "/api/schedules":
+                return self._send(200, dumps_js_json(
+                    {"ok": True, "schedules": extras.list_schedules()},
+                    ensure_ascii=False))
+            elif path == "/api/chat/inbox":
                 return self._chat_inbox(principal, qs)
+            elif path == "/api/chat/messages":
+                return self._chat_messages(qs)
             elif path == "/api/threads":
                 return self._thread_list(principal, qs)
             elif path.startswith("/api/files/"):
@@ -1700,12 +1893,47 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                             "/api/maintenance/retry-notifications",
                             "/api/maintenance/confirm-notifications"):
                 queue.reap_stale(heartbeat_timeout)
-            if path == "/api/enroll/codes":
+            if path in ("/api/locks/claim", "/api/locks/release"):
+                return self._lock_op(principal, body, path)
+            elif path == "/api/schedules":
+                if not self._owner_authorized(principal):
+                    return self._send(403, '{"error":"owner token required"}')
+                # A schedule prompt is dispatched to a worker
+                # verbatim on every tick: scan it like a task
+                # prompt so an owner token pasted here is refused
+                # instead of being handed out repeatedly (M4).
+                rejection = secret_rejection(body, "schedule")
+                if rejection:
+                    return self._send(422, json.dumps(
+                        {"error": rejection}))
+                try:
+                    rec = extras.create_schedule(body)
+                except ValueError as e:
+                    return self._send(400, dumps_js_json({"error": str(e)}))
+                queue.record_event("schedule_created", detail={
+                    "schedule_id": rec["id"], "title": rec["title"],
+                    "interval_minutes": rec["interval_minutes"]})
+                persist()
+                return self._send(201, dumps_js_json(
+                    {"ok": True, "schedule": rec}, ensure_ascii=False))
+            elif path == "/api/schedules/delete":
+                if not self._owner_authorized(principal):
+                    return self._send(403, '{"error":"owner token required"}')
+                gone = extras.delete_schedule(body.get("id"))
+                if gone:
+                    queue.record_event("schedule_deleted", detail={
+                        "schedule_id": str(body.get("id") or "")})
+                    persist()
+                return self._send(200, dumps_js_json(
+                    {"ok": True, "deleted": gone}))
+            elif path == "/api/enroll/codes":
                 return self._enroll_create_code(principal, body)
             elif path == "/api/enroll/preauthorize":
                 return self._enroll_preauthorize(principal, body)
             elif path == "/api/enroll/preauthorize/revoke":
                 return self._enroll_preauth_revoke(principal, body)
+            elif path == "/api/enroll/revoke":
+                return self._enroll_revoke(principal, body)
             elif path == "/api/enroll/switch-package":
                 return self._enroll_switch_package(principal, body)
             elif path == "/api/client-config":
@@ -1730,6 +1958,21 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._thread_create(principal, body)
             elif path == "/api/threads/join":
                 return self._thread_join(principal, body)
+            elif path == "/api/workers/priority":
+                # Owner-set member priority (bigger claims first,
+                # 0 = unspecified/random). Workers can never set
+                # their own: register ignores dispatch_priority.
+                if not self._owner_authorized(principal):
+                    return self._send(403, '{"error":"owner token required"}')
+                try:
+                    w = queue.set_worker_priority(
+                        body.get("worker"), body.get("priority"))
+                except (ValueError, TypeError) as e:
+                    return self._send(400, dumps_js_json({"error": str(e)}))
+                queue.record_event("worker_priority_set",
+                                   worker=w["name"],
+                                   detail={"priority": w["dispatch_priority"]})
+                persist(); self._send(200, dumps_js_json(w, ensure_ascii=False))
             elif path in ("/api/workers", "/api/workers/rename"):
                 rejection = secret_rejection(
                     {k: body.get(k) for k in
