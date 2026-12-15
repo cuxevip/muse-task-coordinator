@@ -263,6 +263,56 @@ class TestEnrollPersistence(unittest.TestCase):
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
 
+class TestPreauthClaim(unittest.TestCase):
+    def setUp(self):
+        self.hub = Hub(owner_token=OWNER)
+    def tearDown(self):
+        self.hub.close()
+    def test_claim_window_once_revoke_and_status(self):
+        hub = self.hub
+        # no window -> generic refusal; preauthorize is owner-only
+        self.assertEqual(hub.call("POST", "/api/enroll/claim",
+                                  {"worker": "muse-2"})[0], 403)
+        self.assertEqual(hub.call("POST", "/api/enroll/preauthorize",
+                                  {"worker": "muse-2"})[0], 401)
+        status, body, _ = hub.call(
+            "POST", "/api/enroll/preauthorize",
+            {"worker": "muse-2", "ttl_minutes": 1440}, OWNER)
+        self.assertEqual(status, 201, body)
+        status, out, _ = hub.call("GET", "/api/enroll/status", tok=OWNER)
+        self.assertEqual(out["preauth"][0]["state"], "pending")
+        # claim once, token works, second claim refused
+        status, body, _ = hub.call("POST", "/api/enroll/claim",
+                                   {"worker": "muse-2"})
+        self.assertEqual(status, 200, body)
+        token = body["token"]
+        self.assertGreaterEqual(len(token), 32)
+        status, me, _ = hub.call("GET", "/api/whoami", tok=token)
+        self.assertEqual((status, me["name"]), (200, "muse-2"))
+        self.assertEqual(hub.call("POST", "/api/enroll/claim",
+                                  {"worker": "muse-2"})[0], 403)
+        # revoke closes an unclaimed window
+        hub.call("POST", "/api/enroll/preauthorize",
+                 {"worker": "muse-3", "ttl_minutes": 60}, OWNER)
+        status, body, _ = hub.call(
+            "POST", "/api/enroll/preauthorize/revoke",
+            {"worker": "muse-3"}, OWNER)
+        self.assertTrue(body["revoked"])
+        self.assertEqual(hub.call("POST", "/api/enroll/claim",
+                                  {"worker": "muse-3"})[0], 403)
+        # switch-package claim mode preauthorizes + no code in prompt
+        status, pkg, _ = hub.call(
+            "POST", "/api/enroll/switch-package",
+            {"worker": "muse-4", "hub_url": hub.base,
+             "mode": "claim", "ttl_minutes": 1440}, OWNER)
+        self.assertEqual(status, 201, pkg)
+        self.assertEqual(pkg["mode"], "claim")
+        self.assertIsNone(pkg["code"])
+        self.assertIn("--claim", pkg["command"])
+        self.assertEqual(hub.call("POST", "/api/enroll/claim",
+                                  {"worker": "muse-4"})[0], 200)
+
+
 class TestEnrollStoreUnit(unittest.TestCase):
     def test_expiry_and_confusable_spelling(self):
         store = EnrollStore()

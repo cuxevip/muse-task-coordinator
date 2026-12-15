@@ -56,8 +56,14 @@ POST /api/enroll    no auth (rate-limited + failure lockout):
                     {code, worker} -> {ok, worker, token, hint};
                     token shown once, replaces the worker's previous
                     enrolled token (env tokens keep working)
+POST /api/enroll/preauthorize owner-only: open a one-time claim
+                    window {worker, ttl_minutes?, ...} (v0.7.49);
+                    POST .../preauthorize/revoke closes it
+POST /api/enroll/claim no auth (rate-limited + failure lockout):
+                    {worker} -> {ok, worker, token} once inside a
+                    preauthorization window; no code delivered
 GET  /api/enroll/status owner-only: code states + enrolled workers
-                    (no hashes, no tokens)
+                    + preauth windows (no hashes, no tokens)
 GET  /api/client-config any authenticated principal: hub-pushed
                     client config {version, hub_url, poll_seconds}
                     for poller self-update
@@ -1192,6 +1198,98 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                          "bound to this hub host; it is shown only "
                          "once and replaces your previous enrolled "
                          "token"}, ensure_ascii=False))
+        def _enroll_claim(self):
+            """POST /api/enroll/claim: unauthenticated claim inside
+            an owner preauthorization window (v0.7.49). No code is
+            delivered; one generic refusal outside the window."""
+            ip = self._client_ip()
+            retry = enroll_attempt(ip)
+            if retry:
+                return self._send(429, dumps_js_json(
+                    {"error": "too many enrollment attempts; "
+                              "try again later"}),
+                    headers={"Retry-After": str(retry)})
+            ctype = (self.headers.get("Content-Type") or "") \
+                .split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return self._send(415, '{"error":"content-type must be application/json"}')
+            origin = self.headers.get("Origin")
+            if origin:
+                oh = urlparse(origin).netloc
+                if oh and oh != (self.headers.get("Host") or ""):
+                    return self._send(403, '{"error":"cross-origin request refused"}')
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+            except (TypeError, ValueError):
+                return self._send(400, '{"error":"bad content-length"}')
+            if not 0 <= n <= 65536:
+                return self._send(413, '{"error":"bad or oversized request body"}')
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except Exception:
+                return self._send(400, '{"error":"bad json"}')
+            if not isinstance(body, dict):
+                body = {}
+            worker = body.get("worker")
+            token, result = enroll.claim(worker)
+            if token is None:
+                if enroll_result(ip, False):
+                    queue.record_event(
+                        "enroll_claim_failed",
+                        worker=worker if isinstance(worker, str)
+                        and valid_worker_name(worker) else "",
+                        detail={"reason": result})
+                    persist()
+                return self._send(403, dumps_js_json(
+                    {"error": "no active preauthorization for "
+                              "this worker"}))
+            enroll_result(ip, True)
+            queue.record_event("enroll_claimed", worker=worker,
+                               detail={"max_concurrency":
+                                       result["max_concurrency"]})
+            persist()
+            return self._send(200, dumps_js_json(
+                {"ok": True, "worker": worker, "token": token,
+                 "hint": "write this token to local "
+                         "~/.muse-hub/token (600); shown only once "
+                         "and replaces your previous enrolled "
+                         "token"}, ensure_ascii=False))
+        def _enroll_preauthorize(self, principal, body):
+            """POST /api/enroll/preauthorize: owner opens a claim
+            window; /revoke closes an unclaimed one."""
+            if not self._owner_authorized(principal):
+                return self._send(403, '{"error":"owner token required"}')
+            try:
+                worker, ttl, caps, mc = parse_enroll_params(body)
+            except ValueError as e:
+                return self._send(400, dumps_js_json({"error": str(e)}))
+            rejection = secret_rejection(
+                {"capabilities": caps}, "enrollment")
+            if rejection:
+                return self._send(422, json.dumps({"error": rejection}))
+            expires_at = enroll.preauthorize(worker, ttl, caps, mc)
+            queue.record_event(
+                "enroll_preauthorized", worker=worker,
+                detail={"ttl_minutes": ttl,
+                        "expires_at": expires_at,
+                        "max_concurrency": mc})
+            persist()
+            return self._send(201, dumps_js_json(
+                {"ok": True, "worker": worker,
+                 "expires_at": expires_at}, ensure_ascii=False))
+        def _enroll_preauth_revoke(self, principal, body):
+            if not self._owner_authorized(principal):
+                return self._send(403, '{"error":"owner token required"}')
+            worker = body.get("worker")
+            if not valid_worker_name(worker):
+                return self._send(400, '{"error":"worker required"}')
+            revoked = enroll.revoke_preauth(worker)
+            if revoked:
+                queue.record_event("enroll_preauth_revoked",
+                                   worker=worker, detail={})
+                persist()
+            return self._send(200, dumps_js_json(
+                {"ok": True, "worker": worker, "revoked": revoked}))
         def _enroll_create_code(self, principal, body):
             """POST /api/enroll/codes: owner mints a pairing code."""
             if not self._owner_authorized(principal):
@@ -1239,9 +1337,23 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if rejection:
                 return self._send(422, json.dumps({"error": rejection}))
             mode = body.get("mode") or "host"
-            if mode not in ("host", "pairing"):
+            if mode not in ("host", "pairing", "claim"):
                 return self._send(400, dumps_js_json(
-                    {"error": "mode must be host or pairing"}))
+                    {"error": "mode must be host, pairing or claim"}))
+            if mode == "claim":
+                expires_at = enroll.preauthorize(worker, ttl, caps, mc)
+                queue.record_event(
+                    "enroll_preauthorized", worker=worker,
+                    detail={"ttl_minutes": ttl,
+                            "expires_at": expires_at,
+                            "max_concurrency": mc,
+                            "switch_package": True})
+                persist()
+                pkg = switch_package(worker, hub_url, None,
+                                     expires_at, mode="claim")
+                return self._send(201, dumps_js_json(
+                    {"ok": True, "worker": worker, "code": None,
+                     "hub_url": hub_url, **pkg}, ensure_ascii=False))
             if mode == "host":
                 # Default: only the address changes, existing token
                 # kept; no pairing code is minted at all.
@@ -1491,6 +1603,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         "HttpOnly; SameSite=Lax"})
             if path == "/api/enroll":
                 return self._enroll_redeem()
+            if path == "/api/enroll/claim":
+                return self._enroll_claim()
             principal = self._principal()
             if principal is None:
                 if self._unauth_rate_limited():
@@ -1588,6 +1702,10 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 queue.reap_stale(heartbeat_timeout)
             if path == "/api/enroll/codes":
                 return self._enroll_create_code(principal, body)
+            elif path == "/api/enroll/preauthorize":
+                return self._enroll_preauthorize(principal, body)
+            elif path == "/api/enroll/preauthorize/revoke":
+                return self._enroll_preauth_revoke(principal, body)
             elif path == "/api/enroll/switch-package":
                 return self._enroll_switch_package(principal, body)
             elif path == "/api/client-config":

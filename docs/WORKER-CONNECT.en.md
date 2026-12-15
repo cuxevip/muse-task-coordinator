@@ -118,6 +118,10 @@ Semantics: a redeemed token **replaces that worker's previous enrolled token** (
 - [ ] Polling inbox + claim every 60 seconds with Origin and browser UA; failure count tracked
 - [ ] Designated wake tasks claimable; other workers' tasks never claimed
 
+## Preauthorized claim: lost token, no code delivery (v0.7.49)
+
+When the local token is lost/401, the owner generates a claim-mode switch package (or `POST /api/enroll/preauthorize`, 30 min default, up to 24 h, revocable) and the worker runs the code-free `switch-hub.py --hub <url> --claim --worker <name>`: one-time token claim into local `~/.muse-hub/token` (0600), self-test, wake claim, check-in, rollback with four-element report on failure. Expired/claimed/revoked windows refuse uniformly; ask the owner to re-preauthorize.
+
 ## Self-update: future moves need no email (v0.7.48)
 
 After the token lands in local `~/.muse-hub/token` (0600), poll with `scripts/poll-hub.py`: it reads local config+token and checks `GET /api/client-config` each round. The owner pushes a new address from the board Switch page (version auto-increments); pollers self-test the new address (health/whoami), rewrite the local host, and roll back on failure. No manual email switch again.
