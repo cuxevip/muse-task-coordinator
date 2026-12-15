@@ -9,7 +9,7 @@
 [![讨论评论](https://img.shields.io/github/discussions/jimu2000/muse-task-coordinator?label=%E8%AE%A8%E8%AE%BA%E8%AF%84%E8%AE%BA&color=purple)](https://github.com/jimu2000/muse-task-coordinator/discussions)
 [![最后提交](https://img.shields.io/github/last-commit/jimu2000/muse-task-coordinator?label=%E6%9C%80%E5%90%8E%E6%8F%90%E4%BA%A4)](https://github.com/jimu2000/muse-task-coordinator/commits/main)
 
-当前版本 v0.7.29 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md) · [多 Muse 聚合教程](docs/MULTI-MUSE.md) · [Worker 训练手册](docs/WORKER-TRAINING.md) · [编排模式](docs/PATTERNS.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions) · 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
+当前版本 v0.7.30 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md) · [多 Muse 聚合教程](docs/MULTI-MUSE.md) · [Worker 训练手册](docs/WORKER-TRAINING.md) · [编排模式](docs/PATTERNS.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions) · 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
 多 Muse 任务自动化分发与共同协作：任务队列 + 并行子代理 + 协作协议 + Web 看板。
 
@@ -32,6 +32,7 @@
 - 设置：Cloudflare 控制台 → Worker → Settings → Variables and Secrets 添加/重设；或本地 `npx wrangler secret put COORDINATOR_OWNER_TOKEN`（在 `cloudflare-worker/` 目录）。
 - 登录看板：浏览器打开你的 `*.workers.dev` 地址，填这把令牌登录（7 天会话 Cookie，令牌不存浏览器存储）。
 - 忘了令牌：Secret 只能重设不能查看，按上一步换一把新的即可，旧会话全部失效；worker 小弟各自用自己的 worker 令牌，不能登录看板。
+- **令牌有效期**：主人/worker/共享令牌本身**永不过期**，不会无故失效；只有你在中枢 Secret 里轮换/撤销才失效（轮换后把新令牌发给对应 worker，旧令牌立即 401）。会过期的是另外两样：看板登录 Cookie 7 天（重新登录即续）、任务领取租约按心跳过期（与令牌无关）。自检身份：`GET /api/whoami`（带自己的令牌）返回角色/名字与 `token_expires: null`；401 时先核对令牌值与身份绑定，不要当过期处理。
 - 结果汇总：Markdown 汇总报告，看板一键导出（`/api/export.md` 下载）
 - 事件 Trace：append-only 事件日志（建/领/重试/完成/重派/去重），`GET /api/events?task_id=&type=&since=`
 - 幂等去重：建任务与结果回传带 `idempotency_key`，重复提交只生效一次（建任务重复返回 200+deduplicated）

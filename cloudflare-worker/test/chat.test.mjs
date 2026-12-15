@@ -306,7 +306,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  // board + inbox show display names
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
- assert.ok(board.includes("v0.7.29")); // version beside logo
+ assert.ok(board.includes("v0.7.30")); // version beside logo
  assert.ok(board.includes("id=menu-toggle")&&board.includes("toggleMenu()")); // menu collapsible
  assert.ok(board.includes("body.menu-hidden .sidebar{width:48px")&&board.includes("hub-menu")); // collapsed rail keeps logo+version, state persisted
  assert.ok(board.indexOf("logo-version")<board.indexOf("id=menu-toggle")); // logo+version above toggle, always resident
@@ -345,4 +345,30 @@ test("owner broadcast wakes every registered worker with directed task",async()=
   const inbox=await(await get(h,"/api/chat/inbox",t)).json();
   assert.ok(inbox.messages.some(m=>m.from==="owner"&&m.to==="all"));
  }
+});
+test("whoami: tokens never expire; unregistered identity still wakes",async()=>{
+ const h=new CoordinatorHub(makeState(new Map()),env);
+ const owner="owner-token-0123456789abcdef0123456789";
+ // muse-3 configured but never registered: broadcast must wake it too
+ const r=await(await post(h,"/api/chat",{to:"all",text:"回能"},owner)).json();
+ assert.equal(r.wake_tasks.length,2);
+ const me=await(await get(h,"/api/whoami","worker3-token-0123456789abcdef0123")).json();
+ assert.equal(me.name,"muse-3");assert.equal(me.token_expires,null);
+ const bad=await get(h,"/api/whoami","wrong-token-0123456789abcdef012345");
+ assert.equal(bad.status,401);
+ assert.match((await bad.json()).hint,/do not expire/);
+});
+test("owner multi-select chat wakes only selected; board bottom bar",async()=>{
+ const h=new CoordinatorHub(makeState(new Map()),env);
+ const owner="owner-token-0123456789abcdef0123456789";
+ await post(h,"/api/workers",{worker:"muse-2"},"worker2-token-0123456789abcdef0123");
+ await post(h,"/api/workers",{worker:"muse-3"},"worker3-token-0123456789abcdef0123");
+ const r=await(await post(h,"/api/chat",{recipients:["muse-3"],text:"只给老三"},owner)).json();
+ assert.equal(r.wake_tasks.length,1);
+ const in3=await(await get(h,"/api/chat/inbox","worker3-token-0123456789abcdef0123")).json();
+ assert.ok(in3.messages.some(m=>m.text==="只给老三"));
+ const in2=await(await get(h,"/api/chat/inbox","worker2-token-0123456789abcdef0123")).json();
+ assert.ok(!in2.messages.some(m=>m.text==="只给老三"));
+ const board=await(await get(h,"/",owner)).text();
+ assert.ok(board.includes("chat-bar")&&board.includes("toggleChip")&&board.includes("sendChatBar")&&board.includes('data-to=all'));
 });

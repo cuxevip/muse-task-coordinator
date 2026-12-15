@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.29";
+const VERSION = "0.7.30";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -482,6 +482,7 @@ const BOARD_CSS =
 `.stat{min-width:calc(33% - 6px);flex:1}}` +
 `.wx{background:#ededed;border-radius:10px;padding:14px 12px;max-height:560px;overflow:auto}` +
 `@media(prefers-color-scheme:dark){.wx{background:#191919}}` +
+`.chat-bar{position:sticky;bottom:0;background:var(--surface);border-top:1px solid var(--border);padding:8px 0 4px}.chip-row{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}.chip{border:1px solid var(--border);background:var(--surface-muted);color:var(--text);border-radius:999px;padding:4px 12px;cursor:pointer}.chip.on{background:#07c160;color:#fff;border-color:#07c160}.chat-input-row{display:flex;gap:8px}.chat-input-row input{flex:1}` +
 `.wx-time{text-align:center;color:#888;font-size:11.5px;margin:10px 0}` +
 `.wx-sys{text-align:center;color:#888;font-size:12px;margin:8px 0}` +
 `.wx-row{display:flex;gap:8px;margin:10px 0;align-items:flex-start}` +
@@ -4800,7 +4801,8 @@ export class CoordinatorHub {
     if (to === "owner" || to === "all") return true;
     if (to.startsWith("thread:")) return true;
     const workers = await this.loadWorkers();
-    return !!workers[to];
+    return !!workers[to] ||
+      Object.hasOwn(this.config().identities, to);
   }
   async fileAccessible(meta, me) {
     if (me === "owner" || meta.from === me || meta.to === me ||
@@ -4839,7 +4841,10 @@ export class CoordinatorHub {
         attachmentHostOk(String(l.url)))
       .map(l => ({ url: String(l.url).slice(0, 2000),
                    title: String(l.title || "").slice(0, 200) }));
-    let to = String(body.to || "").trim();
+    let to = String(Array.isArray(body.to) ? "" : body.to || "").trim();
+    const recipients = [...new Set((Array.isArray(body.recipients)
+      ? body.recipients : Array.isArray(body.to) ? body.to : [])
+      .map(x => String(x).trim()).filter(Boolean))];
     let threadId = String(body.thread_id || "");
     let wakeTo = [];
     if (threadId) {
@@ -4852,6 +4857,13 @@ export class CoordinatorHub {
         return json({ error: "not a thread participant" }, 403);
       to = "thread:" + threadId;
       wakeTo = thread.participants.filter(x => x !== "owner");
+    } else if (recipients.length) {
+      for (const r of recipients)
+        if (!(await this.chatKnownRecipient(r)) || r.startsWith("thread:"))
+          return json({ error: "unknown recipient: " + r }, 400);
+      to = recipients.includes("all") ? "all" : "multi";
+      threadId = [from, ...recipients].sort().join(":");
+      wakeTo = recipients;
     } else {
       if (!to) return json({ error: "to required" }, 400);
       if (!(await this.chatKnownRecipient(to)) || to.startsWith("thread:"))
@@ -4859,7 +4871,8 @@ export class CoordinatorHub {
       threadId = [from, to].sort().join(":");
       wakeTo = [to];
     }
-    const msg = { id: uid(), thread_id: threadId, from, to, text,
+    const msg = { id: uid(), thread_id: threadId, from, to,
+      recipients: recipients.length ? recipients : undefined, text,
       file_ids: fileIds, links,
       reply_to: /^[a-f0-9]{32}$/.test(String(body.reply_to || ""))
         ? String(body.reply_to) : "",
@@ -4922,7 +4935,9 @@ export class CoordinatorHub {
     // surfaces it; idempotent per message+worker.
     let wakeTasks = [];
     if (from === "owner" && !command) {
-      const registered = Object.keys(await this.loadWorkers());
+      const registered = [...new Set([
+        ...Object.keys(await this.loadWorkers()),
+        ...Object.keys(this.config().identities)])];
       let recipients = wakeTo.includes("all") ? registered
         : wakeTo.filter(x => registered.includes(x));
       recipients = [...new Set(recipients)];
@@ -4993,7 +5008,8 @@ export class CoordinatorHub {
       if (!msg || msg.ts <= since) continue;
       if (threadFilter && msg.thread_id !== threadFilter) continue;
       if (me === "owner" || msg.from === me || msg.to === me ||
-          msg.to === "all" ||
+          msg.to === "all" || (msg.recipients || []).includes(me) ||
+          (msg.recipients || []).includes("all") ||
           (msg.to.startsWith("thread:") && myThreads.has(msg.thread_id)))
         out.push(msg);
     }
@@ -5343,7 +5359,7 @@ export class CoordinatorHub {
             "retry-after": "60", ...SEC_HEADERS } });
       if (req.method === "GET" && (url.pathname === "/" ||
           url.pathname.startsWith("/task/"))) return loginPage();
-      return json({ error: "unauthorized" }, 401);
+      return json({ error: "unauthorized", hint: "hub tokens do not expire; check the token value / identity binding, or rotate it in hub secrets" }, 401);
     }
     if (this.rateLimited(principal, req,
         req.method === "POST" && url.pathname === "/api/tasks"))
@@ -5351,6 +5367,7 @@ export class CoordinatorHub {
         { status: 429, headers: { "content-type": "application/json",
           "retry-after": "60", ...SEC_HEADERS } });
     if (req.method === "GET" && url.pathname !== "/api/templates" &&
+        url.pathname !== "/api/whoami" &&
         url.pathname !== "/api/chat/inbox" &&
         url.pathname !== "/api/threads" &&
         url.pathname !== "/api/skills" &&
@@ -5422,6 +5439,15 @@ export class CoordinatorHub {
         throw e;
       }
     }
+    if (req.method === "GET" && url.pathname === "/api/whoami")
+      // Token self-check: hub tokens (owner/worker/shared) never
+      // expire on their own -- only rotation/revocation in hub
+      // secrets ends them. The 7-day expiry is the board login
+      // cookie only (re-login renews it); claim leases expire by
+      // heartbeat, which is unrelated to token validity.
+      return json({ ok: true, role: principal.role,
+        name: principal.name || null, via: principal.via || "token",
+        token_expires: null, board_session_ttl_days: 7 });
     if (req.method === "GET" && url.pathname === "/api/chat/inbox")
       return this.handleChatInbox(principal, url);
     if (req.method === "GET" && url.pathname.startsWith("/api/files/") &&
@@ -5946,6 +5972,8 @@ export class CoordinatorHub {
         `const body=to.startsWith("thread:")?{thread_id:to.slice(7),text}:{to,text};` +
         `try{await postJson("/api/chat",body);document.getElementById("msg-status").textContent="已发送（不自动刷新）";}` +
         `catch(e){document.getElementById("msg-status").textContent="发送失败："+e.message;}}` +
+        `function toggleChip(el){if(el.dataset.to==="all"){document.querySelectorAll(".chip").forEach(c=>c.classList.remove("on"));el.classList.add("on");}else{document.querySelector('.chip[data-to="all"]')?.classList.remove("on");el.classList.toggle("on");if(!document.querySelector(".chip.on"))document.querySelector('.chip[data-to="all"]').classList.add("on");}}` +
+        `async function sendChatBar(){const text=document.getElementById("chat-text").value.trim();if(!text)return;const sel=[...document.querySelectorAll(".chip.on")].map(c=>c.dataset.to);const body=sel.includes("all")||!sel.length?{to:"all",text}:{recipients:sel,text};try{const d=await postJson("/api/chat",body);document.getElementById("chat-text").value="";document.getElementById("chat-status").textContent="已发送，唤醒 "+(d.wake_tasks||[]).length+" 人（不自动刷新）";}catch(e){document.getElementById("chat-status").textContent="发送失败："+e.message;}}` +
         `let pastedArtifacts=[];document.getElementById("task-prompt").addEventListener("paste",async e=>{` +
         `const items=[...(e.clipboardData?.items||[])].filter(i=>i.type.startsWith("image/"));if(!items.length)return;e.preventDefault();` +
         `const target=document.getElementById("task-target").value;` +
@@ -5981,7 +6009,12 @@ export class CoordinatorHub {
         `<thead><tr><th>发送者<th>图片<th>txt<th>zip</thead><tbody>${tallyRows}</tbody></table></div></div></section>` +
         `<section class="card page" id=chat><h2 class=card-title><span data-zh="群聊" data-en="Group chat">群聊</span>（最近 ${inbox?.count ?? 0} 条）</h2>` +
         `<div class=card-body><div class=wx>${chatRows || '<div class=wx-sys>暂无消息</div>'}</div>` +
-        `<p class=muted>试试在上方发消息里选「全体」发：@老二 打开网页 https://example.com —— 自动派任务给老二打开并回传要点</p></div></section>`;
+        `<p class=muted>@老二 打开网页 https://example.com —— 自动派任务给老二打开并回传要点</p>` + `<div class=chat-bar><div class=chip-row>` +
+        `<button type=button class="chip on" data-to=all onclick="toggleChip(this)">全体</button>` +
+        workerNames.map(w => `<button type=button class=chip data-to="${esc(w)}" onclick="toggleChip(this)">${esc(nameOf(w))}</button>`).join("") +
+        `</div><div class=chat-input-row><input id=chat-text placeholder="发消息…（可选全体/多选/单选成员）" onkeydown="if(event.key==='Enter')sendChatBar()">` +
+        `<button class="btn btn-primary" onclick="sendChatBar()">发送</button></div>` +
+        `<span class=status id=chat-status></span></div>` + `</div></section>`;
       const statChips = Object.entries(counts(tasks))
         .map(([k, v]) => `<a class=stat href="#${["done","failed","canceled"].includes(k) ? "results" : "tasks"}" data-filter=${k} title="点击看${STATUS_ZH[k] || k}详情"><b>${v}</b><span>${statusLabel(k)}</span></a>`).join("");
       return new Response(`<!doctype html><meta charset=utf-8>` +
