@@ -101,7 +101,7 @@ class TestCollaboration(unittest.TestCase):
         self.assertLess(board.index("id=menu-toggle"),
                         board.index("class=logo-mark"))
         # v0.7.53: topbar version stays visible on mobile too
-        self.assertIn("logo-version>v0.7.53<", board)
+        self.assertIn("logo-version>v0.7.54<", board)
         self.assertNotIn(".logo-version{display:none}", board)
         self.assertIn(".logo-version{display:inline-flex", board)
         # v0.7.53: zoom locked, layout still adaptive, no x-overflow
@@ -114,6 +114,15 @@ class TestCollaboration(unittest.TestCase):
         self.assertIn(
             ".topbar a.icon-btn[href*=github]{display:inline-flex}",
             board)
+        # v0.7.54: topbar menu icons bigger (42px desktop/34px mobile)
+        self.assertIn(".topbar .icon-btn{width:42px;height:42px", board)
+        self.assertIn(".topbar .icon-btn svg{width:22px;height:22px}",
+                      board)
+        self.assertIn(".topbar .icon-btn{width:34px;height:34px", board)
+        # v0.7.54: stats no longer sticky-overlaps cards; dag isolated nodes
+        self.assertIn(".stats{position:static", board)
+        self.assertIn("暂无依赖关系，下图为当前任务孤立节点", board)
+        self.assertIn("const W=220,H=66", board)
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *a, **k): return None
         opener = urllib.request.build_opener(NoRedirect)

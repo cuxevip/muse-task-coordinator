@@ -307,7 +307,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
  assert.ok(/logo-version>v\d+\.\d+\.\d+</.test(board)); // version beside logo
- assert.ok(board.includes("logo-version>v0.7.53<")); // v0.7.53 topbar version
+ assert.ok(board.includes("logo-version>v0.7.54<")); // v0.7.53 topbar version
  assert.ok(!board.includes(".logo-version{display:none}")); // visible on mobile
  assert.ok(board.includes(".logo-version{display:inline-flex"));
  assert.ok(board.includes("maximum-scale=1,user-scalable=no")); // zoom locked
@@ -316,6 +316,12 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  assert.ok(board.includes("touch-action:pan-x pan-y"));
  assert.ok(board.includes(
    ".topbar a.icon-btn[href*=github]{display:inline-flex}"));
+ assert.ok(board.includes(".topbar .icon-btn{width:42px;height:42px")); // v0.7.54 icons bigger
+ assert.ok(board.includes(".topbar .icon-btn svg{width:22px;height:22px}"));
+ assert.ok(board.includes(".topbar .icon-btn{width:34px;height:34px")); // mobile 34px
+ assert.ok(board.includes(".stats{position:static")); // no sticky overlap
+ assert.ok(board.includes("暂无依赖关系，下图为当前任务孤立节点")); // dag isolated nodes
+ assert.ok(board.includes("const W=220,H=66"));
  assert.ok(board.indexOf("id=menu-toggle")<board.indexOf("class=logo-mark")); // M_Bot topbar: hamburger, logo, name, version (v0.7.43)
  assert.ok(board.indexOf("class=deploy-btn")>board.indexOf("<aside class=sidebar>")); // deploy button at sidebar foot
  assert.ok(board.includes("deploy.workers.cloudflare.com/?url="));
