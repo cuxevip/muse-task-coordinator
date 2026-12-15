@@ -1,4 +1,8 @@
 # Changelog
+## v0.7.54
+- **Fix stats card overlapping the dependency-graph card + truncated titles (both hubs)**: the stats row was sticky and covered the card title below while scrolling; it is static now with 16px spacing, card titles wrap anywhere, and DAG nodes widen 190px→220px with two-line titles (hover for the full title). 
+- **Dependency graph draws isolated nodes with no dependencies (both hubs)**: with no depends_on edges the graph no longer shows only a hint; all unfinished tasks render as isolated nodes (latest 20 when all are terminal), and unfinished tasks join the graph when edges exist too.
+- **Bigger top-bar menu icons (both hubs)**: top-bar icon buttons grow 34px→42px on desktop (19px glyphs, GitHub SVG 17px→22px) and 28px→34px on mobile (17px glyphs, 20px SVG); top-bar height follows 54px→58px (52px→56px mobile) with the sidebar offset in step. Version, GitHub icon, language, settings and log-out still share the row without overflow; zoom lock and responsive layout unchanged. Regression assertions on both hubs.
 ## v0.7.53
 - **Top-bar GitHub icon back on mobile (both hubs)**: the GitHub icon hidden at ≤640px is resident again, with a compacted top bar (smaller icons/type) so version, language, settings and log-out share the row without overflow.
 - **Mobile zoom locked, responsive layout kept (both hubs)**: viewport gains `maximum-scale=1,user-scalable=no,viewport-fit=cover` (no pinch/double-tap zoom), CSS locks `text-size-adjust:100%`, forbids horizontal overflow on `html,body`, sets `touch-action:pan-x pan-y`, and uses 16px form fields on mobile to stop iOS focus zoom; the adaptive layout is unchanged. Board, login and task-detail pages all covered, regression assertions on both hubs.
