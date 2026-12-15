@@ -10332,3 +10332,42 @@ class V0725MemberSeqNamesTest(unittest.TestCase):
             q.register_worker("carol", display_name="muse01")
         b = q.register_worker("bob", display_name="")
         self.assertEqual(b["display_name"], "muse02")
+
+class TestBoardParity(unittest.TestCase):
+    def test_python_board_matches_worker_sections(self):
+        from coordinator.board import render_board
+        html = render_board(
+            version="0.7.44",
+            tasks=[{"id": "a" * 32, "title": "唤醒老二", "status": "pending",
+                    "claimed_by": "", "assigned_worker": "muse-2",
+                    "result": "", "error": "", "artifacts": [],
+                    "updated_at": 1}],
+            counts={"pending": 1, "running": 0, "done": 0},
+            workers=[{"name": "muse-2", "display_name": "",
+                      "max_concurrency": 5, "online": True}],
+            worker_names=["muse-2"], events=[],
+            messages=[{"from": "owner", "to": "all", "text": "都过来",
+                       "ts": 1700000000, "files": []}],
+            threads=[], summary_md="# s")
+        for needle in ("data-page=results", "data-page=chat",
+                       "data-page=dispatch", "data-page=concurrency",
+                       "data-page=tally", "class=stats", "待领取",
+                       "wx-bubble", "chip on", "Deploy to Cloudflare",
+                       "并发设置", "压测统计", "派活指挥"):
+            self.assertIn(needle, html)
+        self.assertNotIn("{'pending'", html)
+        self.assertNotIn("worker:muse-2", html)
+
+    def test_board_css_identical_to_worker(self):
+        import pathlib, re
+        from coordinator.board_css import BOARD_CSS
+        src = pathlib.Path(
+            "cloudflare-worker/src/worker.js").read_text()
+        lines = src.splitlines()
+        start = next(i for i, l in enumerate(lines)
+                     if l.startswith("const BOARD_CSS ="))
+        end = next(i for i in range(start, len(lines))
+                   if lines[i].rstrip().endswith("`;"))
+        css = "".join(re.findall(r"`([^`]*)`",
+                                 "\n".join(lines[start:end + 1])))
+        self.assertEqual(css, BOARD_CSS)
