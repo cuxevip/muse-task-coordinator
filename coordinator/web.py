@@ -44,6 +44,20 @@ POST /api/maintenance/unarchive owner-only: restore archived tasks
 POST /api/maintenance/confirm-notifications owner-only: register
                     receiver-reconciled delivery without resending
                     ({"task_ids":[..]}), releasing archive
+POST /api/enroll/codes owner-only: mint a single-use pairing code
+                    {worker, ttl_minutes?=30, capabilities?,
+                    max_concurrency?} -> {code, worker, expires_at};
+                    a new code kills the worker's unused old code
+POST /api/enroll/switch-package owner-only: {worker, hub_url,
+                    ttl_minutes?, capabilities?, max_concurrency?}
+                    -> {prompt, command, code, worker, expires_at}
+                    one-click switch handoff for the worker
+POST /api/enroll    no auth (rate-limited + failure lockout):
+                    {code, worker} -> {ok, worker, token, hint};
+                    token shown once, replaces the worker's previous
+                    enrolled token (env tokens keep working)
+GET  /api/enroll/status owner-only: code states + enrolled workers
+                    (no hashes, no tokens)
 POST /api/maintenance/retry-notifications owner-only: resend
                     undelivered terminal notifications ({} = all
                     pending oldest first, {"task_ids":[..]} and/or
@@ -82,6 +96,8 @@ from .protocol import (task_envelope, authorization_info, apply_message_outcome,
                        is_scoped_result_replay,
                        is_terminal_notification_recovery)
 from .identity import parse_worker_tokens, check_token_strength, valid_worker_name
+from .enroll import (EnrollStore, parse_enroll_params,
+                     switch_package, validate_hub_url)
 from .notify import (deliver_task_finished_detailed,
                      notifier_has_custom_entry)
 
@@ -386,6 +402,53 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         for name, spec in identities.items()} \
         if identities_configured else None
     chat = ChatStore(getattr(store, "path", None) if store else None)
+    # Pairing-code enrollment (v0.7.46): codes/enrolled token
+    # hashes live in the hub DB (new tables, auto-created);
+    # in-memory hubs keep them for the process lifetime.
+    enroll = EnrollStore(getattr(store, "path", None) if store else None)
+    # Redeem guard, per client IP: 10 attempts/min, and 5
+    # consecutive failures lock the IP out for 10 minutes. The
+    # 8-char code is 40 bits; this makes online guessing hopeless
+    # while a worker who mistypes twice still gets in.
+    _enroll_guard = {}; _enroll_guard_lock = threading.Lock()
+    def enroll_attempt(ip):
+        """-> retry_after seconds when blocked, else 0 (attempt counted)."""
+        now = time.time()
+        with _enroll_guard_lock:
+            st = _enroll_guard.setdefault(
+                ip, {"hits": [], "fails": 0, "locked_until": 0,
+                     "fail_event_at": 0})
+            if now < st["locked_until"]:
+                return max(1, int(st["locked_until"] - now))
+            st["hits"] = [t for t in st["hits"] if now - t < 60]
+            if len(st["hits"]) >= 10:
+                return 60
+            st["hits"].append(now)
+            if len(_enroll_guard) > 4096:
+                for k in [k for k, v in _enroll_guard.items()
+                          if now >= v["locked_until"]
+                          and (not v["hits"] or now - v["hits"][-1] >= 60)]:
+                    del _enroll_guard[k]
+            return 0
+    def enroll_result(ip, ok):
+        """Record outcome; True when a failure event should be traced
+        (throttled to one per IP per minute so guessing cannot flood
+        or evict the audit trace)."""
+        now = time.time()
+        with _enroll_guard_lock:
+            st = _enroll_guard.setdefault(
+                ip, {"hits": [], "fails": 0, "locked_until": 0,
+                     "fail_event_at": 0})
+            if ok:
+                st["fails"] = 0; st["locked_until"] = 0
+                return False
+            st["fails"] += 1
+            if st["fails"] >= 5:
+                st["locked_until"] = now + 600; st["fails"] = 0
+            if now - st["fail_event_at"] >= 60:
+                st["fail_event_at"] = now
+                return True
+            return False
     _rate = {}; _rate_lock = threading.Lock()
     _stale_notify_lock = threading.Lock()
     def rate_ok(key, limit):
@@ -596,6 +659,16 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             for name, spec in identities.items():
                 if self._bearer_ok(spec["token"]):
                     return ("worker", name)
+            # Enrolled (pairing-code) token: hash lookup, bound to
+            # exactly one worker. Checked even when env identities
+            # are configured (both may exist for one name) and when
+            # they are not (owner-only hub: enrollment is how a
+            # worker gets in at all).
+            auth = self.headers.get("Authorization") or ""
+            if auth.startswith("Bearer ") and auth[7:]:
+                found = enroll.principal_for_token(auth[7:])
+                if found:
+                    return ("worker", found[0], found[1])
             if identities_configured:
                 # Even an empty configured map: shared token (and
                 # no-auth anon) stay dead; owner/worker tokens only.
@@ -647,6 +720,17 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 name = host[1:].split("]", 1)[0]
                 return name == "::1"
             return host.rsplit(":", 1)[0] in ("localhost", "127.0.0.1")
+        def _worker_spec(self, principal):
+            """Ceiling spec for a worker principal: env identity
+            first, then the enrolled record carried by _principal
+            (or looked up, for principals built elsewhere)."""
+            name = principal[1]
+            if name in identities:
+                return identities[name]
+            if len(principal) > 2 and principal[2]:
+                return principal[2]
+            return enroll.spec_for_worker(name) or {
+                "capabilities": None, "max_concurrency": 5}
         def _identity_gate(self, principal, body):
             # Worker identity: body may omit worker (filled from token)
             # but never name someone else; declared caps/concurrency are
@@ -658,7 +742,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if named not in (None, "", name):
                 return f"token is bound to worker {name}; cannot act as {named}"
             body["worker"] = name
-            spec = identities[name]
+            spec = self._worker_spec(principal)
             ceiling = spec.get("capabilities")
             # worker:<self> routing label survives the ceiling;
             # worker:<other> never survives a declaration.
@@ -721,11 +805,13 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return ""
             names = {w["name"] for w in queue.workers()}
             return claimed if claimed in names or \
-                claimed in identities else ""
+                claimed in identities or \
+                claimed in enroll.enrolled_names() else ""
         def _known_recipient(self, to):
             if to in ("owner", "all") or to.startswith("thread:"):
                 return True
             return to in identities or \
+                to in enroll.enrolled_names() or \
                 to in {w["name"] for w in queue.workers()}
         def _thread_visible(self, thread, me):
             return bool(thread) and (me == "owner" or
@@ -887,7 +973,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if sender == "owner":
                 registered = sorted(
                     {w["name"] for w in queue.workers()}
-                    | set(identities))
+                    | set(identities) | enroll.enrolled_names())
                 if recipients:
                     targets = registered if "all" in recipients else \
                         [x for x in recipients if x in registered]
@@ -1033,6 +1119,131 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             chat.put_file(meta, body)
             return self._send(201, dumps_js_json(
                 {"ok": True, "file": meta}, ensure_ascii=False))
+        def _client_ip(self):
+            # Behind the documented loopback reverse proxy every
+            # request arrives from 127.0.0.1; X-Real-IP is set by
+            # that proxy (deploy/nginx*.conf) and only trusted
+            # from a loopback peer, never from a direct client.
+            ip = self.client_address[0] if self.client_address else ""
+            if ip in ("127.0.0.1", "::1"):
+                real = (self.headers.get("X-Real-IP") or "").strip()
+                if real and len(real) <= 64 and all(
+                        c.isalnum() or c in ".:-" for c in real):
+                    return real
+            return ip
+        def _enroll_redeem(self):
+            """POST /api/enroll: unauthenticated pairing-code redeem.
+            One generic refusal for wrong/expired/used/mismatched
+            codes -- the reply never reveals whether the worker
+            name exists. The issued token appears only here."""
+            ip = self._client_ip()
+            retry = enroll_attempt(ip)
+            if retry:
+                return self._send(429, dumps_js_json(
+                    {"error": "too many enrollment attempts; "
+                              "try again later"}),
+                    headers={"Retry-After": str(retry)})
+            ctype = (self.headers.get("Content-Type") or "") \
+                .split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return self._send(415, '{"error":"content-type must be application/json"}')
+            origin = self.headers.get("Origin")
+            if origin:
+                oh = urlparse(origin).netloc
+                if oh and oh != (self.headers.get("Host") or ""):
+                    return self._send(403, '{"error":"cross-origin request refused"}')
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+            except (TypeError, ValueError):
+                return self._send(400, '{"error":"bad content-length"}')
+            if not 0 <= n <= 65536:
+                return self._send(413, '{"error":"bad or oversized request body"}')
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except Exception:
+                return self._send(400, '{"error":"bad json"}')
+            if not isinstance(body, dict):
+                body = {}
+            worker = body.get("worker")
+            token, result = enroll.redeem(body.get("code"), worker)
+            if token is None:
+                if enroll_result(ip, False):
+                    queue.record_event(
+                        "enroll_failed",
+                        worker=worker if isinstance(worker, str)
+                        and valid_worker_name(worker) else "",
+                        detail={"reason": result})
+                    persist()
+                return self._send(401, dumps_js_json(
+                    {"error": "invalid or expired pairing code"}))
+            enroll_result(ip, True)
+            queue.record_event("enroll_redeemed", worker=worker,
+                               detail={"max_concurrency":
+                                       result["max_concurrency"]})
+            persist()
+            return self._send(200, dumps_js_json(
+                {"ok": True, "worker": worker, "token": token,
+                 "hint": "store this token in your credential vault "
+                         "bound to this hub host; it is shown only "
+                         "once and replaces your previous enrolled "
+                         "token"}, ensure_ascii=False))
+        def _enroll_create_code(self, principal, body):
+            """POST /api/enroll/codes: owner mints a pairing code."""
+            if not self._owner_authorized(principal):
+                return self._send(403, '{"error":"owner token required"}')
+            try:
+                worker, ttl, caps, mc = parse_enroll_params(body)
+            except ValueError as e:
+                return self._send(400, dumps_js_json({"error": str(e)}))
+            rejection = secret_rejection(
+                {"capabilities": caps}, "enrollment")
+            if rejection:
+                return self._send(422, json.dumps({"error": rejection}))
+            code, expires_at = enroll.create_code(worker, ttl, caps, mc)
+            queue.record_event(
+                "enroll_code_created", worker=worker,
+                detail={"ttl_minutes": ttl, "expires_at": expires_at,
+                        "max_concurrency": mc})
+            persist()
+            return self._send(201, dumps_js_json(
+                {"ok": True, "code": code, "worker": worker,
+                 "expires_at": expires_at}, ensure_ascii=False))
+        def _enroll_switch_package(self, principal, body):
+            """POST /api/enroll/switch-package: mint a code and pack
+            the one-click switch prompt the owner pastes to the
+            worker (new address + code + expiry + one command)."""
+            if not self._owner_authorized(principal):
+                return self._send(403, '{"error":"owner token required"}')
+            try:
+                worker, ttl, caps, mc = parse_enroll_params(body)
+                hub_url = body.get("hub_url")
+                if hub_url:
+                    hub_url = validate_hub_url(hub_url)
+                else:
+                    proto = (self.headers.get("X-Forwarded-Proto")
+                             or "http").split(",")[0].strip()
+                    if proto not in ("http", "https"):
+                        proto = "http"
+                    hub_url = validate_hub_url(
+                        f"{proto}://{self.headers.get('Host') or ''}"
+                        f"{self._prefix()}")
+            except ValueError as e:
+                return self._send(400, dumps_js_json({"error": str(e)}))
+            rejection = secret_rejection(
+                {"capabilities": caps}, "enrollment")
+            if rejection:
+                return self._send(422, json.dumps({"error": rejection}))
+            code, expires_at = enroll.create_code(worker, ttl, caps, mc)
+            queue.record_event(
+                "enroll_code_created", worker=worker,
+                detail={"ttl_minutes": ttl, "expires_at": expires_at,
+                        "max_concurrency": mc,
+                        "switch_package": True})
+            persist()
+            pkg = switch_package(worker, hub_url, code, expires_at)
+            return self._send(201, dumps_js_json(
+                {"ok": True, "worker": worker, "code": code,
+                 "hub_url": hub_url, **pkg}, ensure_ascii=False))
         def do_GET(self):
             parsed = urlparse(self.path); path = parsed.path
             qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
@@ -1120,6 +1331,10 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                      "via": "token",
                      "token_expires": None,
                      "board_session_ttl_days": 7}))
+            elif path == "/api/enroll/status":
+                self._send(200, dumps_js_json(
+                    {"ok": True, **enroll.status()},
+                    ensure_ascii=False))
             elif path == "/api/templates":
                 self._send(200, dumps_js_json(TEMPLATES, ensure_ascii=False))
             elif path == "/api/summary":
@@ -1181,7 +1396,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 from .board import render_board
                 _workers = queue.workers()
                 _names = sorted({w["name"] for w in _workers}
-                                | set(identities))
+                                | set(identities)
+                                | enroll.enrolled_names())
                 _msgs = chat.list_messages(limit=200)
                 self._send(200, normalize_lone_surrogates(render_board(
                     version=__version__,
@@ -1251,6 +1467,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     "Set-Cookie":
                         f"hub_session=; Path={pfx or '/'}; Max-Age=0; "
                         "HttpOnly; SameSite=Lax"})
+            if path == "/api/enroll":
+                return self._enroll_redeem()
             principal = self._principal()
             if principal is None:
                 if self._unauth_rate_limited():
@@ -1346,7 +1564,11 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                             "/api/maintenance/retry-notifications",
                             "/api/maintenance/confirm-notifications"):
                 queue.reap_stale(heartbeat_timeout)
-            if path == "/api/chat":
+            if path == "/api/enroll/codes":
+                return self._enroll_create_code(principal, body)
+            elif path == "/api/enroll/switch-package":
+                return self._enroll_switch_package(principal, body)
+            elif path == "/api/chat":
                 return self._chat_send(principal, body)
             elif path == "/api/chat/read":
                 return self._chat_read(principal, body)
@@ -1374,7 +1596,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                             "weekly_free_quota_resets_at"),
                         capabilities_trusted=(
                             principal[0] == "worker" and
-                            identities[principal[1]].get(
+                            self._worker_spec(principal).get(
                                 "capabilities") is not None),
                         owner_set_concurrency=
                             principal[0] == "owner",
@@ -1504,7 +1726,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                             "weekly_free_quota_resets_at"),
                         capabilities_trusted=(
                             principal[0] == "worker" and
-                            identities[principal[1]].get(
+                            self._worker_spec(principal).get(
                                 "capabilities") is not None),
                         owner_set_concurrency=
                             principal[0] == "owner")
