@@ -72,9 +72,9 @@ POST requires application/json and a same-host Origin when present
 (CSRF/DNS-rebinding guard for no-auth/reverse-proxy deployments);
 per-principal rate limits return 429. Bodies over 1 MiB get 413.
 """
-import contextlib, hmac, html, json, math, threading, time
+import contextlib, hashlib, hmac, html, json, math, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, parse_qsl
 from . import __version__
 from .protocol import (task_envelope, authorization_info, apply_message_outcome,
                        ResultRejected, InvalidTransition, contains_secret,
@@ -506,7 +506,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
-            if ctype.startswith("text/html"):
+            if ctype.startswith("text/html") and not (
+                    headers and "Content-Security-Policy" in headers):
                 self.send_header("Content-Security-Policy",
                     "default-src 'none'; script-src 'unsafe-inline'; "
                     "style-src 'unsafe-inline'; base-uri 'none'; "
@@ -521,11 +522,72 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             auth = self.headers.get("Authorization") or ""
             return bool(expected) and auth.startswith("Bearer ") and \
                 hmac.compare_digest(auth[7:], expected)
+        def _prefix(self):
+            # Reverse-proxy subpath (nginx location /muse/ sets
+            # X-Forwarded-Prefix: /muse): redirects and the session
+            # cookie stay under the prefix so the board works at
+            # https://host/muse as well as at the root.
+            pfx = (self.headers.get("X-Forwarded-Prefix") or "").strip()
+            if pfx.startswith("/") and ".." not in pfx and \
+                    all(c.isalnum() or c in "/-_" for c in pfx):
+                return pfx.rstrip("/")
+            return ""
+        def _session_secret(self):
+            base = owner_token or token or ""
+            return hashlib.sha256(
+                ("hub-session:" + base).encode()).digest() if base else b""
+        def _session_cookie(self):
+            exp = int(time.time()) + 7 * 86400
+            sig = hmac.new(self._session_secret(), str(exp).encode(),
+                           hashlib.sha256).hexdigest()
+            return f"{exp}.{sig}"
+        def _session_ok(self):
+            secret = self._session_secret()
+            if not secret:
+                return False
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                name, _, value = part.strip().partition("=")
+                if name != "hub_session":
+                    continue
+                exp, _, sig = value.partition(".")
+                if not exp.isdigit() or int(exp) < time.time():
+                    return False
+                want = hmac.new(secret, exp.encode(),
+                                hashlib.sha256).hexdigest()
+                return hmac.compare_digest(sig, want)
+            return False
+        def _login_page(self, error=""):
+            pfx = self._prefix()
+            err = (f'<p style="color:#c00">{html.escape(error)}</p>'
+                   if error else "")
+            return self._send(200, normalize_lone_surrogates(
+                "<!doctype html><meta charset=utf-8>"
+                '<meta name=viewport content="width=device-width,'
+                'initial-scale=1">'
+                "<title>Muse 中枢登录 / Muse Hub login</title>"
+                "<style>body{font-family:system-ui,sans-serif;"
+                "display:flex;justify-content:center;padding:12vh 16px}"
+                "form{max-width:340px;width:100%}"
+                "input,button{width:100%;padding:10px;margin:6px 0;"
+                "box-sizing:border-box}</style>"
+                f"<form method=post action={pfx}/login>"
+                "<h2>Muse 中枢 / Muse Hub</h2>" + err +
+                '<label>主人令牌 / Owner token'
+                '<input type=password name=token autocomplete='
+                '"current-password" required autofocus></label>'
+                "<button type=submit>登录 / Log in</button></form>"),
+                "text/html; charset=utf-8",
+                headers={"Content-Security-Policy":
+                    "default-src 'none'; style-src 'unsafe-inline'; "
+                    "base-uri 'none'; frame-ancestors 'none'; "
+                    "form-action 'self'"})
         def _principal(self):
             # -> ("owner"|"worker"|"shared"|"anon", worker_name|"") or None.
             # Independent identities configured => shared token is dead:
             # a leaked legacy token must not impersonate any worker.
             if owner_token and self._bearer_ok(owner_token):
+                return ("owner", "")
+            if self._session_ok():
                 return ("owner", "")
             for name, spec in identities.items():
                 if self._bearer_ok(spec["token"]):
@@ -649,11 +711,19 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if path == "/health":  # unauthenticated liveness, no task data
                 return self._send(200, dumps_js_json(
                     {"ok": True, "status": "ok", "ts": time.time()}))
+            if path == "/login":
+                if self._principal() is not None:
+                    return self._send(302, "", headers={
+                        "Location": self._prefix() + "/"})
+                return self._login_page()
             principal = self._principal()
             if principal is None:
                 if self._unauth_rate_limited():
                     return self._send(429, '{"error":"rate limited"}',
                                       headers={"Retry-After": "60"})
+                if path == "/":
+                    return self._send(302, "", headers={
+                        "Location": self._prefix() + "/login"})
                 return self._send(401, '{"error":"unauthorized","hint":"hub tokens do not expire; check the token value / identity binding, or rotate it in hub secrets"}')
             if not self._anon_host_ok(principal):
                 return self._send(403, '{"error":"anon mode is loopback-only (Host check)"}')
@@ -824,14 +894,36 @@ addEventListener("hashchange",markPage);markPage();
             else: self._send(404, "{}")
         def do_POST(self):
             path = urlparse(self.path).path
+            if path == "/login":
+                if self._unauth_rate_limited():
+                    return self._send(429, '{"error":"rate limited"}',
+                                      headers={"Retry-After": "60"})
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                except (TypeError, ValueError):
+                    n = 0
+                raw = self.rfile.read(max(0, min(n, 65536))) \
+                    if n > 0 else b""
+                form = dict(parse_qsl(raw.decode("utf-8", "replace")))
+                given = form.get("token", "")
+                expected = owner_token or token
+                if expected and given and \
+                        hmac.compare_digest(given, expected):
+                    pfx = self._prefix()
+                    return self._send(302, "", headers={
+                        "Location": pfx + "/",
+                        "Set-Cookie":
+                            f"hub_session={self._session_cookie()}; "
+                            f"Path={pfx or '/'}; Max-Age={7 * 86400}; "
+                            "HttpOnly; SameSite=Lax"})
+                return self._login_page("令牌不对 / Invalid token")
             if path == "/logout":
-                # Python board has no session cookie (bearer/anon
-                # only); logout just lands on a signed-out page.
-                return self._send(200, normalize_lone_surrogates(
-                    "<!doctype html><meta charset=utf-8>"
-                    "<title>Muse Task Coordinator</title>"
-                    "<p>已退出登录。 <a href=\"/\">重新进入看板</a></p>"),
-                    "text/html; charset=utf-8")
+                pfx = self._prefix()
+                return self._send(302, "", headers={
+                    "Location": pfx + "/login",
+                    "Set-Cookie":
+                        f"hub_session=; Path={pfx or '/'}; Max-Age=0; "
+                        "HttpOnly; SameSite=Lax"})
             principal = self._principal()
             if principal is None:
                 if self._unauth_rate_limited():

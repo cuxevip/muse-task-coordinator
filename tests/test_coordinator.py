@@ -91,7 +91,7 @@ class TestCollaboration(unittest.TestCase):
         with urllib.request.urlopen(base + "/") as r:
             board = r.read().decode()
         self.assertIn("任务看板", board)
-        # M_Bot shell (v0.7.39): topbar hamburger/logo/version,
+        # M_Bot shell (v0.7.40): topbar hamburger/logo/version,
         # drawer sidebar + mask, dark toggle, github/settings/logout
         for needle in ("id=menu-toggle", "logo-mark", "logo-version",
                        "class=sidebar", "menu-mask", "id=theme-toggle",
@@ -100,10 +100,18 @@ class TestCollaboration(unittest.TestCase):
             self.assertIn(needle, board)
         self.assertLess(board.index("id=menu-toggle"),
                         board.index("class=logo-mark"))
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k): return None
+        opener = urllib.request.build_opener(NoRedirect)
         req = urllib.request.Request(base + "/logout", data=b"",
                                      method="POST")
-        with urllib.request.urlopen(req) as r:
-            self.assertIn("已退出登录", r.read().decode())
+        try:
+            opener.open(req)
+            self.fail("logout must redirect to /login")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 302)
+            self.assertEqual(e.headers["Location"], "/login")
+            self.assertIn("hub_session=;", e.headers["Set-Cookie"])
         srv.shutdown()
 
 
@@ -125,6 +133,49 @@ class TestHubDeployment(unittest.TestCase):
         req = urllib.request.Request(base + "/api/tasks",
             headers={"Authorization": "Bearer secret-token-0123456789abcdef0123"})
         with urllib.request.urlopen(req) as r: self.assertEqual(r.status, 200)
+        srv.shutdown()
+    def test_board_login_session(self):
+        import urllib.request, urllib.error, urllib.parse
+        tok = "x" * 40
+        q, srv, base = self._srv(token=tok)
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k): return None
+        opener = urllib.request.build_opener(NoRedirect)
+        def no_redirect(req):
+            try:
+                with opener.open(req) as r: return r.status, r.headers, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.headers, e.read()
+        # unauthenticated board -> login page redirect; API stays 401
+        code, headers, _ = no_redirect(urllib.request.Request(base + "/"))
+        self.assertEqual((code, headers["Location"]), (302, "/login"))
+        code, _, body = no_redirect(urllib.request.Request(base + "/login"))
+        self.assertEqual(code, 200)
+        self.assertIn("主人令牌", body.decode())
+        # wrong token -> login page with error, no cookie
+        req = urllib.request.Request(
+            base + "/login", method="POST",
+            data=urllib.parse.urlencode({"token": "wrong"}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        code, headers, body = no_redirect(req)
+        self.assertEqual(code, 200)
+        self.assertIn("令牌不对", body.decode())
+        # right token -> session cookie; cookie opens board + API
+        req = urllib.request.Request(
+            base + "/login", method="POST",
+            data=urllib.parse.urlencode(
+                {"token": tok}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded",
+                     "X-Forwarded-Prefix": "/muse"})
+        code, headers, _ = no_redirect(req)
+        self.assertEqual((code, headers["Location"]), (302, "/muse/"))
+        cookie = headers["Set-Cookie"].split(";")[0]
+        self.assertIn("Path=/muse", headers["Set-Cookie"])
+        self.assertIn("HttpOnly", headers["Set-Cookie"])
+        req = urllib.request.Request(base + "/api/tasks",
+                                     headers={"Cookie": cookie})
+        with urllib.request.urlopen(req) as r:
+            self.assertEqual(r.status, 200)
         srv.shutdown()
     def test_worker_client_roundtrip(self):
         import sys

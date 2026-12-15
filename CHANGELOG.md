@@ -1,4 +1,9 @@
 # 更新日志
+## v0.7.40
+- 行读额度继续深挖（接 v0.7.37）：冷启动不再整表扫描——事件只读最新 2000 条尾部（存储保留仍 10000，旧记录由每冷实例一次的有界范围扫描清理）；群聊新增 `chat-tail` 索引（最新 3000 条消息 id），冷启动批量 get 尾部、不再 list 全部 `chat:`；通知标记只按活跃任务 id 批量 get（归档/重试/确认维护路径不再每调用 list 全部 `notified:`/`notification-recovery:`，显式点名的归档 id 一并取）；`archived_count` 回退计数落盘、只扫一次；`?archived=1` 任务列表按页窗口有界 list 并用计数器报总数；技能列表与收件箱文件元数据实例缓存。数据格式不变（只新增 `chat-tail` 索引键），API 形状不变。
+- Python 版看板登录页：未登录打开 `/` 跳 `/login`，主人令牌登录发 7 天 HttpOnly 会话 Cookie（签名校验），退出清 Cookie 跳登录页；识别反代 `X-Forwarded-Prefix`，子路径下跳转与 Cookie 路径正确。API 未登录仍 401。
+- 子路径反代统一 `/muse`：文档与示例改成 `https://你的域名/muse` 形态（占位域名），`deploy/nginx.conf.example` 给完整 `location /muse/` 优化配置（代理头、超时、16m 上传、gzip、安全头、子路径 API 重写）。
+- 一键安装自动 nginx 反代/适配：新增 `deploy/nginx-auto.sh`，bootstrap 装完自动调用。未装 nginx 自动安装生成配置；已装不重装不覆盖现有站点——目标域名已有 server 块就把反代片段 include 插入/更新到该块，没有才新建独立站点；改前时间戳备份、`nginx -t` 失败自动回滚；`MUSE_DOMAIN`/`MUSE_PATH`/`MUSE_NGINX=off` 可调；有域名无证书尝试 certbot 自动签发，失败不中断并给手动步骤；重跑幂等。
 ## v0.7.39
 - 看板顶部菜单与左边菜单照 M_Bot 面板重做（Worker+Python 双端）：顶栏白底全宽，左 ☰ 汉堡胶囊按钮+紫蓝渐变 logo+「Muse 中枢」+灰色版本号，右侧圆角描边胶囊按钮排（语言切换、🌙深色模式、GitHub、⚙️设置跳并发设置、退出）；左边菜单图标+文字、行高宽松、选中浅蓝底蓝字圆角胶囊，布局数值直接照 M_Bot 源码 base.css/themes.css：顶栏 54px（≤640px 52px）、logo 30px、icon-btn 34px 圆角 12、侧栏 210px（≤1200px 190px）、菜单行 min-height 42px、选中 #dbeafe/#1e40af、卡片圆角 18px；≤900px 侧栏变 240px/80vw 覆盖抽屉（默认滑出屏外，暗色遮罩，点遮罩/菜单项关闭），桌面侧栏常驻。深色模式月亮按钮切换并存 localStorage（默认跟随系统），顶栏/侧栏/卡片/群聊气泡配色协调。一键部署按钮移至侧栏底部，导出汇总报告同在侧栏底部。Python 版看板同步同一外壳（顶栏/抽屉/深色/语言/退出），版本号同步 0.7.39。API 与数据逻辑不变。
 ## v0.7.38

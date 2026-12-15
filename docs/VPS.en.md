@@ -131,20 +131,40 @@ server {
     server_name coordinator.example.com;
     ssl_certificate     /etc/letsencrypt/live/coordinator.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/coordinator.example.com/privkey.pem;
-    location / {
-        proxy_pass http://127.0.0.1:9529;
+    location = /muse { return 301 /muse/; }
+    location /muse/ {
+        proxy_pass http://127.0.0.1:9529/;
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Prefix /muse;
+        proxy_set_header Accept-Encoding "";
+        proxy_redirect / /muse/;
+        sub_filter_once off;
+        sub_filter '"/api/' '"/muse/api/';
+        sub_filter '"/logout"' '"/muse/logout"';
+        sub_filter '"/login"' '"/muse/login"';
+        sub_filter 'action=/logout' 'action=/muse/logout';
     }
 }
 ```
 
 Replace the domain and certificate paths with your own, test the nginx config, then reload. The firewall should expose only SSH and HTTPS — do not open `9529` publicly. The board is as sensitive as the API; never put the token in a URL, and add separate access control for long-lived browser access.
 
+**Automatic reverse proxy / adaptation (recommended)**: the one-click install (bootstrap) runs `deploy/nginx-auto.sh` automatically afterwards. No nginx: it installs nginx and generates the `/muse/` proxy. Nginx already present: it never reinstalls or overwrites existing sites -- if the target domain already has a server block, the proxy snippet include is inserted/updated into that block, otherwise a standalone site file is created; edits are backed up with a timestamp and rolled back automatically when `nginx -t` fails. Install with a domain:
+
+```bash
+MUSE_DOMAIN=hub.example.com sudo -E sh bootstrap.sh
+# or afterwards: MUSE_DOMAIN=hub.example.com sudo -E sh deploy/nginx-auto.sh
+```
+
+Options: `MUSE_DOMAIN` public domain (unset: snippet only, with instructions), `MUSE_PATH` subpath (default `/muse`), `MUSE_EMAIL` certbot email, `MUSE_NGINX=off` to skip, `MUSE_CERTBOT=off` to skip automatic certificates. With a domain and no certificate it tries certbot automatically; failure does not abort the install and prints manual steps. Reruns are idempotent.
+
 ## 5. Create tasks and connect workers
 
 ```bash
-export HUB='https://coordinator.example.com'
+export HUB='https://coordinator.example.com/muse'
 read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN
 
 curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
@@ -173,10 +193,10 @@ python3 worker_client.py \
 
 ### Bringing several Muse agents onto this VPS hub
 
-Gathering works identically for the systemd and Docker installs: every Muse connects to the same hub with the same `COORDINATOR_TOKEN`, each under a unique name — do not install one hub per Muse. Only the URL differs: only a Muse on the same host may use `http://127.0.0.1:9529`; a Muse on any other machine (including the private network) must use the HTTPS reverse-proxy domain from section 4 (e.g. `https://coordinator.example.com`) — never `9529` directly and never the token over plain HTTP.
+Gathering works identically for the systemd and Docker installs: every Muse connects to the same hub with the same `COORDINATOR_TOKEN`, each under a unique name — do not install one hub per Muse. Only the URL differs: only a Muse on the same host may use `http://127.0.0.1:9529`; a Muse on any other machine (including the private network) must use the HTTPS reverse-proxy domain from section 4 (e.g. `https://coordinator.example.com/muse`) — never `9529` directly and never the token over plain HTTP.
 
 ```bash
-export HUB='https://coordinator.example.com'   # remote Muse: HTTPS domain; same host: http://127.0.0.1:9529
+export HUB='https://coordinator.example.com/muse'   # remote Muse: HTTPS domain; same host: http://127.0.0.1:9529
 # Muse 1 (research): --worker muse-research --caps research,web
 # Muse 2 (coding):   --worker muse-coder    --caps coding,testing
 # Muse 3 (review):   --worker muse-reviewer --caps review,security

@@ -63,11 +63,12 @@ function makeState(store) {
         throw e;
       }
     },
-    list: async ({ prefix = "", startAfter = null,
+    list: async ({ prefix = "", startAfter = null, end = null,
                    limit = null, reverse = false } = {}) => {
       let entries = [...store.entries()]
         .filter(([k]) => k.startsWith(prefix) &&
-          (startAfter == null || k > startAfter))
+          (startAfter == null || k > startAfter) &&
+          (end == null || k < end))
         .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
       if (reverse) entries.reverse();
       if (limit != null) entries = entries.slice(0, limit);
@@ -8041,4 +8042,37 @@ test("rows quota error answers structured 503, not a throw", async () => {
   const res = await get(h, "/api/summary");
   assert.equal(res.status, 503);
   assert.equal((await res.json()).code, "do_rows_quota_exceeded");
+});
+
+test("cold load uses chat-tail index and batch-gets notif markers", async () => {
+  const store = new Map();
+  const id = n => String(n).padStart(32, "0");
+  for (let i = 1; i <= 50; i++)
+    store.set("chat:" + id(i), { id: id(i), thread_id: "all",
+      from: "owner", to: "all", text: "m" + i, ts: i,
+      file_ids: [], links: [], read_by: {} });
+  store.set("chat-tail", [id(49), id(50)]);
+  store.set("tasks", [{ id: id(900), title: "T", prompt: "p",
+    status: "done", created_at: 1, finished_at: 2, notified: true }]);
+  store.set("notified:" + id(900), { confirmed: true });
+  store.set("workers", { "muse-2": { name: "muse-2",
+    capabilities: [], last_seen: 1 } });
+  const h = new CoordinatorHub(makeState(store), { ALLOW_NO_AUTH: "1" });
+  const lists = [];
+  const origList = h.state.storage.list;
+  h.state.storage.list = async opts => {
+    lists.push(opts?.prefix || ""); return origList(opts); };
+  const inbox = await (await get(h,
+    "/api/chat/inbox?worker=muse-2")).json();
+  assert.deepEqual(inbox.messages.map(m => m.text), ["m49", "m50"]);
+  const summary = await get(h, "/api/summary");
+  assert.equal(summary.status, 200);
+  assert.deepEqual(lists.filter(x =>
+    ["chat:", "notified:", "notification-recovery:"].includes(x)), []);
+  // Sending advances the tail index in storage.
+  await post(h, "/api/chat", { from: "muse-2", to: "all",
+    text: "fresh" });
+  const tail = store.get("chat-tail");
+  assert.equal(tail.length, 3);
+  assert.equal(store.get("chat:" + tail.at(-1)).text, "fresh");
 });

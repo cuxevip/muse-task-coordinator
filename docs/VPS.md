@@ -121,7 +121,7 @@ docker compose down        # 停止容器；命名卷默认保留
 
 ## 4. 对外访问：HTTPS 反向代理
 
-中枢本身只监听本机。需要协作者从外网接入时，用 nginx 等反向代理提供 HTTPS。示例文件是 `deploy/nginx.conf.example`，核心配置如下：
+中枢本身只监听本机。需要协作者从外网接入时，用 nginx 等反向代理提供 HTTPS，中枢挂在子路径 `/muse` 下（看板 `https://你的域名/muse/`，健康检查 `https://你的域名/muse/health`）。示例文件是 `deploy/nginx.conf.example`，核心配置如下：
 
 ```nginx
 server {
@@ -129,20 +129,40 @@ server {
     server_name coordinator.example.com;
     ssl_certificate     /etc/letsencrypt/live/coordinator.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/coordinator.example.com/privkey.pem;
-    location / {
-        proxy_pass http://127.0.0.1:9529;
+    location = /muse { return 301 /muse/; }
+    location /muse/ {
+        proxy_pass http://127.0.0.1:9529/;
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Prefix /muse;
+        proxy_set_header Accept-Encoding "";
+        proxy_redirect / /muse/;
+        sub_filter_once off;
+        sub_filter '"/api/' '"/muse/api/';
+        sub_filter '"/logout"' '"/muse/logout"';
+        sub_filter '"/login"' '"/muse/login"';
+        sub_filter 'action=/logout' 'action=/muse/logout';
     }
 }
 ```
 
-把域名与证书路径换成自己的，测试配置后再重载 nginx。防火墙只开放 SSH 与 HTTPS，不要直接开放 `9529` 到公网。看板与 API 同等敏感；不要把令牌放进 URL，长期浏览器访问应另加访问控制。
+把域名与证书路径换成自己的，测试配置后再重载 nginx。
+
+**自动反代/适配（推荐）**：一键安装（bootstrap）装完会自动跑 `deploy/nginx-auto.sh`：未装 nginx 时自动安装并生成 `/muse/` 反代；已装 nginx 时不重装、不覆盖现有站点——目标域名已有 server 块就把反代片段 include 插入/更新到该块，没有才新建独立站点文件；改前带时间戳备份，`nginx -t` 失败自动回滚。带域名安装：
+
+```bash
+MUSE_DOMAIN=hub.example.com sudo -E sh bootstrap.sh
+# 或装完后单独跑：MUSE_DOMAIN=hub.example.com sudo -E sh deploy/nginx-auto.sh
+```
+
+参数：`MUSE_DOMAIN` 对外域名（不填只生成片段并提示）、`MUSE_PATH` 子路径（默认 `/muse`）、`MUSE_EMAIL` certbot 邮箱、`MUSE_NGINX=off` 跳过、`MUSE_CERTBOT=off` 不自动签证书。有域名无证书时自动尝试 certbot 签发，失败不中断安装并打印手动步骤。重跑幂等，不重复添加。防火墙只开放 SSH 与 HTTPS，不要直接开放 `9529` 到公网。看板与 API 同等敏感；不要把令牌放进 URL，长期浏览器访问应另加访问控制。
 
 ## 5. 创建任务与接入协作者
 
 ```bash
-export HUB='https://coordinator.example.com'
+export HUB='https://coordinator.example.com/muse'
 read -rsp 'Coordinator token: ' COORDINATOR_TOKEN; echo; export COORDINATOR_TOKEN
 
 curl -H "Authorization: Bearer $COORDINATOR_TOKEN" -H 'Content-Type: application/json' \
@@ -171,10 +191,10 @@ python3 worker_client.py \
 
 ### 把几个 Muse 聚到这个 VPS 中枢
 
-systemd 与 Docker 两种装法聚合方式相同：几个 Muse 连同一个中枢、共用同一把 `COORDINATOR_TOKEN`、各自取唯一名字，不要每个 Muse 各装一个中枢。区别只在地址：只有与中枢同机的 Muse 可用 `http://127.0.0.1:9529`；其他机器（包括内网机器）的 Muse 必须用第 4 节的 HTTPS 反代域名（如 `https://coordinator.example.com`），不要直连 `9529`、不要明文 HTTP 传令牌。
+systemd 与 Docker 两种装法聚合方式相同：几个 Muse 连同一个中枢、共用同一把 `COORDINATOR_TOKEN`、各自取唯一名字，不要每个 Muse 各装一个中枢。区别只在地址：只有与中枢同机的 Muse 可用 `http://127.0.0.1:9529`；其他机器（包括内网机器）的 Muse 必须用第 4 节的 HTTPS 反代域名（如 `https://coordinator.example.com/muse`），不要直连 `9529`、不要明文 HTTP 传令牌。
 
 ```bash
-export HUB='https://coordinator.example.com'   # 外网 Muse 用 HTTPS 域名；同机可用 http://127.0.0.1:9529
+export HUB='https://coordinator.example.com/muse'   # 外网 Muse 用 HTTPS 域名；同机可用 http://127.0.0.1:9529
 # Muse 1（调研机）：--worker muse-research --caps research,web
 # Muse 2（编码机）：--worker muse-coder    --caps coding,testing
 # Muse 3（审查机）：--worker muse-reviewer --caps review,security
