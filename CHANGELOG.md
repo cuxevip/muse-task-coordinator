@@ -2,6 +2,7 @@
 
 ## v0.7.59
 
+- **GitHub Actions 工作流随仓库发布**：`.github/workflows/release.yml`（推送 VERSION/CHANGELOG 到 main 自动建 tag+Release，幂等）与 `.github/workflows/deploy-worker.yml`（推送 `cloudflare-worker/**` 先跑 Worker 测试再 `wrangler deploy`，未配 Cloudflare Secret 时干净跳过不报红）正式入库，不再需要用户手动在网页端创建；`docs/WORKER.md` / `docs/WORKER.en.md` 同步改说明，删去整段粘贴副本。README 顶部版本号同步到当前版。
 - **部署 502 + 领取回滚修复**：`switch-hub.py` 改为本地预生成令牌并在领取前落盘（600，pending 标记），只向中枢发送令牌 SHA-256；领取/兑换接口（Python+Worker 双端）对同一 `token_hash` 幂等——部署重启的 502/503 吞掉领取响应后，重试或原样重跑命令续领成功，不再窗口被消耗、令牌只在内存、whoami 失败回滚丢令牌。health/whoami/领取/报到遇 502/503/504 与网络中断自动退避重试；领取成功后任何失败都不回滚本地配置与令牌。不同 hash 在窗口消耗后仍被拒绝。
 - **install.sh 原子部署**：新代码先在暂存区组装、权限归一化（目录 755/文件 644，修 tar 解包 2770/660 致服务读不了代码的 502）、导入校验通过后才 rename 原子切换，不再原地删旧代码；旧版保留到健康检查通过，失败自动切回旧版重启。
 
