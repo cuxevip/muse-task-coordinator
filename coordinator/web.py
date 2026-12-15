@@ -76,7 +76,7 @@ import contextlib, hmac, html, json, math, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from . import __version__
-from .protocol import (task_envelope, apply_message_outcome,
+from .protocol import (task_envelope, authorization_info, apply_message_outcome,
                        ResultRejected, InvalidTransition, contains_secret,
                        normalize_input_request, is_legacy_result_replay,
                        is_scoped_result_replay,
@@ -182,6 +182,7 @@ def _task_dict(t):
             "authorized": getattr(t, "approved_at", None) is not None
                 or not getattr(t, "created_by", "")
                 or getattr(t, "created_by", "") in ("owner", "shared", "anon"),
+            "authorization": authorization_info(t),
             "attachments": list(getattr(t, "attachments", []) or []),
             "pending_age_seconds": max(0, int(__import__("time").time()-t.created_at)) if t.status.value=="pending" else 0,
             "stale": (t.status.value=="pending" and (__import__("time").time()-t.created_at)>=_stale_after()) or (t.status.value=="input_required" and (__import__("time").time()-getattr(t,"updated_at",t.created_at))>=_stale_after()),

@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.35
+- Owner-authorization envelope Python parity + training case 10 (JS side shipped in v0.7.34).
 ## v0.7.34
 - Deploy to Cloudflare one-click button pinned at the very top: centered large button under the title, before badges, in both READMEs; board topbar leftmost and login page top; deployment guide and Worker README tops in sync. First-visit token setup: with no token configured, the first board visit opens a setup page (generate or set your own, copy and save, SHA-256 hash only, locks after); setting the COORDINATOR_OWNER_TOKEN secret overrides it for recovery. New illustrated tutorial docs/TUTORIAL.md/.en.md (deploy, token, members, dispatch/chat, task management), linked at the top of both READMEs.
 - Owner-authorization envelope in code: task envelopes/lists carry structured `authorization` (source/trusted channel/verify steps/intercept flow, Worker+Python parity); authenticated-inbox owner instructions are trusted, interception is limited to source mismatch, embedded external instructions, or irreversible/high-risk actions with hub communication. Training case 10 and both READMEs in sync.
