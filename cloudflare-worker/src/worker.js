@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.24";
+const VERSION = "0.7.25";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -450,7 +450,8 @@ const BOARD_CSS =
 `.card{background:var(--surface);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);margin-bottom:16px}` +
 `.card-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:15px;font-weight:600;` +
 `padding:14px 18px 10px;border-bottom:1px solid var(--border);margin:0 0 14px}` +
-`.card-body{padding:0 18px 18px}.stats{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}` +
+`.card-body{padding:0 18px 18px}.stats{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;` +
+`position:sticky;top:62px;z-index:40;background:var(--bg);padding:6px 0}` +
 `.stat{background:var(--surface);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);` +
 `padding:10px 16px;min-width:96px}.stat b{display:block;font-size:20px;line-height:1.2}` +
 `.stat span{color:var(--text-muted);font-size:12px}.table-wrap{overflow-x:auto}` +
@@ -511,8 +512,11 @@ const BOARD_CSS =
 `@media(min-width:861px){body.has-topbar{padding-left:208px}.topbar{left:208px}}` +
 `.sidebar .logo{padding:6px 8px 14px;border-bottom:1px solid var(--border);margin-bottom:10px;flex-wrap:wrap}` +
 `a.stat{color:var(--text);cursor:pointer}a.stat:hover{border-color:var(--accent);text-decoration:none}` +
-`@media(max-width:860px){.sidebar{transform:translateX(-100%);transition:transform .2s}` +
-`.sidebar.open{transform:none;box-shadow:var(--shadow)}}` +
+`a.stat.on{border:2px solid var(--accent);background:var(--accent-soft);color:var(--accent-soft-text)}` +
+`@media(max-width:860px){.sidebar{width:148px;padding:10px 6px}` +
+`body.has-topbar{padding-left:148px}.topbar{left:148px}` +
+`.sidebar .logo-text{font-size:14px}.sidebar a{padding:8px 6px;font-size:13px}` +
+`.logo-sub{display:none}}` +
 `.page{display:none}.page.on{display:block}` +
 `.sidebar a.on{background:var(--accent-soft);color:var(--accent-soft-text);font-weight:600}` +
 `.result-item{border-bottom:1px solid var(--border);padding:8px 0}` +
@@ -557,6 +561,71 @@ const DISPLAY_NAMES = { owner: "主人", "muse-main": "老大",
   "muse-2": "老二", "muse-3": "老三", "muse-4": "老四",
   "muse-5": "老五", system: "系统" };
 const displayName = (n) => DISPLAY_NAMES[n] || String(n || "?");
+// Member naming (owner rule v0.7.25, public build): members are
+// named by join order -- muse01, muse02, ... -- unless they set a
+// custom display name. Internal identity names (muse-2 etc.) never
+// change, so tokens/routing/history stay compatible; the five
+// legacy members keep 老大..老五 as their default display.
+const seqName = (seq) => "muse" + String(seq).padStart(2, "0");
+const RESERVED_DISPLAY = new Set(["owner", "all", "system",
+  "主人", "系统", ...Object.values(DISPLAY_NAMES)]);
+const DISPLAY_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,31}$/u;
+function validateDisplayName(v) {
+  if (typeof v !== "string") {
+    const e = new Error("display_name must be text <= 32 chars");
+    e.status = 400; throw e;
+  }
+  const text = sanitizeText(v).trim();
+  if (text === "") return "";  // empty clears back to museNN / legacy
+  if ([...text].length > 32 || !DISPLAY_NAME_RE.test(text) ||
+      RESERVED_DISPLAY.has(text.toLowerCase())) {
+    const e = new Error("display_name must be 1-32 letters/digits/" +
+      "space/._- and not reserved");
+    e.status = 400; throw e;
+  }
+  return text;
+}
+// Assign join-order seq to members lacking one (legacy cards by
+// registered_at, then name); existing seqs are never renumbered.
+function ensureMemberSeq(workers) {
+  let next = 0;
+  for (const w of Object.values(workers))
+    if (Number.isInteger(w.seq) && w.seq > next) next = w.seq;
+  const missing = Object.values(workers)
+    .filter(w => !(Number.isInteger(w.seq) && w.seq > 0))
+    .sort((a, b) => (a.registered_at || 0) - (b.registered_at || 0) ||
+      String(a.name).localeCompare(String(b.name)));
+  for (const w of missing) w.seq = ++next;
+  return workers;
+}
+const effectiveDisplay = (w) => (w && w.display_name) ||
+  DISPLAY_NAMES[w?.name] ||
+  (Number.isInteger(w?.seq) && w.seq > 0 ? seqName(w.seq) : "") ||
+  String(w?.name || "?");
+// Unique check (case-insensitive) against every other member's
+// internal name, custom/effective display, legacy name and museNN.
+function assertDisplayUnique(workers, selfName, display) {
+  if (!display) return;
+  const want = display.toLowerCase();
+  ensureMemberSeq(workers);
+  const self = workers[selfName];
+  if (/^muse\d+$/.test(want) &&
+      !(self && seqName(self.seq) === want)) {
+    const e = new Error("display_name " + display +
+      " is a join-order name reserved for its member");
+    e.status = 409; throw e;
+  }
+  for (const w of Object.values(workers)) {
+    if (w.name === selfName) continue;
+    const taken = [w.name, w.display_name, effectiveDisplay(w),
+      DISPLAY_NAMES[w.name],
+      Number.isInteger(w.seq) ? seqName(w.seq) : ""];
+    if (taken.some(x => x && String(x).toLowerCase() === want)) {
+      const e = new Error("display_name already taken: " + display);
+      e.status = 409; throw e;
+    }
+  }
+}
 const AVATAR_CHARS = { owner: "主", "muse-main": "大", "muse-2": "二",
   "muse-3": "三", "muse-4": "四", "muse-5": "五", system: "系" };
 const avatarChar = (n) => AVATAR_CHARS[n] ||
@@ -570,11 +639,20 @@ const MENTION_ALIASES = { "老大": "muse-main", "muse-main": "muse-main",
   "老五": "muse-5", "muse-5": "muse-5" };
 // "@老二 打开网页 https://..." -> open_url command (owner only,
 // enforced by caller; worker @-mentions never dispatch).
-function parseChatCommand(text, links) {
+function parseChatCommand(text, links, workers) {
   const t = String(text || "");
   let worker = "";
+  const aliases = { ...MENTION_ALIASES };
+  if (workers) {
+    ensureMemberSeq(workers);
+    for (const w of Object.values(workers)) {
+      aliases[w.name] = w.name;
+      aliases[seqName(w.seq)] = w.name;
+      if (w.display_name) aliases[w.display_name] = w.name;
+    }
+  }
   for (const m of t.matchAll(/@([\w\-\u4e00-\u9fff]+)/g))
-    if (MENTION_ALIASES[m[1]]) { worker = MENTION_ALIASES[m[1]]; break; }
+    if (aliases[m[1]]) { worker = aliases[m[1]]; break; }
   if (!worker) return null;
   if (!/(打开网页|打开|open)/i.test(t)) return null;
   const urlMatch = t.match(/https?:\/\/[^\s<>"']+/);
@@ -1162,6 +1240,7 @@ function stampQuotaYield(task) {
   return true;
 }
 function dispatchOrder(workers, tasks) {
+  ensureMemberSeq(workers);
   const rank = { high: 0, low: 1, unknown: 2, exhausted: 3 };
   return Object.values(workers).map(w => workerDict(w, tasks))
     .sort((a, b) => rank[a.quota_tier] - rank[b.quota_tier] ||
@@ -1195,6 +1274,11 @@ function normalizeWorker(w) {
       w.max_concurrency_owner >= 1 && w.max_concurrency_owner <= 32)
     w.max_concurrency_owner = floorConcurrency(w.max_concurrency_owner);
   else delete w.max_concurrency_owner;
+  if (!(Number.isInteger(w.seq) && w.seq > 0)) delete w.seq;
+  if (typeof w.display_name !== "string" ||
+      [...w.display_name].length > 32 ||
+      (w.display_name && !DISPLAY_NAME_RE.test(w.display_name)))
+    delete w.display_name;
   w.tasks_done = w.tasks_done || 0;
   w.tasks_failed = w.tasks_failed || 0;
   return w;
@@ -1206,6 +1290,10 @@ const activeCount = (tasks, name) =>
 function workerDict(w, tasks) {
   normalizeWorker(w);
   return { ...w,
+    seq: Number.isInteger(w.seq) ? w.seq : null,
+    default_name: Number.isInteger(w.seq) ? seqName(w.seq) : w.name,
+    custom_name: w.display_name || "",
+    display_name: effectiveDisplay(w),
     max_concurrency: Number.isInteger(w.max_concurrency_owner)
       ? floorConcurrency(w.max_concurrency_owner) : w.max_concurrency,
     quota_tier: quotaTier(w),
@@ -3802,14 +3890,22 @@ export class CoordinatorHub {
       ? parseMaxConcurrency(card.max_concurrency) : undefined;
     const cleanEmail = card.email != null
       ? normalizeEmail(card.email) : undefined;
+    const cleanDisplay = card.display_name != null
+      ? validateDisplayName(card.display_name) : undefined;
     const quota = parseWeeklyQuota(card);
     const workers = await this.loadWorkers();
     const isNew = !workers[name];
     if (isNew && Object.keys(workers).length >= MAX_WORKERS) {
       const e = new Error("worker quota exceeded"); e.status = 429; throw e;
     }
+    ensureMemberSeq(workers);  // legacy backfill by join order
+    if (cleanDisplay !== undefined && updateCard)
+      assertDisplayUnique(workers, name, cleanDisplay);
     const w = normalizeWorker(workers[name] ||
       { name, registered_at: now(), tasks_done: 0, tasks_failed: 0 });
+    if (!(Number.isInteger(w.seq) && w.seq > 0))
+      w.seq = Math.max(0, ...Object.values(workers)
+        .map(x => Number.isInteger(x.seq) ? x.seq : 0)) + 1;
     // A direct claim message only reads the card (Python parity): its
     // capabilities field scopes that one claim and must not overwrite
     // the registered card -- an explicit [] would erase it.
@@ -3842,6 +3938,10 @@ export class CoordinatorHub {
           w.max_concurrency_owner = maxConcurrency;
       }
       if (cleanEmail !== undefined) w.email = cleanEmail;
+      if (cleanDisplay !== undefined) {
+        if (cleanDisplay) w.display_name = cleanDisplay;
+        else delete w.display_name;
+      }
       if (card.meta != null) w.meta = validateCardMeta(card.meta);
       if (card.metadata != null) w.metadata = validateCardMeta(card.metadata);
     }
@@ -3861,7 +3961,8 @@ export class CoordinatorHub {
     w.last_seen = now();
     workers[name] = w;
     if (isNew && events) this.record(events, "worker_registered", "", name,
-                                     { capabilities: w.capabilities });
+      { capabilities: w.capabilities, seq: w.seq,
+        display_name: effectiveDisplay(w) });
     // The caller persists `workers` in its OWN commit entries,
     // atomically with its tasks/events: request-scoped, so a
     // refused claim's card is discarded with the request and can
@@ -4757,7 +4858,7 @@ export class CoordinatorHub {
     // + 系统回执；worker 发的 @ 只显示不派任务。
     let command = null;
     if (from === "owner") {
-      const cmd = parseChatCommand(text, links);
+      const cmd = parseChatCommand(text, links, await this.loadWorkers());
       if (cmd) {
         const tasks = await this.load();
         const events = await this.loadEvents();
@@ -4847,7 +4948,17 @@ export class CoordinatorHub {
       }
       messages.push({ ...msg, files });
     }
+    const workers = ensureMemberSeq(await this.loadWorkers());
+    const nameOf = (n) => workers[n] ? effectiveDisplay(workers[n])
+      : displayName(n);
+    for (const m of messages) {
+      m.from_display = nameOf(m.from);
+      m.to_display = String(m.to || "").startsWith("thread:")
+        ? m.to : nameOf(m.to);
+    }
     return { ok: true, worker: me, count: messages.length,
+      display_names: Object.fromEntries(Object.values(workers)
+        .map(w => [w.name, effectiveDisplay(w)])),
       threads: [...myThreads.values()], messages };
   }
   async handleChatInbox(principal, url) {
@@ -5218,7 +5329,7 @@ export class CoordinatorHub {
       try { body = text.trim() ? JSON.parse(text) : {}; }
       catch { return json({ error: "bad json" }, 400); }
       if (!isObj(body)) body = { value: body };
-      if (["/api/workers", "/api/claim", "/api/message"].includes(url.pathname)) {
+      if (["/api/workers", "/api/workers/rename", "/api/claim", "/api/message"].includes(url.pathname)) {
         const err = this.identityGate(principal, cfg, body);
         if (err) return json({ error: err }, 403);
       }
@@ -5498,7 +5609,9 @@ export class CoordinatorHub {
               : w.max_concurrency)).length,
         dispatch_order: dispatchOrder(
           Object.fromEntries(workers.map(w => [w.name, w])), tasks)
-          .map(w => ({ name: w.name, quota_tier: w.quota_tier,
+          .map(w => ({ name: w.name, seq: w.seq,
+            display_name: w.display_name, default_name: w.default_name,
+            quota_tier: w.quota_tier,
             weekly_free_quota_percent: w.weekly_free_quota_percent,
             weekly_free_quota_resets_at: w.weekly_free_quota_resets_at,
             online: w.online })) });
@@ -5570,6 +5683,9 @@ export class CoordinatorHub {
           "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'" } });
     }
     if (req.method === "GET" && url.pathname === "/") {
+      const boardWorkers = ensureMemberSeq(await this.loadWorkers());
+      const nameOf = (n) => boardWorkers[n]
+        ? effectiveDisplay(boardWorkers[n]) : displayName(n);
       const art = t => (t.artifacts || []).map(a => {
         const href = artifactHref(a);
         return href ? `<a href="${esc(href)}">${esc(a.name)}</a>`
@@ -5581,7 +5697,7 @@ export class CoordinatorHub {
         tasks.filter(x => !["done","failed","canceled"].includes(x.status)),
         readPage,
         t => ({ row: `<tr data-status=${t.status}><td><a href="/task/${esc(t.id)}">${esc(t.title)}</a></td><td><span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span></td>` +
-                `<td>${t.claimed_by ? `<span class="badge badge-gray">${esc(t.claimed_by)}</span>` : '<span class=muted>—</span>'}</td><td>${esc(displayText(t.result || effectiveError(t) || "").slice(0, 120))} ${art(t)}</td></tr>`,
+                `<td>${t.claimed_by ? `<span class="badge badge-gray">${esc(nameOf(t.claimed_by))}</span>` : '<span class=muted>—</span>'}</td><td>${esc(displayText(t.result || effectiveError(t) || "").slice(0, 120))} ${art(t)}</td></tr>`,
                 md: markdownTaskLines(t).join("\n") }));
       const rows = page.rendered.map(r => r.row).join("");
       const taskByIdEarly = new Map(tasks.map(t => [t.id, t]));
@@ -5589,7 +5705,7 @@ export class CoordinatorHub {
         const et = taskByIdEarly.get(e.task_id);
         return `<tr><td>#${e.seq}</td><td>${esc(e.type)}</td>` +
           `<td>${e.task_id ? `<a href="/task/${esc(e.task_id)}">${esc(et?.title || e.task_id.slice(0, 8))}</a>` : "—"}</td>` +
-          `<td>${esc(e.worker || "—")}</td>` +
+          `<td>${esc(e.worker ? nameOf(e.worker) : "—")}</td>` +
           `<td class=muted>${esc(JSON.stringify(e.detail || {}).slice(0, 160))}</td></tr>`;
       }).join("");
       const nextPageLink = page.has_more
@@ -5624,7 +5740,7 @@ export class CoordinatorHub {
       const tallyCell = (n) => `<td><span class=tally>${n}/20` +
         `<span class=bar><i style="width:${Math.min(100, n * 5)}%"></i></span></span></td>`;
       const tallyRows = Object.entries(tally).sort()
-        .map(([who, c]) => `<tr><td><span class="badge badge-blue">${esc(who)}</span></td>` +
+        .map(([who, c]) => `<tr><td><span class="badge badge-blue">${esc(nameOf(who))}</span></td>` +
           tallyCell(c["图片"]) + tallyCell(c.txt) + tallyCell(c.zip) + `</tr>`).join("");
       // 微信群聊式：灰底、别人白气泡左、主人绿气泡右、头像昵称、
       // 超过5分钟时间条、系统消息居中、@指令卡带实时中文状态。
@@ -5643,7 +5759,7 @@ export class CoordinatorHub {
         const me = m.from === "owner";
         const dest = m.to.startsWith("thread:")
           ? "群聊「" + (threadTitle[m.thread_id] ||
-              m.thread_id.slice(0, 8)) + "」" : displayName(m.to);
+              m.thread_id.slice(0, 8)) + "」" : nameOf(m.to);
         const files = (m.files || []).map(f =>
           `<div class=file><a href="/api/files/${esc(f.id)}">${esc(f.name)}</a>` +
           ` (${f.size}B, sha256:${esc(String(f.sha256 || "").slice(0, 12))}…)</div>`).join("");
@@ -5651,7 +5767,7 @@ export class CoordinatorHub {
         if (m.command && m.command.action === "open_url") {
           const ct = taskById.get(m.command.task_id);
           cmdCard = `<div class=cmd-card>打开网页指令 · 执行者 ` +
-            `${esc(displayName(m.command.worker))} · 状态 ` +
+            `${esc(nameOf(m.command.worker))} · 状态 ` +
             `${ct ? statusLabel(ct.status) : "未知"}<br>` +
             `<a href="${esc(m.command.url)}">${esc(m.command.url)}</a></div>`;
         }
@@ -5660,14 +5776,15 @@ export class CoordinatorHub {
           '<b>@$1</b>');
         return html + `<div class="wx-row${me ? " me" : ""}">` +
           `<div class="wx-av ${avatarClass(m.from)}">${esc(avatarChar(m.from))}</div>` +
-          `<div class=wx-main><div class=wx-name>${esc(displayName(m.from))}` +
+          `<div class=wx-main><div class=wx-name>${esc(nameOf(m.from))}` +
           ` <span class=muted>→ ${esc(dest)}</span></div>` +
           `<div class=wx-bubble>${mention}${files}</div>${cmdCard}</div></div>`;
       }).join("");
-      const boardWorkers = await this.loadWorkers();
       const workerNames = [...new Set([
         ...Object.keys(boardWorkers),
-        ...Object.keys(this.config().identities)])].sort();
+        ...Object.keys(this.config().identities)])]
+        .sort((a, b) => (boardWorkers[a]?.seq || 1e9) -
+          (boardWorkers[b]?.seq || 1e9) || a.localeCompare(b));
       // 并发设置（主人令）：每人任务数量可改，默认5、下限5上限32，
       // 保存走 owner /api/workers 写 max_concurrency_owner，保存后
       // 读回 /api/workers 验证生效值。
@@ -5680,7 +5797,12 @@ export class CoordinatorHub {
               ident ? floorConcurrency(ident.max_concurrency ?? 5)
                 : Infinity);
         const active = activeCount(tasks, name);
-        return `<tr><td><span class="badge badge-blue">${esc(name)}</span></td>` +
+        return `<tr><td><span class="badge badge-blue">${esc(nameOf(name))}</span>` +
+          ` <span class=muted>${esc(name)}${w?.seq ? " · " + seqName(w.seq) : ""}</span><br>` +
+          `<input type=text maxlength=32 placeholder="改名（留空恢复默认）" ` +
+          `value="${esc(w?.display_name || "")}" id="rename-${esc(name)}" style="width:11em"> ` +
+          `<button class="btn btn-sm" onclick="saveRename('${esc(name)}')">改名</button> ` +
+          `<span class=status id="rename-status-${esc(name)}"></span></td>` +
           `<td>${active} 在跑</td>` +
           `<td><input type=number min=5 max=32 step=1 value=${eff} ` +
           `id="conc-${esc(name)}" style="width:5em"> 个任务</td>` +
@@ -5704,7 +5826,12 @@ export class CoordinatorHub {
         `const back=(j.workers||[]).find(w=>w.name===name);` +
         `const eff=back?back.max_concurrency:d.max_concurrency;` +
         `inp.value=eff;st.textContent="已保存，读回 "+eff+" 个任务";}` +
-        `catch(e){st.textContent="保存失败："+e.message;}}</script>`;
+        `catch(e){st.textContent="保存失败："+e.message;}}` +
+        `async function saveRename(name){const inp=document.getElementById("rename-"+name);` +
+        `const st=document.getElementById("rename-status-"+name);` +
+        `try{const d=await postJson("/api/workers/rename",{worker:name,display_name:inp.value});` +
+        `st.textContent="已改名："+d.display_name;}` +
+        `catch(e){st.textContent="改名失败："+e.message;}}</script>`;
       // 结果/产物区（主人令）：已完成/失败/取消任务点开看结果全文
       // 与产物下载，不再只剩截断 120 字。最近 50 条，展开看全文。
       const terminal = tasks
@@ -5717,7 +5844,7 @@ export class CoordinatorHub {
         `<details class=result-item data-status=${t.status}><summary>` +
         `<a href="/task/${esc(t.id)}">${esc(t.title)}</a> ` +
         `<span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span> ` +
-        `<span class=muted>${esc(t.claimed_by || "")}</span></summary>` +
+        `<span class=muted>${esc(t.claimed_by ? nameOf(t.claimed_by) : "")}</span></summary>` +
         taskResultHtml(t) + `</details>`).join("");
       const resultsHtml =
         `<section class="card page" id=results><h2 class=card-title>` +
@@ -5725,11 +5852,11 @@ export class CoordinatorHub {
         `（最近 ${terminal.length} 条已结束任务，点标题看详情、展开看全文）</h2>` +
         `<div class=card-body>${resultRows || '<p class=muted>暂无已结束任务</p>'}</div></section>`;
       const recipOpts = `<option value="all">全体（all）</option>` +
-        workerNames.map(w => `<option value="${esc(w)}">${esc(w)}</option>`).join("") +
+        workerNames.map(w => `<option value="${esc(w)}">${esc(nameOf(w))}（${esc(w)}）</option>`).join("") +
         (inbox?.threads || []).map(t =>
           `<option value="thread:${esc(t.id)}">群聊「${esc(t.title || t.id.slice(0, 8))}」</option>`).join("");
       const targetOpts = `<option value="">不限（谁先领谁做）</option>` +
-        workerNames.map(w => `<option value="${esc(w)}">${esc(w)}</option>`).join("");
+        workerNames.map(w => `<option value="${esc(w)}">${esc(nameOf(w))}（${esc(w)}）</option>`).join("");
       const composeHtml =
         `<div class=grid><section class=card><h2 class=card-title>发消息</h2><div class=card-body>` +
         `<div class=field><label for=msg-to>发给</label><select id=msg-to>${recipOpts}</select></div>` +
@@ -5790,7 +5917,6 @@ export class CoordinatorHub {
         `<title>Muse Task Coordinator</title><style>${BOARD_CSS}</style>` +
         `<body class=has-topbar><header class=topbar>` +
         `<div class=topbar-spacer></div>` +
-        `<button class="btn btn-sm" onclick="document.querySelector('.sidebar').classList.toggle('open')">☰</button>` +
         `<button class="btn btn-sm" onclick="exportMarkdown()">导出汇总报告</button>` +
         `<form method=post action=/logout><button class="btn btn-sm">退出登录</button></form></header>` +
         `<aside class=sidebar><div class=logo>` +
@@ -5831,20 +5957,24 @@ export class CoordinatorHub {
         `if(!el||!el.classList.contains("page")){id="tasks";el=document.getElementById("tasks");}` +
         `document.querySelectorAll(".page").forEach(e=>e.classList.toggle("on",e===el));` +
         `document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.classList.toggle("on",a.dataset.page===id));` +
-        `document.querySelector(".sidebar").classList.remove("open");}` +
+        `}` +
         `document.querySelectorAll("a.stat[data-filter]").forEach(a=>a.addEventListener("click",()=>{` +
-        `const st=a.dataset.filter;setTimeout(()=>{` +
-        `document.querySelectorAll("[data-status]").forEach(e=>{e.style.display=e.dataset.status===st?"":"none";});` +
-        `const h=document.querySelector(".page.on .card-title");if(h)h.scrollIntoView();},50);}));` +
+        `const st=a.dataset.filter;const was=a.classList.contains("on");` +
+        `document.querySelectorAll("a.stat[data-filter]").forEach(x=>x.classList.remove("on"));` +
+        `if(!was)a.classList.add("on");setTimeout(()=>{` +
+        `document.querySelectorAll("#tasks [data-status],#results [data-status]").forEach(e=>{e.style.display=(!was&&e.dataset.status!==st)?"none":"";});` +
+        `},50);}));` +
         `addEventListener("hashchange",showPage);showPage();</script></body>`,
         { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
           "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
     }
     if (req.method !== "POST") return json({ error: "not found" }, 404);
-    if (url.pathname === "/api/workers") {
+    if (url.pathname === "/api/workers" ||
+        url.pathname === "/api/workers/rename") {
       // Card fields persist and echo to owner reads: scan before store.
       if (containsSecret({ capabilities: body.capabilities ?? body.caps,
             tools: body.tools, meta: body.meta, metadata: body.metadata,
+            display_name: body.display_name,
             model_tier: body.model_tier, cost_level: body.cost_level },
           hubSecrets))
         return json({ error: "worker card appears to contain a credential; redact it" }, 422);

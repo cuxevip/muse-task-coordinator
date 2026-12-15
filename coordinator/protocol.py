@@ -747,6 +747,7 @@ def _apply_message_locked(queue, msg, identity_limits=None,
                                   "weekly_free_quota_percent"),
                               weekly_free_quota_resets_at=msg.get(
                                   "weekly_free_quota_resets_at"),
+                              display_name=msg.get("display_name"),
                               capabilities_trusted=
                               _ceiling_bound_capabilities(
                                   msg.get("capabilities"),
