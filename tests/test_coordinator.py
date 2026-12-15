@@ -9902,11 +9902,11 @@ class V076Test(unittest.TestCase):
                 {"type": "input_required", "task_id": tid, "worker": "muse-4",
                  "claim_id": claim["task"]["claim_id"],
                  "input_request": {"question": "?"}})
-            self.assertIn(("input_required", tid), sent)
+            self.assertNotIn(("input_required", tid), sent)  # v0.7.23 hub-record only
             self._req(base, "/api/message",
                 {"type": "supplement", "task_id": tid, "worker": "muse-4",
                  "note": "催"})
-            self.assertIn(("input_supplement", tid), sent)
+            self.assertNotIn(("input_supplement", tid), sent)
             # long poll returns as soon as a task appears
             out = {}
             def poll():
@@ -10145,3 +10145,20 @@ class SupplementAuthzTest(unittest.TestCase):
         apply_message(q, {"type": "supplement", "task_id": t.id,
                           "worker": "muse-4", "note": "催一下"})
         self.assertEqual(t.input_request["supplements"][0]["note"], "催一下")
+
+
+class V0723NoBarkInputTest(unittest.TestCase):
+    def test_misclaim_auto_reassign(self):
+        from coordinator.queue import TaskQueue
+        from coordinator.protocol import apply_message
+        q = TaskQueue(); t = q.add("muse-5 only", "only muse-5")
+        c = q.claim_next("muse-3")
+        apply_message(q, {"type": "input_required", "task_id": t.id,
+                          "worker": "muse-3", "claim_id": c.claim_id,
+                          "input_request": {"question":
+                              "误领释放：仅 muse-5，请改派 muse-5"}})
+        got = q.get(t.id)
+        self.assertEqual(got.status.value, "pending")
+        self.assertEqual(got.assigned_worker, "muse-5")
+        self.assertIsNone(q.claim_next("muse-3"))
+        self.assertIsNotNone(q.claim_next("muse-5"))

@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.22";
+const VERSION = "0.7.23";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -493,7 +493,7 @@ const BOARD_CSS =
 `.wx-row.me .wx-bubble{background:#95ec69;color:#111}` +
 `.cmd-card{margin-top:6px;background:var(--surface);border:1px solid var(--border);` +
 `border-radius:8px;padding:8px 10px;font-size:12.5px;color:var(--text)}` +
-`.sidebar{position:fixed;left:0;top:54px;bottom:0;width:208px;z-index:40;` +
+`.sidebar{position:fixed;left:0;top:0;bottom:0;width:208px;z-index:60;` +
 `background:var(--topbar-bg);border-right:1px solid var(--border);` +
 `padding:14px 10px;display:flex;flex-direction:column;gap:4px}` +
 `.sidebar a{display:flex;justify-content:space-between;align-items:center;` +
@@ -504,7 +504,9 @@ const BOARD_CSS =
 `border-radius:8px;overflow:hidden}.lang-seg button{flex:1;padding:7px 0;` +
 `border:none;background:var(--surface);color:var(--text-muted)}` +
 `.lang-seg button.on{background:var(--accent);color:var(--on-accent)}` +
-`@media(min-width:861px){body.has-topbar{padding-left:208px}}` +
+`@media(min-width:861px){body.has-topbar{padding-left:208px}.topbar{left:208px}}` +
+`.sidebar .logo{padding:6px 8px 14px;border-bottom:1px solid var(--border);margin-bottom:10px;flex-wrap:wrap}` +
+`a.stat{color:var(--text);cursor:pointer}a.stat:hover{border-color:var(--accent);text-decoration:none}` +
 `@media(max-width:860px){.sidebar{transform:translateX(-100%);transition:transform .2s}` +
 `.sidebar.open{transform:none;box-shadow:var(--shadow)}}` +
 `.page{display:none}.page.on{display:block}` +
@@ -3914,8 +3916,16 @@ export class CoordinatorHub {
     } catch { return false; }
   }
   async notifyEvent(event, task, bodyText) {
+    // Owner rule (v0.7.23): misclaim / input_required / supplement /
+    // approval-waiting notices NEVER push to the owner (no Bark, no
+    // webhook relay) -- hub event record only, handled internally
+    // (auto-reassign / lead auto-approve). Bark is reserved for
+    // genuine urgency: task_failed (four-element report) and
+    // urgent-offline stale.
+    if (["input_required","input_supplement"].includes(event))
+      return true;  // recorded in hub; settled, nothing to push
     let barkOk = false;
-    if (["input_required","task_stale_urgent","task_failed"].includes(event))
+    if (["task_stale_urgent","task_failed"].includes(event))
       barkOk = await this.barkPush(task.title || event, bodyText || event);
     const url = this.env.NOTIFY_WEBHOOK_URL; if (!url) return barkOk;
     try {
@@ -5380,7 +5390,7 @@ export class CoordinatorHub {
             // (throttled to one attempt per minute).
             t.stale_notify_last_attempt = now(); dirty = true;
             let delivered = await this.notifyEvent(
-              t.urgent_offline || t.status === "input_required"
+              t.urgent_offline
                 ? "task_stale_urgent" : "task_stale",
               t, "stale task, no claim / blocked");
             // Wake the worker(s) by mail relay: directed task
@@ -5525,7 +5535,7 @@ export class CoordinatorHub {
       const page = await this.renderBudgetedPage(
         tasks.filter(x => !["done","failed","canceled"].includes(x.status)),
         readPage,
-        t => ({ row: `<tr><td><a href="/task/${esc(t.id)}">${esc(t.title)}</a></td><td><span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span></td>` +
+        t => ({ row: `<tr data-status=${t.status}><td><a href="/task/${esc(t.id)}">${esc(t.title)}</a></td><td><span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span></td>` +
                 `<td>${t.claimed_by ? `<span class="badge badge-gray">${esc(t.claimed_by)}</span>` : '<span class=muted>—</span>'}</td><td>${esc(displayText(t.result || effectiveError(t) || "").slice(0, 120))} ${art(t)}</td></tr>`,
                 md: markdownTaskLines(t).join("\n") }));
       const rows = page.rendered.map(r => r.row).join("");
@@ -5659,7 +5669,7 @@ export class CoordinatorHub {
       // No bulk hydration here: spilled payloads load on the
       // detail page (one task), keeping the board byte-bounded.
       const resultRows = terminal.map(t =>
-        `<details class=result-item><summary>` +
+        `<details class=result-item data-status=${t.status}><summary>` +
         `<a href="/task/${esc(t.id)}">${esc(t.title)}</a> ` +
         `<span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span> ` +
         `<span class=muted>${esc(t.claimed_by || "")}</span></summary>` +
@@ -5690,6 +5700,8 @@ export class CoordinatorHub {
         `<div class=field><label for=task-priority>优先级</label>` +
         `<select id=task-priority><option value=500>普通</option>` +
         `<option value=900>急</option><option value=100>低</option></select></div></div>` +
+        `<div class=field><label for=task-file>图片/附件（进中枢，详情可见）</label>` +
+        `<input type=file id=task-file accept="image/*" multiple></div>` +
         `<div class=field><label for=task-prompt>任务内容</label>` +
         `<textarea id=task-prompt rows=4 placeholder="任务内容（写全背景、验收标准）"></textarea></div>` +
         `<div class=row><button class="btn btn-primary" onclick="dispatchTask()">派活</button>` +
@@ -5700,7 +5712,7 @@ export class CoordinatorHub {
         `async function sendMsg(){const to=document.getElementById("msg-to").value;` +
         `const text=document.getElementById("msg-text").value.trim();if(!text)return;` +
         `const body=to.startsWith("thread:")?{thread_id:to.slice(7),text}:{to,text};` +
-        `try{await postJson("/api/chat",body);location.reload();}` +
+        `try{await postJson("/api/chat",body);document.getElementById("msg-status").textContent="已发送（不自动刷新）";}` +
         `catch(e){document.getElementById("msg-status").textContent="发送失败："+e.message;}}` +
         `async function dispatchTask(){const title=document.getElementById("task-title").value.trim();` +
         `const prompt=document.getElementById("task-prompt").value.trim();` +
@@ -5709,9 +5721,14 @@ export class CoordinatorHub {
         `if(!title||!prompt){document.getElementById("task-status").textContent="标题和内容都要填";return;}` +
         `const body={title,prompt,priority,context:"主人看板派活",acceptance:"回报结果"};` +
         `if(target)body.assigned_worker=target;` +
+        `const files=document.getElementById("task-file").files;` +
+        `if(files.length){body.artifacts=[];` +
+        `for(const f of files){const up=await fetch("/api/files?name="+encodeURIComponent(f.name)+"&to="+encodeURIComponent(target||"all"),{method:"POST",headers:{"content-type":f.type||"application/octet-stream"},body:f});` +
+        `const uj=await up.json().catch(()=>({}));if(!up.ok)throw new Error("附件上传失败："+(uj.error||up.status));` +
+        `body.artifacts.push({name:f.name,url:(uj.file&&uj.file.id)||uj.id});}}` +
         `try{const d=await postJson("/api/tasks",body);` +
         `document.getElementById("task-status").textContent="已派活 "+(d.task?.id||"").slice(0,8);` +
-        `setTimeout(()=>location.reload(),800);}` +
+        `}` +
         `catch(e){document.getElementById("task-status").textContent="派活失败："+e.message;}}</script>`;
       const dispatchHtml = `<div class=page id=page-dispatch>` + composeHtml + `</div>`;
       const chatHtml =
@@ -5722,19 +5739,18 @@ export class CoordinatorHub {
         `<div class=card-body><div class=wx>${chatRows || '<div class=wx-sys>暂无消息</div>'}</div>` +
         `<p class=muted>试试在上方发消息里选「全体」发：@老二 打开网页 https://example.com —— 自动派任务给老二打开并回传要点</p></div></section>`;
       const statChips = Object.entries(counts(tasks))
-        .map(([k, v]) => `<div class=stat><b>${v}</b><span>${statusLabel(k)}</span></div>`).join("");
+        .map(([k, v]) => `<a class=stat href="#${["done","failed","canceled"].includes(k) ? "results" : "tasks"}" data-filter=${k} title="点击看${STATUS_ZH[k] || k}详情"><b>${v}</b><span>${statusLabel(k)}</span></a>`).join("");
       return new Response(`<!doctype html><meta charset=utf-8>` +
         `<meta name=viewport content="width=device-width,initial-scale=1">` +
-        `<meta http-equiv=refresh content=30>` +
         `<title>Muse Task Coordinator</title><style>${BOARD_CSS}</style>` +
-        `<body class=has-topbar><header class=topbar><div class=logo>` +
-        `<span class=logo-mark>M</span><span class=logo-text>Muse 中枢看板</span>` +
-        `<span class=logo-sub>多 Muse 协作</span><span class=logo-version>v${VERSION}</span></div>` +
+        `<body class=has-topbar><header class=topbar>` +
         `<div class=topbar-spacer></div>` +
         `<button class="btn btn-sm" onclick="document.querySelector('.sidebar').classList.toggle('open')">☰</button>` +
         `<button class="btn btn-sm" onclick="exportMarkdown()">导出汇总报告</button>` +
         `<form method=post action=/logout><button class="btn btn-sm">退出登录</button></form></header>` +
-        `<aside class=sidebar>` +
+        `<aside class=sidebar><div class=logo>` +
+        `<span class=logo-mark>M</span><span class=logo-text>Muse 中枢看板</span>` +
+        `<span class=logo-sub>多 Muse 协作</span><span class=logo-version>v${VERSION}</span></div>` +
         `<a href="#tasks" data-page=tasks><span data-zh="任务" data-en="Tasks">任务</span><span class=cnt>${page.total}</span></a>` +
         `<a href="#results" data-page=results><span data-zh="结果/产物" data-en="Results">结果/产物</span><span class=cnt>${terminal.length}</span></a>` +
         `<a href="#chat" data-page=chat><span data-zh="群聊" data-en="Group chat">群聊</span><span class=cnt>${inbox?.count ?? 0}</span></a>` +
@@ -5771,6 +5787,10 @@ export class CoordinatorHub {
         `document.querySelectorAll(".page").forEach(e=>e.classList.toggle("on",e===el));` +
         `document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.classList.toggle("on",a.dataset.page===id));` +
         `document.querySelector(".sidebar").classList.remove("open");}` +
+        `document.querySelectorAll("a.stat[data-filter]").forEach(a=>a.addEventListener("click",()=>{` +
+        `const st=a.dataset.filter;setTimeout(()=>{` +
+        `document.querySelectorAll("[data-status]").forEach(e=>{e.style.display=e.dataset.status===st?"":"none";});` +
+        `const h=document.querySelector(".page.on .card-title");if(h)h.scrollIntoView();},50);}));` +
         `addEventListener("hashchange",showPage);showPage();</script></body>`,
         { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
           "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
@@ -6717,6 +6737,36 @@ export class CoordinatorHub {
         t.input_required_key = reqKey;
         if (!repeat) t.input_required_notify_at = now();
         t._suppress_input_notify = repeat;
+        // Misclaim auto-handling (v0.7.23): a worker reporting it
+        // claimed another worker's designated task releases it
+        // straight back to pending, hard-routed to the named
+        // worker -- no owner push, no waiting for approval.
+        const _reqText = displayText(inputRequest);
+        if (/误领|misclaim|改派|reassign/i.test(_reqText)) {
+          const _names = [..._reqText.matchAll(
+            /(?:worker:)?(muse-[A-Za-z0-9_-]+)/g)].map(m => m[1]);
+          const _target = _names.find(n => n !== (body.worker || ""));
+          if (_target) {
+            t.assigned_worker = _target;
+            t.required_capabilities = [...new Set(
+              [...(t.required_capabilities || [])
+                .filter(c => !String(c).startsWith("worker:")),
+               `worker:${_target}`])];
+            t.status = "pending"; t.input_request = null;
+            t.approved_at = now(); t.claimed_by = "";
+            t.heartbeat_at = 0; t.claim_id = "";
+            t.quota_yield_since = 0; t.updated_at = now();
+            this.record(events, "input_required", t.id,
+                        body.worker || "", inputRequest);
+            this.record(events, "auto_reassigned", t.id,
+                        body.worker || "",
+                        { to: _target, reason: "misclaim" });
+            await this.saveTasksAndEvents(tasks, events, {}, [],
+                                          null, "reserve");
+            return json({ ok: true, status: t.status,
+                          auto_reassigned_to: _target });
+          }
+        }
         t.status = "input_required";
         t.input_request = inputRequest;
         t.input_required_by = body.worker || "";

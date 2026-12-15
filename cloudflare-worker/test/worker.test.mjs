@@ -7653,10 +7653,10 @@ test("v0.7.7 webhook instant events + long poll", async () => {
     await post(h, "/api/message", { type: "input_required", task_id: t.id,
       worker: "muse-4", claim_id: claim.task.claim_id,
       input_request: { question: "?" } });
-    assert.ok(sent.some(e => e.event === "input_required"));
+    assert.ok(!sent.some(e => e.event === "input_required")); // v0.7.23 hub-record only
     await post(h, "/api/message", { type: "supplement", task_id: t.id,
       worker: "muse-4", note: "催" });
-    assert.ok(sent.some(e => e.event === "input_supplement"));
+    assert.ok(!sent.some(e => e.event === "input_supplement"));
     const t0 = Date.now();
     const polling = post(h, "/api/claim", { worker: "muse-2", wait: 10 });
     await new Promise(r => setTimeout(r, 700));
@@ -7692,12 +7692,12 @@ test("v0.7.7 deadline, urgent-offline stale, bark push", async () => {
     assert.equal(by[a.id].overdue, true);
     assert.equal(by[b.id].status, "failed");
     assert.equal(by[u.id].urgent_offline, true);
-    // input_required fires Bark
+    // input_required never Bark-pushes the owner (v0.7.23)
     const claim = await (await post(h, "/api/claim", { worker: "muse-2" })).json();
     await post(h, "/api/message", { type: "input_required",
       task_id: claim.task.id, worker: "muse-2",
       claim_id: claim.task.claim_id, input_request: { question: "?" } });
-    assert.ok(sent.some(x => x.url.includes("api.day.app")));
+    assert.ok(!sent.some(x => x.url.includes("api.day.app")));
     assert.ok(!JSON.stringify(sent).includes("OCID"));
   } finally { globalThis.fetch = origFetch; }
 });
@@ -7934,4 +7934,50 @@ test("supplement authz: other worker rejected, raiser allowed", async () => {
   const good = await post(h, "/api/message", { type: "supplement", task_id: t.id,
     worker: "muse-4", note: "催一下" });
   assert.equal(good.status, 200);
+});
+
+test("v0.7.23 misclaim auto-reassign, no owner push", async () => {
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    sent.push({ url: String(url), body: JSON.parse(opts.body) });
+    return new Response("ok", { status: 200 });
+  };
+  try {
+    const h = hub({ NOTIFY_WEBHOOK_URL: "https://notify.example/hook",
+                    BARK_KEY: "test-bark-key" });
+    const t = (await (await post(h, "/api/tasks",
+      { title: "muse-5 only", prompt: "only muse-5" })).json()).task;
+    const claim = await (await post(h, "/api/claim",
+      { worker: "muse-3" })).json();
+    const r = await (await post(h, "/api/message",
+      { type: "input_required", task_id: t.id, worker: "muse-3",
+        claim_id: claim.task.claim_id,
+        input_request: { question: "误领释放：仅 muse-5，请改派 muse-5" }
+      })).json();
+    assert.equal(r.status, "pending");
+    assert.equal(r.auto_reassigned_to, "muse-5");
+    assert.ok(!sent.some(x => x.url.includes("api.day.app")));
+    assert.ok(!sent.some(x => x.body.event === "input_required"));
+    const c5 = await post(h, "/api/claim", { worker: "muse-5" });
+    assert.equal(c5.status, 200);
+    const c3 = await post(h, "/api/claim", { worker: "muse-3" });
+    assert.equal(c3.status, 204);
+  } finally { globalThis.fetch = origFetch; }
+});
+
+test("v0.7.23 board: no auto-refresh, sidebar logo, stat filter, dispatch upload", async () => {
+  const h = hub({ COORDINATOR_OWNER_TOKEN: "o".repeat(40) });
+  await post(h, "/api/tasks", { title: "T", prompt: "p" },
+    { authorization: "Bearer " + "o".repeat(40) });
+  const r = await h.fetch(new Request("https://localhost/",
+    { headers: { authorization: "Bearer " + "o".repeat(40) } }));
+  const html = await r.text();
+  assert.ok(!html.includes("http-equiv=refresh"));
+  assert.ok(!html.includes("location.reload"));
+  assert.ok(html.lastIndexOf("logo-mark") > html.indexOf("<aside class=sidebar>"));
+  assert.ok(html.lastIndexOf("logo-mark") < html.indexOf('data-page=tasks'));
+  assert.ok(html.includes('data-filter=pending'));
+  assert.ok(html.includes('id=task-file'));
+  assert.ok(html.includes("/api/files?name="));
 });

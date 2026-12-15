@@ -229,9 +229,14 @@ RATE_LIMIT_PER_MIN = 1200       # per principal+IP; worker poll is ~12/min
 RATE_LIMIT_CREATE_PER_MIN = 600  # task creation, per principal+IP
 
 def _notify_event(notifier, event, task, body_text=""):
-    """Instant push for input_required/supplement/directed create
-    (v0.7.6): same channels as terminal notify, event-typed.
+    """Instant push for directed create / urgent stale.
+    Owner rule (v0.7.23): misclaim / input_required / supplement /
+    approval-waiting notices never push to the owner -- hub record
+    only, handled internally. Bark reserved for genuine urgency
+    (task_failed four-element report, urgent-offline stale).
     Best-effort; never fails the triggering request."""
+    if event in ("input_required", "input_supplement"):
+        return True  # recorded in hub; settled, nothing to push
     if not notifier or task is None:
         return False
     try:
@@ -352,7 +357,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         _delivered = bool(send_stale_email(_t, to=_em or None)) or _delivered
                 except Exception:
                     pass
-                if _urgent or _t.status.value == "input_required":
+                if _urgent:
                     _delivered = bool(_notify_event(notifier, "task_stale_urgent", _t,
                                                   "urgent task stale / target offline")) or _delivered
                 if _delivered:

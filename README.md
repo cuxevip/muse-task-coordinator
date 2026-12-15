@@ -9,7 +9,7 @@
 [![讨论评论](https://img.shields.io/github/discussions/jimu2000/muse-task-coordinator?label=%E8%AE%A8%E8%AE%BA%E8%AF%84%E8%AE%BA&color=purple)](https://github.com/jimu2000/muse-task-coordinator/discussions)
 [![最后提交](https://img.shields.io/github/last-commit/jimu2000/muse-task-coordinator?label=%E6%9C%80%E5%90%8E%E6%8F%90%E4%BA%A4)](https://github.com/jimu2000/muse-task-coordinator/commits/main)
 
-当前版本 v0.7.22 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md) · [多 Muse 聚合教程](docs/MULTI-MUSE.md) · [Worker 训练手册](docs/WORKER-TRAINING.md) · [编排模式](docs/PATTERNS.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions) · 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
+当前版本 v0.7.23 · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md) · [多 Muse 聚合教程](docs/MULTI-MUSE.md) · [Worker 训练手册](docs/WORKER-TRAINING.md) · [编排模式](docs/PATTERNS.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions) · 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
 多 Muse 任务自动化分发与共同协作：任务队列 + 并行子代理 + 协作协议 + Web 看板。
 
@@ -20,7 +20,7 @@
 - Worker 适配器 `coordinator/adapters.py`：Subagent（spawn+poll）/ Command（子进程）/ Http（远程协作者）/ Echo
 - SQLite 持久化 `coordinator/store.py`：断点续跑，崩溃后 running 自动回 pending
 - Web 看板 `coordinator/web.py`：队列看板 + 协作 API（claim/message），标准库零依赖
-- Worker 看板（v0.7.22）：主人令牌登录，M_Bot 左侧菜单分类（任务/群聊/并发设置/压测/事件）+ 中英文单语切换、中文状态；群聊微信气泡+头像，主人发 `@老二 打开网页 <url>` 自动派定向任务；并发下限 5 定死（存量/注册/claim/身份上限 1–4 自动抬到 5，上限 32），看板「并发设置」可改每人任务数量（5–32）保存即生效读回验证；文件图片只传中枢、不生成公开链接
+- Worker 看板（v0.7.23）：主人令牌登录，M_Bot 左侧菜单分类（任务/群聊/并发设置/压测/事件）+ 中英文单语切换、中文状态；群聊微信气泡+头像，主人发 `@老二 打开网页 <url>` 自动派定向任务；并发下限 5 定死（存量/注册/claim/身份上限 1–4 自动抬到 5，上限 32），看板「并发设置」可改每人任务数量（5–32）保存即生效读回验证；文件图片只传中枢、不生成公开链接
 
 ### 登录令牌怎么获取
 
