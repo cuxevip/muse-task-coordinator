@@ -714,7 +714,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if path == "/login":
                 if self._principal() is not None:
                     return self._send(302, "", headers={
-                        "Location": self._prefix() + "/"})
+                        "Location": "/"})
                 return self._login_page()
             principal = self._principal()
             if principal is None:
@@ -723,7 +723,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                                       headers={"Retry-After": "60"})
                 if path == "/":
                     return self._send(302, "", headers={
-                        "Location": self._prefix() + "/login"})
+                        "Location": "/login"})
                 return self._send(401, '{"error":"unauthorized","hint":"hub tokens do not expire; check the token value / identity binding, or rotate it in hub secrets"}')
             if not self._anon_host_ok(principal):
                 return self._send(403, '{"error":"anon mode is loopback-only (Host check)"}')
@@ -911,7 +911,7 @@ addEventListener("hashchange",markPage);markPage();
                         hmac.compare_digest(given, expected):
                     pfx = self._prefix()
                     return self._send(302, "", headers={
-                        "Location": pfx + "/",
+                        "Location": "/",
                         "Set-Cookie":
                             f"hub_session={self._session_cookie()}; "
                             f"Path={pfx or '/'}; Max-Age={7 * 86400}; "
@@ -920,7 +920,7 @@ addEventListener("hashchange",markPage);markPage();
             if path == "/logout":
                 pfx = self._prefix()
                 return self._send(302, "", headers={
-                    "Location": pfx + "/login",
+                    "Location": "/login",
                     "Set-Cookie":
                         f"hub_session=; Path={pfx or '/'}; Max-Age=0; "
                         "HttpOnly; SameSite=Lax"})

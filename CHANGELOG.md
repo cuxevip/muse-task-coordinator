@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.41
+- 修子路径登录跳转双前缀：Python 看板 Location 头改回根相对路径，由 nginx `proxy_redirect` 加 `/muse` 前缀（此前应用与 nginx 各加一次，跳到 `/muse/muse/login`）；会话 Cookie 路径仍按 `X-Forwarded-Prefix`。
 ## v0.7.40
 - 行读额度继续深挖（接 v0.7.37）：冷启动不再整表扫描——事件只读最新 2000 条尾部（存储保留仍 10000，旧记录由每冷实例一次的有界范围扫描清理）；群聊新增 `chat-tail` 索引（最新 3000 条消息 id），冷启动批量 get 尾部、不再 list 全部 `chat:`；通知标记只按活跃任务 id 批量 get（归档/重试/确认维护路径不再每调用 list 全部 `notified:`/`notification-recovery:`，显式点名的归档 id 一并取）；`archived_count` 回退计数落盘、只扫一次；`?archived=1` 任务列表按页窗口有界 list 并用计数器报总数；技能列表与收件箱文件元数据实例缓存。数据格式不变（只新增 `chat-tail` 索引键），API 形状不变。
 - Python 版看板登录页：未登录打开 `/` 跳 `/login`，主人令牌登录发 7 天 HttpOnly 会话 Cookie（签名校验），退出清 Cookie 跳登录页；识别反代 `X-Forwarded-Prefix`，子路径下跳转与 Cookie 路径正确。API 未登录仍 401。
