@@ -155,7 +155,7 @@ test("board sidebar menu, wechat bubbles, concurrency edit, @command",async()=>{
  const session=ok.headers.get("set-cookie").split(";")[0];
  const html=await(await h.fetch(new Request("https://x/",{headers:{cookie:session}}))).text();
  assert.match(html,/class=sidebar/); assert.match(html,/data-page=tasks/);
- assert.match(html,/lang-seg/); assert.match(html,/English/);
+ assert.match(html,/id=lang-toggle/); assert.match(html,/toggleLang\(\)/); assert.ok(!html.includes("lang-seg")); // lang switch top-right
  assert.match(html,/wx-bubble/); assert.match(html,/wx-av/);
  assert.match(html,/打开网页指令/); assert.match(html,/已派任务给老二/);
  assert.match(html,/待领取/); assert.match(html,/data-en="Pending"/);
@@ -306,10 +306,14 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  // board + inbox show display names
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
- assert.ok(board.includes("v0.7.26")); // version beside logo
+ assert.ok(board.includes("v0.7.27")); // version beside logo
  assert.ok(board.includes("id=menu-toggle")&&board.includes("toggleMenu()")); // menu collapsible
  assert.ok(board.includes("body.menu-hidden .sidebar{width:60px")&&board.includes("hub-menu")); // collapsed rail keeps logo+version, state persisted
  assert.ok(board.indexOf("logo-version")<board.indexOf("id=menu-toggle")); // logo+version above toggle, always resident
+ assert.ok(board.includes('a.addEventListener("click"')&&board.includes('classList.add("menu-hidden")')); // menu click auto-collapses
+ assert.ok(board.indexOf("id=lang-toggle")<board.indexOf("<aside class=sidebar>")); // lang toggle in topbar, right side
+ assert.ok(board.includes('addEventListener("paste"')&&board.includes("pastedArtifacts")); // dispatch paste image uploads to hub
+ assert.ok(board.includes(".sidebar .logo{padding:2px")); // logo sticks to top
  assert.ok(board.includes("position:sticky")&&board.includes("a.stat.on")); // stats persistent + highlight
  assert.ok(board.includes("wx.scrollTop=wx.scrollHeight")); // chat opens at latest
  const th=await(await post(h,"/api/threads",{title:"g",participants:["all"]},toks.alice.token)).json();

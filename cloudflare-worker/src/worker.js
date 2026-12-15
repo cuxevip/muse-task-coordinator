@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.26";
+const VERSION = "0.7.27";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -500,20 +500,17 @@ const BOARD_CSS =
 `border-radius:8px;padding:8px 10px;font-size:12.5px;color:var(--text)}` +
 `.sidebar{position:fixed;left:0;top:0;bottom:0;width:208px;z-index:60;` +
 `background:var(--topbar-bg);border-right:1px solid var(--border);` +
-`padding:14px 10px;display:flex;flex-direction:column;gap:4px}` +
+`padding:6px 10px 14px;display:flex;flex-direction:column;gap:4px}` +
 `.sidebar a{display:flex;justify-content:space-between;align-items:center;` +
 `padding:9px 12px;border-radius:8px;color:var(--text);font-size:14px}` +
 `.sidebar a:hover{background:var(--surface-hover);text-decoration:none}` +
 `.sidebar a .cnt{color:var(--text-muted);font-size:12px}` +
-`.sidebar .spacer{flex:1}.lang-seg{display:flex;border:1px solid var(--border);` +
-`border-radius:8px;overflow:hidden}.lang-seg button{flex:1;padding:7px 0;` +
-`border:none;background:var(--surface);color:var(--text-muted)}` +
-`.lang-seg button.on{background:var(--accent);color:var(--on-accent)}` +
+`.sidebar .spacer{flex:1}` +
 `@media(min-width:861px){body.has-topbar{padding-left:208px}.topbar{left:208px}}` +
-`.sidebar .logo{padding:6px 8px 14px;border-bottom:1px solid var(--border);margin-bottom:10px;flex-wrap:wrap}` +
+`.sidebar .logo{padding:2px 8px 10px;border-bottom:1px solid var(--border);margin-bottom:10px;flex-wrap:wrap}` +
 `a.stat{color:var(--text);cursor:pointer}a.stat:hover{border-color:var(--accent);text-decoration:none}` +
 `a.stat.on{border:2px solid var(--accent);background:var(--accent-soft);color:var(--accent-soft-text)}` +
-`@media(max-width:860px){.sidebar{width:148px;padding:10px 6px}` +
+`@media(max-width:860px){.sidebar{width:148px;padding:6px 6px 10px}` +
 `body.has-topbar{padding-left:148px}.topbar{left:148px}` +
 `.sidebar .logo-text{font-size:14px}.sidebar a{padding:8px 6px;font-size:13px}` +
 `.logo-sub{display:none}}` +
@@ -522,8 +519,8 @@ const BOARD_CSS =
 `.sidebar{transition:width .18s ease}.menu-toggle{display:flex;align-items:center;gap:6px;` +
 `padding:7px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface);` +
 `color:var(--text-muted);font-size:13px;cursor:pointer}.menu-toggle:hover{color:var(--text)}` +
-`body.menu-hidden .sidebar{width:60px;padding:14px 6px;align-items:center}` +
-`body.menu-hidden .sidebar a,body.menu-hidden .lang-seg,body.menu-hidden .logo-text,` +
+`body.menu-hidden .sidebar{width:60px;padding:6px 6px 14px;align-items:center}` +
+`body.menu-hidden .sidebar a,body.menu-hidden .logo-text,` +
 `body.menu-hidden .logo-sub,body.menu-hidden .menu-toggle .mt-label{display:none}` +
 `body.menu-hidden .sidebar .logo{justify-content:center;padding:6px 0 12px}` +
 `body.menu-hidden .logo-version{font-size:10px}` +
@@ -5885,7 +5882,8 @@ export class CoordinatorHub {
         `<div class=field><label for=task-file>图片/附件（进中枢，详情可见）</label>` +
         `<input type=file id=task-file accept="image/*" multiple></div>` +
         `<div class=field><label for=task-prompt>任务内容</label>` +
-        `<textarea id=task-prompt rows=4 placeholder="任务内容（写全背景、验收标准）"></textarea></div>` +
+        `<textarea id=task-prompt rows=4 placeholder="任务内容（写全背景、验收标准；可直接粘贴图片）"></textarea>` +
+        `<div class=muted id=paste-list>粘贴图片即上传中枢附件</div></div>` +
         `<div class=row><button class="btn btn-primary" onclick="dispatchTask()">派活</button>` +
         `<span class=status id=task-status></span></div></div></section></div>` +
         `<script>async function postJson(path,body){const r=await fetch(path,{method:"POST",` +
@@ -5896,6 +5894,16 @@ export class CoordinatorHub {
         `const body=to.startsWith("thread:")?{thread_id:to.slice(7),text}:{to,text};` +
         `try{await postJson("/api/chat",body);document.getElementById("msg-status").textContent="已发送（不自动刷新）";}` +
         `catch(e){document.getElementById("msg-status").textContent="发送失败："+e.message;}}` +
+        `let pastedArtifacts=[];document.getElementById("task-prompt").addEventListener("paste",async e=>{` +
+        `const items=[...(e.clipboardData?.items||[])].filter(i=>i.type.startsWith("image/"));if(!items.length)return;e.preventDefault();` +
+        `const target=document.getElementById("task-target").value;` +
+        `for(const it of items){const f=it.getAsFile();if(!f)continue;const name=f.name&&f.name!=="image.png"?f.name:"paste-"+Date.now()+".png";` +
+        `document.getElementById("paste-list").textContent="粘贴上传中："+name;` +
+        `try{const up=await fetch("/api/files?name="+encodeURIComponent(name)+"&to="+encodeURIComponent(target||"all"),{method:"POST",headers:{"content-type":f.type||"image/png"},body:f});` +
+        `const uj=await up.json().catch(()=>({}));if(!up.ok)throw new Error(uj.error||up.status);` +
+        `pastedArtifacts.push({name,url:(uj.file&&uj.file.id)||uj.id});` +
+        `document.getElementById("paste-list").textContent="已粘贴上传 "+pastedArtifacts.length+" 张图（派活时带上）";}` +
+        `catch(err){document.getElementById("paste-list").textContent="粘贴上传失败："+err.message;}}});` +
         `async function dispatchTask(){const title=document.getElementById("task-title").value.trim();` +
         `const prompt=document.getElementById("task-prompt").value.trim();` +
         `const target=document.getElementById("task-target").value;` +
@@ -5904,11 +5912,13 @@ export class CoordinatorHub {
         `const body={title,prompt,priority,context:"主人看板派活",acceptance:"回报结果"};` +
         `if(target)body.assigned_worker=target;` +
         `const files=document.getElementById("task-file").files;` +
-        `if(files.length){body.artifacts=[];` +
+        `if(pastedArtifacts.length)body.artifacts=[...pastedArtifacts];` +
+        `if(files.length){body.artifacts=body.artifacts||[];` +
         `for(const f of files){const up=await fetch("/api/files?name="+encodeURIComponent(f.name)+"&to="+encodeURIComponent(target||"all"),{method:"POST",headers:{"content-type":f.type||"application/octet-stream"},body:f});` +
         `const uj=await up.json().catch(()=>({}));if(!up.ok)throw new Error("附件上传失败："+(uj.error||up.status));` +
         `body.artifacts.push({name:f.name,url:(uj.file&&uj.file.id)||uj.id});}}` +
         `try{const d=await postJson("/api/tasks",body);` +
+        `pastedArtifacts=[];document.getElementById("paste-list").textContent="粘贴图片即上传中枢附件";` +
         `document.getElementById("task-status").textContent="已派活 "+(d.task?.id||"").slice(0,8);` +
         `}` +
         `catch(e){document.getElementById("task-status").textContent="派活失败："+e.message;}}</script>`;
@@ -5927,6 +5937,7 @@ export class CoordinatorHub {
         `<title>Muse Task Coordinator</title><style>${BOARD_CSS}</style>` +
         `<body class=has-topbar><header class=topbar>` +
         `<div class=topbar-spacer></div>` +
+        `<button id=lang-toggle class="btn btn-sm" onclick="toggleLang()" title="切换语言 / Switch language">English</button>` +
         `<button class="btn btn-sm" onclick="exportMarkdown()">导出汇总报告</button>` +
         `<form method=post action=/logout><button class="btn btn-sm">退出登录</button></form></header>` +
         `<aside class=sidebar><div class=logo>` +
@@ -5940,9 +5951,7 @@ export class CoordinatorHub {
         `<a href="#events" data-page=events><span data-zh="事件 Trace" data-en="Event trace">事件 Trace</span></a>` +
         `<a href="#concurrency" data-page=concurrency><span data-zh="并发设置" data-en="Concurrency">并发设置</span><span class=cnt>${workerNames.length}</span></a>` +
         `<a href="#tally" data-page=tally><span data-zh="压测" data-en="Stress tally">压测</span></a>` +
-        `<div class=spacer></div><div class=lang-seg>` +
-        `<button id=lang-zh onclick="applyLang('zh')">中文</button>` +
-        `<button id=lang-en onclick="applyLang('en')">English</button></div></aside>` +
+        `<div class=spacer></div></aside>` +
         `<main class=wrap>` +
         `<div class=stats>${statChips}</div>` +
         `<section class="card page" id=tasks><h1 class=card-title><span data-zh="任务看板" data-en="Tasks">任务看板</span></h1><div class=card-body>${pageNote}` +
@@ -5960,7 +5969,7 @@ export class CoordinatorHub {
         `a.href=URL.createObjectURL(new Blob([md],{type:"text/markdown;charset=utf-8"}));` +
         `a.download="muse-summary-report.md";a.click();}` +
         `function applyLang(l){document.querySelectorAll("[data-zh]").forEach(e=>{e.textContent=l==="en"?e.dataset.en:e.dataset.zh;});` +
-        `document.getElementById("lang-zh").className=l==="en"?"":"on";document.getElementById("lang-en").className=l==="en"?"on":"";try{localStorage.setItem("hub-lang",l);}catch(e){}}` +
+        `const lt=document.getElementById("lang-toggle");if(lt)lt.textContent=l==="en"?"中文":"English";try{localStorage.setItem("hub-lang",l);}catch(e){}}` +
         `function toggleLang(){let cur="zh";try{cur=localStorage.getItem("hub-lang")||"zh";}catch(e){}applyLang(cur==="en"?"zh":"en");}` +
         `try{applyLang(localStorage.getItem("hub-lang")||"zh");}catch(e){}` +
         `function syncMenu(){const h=document.body.classList.contains("menu-hidden");` +
@@ -5984,6 +5993,8 @@ export class CoordinatorHub {
         `if(!was)a.classList.add("on");setTimeout(()=>{` +
         `document.querySelectorAll("#tasks [data-status],#results [data-status]").forEach(e=>{e.style.display=(!was&&e.dataset.status!==st)?"none":"";});` +
         `},50);}));` +
+        `document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.addEventListener("click",()=>{` +
+        `document.body.classList.add("menu-hidden");try{localStorage.setItem("hub-menu","hidden");}catch(e){}syncMenu();}));` +
         `addEventListener("hashchange",showPage);showPage();</script></body>`,
         { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
           "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
