@@ -467,6 +467,85 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 pass
         if due:
             persist()
+    # Presence watchdog (v0.7.52, muse-2 request): member offline
+    # >10 min and wake tasks unclaimed >5 min escalate once per
+    # episode into group chat as system messages. Lazy tick on
+    # authenticated GETs (board/inbox polls), throttled to 60s;
+    # state persists in hub_settings so restarts do not re-alert.
+    _watchdog_tick = {"at": 0.0}
+    def tick_watchdog():
+        now = time.time()
+        if now - _watchdog_tick["at"] < 60:
+            return
+        _watchdog_tick["at"] = now
+        try:
+            state = json.loads(
+                extras.get_setting("watchdog_state") or "{}")
+        except Exception:
+            state = {}
+        offline_alerted = state.get("offline_alerted") or {}
+        wake_escalated = state.get("wake_escalated") or {}
+        changed = False
+
+        def sys_msg(text):
+            chat.put_message({
+                "id": chat_uid(), "thread_id": "all",
+                "from": "system", "to": "all", "text": text,
+                "file_ids": [], "links": [], "reply_to": "",
+                "ts": time.time(), "read_by": {}})
+
+        for w in queue.workers():
+            name = w["name"]
+            if name.startswith("verify-") or not w.get("last_seen"):
+                continue
+            age = now - w["last_seen"]
+            if 600 < age <= 86400 and \
+                    offline_alerted.get(name) != w["last_seen"]:
+                offline_alerted[name] = w["last_seen"]
+                changed = True
+                sys_msg(
+                    f"⚠️ 成员离线告警：{name} 已 {int(age // 60)} "
+                    "分钟无心跳，请检查其轮询（scripts/poll-hub.py "
+                    "读本地 ~/.muse-hub/token，不依赖连接器/浏览器"
+                    "登录态）。")
+                queue.record_event("member_offline_alert",
+                                   detail={"worker": name,
+                                           "offline_seconds": int(age)})
+            elif age <= 120 and name in offline_alerted:
+                del offline_alerted[name]
+                changed = True
+                sys_msg(f"✅ {name} 已恢复在线。")
+                queue.record_event("member_back_online",
+                                   detail={"worker": name})
+        for t in queue.all():
+            if t.status.value != "pending" or \
+                    not str(t.context or "").startswith(
+                        "owner_chat_wake") or not t.assigned_worker:
+                continue
+            age = now - t.created_at
+            if age > 300 and t.id not in wake_escalated:
+                wake_escalated[t.id] = now
+                changed = True
+                sys_msg(
+                    f"🚨 唤醒未领取升级：{t.assigned_worker} 的唤醒"
+                    f"任务 {t.id[:8]} 已等待 {int(age // 60)} 分钟"
+                    "未领取，请检查该成员轮询/登录态。")
+                queue.record_event(
+                    "wake_escalated", task_id=t.id,
+                    detail={"worker": t.assigned_worker,
+                            "waiting_seconds": int(age)})
+        # prune escalations for tasks no longer pending
+        pending_ids = {t.id for t in queue.all()
+                       if t.status.value == "pending"}
+        for tid in list(wake_escalated):
+            if tid not in pending_ids:
+                del wake_escalated[tid]
+                changed = True
+        if changed:
+            extras.set_setting("watchdog_state", json.dumps({
+                "offline_alerted": offline_alerted,
+                "wake_escalated": wake_escalated}))
+            persist()
     # Redeem guard, per client IP: 10 attempts/min, and 5
     # consecutive failures lock the IP out for 10 minutes. The
     # 8-char code is 40 bits; this makes online guessing hopeless
@@ -638,7 +717,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     headers and "Content-Security-Policy" in headers):
                 self.send_header("Content-Security-Policy",
                     "default-src 'none'; object-src 'none'; script-src 'unsafe-inline'; "
-                    "connect-src 'self'; style-src 'unsafe-inline'; "
+                    "connect-src 'self'; img-src 'self' blob:; "
+                    "style-src 'unsafe-inline'; "
                     "base-uri 'none'; "
                     # form-action 'self', not 'none': the board's
                     # logout form posts to /logout on this origin.
@@ -664,7 +744,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return pfx.rstrip("/")
             return ""
         def _session_secret(self):
-            base = owner_token or token or ""
+            base = extras.owner_token_hash() or owner_token or token or ""
             return hashlib.sha256(
                 ("hub-session:" + base).encode()).digest() if base else b""
         def _session_cookie(self):
@@ -716,7 +796,16 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             # -> ("owner"|"worker"|"shared"|"anon", worker_name|"") or None.
             # Independent identities configured => shared token is dead:
             # a leaked legacy token must not impersonate any worker.
-            if owner_token and self._bearer_ok(owner_token):
+            stored_hash = extras.owner_token_hash()
+            if stored_hash:
+                auth = self.headers.get("Authorization") or ""
+                if auth.startswith("Bearer ") and auth[7:] and \
+                        hmac.compare_digest(
+                            hashlib.sha256(
+                                auth[7:].encode()).hexdigest(),
+                            stored_hash):
+                    return ("owner", "")
+            elif owner_token and self._bearer_ok(owner_token):
                 return ("owner", "")
             if self._session_ok():
                 return ("owner", "")
@@ -752,7 +841,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if principal is None: return False
             if principal[0] == "owner": return True
             if principal[0] == "worker": return False
-            return not owner_token
+            return not owner_token and not extras.owner_token_hash()
         def _rate_limited(self, principal, create=False):
             ip = self.client_address[0] if self.client_address else ""
             # Role AND bound name: a worker literally named
@@ -946,8 +1035,15 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                          for fid in m.get("file_ids") or []]
                 out.append({**m, "files": [f for f in files if f],
                             "from_display": _name(m.get("from")),
-                            "to_display": (m.get("to") if str(
-                                m.get("to") or "").startswith("thread:")
+                            "to_display": (
+                                m.get("to") if str(
+                                    m.get("to") or "").startswith(
+                                        "thread:")
+                                else "、".join(
+                                    _name(r) for r in
+                                    m.get("recipients") or [])
+                                if m.get("recipients") and
+                                "all" not in m["recipients"]
                                 else _name(m.get("to")))})
             return self._send(200, dumps_js_json(
                 {"ok": True, "count": len(out), "messages": out},
@@ -1024,10 +1120,19 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     return self._send(400, dumps_js_json(
                         {"error": "file not found or not yours"}))
                 file_ids.append(fid)
-            to = str(body.get("to") or "all").strip()
+            if not text and not file_ids:
+                return self._send(400, dumps_js_json(
+                    {"error": "text or file_ids required"}))
+            raw_to = body.get("to")
             recipients = body.get("recipients")
-            recipients = [str(x) for x in recipients] \
+            if not isinstance(recipients, list) and \
+                    isinstance(raw_to, list):
+                recipients = raw_to
+            recipients = list(dict.fromkeys(
+                str(x).strip() for x in recipients if str(x).strip())) \
                 if isinstance(recipients, list) else []
+            to = "" if isinstance(raw_to, list) else \
+                str(raw_to or "").strip()
             thread_id = str(body.get("thread_id") or "")
             if thread_id:
                 thread = chat.get_thread(thread_id)
@@ -1047,8 +1152,26 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 if not self._thread_visible(thread, sender):
                     return self._send(403, dumps_js_json(
                         {"error": "not a thread participant"}))
-            elif to == "all":
-                thread_id = "all"
+            elif recipients:
+                # Board chips send {recipients:[...]} with no `to`;
+                # defaulting `to` to "all" made a single pick (e.g.
+                # muse-2) broadcast to everyone and display as 全体
+                # (owner report 2026-12-16). Recipients win.
+                for r in recipients:
+                    if r.startswith("thread:") or \
+                            not self._known_recipient(r):
+                        return self._send(400, dumps_js_json(
+                            {"error": "unknown recipient: " + r}))
+                if "all" in recipients:
+                    to, thread_id = "all", "all"
+                elif len(recipients) == 1:
+                    to = recipients[0]
+                    thread_id = ":".join(sorted([sender, to]))
+                else:
+                    to = "multi"
+                    thread_id = ":".join(sorted([sender] + recipients))
+            elif to == "all" or not to:
+                to, thread_id = "all", "all"
             elif self._known_recipient(to):
                 thread_id = ":".join(sorted([sender, to]))
             else:
@@ -1595,6 +1718,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._send(403, '{"error":"owner token required"}')
             queue.reap_stale(heartbeat_timeout)
             tick_schedules()
+            tick_watchdog()
             if path == "/api/locks":
                 return self._send(200, dumps_js_json(
                     {"ok": True, "locks": extras.list_locks()},
@@ -1665,6 +1789,16 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 self._send(200, dumps_js_json(
                     {"ok": True, **enroll.client_config()},
                     ensure_ascii=False))
+            elif path == "/api/settings":
+                stored = bool(extras.owner_token_hash())
+                self._send(200, dumps_js_json({
+                    "ok": True, "version": __version__,
+                    "owner_token_source": "stored" if stored else
+                        "env" if owner_token else
+                        "shared" if token else "none",
+                    "can_change_owner_token": bool(
+                        stored or owner_token or token)},
+                    ensure_ascii=False))
             elif path == "/api/enroll/status":
                 self._send(200, dumps_js_json(
                     {"ok": True, **enroll.status()},
@@ -1711,7 +1845,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         f"<meta name=viewport content='width=device-width,"
                         f"initial-scale=1'><title>{_esc(_d['title'])}</title>"
                         f"<style>{_CSS}</style><body><main class=wrap>"
-                        f"<p><a href='/#tasks'>← 任务看板</a></p>"
+                        f"<p><a href='{self._prefix()}/#tasks'>← 任务看板</a></p>"
                         f"<section class=card><h1 class=card-title>"
                         f"{_esc(_d['title'])}</h1><div class=card-body>"
                         f"<p>状态 <span class='badge "
@@ -1732,7 +1866,11 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 _names = sorted({w["name"] for w in _workers}
                                 | set(identities)
                                 | enroll.enrolled_names())
-                _msgs = chat.list_messages(limit=200)
+                _msgs = [{**_m, "files": [
+                    _f for _f in (chat.get_file_meta(_fid)
+                                  for _fid in _m.get("file_ids") or [])
+                    if _f]}
+                    for _m in chat.list_messages(limit=200)]
                 self._send(200, normalize_lone_surrogates(render_board(
                     version=__version__,
                     tasks=[_task_dict(t) for t in queue.all()],
@@ -1742,7 +1880,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     events=queue.events(limit=100),
                     messages=_msgs,
                     threads=chat.list_threads(),
-                    summary_md=summarize(queue))),
+                    summary_md=summarize(queue),
+                    base_path=self._prefix())),
                     "text/html; charset=utf-8")
             else: self._send(404, "{}")
         def do_DELETE(self):
@@ -1783,9 +1922,15 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     if n > 0 else b""
                 form = dict(parse_qsl(raw.decode("utf-8", "replace")))
                 given = form.get("token", "")
+                stored_hash = extras.owner_token_hash()
                 expected = owner_token or token
-                if expected and given and \
-                        hmac.compare_digest(given, expected):
+                ok_login = bool(given) and (
+                    hmac.compare_digest(
+                        hashlib.sha256(given.encode()).hexdigest(),
+                        stored_hash) if stored_hash else
+                    bool(expected) and
+                    hmac.compare_digest(given, expected))
+                if ok_login:
                     pfx = self._prefix()
                     return self._send(302, "", headers={
                         "Location": "/",
@@ -1957,6 +2102,42 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 queue.record_event("client_config_updated",detail={"version":cfg["version"],"hub_url":hub_url,"poll_seconds":poll})
                 persist()
                 return self._send(200, dumps_js_json({"ok":True,**cfg},ensure_ascii=False))
+            elif path == "/api/settings/owner-token":
+                if not self._owner_authorized(principal):
+                    return self._send(403, '{"error":"owner token required"}')
+                current = str(body.get("current_token") or "")
+                new = str(body.get("new_token") or "")
+                stored_hash = extras.owner_token_hash()
+                ok_current = bool(current) and (
+                    hmac.compare_digest(
+                        hashlib.sha256(current.encode()).hexdigest(),
+                        stored_hash) if stored_hash else
+                    bool(owner_token or token) and
+                    hmac.compare_digest(current, owner_token or token))
+                if not ok_current:
+                    return self._send(403, dumps_js_json(
+                        {"error": "current token incorrect"}))
+                try:
+                    check_token_strength("owner token", new)
+                except ValueError as e:
+                    return self._send(400, dumps_js_json(
+                        {"error": str(e)}))
+                if new == current or new in all_tokens:
+                    return self._send(400, dumps_js_json(
+                        {"error": "new token must differ from current "
+                                  "and from worker/shared tokens"}))
+                extras.set_owner_token_hash(
+                    hashlib.sha256(new.encode()).hexdigest())
+                queue.record_event("owner_token_changed")
+                persist()
+                pfx = self._prefix()
+                return self._send(200, dumps_js_json(
+                    {"ok": True, "owner_token_source": "stored"},
+                    ensure_ascii=False), headers={
+                        "Set-Cookie":
+                            f"hub_session={self._session_cookie()}; "
+                            f"Path={pfx or '/'}; Max-Age={7 * 86400}; "
+                            "HttpOnly; SameSite=Lax"})
             elif path == "/api/chat":
                 return self._chat_send(principal, body)
             elif path == "/api/chat/read":

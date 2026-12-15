@@ -143,9 +143,12 @@ server {
         proxy_redirect / /muse/;
         sub_filter_once off;
         sub_filter '"/api/' '"/muse/api/';
+        sub_filter '"/task/' '"/muse/task/';
         sub_filter '"/logout"' '"/muse/logout"';
         sub_filter '"/login"' '"/muse/login"';
         sub_filter 'action=/logout' 'action=/muse/logout';
+        sub_filter 'action=/login' 'action=/muse/login';
+        sub_filter 'action=/setup' 'action=/muse/setup';
     }
 }
 ```

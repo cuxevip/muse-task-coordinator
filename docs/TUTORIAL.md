@@ -35,7 +35,7 @@
 
 - 首设只在**完全没设置任何令牌时**出现一次，设置后立即锁定，别人再打开只能登录；服务器只存令牌的 SHA-256 哈希。
 - ⚠️ 部署完请**立即打开看板完成首设**，不要把未设置的地址晾着。
-- **忘了令牌 / 找回重设**：Cloudflare 控制台 → Worker → Settings → Variables and Secrets，设置 `COORDINATOR_OWNER_TOKEN`（新随机值），它会覆盖首设令牌；或本地 `npx wrangler secret put COORDINATOR_OWNER_TOKEN`。旧会话随之失效，用新令牌登录。
+- **改主人令牌**：看板顶部齿轮 → 设置 → 主人令牌（验当前令牌，新令牌只存哈希，改完旧令牌立即失效）。**忘了令牌 / 找回重设**：存储哈希优先于 Secret，先删 Durable Object 里的 `owner_token_hash`（或 VPS 数据库 `hub_settings` 表对应行），再设置 `COORDINATOR_OWNER_TOKEN` Secret / env 新随机值并重启，用新令牌登录。
 - 令牌永不过期，只有你轮换/重设才失效；看板登录 Cookie 7 天，重新登录即续。
 
 ![看板首页，左上为一键部署按钮](images/tutorial/03-board.png)

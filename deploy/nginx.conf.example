@@ -47,9 +47,12 @@ server {
         # the subpath so API calls stay inside /muse/.
         sub_filter_once off;
         sub_filter '"/api/' '"/muse/api/';
+        sub_filter '"/task/' '"/muse/task/';
         sub_filter '"/logout"' '"/muse/logout"';
         sub_filter '"/login"' '"/muse/login"';
         sub_filter 'action=/logout' 'action=/muse/logout';
+        sub_filter 'action=/login' 'action=/muse/login';
+        sub_filter 'action=/setup' 'action=/muse/setup';
     }
     # Optional: keep the root working too (same hub, no prefix).
     # Delete this block if the domain root serves something else;
