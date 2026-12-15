@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-click hub switch for a worker (v0.7.48, stdlib only).
+"""One-click hub switch for a worker (v0.7.49, stdlib only).
 
   python3 switch-hub.py --hub https://hub.example.com/muse \
       --worker muse-2 [--code XXXX-XXXX]
@@ -152,6 +152,9 @@ def main(argv=None):
     ap.add_argument("--code", default="",
                     help="pairing code fallback (only if the "
                          "existing token is lost/invalid)")
+    ap.add_argument("--claim", action="store_true",
+                    help="claim a fresh token inside an owner "
+                         "preauthorization window (no code)")
     ap.add_argument("--worker", required=True, help="worker name")
     ap.add_argument("--config",
                     default=os.path.expanduser("~/.muse-hub/config.json"))
@@ -217,13 +220,39 @@ def main(argv=None):
                 "等主人确认中枢装好后再试")
         print("[3/7] health 自测通过")
         who_status, who = (None, {})
-        if token:
+        if token and not args.claim:
             who_status, who = http(hub, "GET", "/api/whoami",
                                    token=token, timeout=args.timeout)
         if who_status == 200 and isinstance(who, dict) \
                 and who.get("name") == args.worker:
             print(f"[4/7] whoami 通过，原令牌有效，身份 {args.worker}，"
                   "不兑换新令牌")
+        elif args.claim:
+            # Preauthorized claim: no code delivered anywhere; the
+            # owner opened a one-time window for this worker name.
+            status, body = http(hub, "POST", "/api/enroll/claim",
+                                body={"worker": args.worker},
+                                timeout=args.timeout)
+            if status != 200 or not isinstance(body, dict) \
+                    or not body.get("token"):
+                raise StepFailure(
+                    "claim", "预授权领取失败",
+                    "预授权窗口未开/已过期/已领取/被撤销",
+                    f"POST /api/enroll/claim -> HTTP {status}: "
+                    f"{str(body)[:200]}",
+                    "请主人重新预授权后再执行；不要自己生成令牌")
+            redeemed = True
+            token = body["token"]
+            who_status, who = http(hub, "GET", "/api/whoami",
+                                   token=token, timeout=args.timeout)
+            if who_status != 200 or not isinstance(who, dict) \
+                    or who.get("name") != args.worker:
+                raise StepFailure(
+                    "whoami", "领取后 whoami 身份自测未通过",
+                    "令牌绑定的 worker 与预期不一致",
+                    f"GET /api/whoami -> HTTP {who_status}",
+                    "停下找主人核对 worker 名")
+            print(f"[4/7] 预授权领取成功，身份 {args.worker}")
         elif args.code:
             # Fallback only: token lost/invalid -> redeem pairing code.
             status, body = http(hub, "POST", "/api/enroll", body={
@@ -297,7 +326,7 @@ def main(argv=None):
                 "把本报告发给主人")
         print(f"[6/7] {wake_note}")
         report = (f"已切换到新中枢 {hub}（只换 host，"
-                  f"{'配对码备用入驻' if redeemed else '原令牌保留'}），"
+                  f"{'预授权领取新令牌' if args.claim else '配对码备用入驻' if redeemed else '原令牌保留'}），"
                   f"health/whoami 自测通过，{wake_note}，"
                   f"开始每 {args.poll_seconds} 秒轮询。")
         status, body = http(hub, "POST", "/api/chat", token=token,
@@ -332,7 +361,9 @@ def main(argv=None):
         print(f"根因：{e.root_cause}")
         print(f"证据：{e.evidence}")
         print(f"下一步：{e.next_step}"
-              + ("（配对码已消耗，重新切换必须用新码）"
+              + ("（预授权已消耗，重新切换须主人重新预授权）"
+                 if redeemed and args.claim else
+                 "（配对码已消耗，重新切换必须用新码）"
                  if redeemed else ""))
         return 1
     except Exception as e:

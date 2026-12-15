@@ -72,13 +72,15 @@ class TestSwitchScript(unittest.TestCase):
         self.hub.close()
         self.td.cleanup()
 
-    def run_script(self, code=None):
+    def run_script(self, code=None, claim=False):
         argv = [sys.executable, SCRIPT, "--hub", self.hub.base,
                 "--worker", "muse-2",
                 "--config", self.config, "--credentials", self.creds,
                 "--token-file", self.token_file]
         if code:
             argv += ["--code", code]
+        if claim:
+            argv += ["--claim"]
         return subprocess.run(argv, capture_output=True, text=True,
                               timeout=60)
 
@@ -134,6 +136,24 @@ class TestSwitchScript(unittest.TestCase):
         texts = [m["text"] for m in inbox["messages"]]
         self.assertTrue(any("已切换到新中枢" in t for t in texts),
                         texts)
+
+    def test_claim_no_code_writes_local_token(self):
+        hub = self.hub
+        hub.call("POST", "/api/enroll/preauthorize",
+                 {"worker": "muse-2", "ttl_minutes": 1440}, OWNER)
+        r = self.run_script(claim=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("预授权领取成功", r.stdout)
+        with open(self.token_file) as f:
+            token = f.read().strip()
+        self.assertGreaterEqual(len(token), 32)
+        self.assertEqual(os.stat(self.token_file).st_mode & 0o777, 0o600)
+        status, me, _ = hub.call("GET", "/api/whoami", tok=token)
+        self.assertEqual((status, me["name"]), (200, "muse-2"))
+        # window consumed: second claim rolls back
+        r = self.run_script(claim=True)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("四要素", r.stdout + "四要素")
 
     def test_host_only_keeps_existing_token(self):
         hub = self.hub

@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.49
+- **预授权领取（无码入驻，双端）**：配对码交付会被邮件/安全库占位符卡住，新增主人预授权窗口：`POST /api/enroll/preauthorize`（主人，`{worker,ttl_minutes?}` 开单次领取窗口）、`POST /api/enroll/preauthorize/revoke`（撤销未领取窗口）、`POST /api/enroll/claim`（免鉴权，`{worker}` 窗口内一次性领取新令牌，限速+失败锁定同兑换，窗口外统一 403）。`switch-package` 新增 `mode:"claim"`（生成即预授权，提示词无码）；`scripts/switch-hub.py --claim` 无码领取写本地 `~/.muse-hub/token`、自测领唤醒报到回滚。看板「一键切换」加预授权领取勾选、待领取列表与撤销。事件记 `enroll_preauthorized`/`enroll_claimed`/`enroll_claim_failed`/`enroll_preauth_revoked`。
 ## v0.7.48
 - **令牌落本地文件，轮询不再依赖安全库**：`scripts/switch-hub.py` 新增 `--token-file`（默认 `~/.muse-hub/token`，纯文本、权限 600）；切换时优先读本地 token 文件，成功后（只换 host 保留原令牌或配对码兑换新令牌）都把令牌写回本地 token 文件，config 记录 `token_file` 路径，失败回滚含 token 文件。轮询脚本统一读本地文件，以后换中枢只换 host。双端切换包提示词同步明说。
 - **配置下发自更新**：新增 `GET/POST /api/client-config`（双端，主人下发新地址版本+1，看板「配置下发」可改）与 `scripts/poll-hub.py`（读本地 config+token，轮询查下发配置，变了自动改 host 自测回滚）。以后换中枢不用再发邮件手动切换。

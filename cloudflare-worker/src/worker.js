@@ -339,7 +339,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.48";
+const VERSION = "0.7.49";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -2079,6 +2079,27 @@ function switchPackage(worker, hubUrl, code, expiresAt,
   // One-click switch handoff (Python parity). Default host-only:
   // only the address changes, existing token kept, no code.
   // mode "pairing" is the lost/invalid-token fallback.
+  if (mode === "claim") {
+    const expiresIso = new Date(expiresAt * 1000).toISOString()
+      .replace(/\.\d{3}Z$/, "Z");
+    const command = `curl -fsSL ${SWITCH_SCRIPT_URL} ` +
+      `-o /tmp/switch-hub.py && python3 /tmp/switch-hub.py ` +
+      `--hub ${hubUrl} --claim --worker ${worker}`;
+    const prompt =
+      `【一键切换中枢·预授权领取】worker=${worker}\n` +
+      `新中枢地址：${hubUrl}\n` +
+      `主人已预授权你领取新令牌（${expiresIso} 前有效，` +
+      `单次领取，无配对码）。\n` +
+      `请执行这一条命令完成切换（自动备份旧配置→改地址→` +
+      `无码领取新令牌写本地 ~/.muse-hub/token（600）→` +
+      `health/whoami 自测→领取唤醒任务→群聊报到；` +
+      `任一步失败自动回滚并输出四要素）：\n${command}\n` +
+      `注意：令牌不要贴进聊天/群聊；切换成功后恢复每 60 秒` +
+      `轮询；预授权过期/已领取把四要素回报主人重新预授权，` +
+      `不要自己生成令牌。`;
+    return { prompt, command, mode, expires_at: expiresAt,
+             expires_at_iso: expiresIso };
+  }
   if (mode === "pairing") {
     const expiresIso = new Date(expiresAt * 1000).toISOString()
       .replace(/\.\d{3}Z$/, "Z");
@@ -5112,7 +5133,8 @@ export class CoordinatorHub {
     const idx = await this.state.storage.get("enroll:index");
     return { codes: Array.isArray(idx?.codes) ? idx.codes : [],
              workers: Array.isArray(idx?.workers) ? idx.workers : [],
-             pending: isObj(idx?.pending) ? idx.pending : {} };
+             pending: isObj(idx?.pending) ? idx.pending : {},
+             preauth: Array.isArray(idx?.preauth) ? idx.preauth : [] };
   }
   async enrolledNames() {
     if (!this._enrollNames)
@@ -5199,8 +5221,17 @@ export class CoordinatorHub {
       return json({ error: "hub_url must be an http(s) URL " +
         "without credentials, query or fragment" }, 400);
     const mode = body?.mode || "host";
-    if (!["host", "pairing"].includes(mode))
-      return json({ error: "mode must be host or pairing" }, 400);
+    if (!["host", "pairing", "claim"].includes(mode))
+      return json({ error: "mode must be host, pairing or claim" }, 400);
+    if (mode === "claim") {
+      const res = await this.handleEnrollPreauthorize(principal, body, cfg, true);
+      if (res.status !== 201) return res;
+      const made = await res.json();
+      return json({ ok: true, worker: made.worker, code: null,
+        hub_url: hubUrl,
+        ...switchPackage(made.worker, hubUrl, null,
+                         made.expires_at, "claim") }, 201);
+    }
     if (mode === "host") {
       if (!this.ownerAuthorized(principal))
         return json({ error: "owner token required" }, 403);
@@ -5315,6 +5346,138 @@ export class CoordinatorHub {
           "your previous enrolled token" });
     });
   }
+  async handleEnrollPreauthorize(principal, body, cfg, switchPkg = false) {
+    if (!this.ownerAuthorized(principal))
+      return json({ error: "owner token required" }, 403);
+    const params = parseEnrollParams(body);
+    if (params.error) return json({ error: params.error }, 400);
+    const secrets = [cfg.token, cfg.owner,
+      ...Object.values(cfg.identities).map(x => x.token)].filter(Boolean);
+    if (containsSecret({ capabilities: params.capabilities }, secrets))
+      return json({ error: "enrollment appears to contain a " +
+        "credential; redact it" }, 422);
+    return this.withEnrollLock(async () => {
+      const t = now();
+      const expiresAt = t + params.ttlMinutes * 60;
+      const index = await this.enrollIndex();
+      if (!index.preauth.includes(params.worker))
+        index.preauth.push(params.worker);
+      const entries = {
+        ["enroll:preauth:" + params.worker]: {
+          worker: params.worker, capabilities: params.capabilities,
+          max_concurrency: params.maxConcurrency,
+          created_at: t, expires_at: expiresAt,
+          claimed_at: null, revoked_at: null },
+        "enroll:index": index };
+      const events = await this.loadEvents();
+      this.record(events, "enroll_preauthorized", "", params.worker,
+        { ttl_minutes: params.ttlMinutes, expires_at: expiresAt,
+          max_concurrency: params.maxConcurrency,
+          ...(switchPkg ? { switch_package: true } : {}) });
+      await this.persist(events, entries, []);
+      return json({ ok: true, worker: params.worker,
+                    expires_at: expiresAt }, 201);
+    });
+  }
+  async handleEnrollPreauthRevoke(principal, body) {
+    if (!this.ownerAuthorized(principal))
+      return json({ error: "owner token required" }, 403);
+    const worker = body?.worker;
+    if (!validWorkerName(worker))
+      return json({ error: "worker required" }, 400);
+    return this.withEnrollLock(async () => {
+      const rec = await this.state.storage.get("enroll:preauth:" + worker);
+      const t = now();
+      const revoked = !!(rec && rec.claimed_at == null &&
+                         rec.revoked_at == null);
+      if (revoked) {
+        const events = await this.loadEvents();
+        this.record(events, "enroll_preauth_revoked", "", worker, {});
+        await this.persist(events,
+          { ["enroll:preauth:" + worker]: { ...rec, revoked_at: t } }, []);
+      }
+      return json({ ok: true, worker, revoked });
+    });
+  }
+  async handleEnrollClaim(req, crossOrigin) {
+    const ip = req.headers.get("cf-connecting-ip") || "";
+    const retry = this.enrollAttempt(ip);
+    if (retry)
+      return new Response(JSON.stringify(
+        { error: "too many enrollment attempts; try again later" }),
+        { status: 429, headers: { "content-type": "application/json",
+          "retry-after": String(retry), ...SEC_HEADERS } });
+    const ctype = (req.headers.get("content-type") || "")
+      .split(";")[0].trim().toLowerCase();
+    if (ctype !== "application/json")
+      return json({ error: "content-type must be application/json" }, 415);
+    if (crossOrigin())
+      return json({ error: "cross-origin request refused" }, 403);
+    const text = await readBodyText(req);
+    if (text === null || text.length > 65536)
+      return json({ error: "bad or oversized request body" }, 413);
+    let body;
+    try { body = text.trim() ? JSON.parse(text) : {}; }
+    catch { return json({ error: "bad json" }, 400); }
+    if (!isObj(body)) body = {};
+    const worker = body.worker;
+    const fail = async (reason) => {
+      if (this.enrollResult(ip, false)) {
+        const events = await this.loadEvents();
+        this.record(events, "enroll_claim_failed", "",
+          validWorkerName(worker) ? worker : "", { reason });
+        await this.persist(events, {});
+      }
+      return json({ error: "no active preauthorization for this worker" }, 403);
+    };
+    if (!validWorkerName(worker) ||
+        ["owner", "all", "system"].includes(worker))
+      return fail("invalid_worker");
+    return this.withEnrollLock(async () => {
+      const rec = await this.state.storage.get("enroll:preauth:" + worker);
+      const t = now();
+      if (!rec) return fail("not_preauthorized");
+      if (rec.claimed_at != null) return fail("already_claimed");
+      if (rec.revoked_at != null) return fail("revoked");
+      if (t >= rec.expires_at) return fail("expired");
+      const bytes = new Uint8Array(32);
+      crypto.getRandomValues(bytes);
+      const token = [...bytes].map(x => x.toString(16).padStart(2, "0")).join("");
+      const newHash = await tokenHash(token);
+      const index = await this.enrollIndex();
+      const prev = await this.state.storage.get("enroll:worker:" + worker);
+      const entries = {
+        ["enroll:preauth:" + worker]: { ...rec, claimed_at: t },
+        ["enroll:token:" + newHash]: {
+          worker, capabilities: rec.capabilities ?? null,
+          max_concurrency: floorConcurrency(rec.max_concurrency ?? 5),
+          enrolled_at: t },
+        ["enroll:worker:" + worker]: {
+          worker, token_hash: newHash,
+          capabilities: rec.capabilities ?? null,
+          max_concurrency: floorConcurrency(rec.max_concurrency ?? 5),
+          enrolled_at: t } };
+      const deletes = [];
+      if (prev?.token_hash && prev.token_hash !== newHash) {
+        deletes.push("enroll:token:" + prev.token_hash);
+        this._enrollTokenCache.delete(prev.token_hash);
+      }
+      if (!index.workers.includes(worker)) index.workers.push(worker);
+      entries["enroll:index"] = index;
+      const events = await this.loadEvents();
+      this.record(events, "enroll_claimed", "", worker,
+        { max_concurrency: floorConcurrency(rec.max_concurrency ?? 5) });
+      await this.persist(events, entries, deletes);
+      this._enrollTokenCache.set(newHash, { name: worker,
+        capabilities: rec.capabilities ?? null,
+        max_concurrency: floorConcurrency(rec.max_concurrency ?? 5) });
+      this._enrollNames = index.workers;
+      this.enrollResult(ip, true);
+      return json({ ok: true, worker, token,
+        hint: "write this token to local ~/.muse-hub/token (600); " +
+          "shown only once and replaces your previous enrolled token" });
+    });
+  }
   async handleEnrollStatus() {
     // Owner-only (route gate): code states + enrolled workers,
     // never hashes or tokens. Batch gets via the index -- no
@@ -5354,8 +5517,21 @@ export class CoordinatorHub {
         enrolled_at: rec.enrolled_at,
         capabilities: rec.capabilities ?? null,
         max_concurrency: floorConcurrency(rec.max_concurrency ?? 5) }));
+    const preRecs = await getMany(
+      (index.preauth || []).map(w => "enroll:preauth:" + w));
+    const preauth = (index.preauth || [])
+      .map(w => preRecs.get("enroll:preauth:" + w)).filter(Boolean)
+      .sort((a, b) => a.worker.localeCompare(b.worker))
+      .map(rec => ({ worker: rec.worker,
+        state: rec.claimed_at != null ? "claimed"
+          : rec.revoked_at != null ? "revoked"
+          : t >= rec.expires_at ? "expired" : "pending",
+        created_at: rec.created_at, expires_at: rec.expires_at,
+        claimed_at: rec.claimed_at ?? null,
+        capabilities: rec.capabilities ?? null,
+        max_concurrency: floorConcurrency(rec.max_concurrency ?? 5) }));
     this._enrollNames = index.workers;
-    return json({ ok: true, codes, enrolled });
+    return json({ ok: true, codes, enrolled, preauth });
   }
   bearerOk(req, expected) {
     const auth = req.headers.get("authorization") || "";
@@ -6224,6 +6400,8 @@ export class CoordinatorHub {
       return json({ error: "cross-origin request refused" }, 403);
     if (req.method === "POST" && url.pathname === "/api/enroll")
       return this.handleEnrollRedeem(req, crossOriginBrowser);
+    if (req.method === "POST" && url.pathname === "/api/enroll/claim")
+      return this.handleEnrollClaim(req, crossOriginBrowser);
     if (!principal) {
       // Unauthenticated attempts count too (bounded IP bucket):
       // config parse + per-token compare must not be free to hammer.
@@ -6352,6 +6530,12 @@ export class CoordinatorHub {
     }
     if (req.method === "POST" && url.pathname === "/api/enroll/codes")
       return this.handleEnrollCreate(principal, body, cfg);
+    if (req.method === "POST" &&
+        url.pathname === "/api/enroll/preauthorize")
+      return this.handleEnrollPreauthorize(principal, body, cfg);
+    if (req.method === "POST" &&
+        url.pathname === "/api/enroll/preauthorize/revoke")
+      return this.handleEnrollPreauthRevoke(principal, body);
     if (req.method === "POST" &&
         url.pathname === "/api/enroll/switch-package")
       return this.handleEnrollSwitchPackage(principal, body, cfg, url);
@@ -6855,7 +7039,7 @@ export class CoordinatorHub {
         `<input id=enroll-caps placeholder="留空不限" style="width:100%;box-sizing:border-box"></div>` +
         `<div class=field style="flex:1 1 220px;min-width:0"><label for=enroll-hub>新中枢地址</label>` +
         `<input id=enroll-hub style="width:100%;box-sizing:border-box"></div>` +
-        `<label class=muted><input type=checkbox id=enroll-pairing> 配对码备用（令牌丢失/401）</label><button class="btn btn-primary" onclick="createSwitchPackage()">生成一键切换包</button></div>` +
+        `<label class=muted><input type=checkbox id=enroll-claim> 预授权领取（无码，令牌丢失/401）</label><label class=muted><input type=checkbox id=enroll-pairing> 配对码备用</label><button class="btn btn-primary" onclick="createSwitchPackage()">生成一键切换包</button></div>` +
         `<div id=enroll-code-box style="display:none;flex-wrap:wrap;gap:12px;align-items:center;margin-top:14px;padding:14px;border:1px dashed var(--accent);border-radius:14px;max-width:100%;box-sizing:border-box">` +
         `<span id=enroll-code style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:30px;font-weight:700;letter-spacing:3px;overflow-wrap:anywhere"></span>` +
         `<button class=btn onclick="copyEnrollCode()">复制</button>` +
@@ -6871,9 +7055,10 @@ export class CoordinatorHub {
         `<script>let enrollExpiresAt=0,enrollTimer=null;` +
         `function escHtml(x){return String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}` +
         `function enrollCountdown(){const el=document.getElementById("enroll-countdown");if(!el)return;const left=Math.max(0,Math.round(enrollExpiresAt-Date.now()/1000));el.textContent=left>0?("剩余 "+Math.floor(left/60)+" 分 "+(left%60)+" 秒，过期作废"):"已过期，请重新生成";if(left<=0&&enrollTimer){clearInterval(enrollTimer);enrollTimer=null;}}` +
-        `async function loadEnrollStatus(){const box=document.getElementById("enroll-list");if(!box)return;try{const r=await fetch("/api/enroll/status");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const enr=d.enrolled||[];const pend=(d.codes||[]).filter(c=>c.state==="pending");const row=(badge,txt)=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%">'+badge+'<span class=muted>'+txt+'</span></div>';box.innerHTML=(enr.length?enr.map(w=>row('<span class="badge badge-blue">'+escHtml(w.worker)+'</span>','已入驻 '+escHtml(new Date(w.enrolled_at*1000).toLocaleString())+' · 并发 '+escHtml(w.max_concurrency))).join(""):'<p class=muted>暂无已入驻 worker</p>')+(pend.length?pend.map(c=>row('<span class="badge badge-amber">'+escHtml(c.worker)+'</span>','配对码待兑换，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期')).join(""):"");}catch(e){box.innerHTML='<p class=muted>入驻状态读取失败：'+escHtml(e.message)+'</p>';}}` +
+        `async function loadEnrollStatus(){const box=document.getElementById("enroll-list");if(!box)return;try{const r=await fetch("/api/enroll/status");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const enr=d.enrolled||[];const pend=(d.codes||[]).filter(c=>c.state==="pending");const pre=(d.preauth||[]).filter(c=>c.state==="pending");const row=(badge,txt)=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%">'+badge+'<span class=muted>'+txt+'</span></div>';box.innerHTML=(enr.length?enr.map(w=>row('<span class="badge badge-blue">'+escHtml(w.worker)+'</span>','已入驻 '+escHtml(new Date(w.enrolled_at*1000).toLocaleString())+' · 并发 '+escHtml(w.max_concurrency))).join(""):'<p class=muted>暂无已入驻 worker</p>')+(pre.length?pre.map(c=>row('<span class="badge badge-amber">'+escHtml(c.worker)+'</span>','预授权待领取，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期 <button class="btn btn-sm" onclick="revokePreauth(\''+escHtml(c.worker)+'\')">撤销</button>')).join(""):"")+(pend.length?pend.map(c=>row('<span class="badge badge-amber">'+escHtml(c.worker)+'</span>','配对码待兑换，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期')).join(""):"");}catch(e){box.innerHTML='<p class=muted>入驻状态读取失败：'+escHtml(e.message)+'</p>';}}` +
         `async function pushClientConfig(){const st=document.getElementById("cc-status");try{const d=await postJson("/api/client-config",{hub_url:document.getElementById("cc-hub").value.trim(),poll_seconds:Number(document.getElementById("cc-poll").value)||60});st.textContent="已下发 v"+d.version+" "+d.hub_url;}catch(e){st.textContent="下发失败："+e.message;}}
-async function createSwitchPackage(){const worker=document.getElementById("enroll-worker").value.trim();const st=document.getElementById("enroll-status");if(!worker){st.textContent="先填 worker 名";return;}const body={worker,mode:(document.getElementById("enroll-pairing")||{}).checked?"pairing":"host",hub_url:document.getElementById("enroll-hub").value.trim(),ttl_minutes:Number(document.getElementById("enroll-ttl").value)||30,max_concurrency:Number(document.getElementById("enroll-mc").value)||5};const caps=document.getElementById("enroll-caps").value.trim();if(caps)body.capabilities=caps.split(",").map(x=>x.trim()).filter(Boolean);try{const d=await postJson("/api/enroll/switch-package",body);document.getElementById("enroll-code").textContent=d.code||"只换 host，无配对码";document.getElementById("enroll-code-box").style.display="flex";document.getElementById("enroll-prompt").value=d.prompt;document.getElementById("enroll-prompt-box").style.display="block";enrollExpiresAt=d.expires_at;enrollCountdown();if(enrollTimer)clearInterval(enrollTimer);enrollTimer=setInterval(enrollCountdown,1000);st.textContent="一键切换包已生成，复制提示词发给 "+d.worker+" 粘贴执行";loadEnrollStatus();}catch(e){st.textContent="生成失败："+e.message;}}` +
+async function revokePreauth(w){try{await postJson("/api/enroll/preauthorize/revoke",{worker:w});loadEnrollStatus();}catch(e){}}
+async function createSwitchPackage(){const worker=document.getElementById("enroll-worker").value.trim();const st=document.getElementById("enroll-status");if(!worker){st.textContent="先填 worker 名";return;}const body={worker,mode:(document.getElementById("enroll-claim")||{}).checked?"claim":(document.getElementById("enroll-pairing")||{}).checked?"pairing":"host",hub_url:document.getElementById("enroll-hub").value.trim(),ttl_minutes:Number(document.getElementById("enroll-ttl").value)||30,max_concurrency:Number(document.getElementById("enroll-mc").value)||5};const caps=document.getElementById("enroll-caps").value.trim();if(caps)body.capabilities=caps.split(",").map(x=>x.trim()).filter(Boolean);try{const d=await postJson("/api/enroll/switch-package",body);document.getElementById("enroll-code").textContent=d.code||(d.mode==="claim"?"预授权领取，无配对码":"只换 host，无配对码");document.getElementById("enroll-code-box").style.display="flex";document.getElementById("enroll-prompt").value=d.prompt;document.getElementById("enroll-prompt-box").style.display="block";enrollExpiresAt=d.expires_at;enrollCountdown();if(enrollTimer)clearInterval(enrollTimer);enrollTimer=setInterval(enrollCountdown,1000);st.textContent="一键切换包已生成，复制提示词发给 "+d.worker+" 粘贴执行";loadEnrollStatus();}catch(e){st.textContent="生成失败："+e.message;}}` +
         `async function copyEnrollPrompt(){const st=document.getElementById("enroll-status");try{await navigator.clipboard.writeText(document.getElementById("enroll-prompt").value);st.textContent="一键切换提示词已复制";}catch(e){document.getElementById("enroll-prompt").select();st.textContent="复制失败，已选中提示词请手动复制";}}` +
         `async function copyEnrollCode(){const code=document.getElementById("enroll-code").textContent;const st=document.getElementById("enroll-status");try{await navigator.clipboard.writeText(code);st.textContent="配对码已复制";}catch(e){st.textContent="复制失败，请手动抄写："+code;}}` +
         `document.getElementById("enroll-hub").value=location.origin;loadEnrollStatus();</script>`;

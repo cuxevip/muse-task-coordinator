@@ -244,3 +244,38 @@ test("client-config: owner pushes, worker reads, version bumps", async () => {
   const board = await (await get(h, "/", OWNER)).text();
   assert.ok(board.includes("pushClientConfig"));
 });
+
+test("preauth claim: window once, revoke, switch-package claim", async () => {
+  const h = hub();
+  assert.equal((await post(h, "/api/enroll/claim",
+    { worker: "muse-2" })).status, 403);
+  assert.equal((await post(h, "/api/enroll/preauthorize",
+    { worker: "muse-2" })).status, 401);
+  assert.equal((await post(h, "/api/enroll/preauthorize",
+    { worker: "muse-2", ttl_minutes: 1440 }, OWNER)).status, 201);
+  const st = await (await get(h, "/api/enroll/status", OWNER)).json();
+  assert.equal(st.preauth[0].state, "pending");
+  const r = await post(h, "/api/enroll/claim", { worker: "muse-2" });
+  assert.equal(r.status, 200);
+  const { token } = await r.json();
+  assert.ok(token.length >= 32);
+  const me = await (await get(h, "/api/whoami", token)).json();
+  assert.equal(me.name, "muse-2");
+  assert.equal((await post(h, "/api/enroll/claim",
+    { worker: "muse-2" })).status, 403);
+  await post(h, "/api/enroll/preauthorize",
+    { worker: "muse-3", ttl_minutes: 60 }, OWNER);
+  const rv = await (await post(h, "/api/enroll/preauthorize/revoke",
+    { worker: "muse-3" }, OWNER)).json();
+  assert.equal(rv.revoked, true);
+  assert.equal((await post(h, "/api/enroll/claim",
+    { worker: "muse-3" })).status, 403);
+  const pkg = await (await post(h, "/api/enroll/switch-package",
+    { worker: "muse-4", hub_url: "https://hub.example.com/muse",
+      mode: "claim", ttl_minutes: 1440 }, OWNER)).json();
+  assert.equal(pkg.mode, "claim");
+  assert.equal(pkg.code, null);
+  assert.ok(pkg.command.includes("--claim"));
+  assert.equal((await post(h, "/api/enroll/claim",
+    { worker: "muse-4" })).status, 200);
+});

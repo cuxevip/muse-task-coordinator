@@ -48,6 +48,10 @@ CREATE TABLE IF NOT EXISTS enroll_workers(
  worker TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
  capabilities TEXT, max_concurrency INTEGER NOT NULL,
  enrolled_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS enroll_preauth(
+ worker TEXT PRIMARY KEY, capabilities TEXT,
+ max_concurrency INTEGER NOT NULL, created_at REAL NOT NULL,
+ expires_at REAL NOT NULL, claimed_at REAL, revoked_at REAL);
 """
 
 
@@ -259,6 +263,95 @@ class EnrollStore:
                        "max_concurrency": floor_concurrency(mc),
                        "enrolled_at": now}
 
+    def preauthorize(self, worker, ttl_minutes, capabilities,
+                     max_concurrency, now=None):
+        """Owner pre-authorizes one claim for this worker (v0.7.49).
+
+        No code is delivered anywhere: the worker runs
+        switch-hub.py --claim inside the window and receives a
+        fresh token once; the preauth then dies. Re-preauthorizing
+        replaces any unclaimed/revoked row.
+        """
+        now = time.time() if now is None else now
+        expires_at = now + ttl_minutes * 60
+        caps_json = (json.dumps(capabilities, ensure_ascii=False)
+                     if capabilities is not None else None)
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO enroll_preauth(worker, capabilities, "
+                "max_concurrency, created_at, expires_at, "
+                "claimed_at, revoked_at) VALUES(?,?,?,?,?,NULL,NULL) "
+                "ON CONFLICT(worker) DO UPDATE SET "
+                "capabilities=excluded.capabilities, "
+                "max_concurrency=excluded.max_concurrency, "
+                "created_at=excluded.created_at, "
+                "expires_at=excluded.expires_at, "
+                "claimed_at=NULL, revoked_at=NULL",
+                (worker, caps_json, max_concurrency, now, expires_at))
+            self._db.commit()
+        return expires_at
+
+    def revoke_preauth(self, worker, now=None):
+        now = time.time() if now is None else now
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE enroll_preauth SET revoked_at=? "
+                "WHERE worker=? AND claimed_at IS NULL "
+                "AND revoked_at IS NULL", (now, worker))
+            self._db.commit()
+            return cur.rowcount > 0
+
+    def claim(self, worker, now=None):
+        """-> (token, spec) once inside a preauth window, else
+        (None, reason) with reason for the audit trace only."""
+        now = time.time() if now is None else now
+        if not valid_worker_name(worker) or worker in RESERVED_WORKERS:
+            return None, "invalid_worker"
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute(
+                    "SELECT capabilities, max_concurrency, "
+                    "expires_at, claimed_at, revoked_at FROM "
+                    "enroll_preauth WHERE worker=?",
+                    (worker,)).fetchone()
+                if row is None:
+                    self._db.rollback()
+                    return None, "not_preauthorized"
+                caps_json, mc, expires_at, claimed_at, revoked_at = row
+                if claimed_at is not None:
+                    reason = "already_claimed"
+                elif revoked_at is not None:
+                    reason = "revoked"
+                elif now >= expires_at:
+                    reason = "expired"
+                else:
+                    reason = None
+                if reason:
+                    self._db.rollback()
+                    return None, reason
+                token = secrets.token_hex(32)
+                self._db.execute(
+                    "UPDATE enroll_preauth SET claimed_at=? "
+                    "WHERE worker=?", (now, worker))
+                self._db.execute(
+                    "INSERT INTO enroll_workers(worker, token_hash, "
+                    "capabilities, max_concurrency, enrolled_at) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(worker) DO UPDATE "
+                    "SET token_hash=excluded.token_hash, "
+                    "capabilities=excluded.capabilities, "
+                    "max_concurrency=excluded.max_concurrency, "
+                    "enrolled_at=excluded.enrolled_at",
+                    (worker, sha256_hex(token), caps_json, mc, now))
+                self._db.commit()
+            except Exception:
+                self._db.rollback()
+                raise
+        return token, {"worker": worker,
+                       "capabilities": _caps_out(caps_json),
+                       "max_concurrency": floor_concurrency(mc),
+                       "enrolled_at": now}
+
     def principal_for_token(self, token):
         """-> (worker, spec) for an enrolled bearer token, else None."""
         if not token:
@@ -305,6 +398,10 @@ class EnrollStore:
                 "SELECT worker, capabilities, max_concurrency, "
                 "enrolled_at FROM enroll_workers "
                 "ORDER BY worker").fetchall()
+            preauth_rows = self._db.execute(
+                "SELECT worker, capabilities, max_concurrency, "
+                "created_at, expires_at, claimed_at, revoked_at "
+                "FROM enroll_preauth ORDER BY worker").fetchall()
         codes = []
         for (worker, caps_json, mc, created_at, expires_at,
              used_at, superseded_at) in code_rows:
@@ -328,7 +425,25 @@ class EnrollStore:
             "capabilities": _caps_out(caps_json),
             "max_concurrency": floor_concurrency(mc)}
             for (worker, caps_json, mc, enrolled_at) in worker_rows]
-        return {"codes": codes, "enrolled": enrolled}
+        preauth = []
+        for (worker, caps_json, mc, created_at, expires_at,
+             claimed_at, revoked_at) in preauth_rows:
+            if claimed_at is not None:
+                state = "claimed"
+            elif revoked_at is not None:
+                state = "revoked"
+            elif now >= expires_at:
+                state = "expired"
+            else:
+                state = "pending"
+            preauth.append({
+                "worker": worker, "state": state,
+                "created_at": created_at, "expires_at": expires_at,
+                "claimed_at": claimed_at,
+                "capabilities": _caps_out(caps_json),
+                "max_concurrency": floor_concurrency(mc)})
+        return {"codes": codes, "enrolled": enrolled,
+                "preauth": preauth}
 
 
 SWITCH_SCRIPT_URL = ("https://raw.githubusercontent.com/jimu2000/"
@@ -360,6 +475,29 @@ def switch_package(worker, hub_url, code=None, expires_at=None,
     token and carries a single-use pairing code.
     """
     import datetime
+    if mode == "claim":
+        expires_iso = datetime.datetime.fromtimestamp(
+            expires_at, datetime.timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+        command = (
+            f"curl -fsSL {SWITCH_SCRIPT_URL} -o /tmp/switch-hub.py && "
+            f"python3 /tmp/switch-hub.py --hub {hub_url} "
+            f"--claim --worker {worker}")
+        prompt = (
+            f"【一键切换中枢·预授权领取】worker={worker}\n"
+            f"新中枢地址：{hub_url}\n"
+            f"主人已预授权你领取新令牌（{expires_iso} 前有效，"
+            f"单次领取，无配对码）。\n"
+            f"请执行这一条命令完成切换（自动备份旧配置→改地址→"
+            f"无码领取新令牌写本地 ~/.muse-hub/token（600）→"
+            f"health/whoami 自测→领取唤醒任务→群聊报到；"
+            f"任一步失败自动回滚并输出四要素）：\n{command}\n"
+            f"注意：令牌不要贴进聊天/群聊；切换成功后恢复每 60 秒"
+            f"轮询；预授权过期/已领取把四要素回报主人重新预授权，"
+            f"不要自己生成令牌。")
+        return {"prompt": prompt, "command": command, "mode": mode,
+                "expires_at": expires_at,
+                "expires_at_iso": expires_iso}
     if mode == "pairing":
         expires_iso = datetime.datetime.fromtimestamp(
             expires_at, datetime.timezone.utc).strftime(

@@ -119,6 +119,10 @@ curl -s -X POST "$HUB/api/enroll" \
 - [ ] 每 60 秒轮询 inbox + claim，带 Origin 与浏览器 UA，连续失败计数在记
 - [ ] 能领定向唤醒任务，不误领别人的
 
+## 预授权领取：令牌丢了不用传码（v0.7.49）
+
+本地令牌丢失/401 时主人勾「预授权领取」生成切换包（或 `POST /api/enroll/preauthorize` 开窗口，默认 30 分钟、可到 24 小时、可撤销），worker 执行无码命令 `switch-hub.py --hub <地址> --claim --worker <名>`：窗口内一次性领取新令牌写本地 `~/.muse-hub/token`（600），自测领唤醒报到，失败回滚四要素。窗口过期/已领取/被撤销统一拒绝，请主人重新预授权。
+
 ## 自更新：以后换地址不用再发邮件（v0.7.48）
 
 令牌落本地 `~/.muse-hub/token`（600）后，轮询用 `scripts/poll-hub.py`：读本地 config+token，每轮先查 `GET /api/client-config`。主人在看板「一键切换」页「配置下发」改新地址（版本自动 +1），worker 轮询发现新版本就自测新地址 health/whoami、自动改本地 host，失败回滚保持旧地址。不用人再发邮件手动切换。
