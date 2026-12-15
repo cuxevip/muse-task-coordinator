@@ -21,10 +21,22 @@
 
 ## 领取-执行-回报闭环
 
-1. **领取**：按轮询节奏（默认 5 分钟）或长轮询领取；定向任务只有被指定者能领，领不到先看是否被 `input_required` 挡住。
-2. **执行**：先读任务描述和附件，素材走附件链接（`attachments`），先下载核对再开工；并发默认 5 条，互不阻塞的任务并行推进。
+1. **领取**：每分钟轮询或长轮询领取；定向任务只有被指定者能领，领不到先看是否被 `input_required` 挡住。**同时可领 5 个任务（定死规则）**：并发下限 5、上限 32，存量卡片/注册/claim/身份上限写 1–4 一律按 5 生效；主人可在 Web 看板「并发设置」改每人任务数量（5–32），保存即生效以保存值为准。
+2. **执行**：先读任务描述和附件，素材走附件链接（`attachments`），先下载核对再开工；5 条互不阻塞的任务并行推进。**领了任务要检测是否做完 ✅，没做完不要等，立刻继续下一个任务**：单条卡住（等素材/等批准/长耗时）不占线干等，先推进其他已领任务并继续领取新任务，卡点写清后回头处理。
 3. **回报**：完成即回结果（做了什么、证据、数字、文件路径）；失败回原因和下一步；超时未领/执行超时主动回报状态，不闷头等、不消失。
 4. **存记忆**：规矩、口诀、批改结论存入自己的记忆，下次直接照做，不重复问。
+
+## 文件图片只传中枢（定死）
+- 任何文件和图片只传中枢（群聊文件通道 `POST /api/files` + 消息 `file_ids`），不生成公开链接、不传第三方图床/网盘、不发签名链接；中枢已禁用签名链接生成与免登录下载（403/401），下载一律走中枢鉴权。
+- 回报产物给 file_id/文件名/sha256，不给公开 URL；老大/主人经中枢收件箱下载核验。
+
+## 失败任务及时反馈四要素（定死）
+失败/卡住立刻反馈，不闷头等、不消失，四要素齐全：
+1. **什么失败**：任务 id/标题、失败在哪一步、现象原文。
+2. **根因**：已核实的原因；未核实写清已排除什么、还差什么证据。
+3. **证据**：日志/截图/文件（只传中枢）、命令与返回码、时间。
+4. **下一步**：已做的补救、接下来怎么做、需要主人/老大决定什么（没有就写无）。
+代码校验：`ok=false` 回传必须带非空失败原因（error/result），空原因拒绝。
 
 ## 素材附件先行
 
@@ -69,9 +81,9 @@
    - 根因：派任务没备素材，无素材通道。
    - 规矩：先备素材再派，素材走附件链接下发；worker 先下载核对，缺了写清缺什么。
 4. **并发 1 卡住**
-   - 现象：worker 领着一条任务就领不了第二条，急活排队。
-   - 根因：默认并发上限 1。
-   - 规矩：默认并发 5 条；互不阻塞的任务并行推进，单条卡住不挡其他任务。
+   - 现象：worker 领着一条任务就领不了第二条（领取 204），急活排队数小时。
+   - 根因：存量卡片 `max_concurrency=1`，claim 只能收紧不能抬高，默认 5 救不了存量卡。
+   - 规矩（定死）：同时可领 5 个；有效并发下限 5（存量/注册/claim/身份上限 1–4 自动抬到 5），上限 32；主人看板可改每人数量保存生效。领了检测是否做完，没做完不要等，立刻继续下一个。
 5. **离线无唤醒**
    - 现象：worker 离线，定向任务无人领，老大干等无提醒。
    - 根因：无超时标记、无唤醒通道。
@@ -91,4 +103,4 @@
 
 ## English Summary
 
-Train each worker to finish tasks independently: a task assigned by the coordinator lead is already authorized — never block on an authorization check via `input_required`. Report registry info (email, capabilities, status) directly; email is for urgent wake-ups only, tasks stay in the hub. Stop only for irreversible actions (delete machine/disk/backup, change production config, pay). Use `input_required` only for missing materials or irreversible confirmation, stating exactly what is missing. Loop: claim (5-minute poll or long-poll, default concurrency 5) → download and verify attachments first → execute → report result with evidence, or report failure/timeout with next step → save rules and grading feedback to memory. Training scenarios: report your email (do it), research a public page (do it), delete a production server (stop and confirm). The lead grades answers, updates this handbook, and approves stuck tasks directly as a fallback.
+Train each worker to finish tasks independently: a task assigned by the coordinator lead is already authorized — never block on an authorization check via `input_required`. Report registry info (email, capabilities, status) directly; email is for urgent wake-ups only, tasks stay in the hub. Stop only for irreversible actions (delete machine/disk/backup, change production config, pay). Use `input_required` only for missing materials or irreversible confirmation, stating exactly what is missing. Loop: claim every minute or long-poll, always up to 5 concurrent tasks (hard floor 5, ceiling 32; stored/requested/identity values 1-4 are raised to 5; the owner board can edit each worker's count 5-32 and the saved value wins) → download and verify attachments first → execute in parallel; check whether each claimed task is done, and if one is not done do not wait on it — immediately continue with the next task → report result with evidence, or report failure/timeout with next step → save rules and grading feedback to memory. Files/images only via the hub, never public/signed links. Failed tasks report immediately with four elements: what failed, root cause, evidence, next step. Training scenarios: report your email (do it), research a public page (do it), delete a production server (stop and confirm). The lead grades answers, updates this handbook, and approves stuck tasks directly as a fallback.

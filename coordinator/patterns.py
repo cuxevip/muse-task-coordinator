@@ -357,7 +357,7 @@ def managed_agent_card(name, description, *, capabilities=(), tools=(),
     card = {"name": name, "capabilities": list(capabilities),
             "tools": list(tools), "model_tier": model_tier,
             "cost_level": cost_level,
-            "max_concurrency": max(1, min(32, max_concurrency))}
+            "max_concurrency": max(5, min(32, max_concurrency))}
     prompt = f"- {name}: {description}"
     if capabilities:
         prompt += f"（能力: {', '.join(capabilities)}）"

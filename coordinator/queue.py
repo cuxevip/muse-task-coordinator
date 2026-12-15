@@ -17,6 +17,12 @@ QUOTA_REPORT_MAX_AGE_SEC = 7 * 86400  # older/reset-passed report = unknown, ask
 QUOTA_URGENT_PRIORITY = 900   # owner-marked urgent tasks bypass quota yielding
 MAX_UPSTREAM_ENVELOPE_BYTES = 4 * 1024 * 1024  # upstream_results cap (Worker parity)
 DEFAULT_MAX_CONCURRENCY = 5  # undeclared registration / identity ceiling
+MIN_MAX_CONCURRENCY = 5  # owner floor: stored/requested 1-4 raise to 5
+MAX_MAX_CONCURRENCY = 32
+
+
+def floor_concurrency(value):
+    return max(MIN_MAX_CONCURRENCY, min(MAX_MAX_CONCURRENCY, value))
 # ===== 配置区结束 =====
 import copy, ipaddress, json, math, re, threading, time, uuid, weakref
 from urllib.parse import urlparse
@@ -2604,9 +2610,18 @@ class TaskQueue:
         return counts
     def _max_concurrency_locked(self, name):
         w=self._workers.get(name) or {}
+        # Owner board edit wins over card/identity/request values.
+        owner=w.get("max_concurrency_owner")
+        if type(owner) is int and 1<=owner<=32:
+            return floor_concurrency(owner)
         value=w.get("max_concurrency",DEFAULT_MAX_CONCURRENCY)
-        return value if type(value) is int and 1<=value<=32 \
+        return floor_concurrency(value) \
+            if type(value) is int and 1<=value<=32 \
             else DEFAULT_MAX_CONCURRENCY
+    def _has_owner_concurrency_locked(self, name):
+        owner=(self._workers.get(name) or {}).get(
+            "max_concurrency_owner")
+        return type(owner) is int and 1<=owner<=32
     def _claim_locked(self, t, worker):
         # Sanitize the ledger BEFORE minting the lease: a stored
         # object whose keys collide after normalization is refused
@@ -2839,8 +2854,9 @@ class TaskQueue:
                                           "depends_on":list(t.depends_on or [])})
                 return t,False,"dependencies_unmet"
             limit=self._max_concurrency_locked(worker)
-            if max_concurrency is not None:
-                limit=min(limit, max_concurrency)
+            if max_concurrency is not None and \
+                    not self._has_owner_concurrency_locked(worker):
+                limit=min(limit, floor_concurrency(max_concurrency))
             counts=self._active_counts_locked()
             if counts.get(worker,0)>=limit:
                 self.record_event("task_claim_rejected",t.id,worker=worker,
@@ -2916,8 +2932,9 @@ class TaskQueue:
                     trusted_ceiling=_ceiling_bound_capabilities(
                         capabilities, worker, identity_limits)))
             limit=self._max_concurrency_locked(worker)
-            if max_concurrency is not None:
-                limit=min(limit, max_concurrency)
+            if max_concurrency is not None and \
+                    not self._has_owner_concurrency_locked(worker):
+                limit=min(limit, floor_concurrency(max_concurrency))
             counts=self._active_counts_locked()
             if counts.get(worker,0)>=limit:
                 return None
@@ -3706,8 +3723,9 @@ class TaskQueue:
                         caps&= _stored_capability_set(ceiling)
                     cap_mc=spec.get("max_concurrency",
                                      DEFAULT_MAX_CONCURRENCY)
-                    if type(cap_mc) is int and 1<=cap_mc<=32:
-                        limit=min(limit, cap_mc)
+                    if type(cap_mc) is int and 1<=cap_mc<=32 and \
+                            not self._has_owner_concurrency_locked(name):
+                        limit=min(limit, floor_concurrency(cap_mc))
                 candidates.append((name, caps, limit))
         return {"tier":tier, "candidates":candidates, "now":now,
                 "counts":counts if counts is not None
@@ -3773,11 +3791,14 @@ class TaskQueue:
                         model_tier=None, cost_level=None, max_concurrency=None,
                         weekly_free_quota_percent=None,
                         weekly_free_quota_resets_at=None,
-                        capabilities_trusted=False, email=None):
+                        capabilities_trusted=False, email=None,
+                        owner_set_concurrency=False):
         """Register/refresh a worker capability card.
 
         Card fields left as None keep their registered values; defaults are
-        tools=[], model_tier/cost_level="unknown", max_concurrency=5 (1-32).
+        tools=[], model_tier/cost_level="unknown", max_concurrency
+        default/floor 5, ceiling 32 (1-4 raised to 5). Owner board
+        edits (owner_set_concurrency) win over identity ceilings.
         """
         if not valid_worker_name(name):
             raise ValueError("worker name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -3857,7 +3878,10 @@ class TaskQueue:
             if norm_caps is not None: w["capabilities"]=norm_caps
             if norm_tools is not None: w["tools"]=norm_tools
             w.update(coerced_card)
-            if max_concurrency is not None: w["max_concurrency"]=max_concurrency
+            if max_concurrency is not None:
+                w["max_concurrency"]=floor_concurrency(max_concurrency)
+                if owner_set_concurrency:
+                    w["max_concurrency_owner"]=w["max_concurrency"]
             if clean_email is not None: w["email"]=clean_email
             self._apply_quota_report_locked(
                 w, weekly_free_quota_percent,
@@ -3879,6 +3903,12 @@ class TaskQueue:
         out.setdefault("capabilities",[]); out.setdefault("tools",[])
         out.setdefault("model_tier","unknown"); out.setdefault("cost_level","unknown")
         out.setdefault("max_concurrency",DEFAULT_MAX_CONCURRENCY); out.setdefault("meta",{})
+        _mc=out.get("max_concurrency_owner", out.get("max_concurrency"))
+        out["max_concurrency"]=floor_concurrency(_mc) \
+            if type(_mc) is int and 1<=_mc<=32 else DEFAULT_MAX_CONCURRENCY
+        if not (type(out.get("max_concurrency_owner")) is int
+                and 1<=out["max_concurrency_owner"]<=32):
+            out.pop("max_concurrency_owner", None)
         out.setdefault("weekly_free_quota_percent",None)
         out.setdefault("weekly_free_quota_resets_at",None)
         out.setdefault("quota_reported_at",None)

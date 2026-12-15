@@ -267,34 +267,39 @@ test("task contract fields, defaults, templates", async () => {
     ["research", "implementation", "review", "synthesis"]);
 });
 
+
 test("worker capability card and claim concurrency", async () => {
   const h = hub();
   const ids = [];
-  for (const title of ["A", "B", "C"])
-    ids.push((await (await post(h, "/api/tasks", { title, prompt: "p" })).json()).task.id);
+  for (let i = 0; i < 7; i++)
+    ids.push((await (await post(h, "/api/tasks",
+      { title: `T${i}`, prompt: "p" })).json()).task.id);
+  // owner floor: registering max_concurrency 1 is raised to 5
   const reg = await (await post(h, "/api/workers", { worker: "solo",
     capabilities: ["code"], tools: ["git", "node"], model_tier: "high",
     cost_level: "medium", max_concurrency: 1 })).json();
   assert.deepEqual(reg.tools, ["git", "node"]);
   assert.equal(reg.model_tier, "high"); assert.equal(reg.cost_level, "medium");
-  assert.equal(reg.max_concurrency, 1); assert.equal(reg.active_count, 0);
-  await post(h, "/api/claim", { worker: "solo" });  // bare claim keeps the card
+  assert.equal(reg.max_concurrency, 5); assert.equal(reg.active_count, 0);
+  for (let i = 0; i < 5; i++)
+    assert.equal((await post(h, "/api/claim", { worker: "solo" })).status, 200);
   assert.equal((await post(h, "/api/claim", { worker: "solo" })).status, 204);
   // direct message-claim cannot bypass the concurrency cap either
   await post(h, "/api/message",
-    { type: "claim", task_id: ids[1], worker: "solo" });
+    { type: "claim", task_id: ids[5], worker: "solo" });
   const afterBypass = await (await get(h, "/api/tasks")).json();
-  assert.equal(afterBypass.tasks.find(t => t.id === ids[1]).status, "pending");
+  assert.equal(afterBypass.tasks.find(t => t.id === ids[5]).status, "pending");
   let workers = await (await get(h, "/api/workers")).json();
   const solo = workers.workers.find(w => w.name === "solo");
-  assert.equal(solo.active_count, 1); assert.equal(solo.max_concurrency, 1);
+  assert.equal(solo.active_count, 5); assert.equal(solo.max_concurrency, 5);
   assert.deepEqual(solo.tools, ["git", "node"]);
-  // a second worker with room for two takes the rest
+  // a second worker (2 raised to 5) takes the rest
   await post(h, "/api/workers", { worker: "duo", max_concurrency: 2 });
   assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
   assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
   workers = await (await get(h, "/api/workers")).json();
   assert.equal(workers.workers.find(w => w.name === "duo").active_count, 2);
+  assert.equal(workers.workers.find(w => w.name === "duo").max_concurrency, 5);
   const state = await (await get(h, "/api/state")).json();
   assert.equal(state.workers.duo.active_count, 2);
   assert.equal(state.workers.duo.model_tier, "unknown");
@@ -469,33 +474,35 @@ test("sk- credential pattern matches the Python guardrail", async () => {
   assert.equal(ok.deduplicated, false); assert.equal(ok.status, "done");
 });
 
+
 test("max_concurrency rejects fractional and out-of-range values", async () => {
   const h = hub();
   const ids = [];
-  for (const title of ["A", "B", "C"])
-    ids.push((await (await post(h, "/api/tasks", { title, prompt: "p" })).json()).task.id);
+  for (let i = 0; i < 7; i++)
+    ids.push((await (await post(h, "/api/tasks",
+      { title: `T${i}`, prompt: "p" })).json()).task.id);
   for (const bad of [1.5, 0, 33, -1, "1.5", true]) {
     const res = await post(h, "/api/workers",
       { worker: "bad", max_concurrency: bad });
     assert.equal(res.status, 400, `max_concurrency=${bad}`);
     assert.match((await res.json()).error, /max_concurrency/);
   }
-  // integer 2 still admits exactly two concurrent claims
+  // integer 2 is raised to the owner floor 5: five concurrent claims
   assert.equal((await post(h, "/api/workers",
     { worker: "duo", max_concurrency: 2 })).status, 201);
-  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
-  assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
+  for (let i = 0; i < 5; i++)
+    assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 200);
   assert.equal((await post(h, "/api/claim", { worker: "duo" })).status, 204);
   // claim-time card updates and message-claims validate too, claiming nothing
   assert.equal((await post(h, "/api/claim",
     { worker: "frac", max_concurrency: 1.5 })).status, 400);
   assert.equal((await post(h, "/api/message", { type: "claim",
-    task_id: ids[2], worker: "frac", max_concurrency: 1.5 })).status, 400);
+    task_id: ids[6], worker: "frac", max_concurrency: 1.5 })).status, 400);
   const list = await (await get(h, "/api/tasks")).json();
-  assert.equal(list.counts.running, 2);
-  assert.equal(list.tasks.find(t => t.id === ids[2]).status, "pending");
+  assert.equal(list.counts.running, 5);
+  assert.equal(list.tasks.find(t => t.id === ids[6]).status, "pending");
   const workers = await (await get(h, "/api/workers")).json();
-  assert.equal(workers.workers.find(w => w.name === "duo").max_concurrency, 2);
+  assert.equal(workers.workers.find(w => w.name === "duo").max_concurrency, 5);
   assert.equal(workers.workers.some(w => w.name === "bad"), false);
 });
 
@@ -1129,6 +1136,7 @@ test("empty identity mapping {} keeps the legacy shared token dead", async () =>
   }
 });
 
+
 test("direct claim enforces min(card, identity) concurrency ceiling", async () => {
   const W2 = "worker2-token-0123456789abcdef012";
   const W3 = "worker3-token-0123456789abcdef012";
@@ -1140,28 +1148,35 @@ test("direct claim enforces min(card, identity) concurrency ceiling", async () =
   const owner = { authorization: `Bearer ${OWNER}` };
   const w2 = { authorization: `Bearer ${W2}` };
   const w3 = { authorization: `Bearer ${W3}` };
-  // stale/owner-registered cards disagree with the identity ceilings:
-  // muse-2 card says 32 (identity 1), muse-3 card says 1 (identity 4)
-  await post(h, "/api/workers", { worker: "muse-2", max_concurrency: 32 }, owner);
-  await post(h, "/api/workers", { worker: "muse-3", max_concurrency: 1 }, owner);
+  // identity ceilings 1 and 4 are raised to the owner floor 5;
+  // workers self-register wider cards, identity still caps at 5
+  await post(h, "/api/workers", { worker: "muse-2", max_concurrency: 32 }, w2);
+  await post(h, "/api/workers", { worker: "muse-3", max_concurrency: 32 }, w3);
   const ids = [];
-  for (const title of ["A", "B", "C", "D"])
+  for (let i = 0; i < 12; i++)
     ids.push((await (await post(h, "/api/tasks",
-      { title, prompt: "p" }, owner)).json()).task.id);
+      { title: `T${i}`, prompt: "p" }, owner)).json()).task.id);
   const direct = (id, auth) => post(h, "/api/message",
     { type: "claim", task_id: id }, auth);
-  assert.equal((await (await direct(ids[0], w2)).json()).status, "running");
-  // identity ceiling 1 wins over the card's 32 on a direct claim
-  assert.equal((await (await direct(ids[1], w2)).json()).status, "pending");
-  assert.equal((await (await direct(ids[2], w3)).json()).status, "running");
-  // card ceiling 1 wins over the identity's 4
-  assert.equal((await (await direct(ids[3], w3)).json()).status, "pending");
+  for (let i = 0; i < 5; i++)
+    assert.equal((await (await direct(ids[i], w2)).json()).status, "running");
+  assert.equal((await (await direct(ids[5], w2)).json()).status, "pending");
+  for (let i = 6; i < 11; i++)
+    assert.equal((await (await direct(ids[i], w3)).json()).status, "running");
+  assert.equal((await (await direct(ids[11], w3)).json()).status, "pending");
   const evs = await (await get(h,
     "/api/events?type=task_claim_rejected", owner)).json();
   assert.deepEqual(evs.events.map(e => e.detail.reason),
     ["max_concurrency", "max_concurrency"]);
-  const list = await (await get(h, "/api/tasks", owner)).json();
-  assert.equal(list.counts.running, 2); assert.equal(list.counts.pending, 2);
+  // owner board edit wins over the identity ceiling: set muse-2 to 8,
+  // read back 8, and the blocked direct claim now succeeds
+  const saved = await (await post(h, "/api/workers",
+    { worker: "muse-2", max_concurrency: 8 }, owner)).json();
+  assert.equal(saved.max_concurrency, 8);
+  const workers = await (await get(h, "/api/workers", owner)).json();
+  assert.equal(workers.workers.find(w => w.name === "muse-2")
+    .max_concurrency, 8);
+  assert.equal((await (await direct(ids[5], w2)).json()).status, "running");
 });
 
 test("legacy task without created_by migrates to owner idempotency scope", async () => {
@@ -1346,24 +1361,26 @@ test("input_required credential patterns rejected before state change", async ()
   assert.equal(list.counts.input_required, 1);
 });
 
+
 test("direct claim honours a lower requested max_concurrency", async () => {
   const h = hub();
-  await post(h, "/api/workers", { worker: "w", max_concurrency: 4 });
+  await post(h, "/api/workers", { worker: "w", max_concurrency: 7 });
   const ids = [];
-  for (const title of ["A", "B", "C", "D", "E"])
+  for (let i = 0; i < 9; i++)
     ids.push((await (await post(h, "/api/tasks",
-      { title, prompt: "p" })).json()).task.id);
+      { title: `T${i}`, prompt: "p" })).json()).task.id);
   const direct = async (id, mc) => (await (await post(h, "/api/message",
     { type: "claim", task_id: id, worker: "w", max_concurrency: mc })).json()).status;
-  assert.equal(await direct(ids[0], 4), "running");
-  // request cap 1 wins over card 4 while one lease is active
-  assert.equal(await direct(ids[1], 1), "pending");
-  assert.equal(await direct(ids[1], 2), "running");
-  assert.equal(await direct(ids[2], 2), "pending");  // active 2 >= request 2
-  assert.equal(await direct(ids[2], 32), "running"); // higher request, card allows
-  assert.equal(await direct(ids[3], 32), "running"); // 4th lease = card cap
-  assert.equal(await direct(ids[4], 32), "pending"); // request never raises card
-  // identity mode: min(card, identity, request) -- request 1 wins
+  // requested 1 is raised to the floor 5
+  for (let i = 0; i < 5; i++)
+    assert.equal(await direct(ids[i], 1), "running");
+  assert.equal(await direct(ids[5], 1), "pending");
+  // requested 6 binds above the floor; card 7 binds after that
+  assert.equal(await direct(ids[5], 6), "running");
+  assert.equal(await direct(ids[6], 6), "pending");
+  assert.equal(await direct(ids[6], 32), "running");
+  assert.equal(await direct(ids[7], 32), "pending"); // request never raises card
+  // identity mode: identity 4 raised to 5, request 1 raised to 5
   const OWNER = "owner-token-0123456789abcdef01234";
   const W2 = "worker2-token-0123456789abcdef012";
   const h2 = hub({ COORDINATOR_OWNER_TOKEN: OWNER,
@@ -1371,16 +1388,16 @@ test("direct claim honours a lower requested max_concurrency", async () => {
       "muse-2": { token: W2, max_concurrency: 4 } }) });
   const owner = { authorization: `Bearer ${OWNER}` };
   const w2 = { authorization: `Bearer ${W2}` };
-  await post(h2, "/api/workers", { worker: "muse-2", max_concurrency: 4 }, owner);
+  await post(h2, "/api/workers", { worker: "muse-2", max_concurrency: 32 }, w2);
   const ids2 = [];
-  for (const title of ["A", "B"])
+  for (let i = 0; i < 6; i++)
     ids2.push((await (await post(h2, "/api/tasks",
-      { title, prompt: "p" }, owner)).json()).task.id);
+      { title: `T${i}`, prompt: "p" }, owner)).json()).task.id);
   const direct2 = async (id, mc) => (await (await post(h2, "/api/message",
     { type: "claim", task_id: id, max_concurrency: mc }, w2)).json()).status;
-  assert.equal(await direct2(ids2[0], 4), "running");
-  assert.equal(await direct2(ids2[1], 1), "pending");
-  assert.equal(await direct2(ids2[1], 2), "running");
+  for (let i = 0; i < 5; i++)
+    assert.equal(await direct2(ids2[i], 1), "running");
+  assert.equal(await direct2(ids2[5], 32), "pending");
 });
 
 test("legacy result key migrates only on same-record task+worker+key evidence", async () => {
@@ -2313,49 +2330,45 @@ test("legacy task keeps all 101 artifacts; cap gates only additions", async () =
 
 test("claim max_concurrency is a per-request ceiling, card untouched", async () => {
   const h = hub();
-  for (let i = 0; i < 8; i++)
+  for (let i = 0; i < 20; i++)
     await post(h, "/api/tasks", { title: `T${i}`, prompt: "p" });
   const card = async (name) =>
     (await (await get(h, "/api/workers")).json())
       .workers.find(w => w.name === name);
 
-  // card 1 + one lease + request 2: still full, card stays 1;
-  // explicit /api/workers update to 2 admits the second lease
+  // card 1 raised to floor 5; request 2 also raised to 5
   await post(h, "/api/workers", { worker: "solo", max_concurrency: 1 });
-  assert.equal((await post(h, "/api/claim",
-    { worker: "solo", max_concurrency: 2 })).status, 200);
+  for (let i = 0; i < 5; i++)
+    assert.equal((await post(h, "/api/claim",
+      { worker: "solo", max_concurrency: 2 })).status, 200);
   assert.equal((await post(h, "/api/claim",
     { worker: "solo", max_concurrency: 2 })).status, 204);
-  assert.equal((await card("solo")).max_concurrency, 1);
-  assert.equal((await card("solo")).active_count, 1);
+  assert.equal((await card("solo")).max_concurrency, 5);
+  assert.equal((await card("solo")).active_count, 5);
   assert.equal((await post(h, "/api/workers",
-    { worker: "solo", max_concurrency: 2 })).status, 201);
+    { worker: "solo", max_concurrency: 6 })).status, 201);
   assert.equal((await post(h, "/api/claim",
     { worker: "solo" })).status, 200);
-  assert.equal((await card("solo")).max_concurrency, 2);
+  assert.equal((await card("solo")).max_concurrency, 6);
 
-  // card 4 + request 1: the lower request binds this claim only;
+  // card 7 + request 6: the lower request binds this claim only;
   // the next bare claim uses the card again, card never rewritten
-  await post(h, "/api/workers", { worker: "duo", max_concurrency: 4 });
+  await post(h, "/api/workers", { worker: "duo", max_concurrency: 7 });
+  for (let i = 0; i < 6; i++)
+    assert.equal((await post(h, "/api/claim",
+      { worker: "duo", max_concurrency: 6 })).status, 200);
   assert.equal((await post(h, "/api/claim",
-    { worker: "duo", max_concurrency: 1 })).status, 200);
-  assert.equal((await post(h, "/api/claim",
-    { worker: "duo", max_concurrency: 1 })).status, 204);
-  assert.equal((await card("duo")).max_concurrency, 4);
+    { worker: "duo", max_concurrency: 6 })).status, 204);
+  assert.equal((await card("duo")).max_concurrency, 7);
   assert.equal((await post(h, "/api/claim",
     { worker: "duo" })).status, 200);
-  assert.equal((await card("duo")).max_concurrency, 4);
+  assert.equal((await card("duo")).max_concurrency, 7);
 
-  // a fresh card defaults to 5 (v0.7.7): request ceiling 4
-  // admits leases up to the ceiling, card stays 5
-  assert.equal((await post(h, "/api/claim",
-    { worker: "newbie", max_concurrency: 4 })).status, 200);
-  assert.equal((await post(h, "/api/claim",
-    { worker: "newbie", max_concurrency: 4 })).status, 200);
+  // a fresh card defaults to 5; request ceiling 4 raised to 5
+  for (let i = 0; i < 5; i++)
+    assert.equal((await post(h, "/api/claim",
+      { worker: "newbie", max_concurrency: 4 })).status, 200);
   assert.equal((await card("newbie")).max_concurrency, 5);
-  await post(h, "/api/workers", { worker: "newbie", max_concurrency: 4 });
-  assert.equal((await post(h, "/api/claim",
-    { worker: "newbie" })).status, 200);
 
   // invalid request values are 400 and change no card
   for (const bad of [1.5, "2", 0, 33]) {
@@ -2364,10 +2377,10 @@ test("claim max_concurrency is a per-request ceiling, card untouched", async () 
       JSON.stringify(bad));
   }
   assert.equal(await card("bad"), undefined);
-  assert.equal((await card("solo")).max_concurrency, 2);
+  assert.equal((await card("solo")).max_concurrency, 6);
 
-  // identity ceiling participates in the min: card 4, identity 2,
-  // request 4 admits two; request 1 binds below both
+  // identity ceiling participates in the min: identity 2 raised
+  // to 5, card 32 self-registered, request 1 raised to 5
   const OWNER = "owner-token-0123456789abcdef01234";
   const W2 = "worker2-token-0123456789abcdef012";
   const h2 = hub({ COORDINATOR_OWNER_TOKEN: OWNER,
@@ -2375,22 +2388,18 @@ test("claim max_concurrency is a per-request ceiling, card untouched", async () 
       "muse-2": { token: W2, max_concurrency: 2 } }) });
   const owner = { authorization: `Bearer ${OWNER}` };
   const w2 = { authorization: `Bearer ${W2}` };
-  for (let i = 0; i < 3; i++)
+  for (let i = 0; i < 6; i++)
     await post(h2, "/api/tasks", { title: `I${i}`, prompt: "p" }, owner);
   await post(h2, "/api/workers",
-    { worker: "muse-2", max_concurrency: 4 }, owner);
+    { worker: "muse-2", max_concurrency: 32 }, w2);
+  for (let i = 0; i < 5; i++)
+    assert.equal((await post(h2, "/api/claim",
+      { max_concurrency: 1 }, w2)).status, 200);
   assert.equal((await post(h2, "/api/claim",
-    { max_concurrency: 4 }, w2)).status, 200);
-  assert.equal((await post(h2, "/api/claim",
-    { max_concurrency: 1 }, w2)).status, 204);
-  assert.equal((await post(h2, "/api/claim",
-    { max_concurrency: 4 }, w2)).status, 200);
-  assert.equal((await post(h2, "/api/claim",
-    { max_concurrency: 4 }, w2)).status, 204);
+    { max_concurrency: 32 }, w2)).status, 204);
   const muse2 = (await (await get(h2, "/api/workers", owner)).json())
     .workers.find(w => w.name === "muse-2");
-  assert.equal(muse2.max_concurrency, 4);
-  assert.equal(muse2.active_count, 2);
+  assert.equal(muse2.active_count, 5);
 });
 
 test("explicit archive/unarchive skip reasons and validation", async () => {
@@ -3545,14 +3554,15 @@ test("quota yield only to a currently eligible high-quota worker", async () => {
     high: { token: HIGH, capabilities: ["review"] } }, card("high"));
   assert.equal((await post(h, "/api/claim", {}, low)).status, 200);
 
-  // identity concurrency ceiling: card says 32, identity allows
-  // 1 and that slot is already running -- not eligible
+  // identity concurrency ceiling: card says 32, identity 1 is
+  // raised to the floor 5 and all 5 slots are running -- ineligible
   h = scenario({ low: lowSpec,
       high: { token: HIGH, capabilities: ["coding"],
               max_concurrency: 1 } },
     card("high"),
-    [baseTask({ id: "busy", status: "running", claimed_by: "high",
-                claim_id: "c9", heartbeat_at: nowSec })]);
+    [0, 1, 2, 3, 4].map(i => baseTask({ id: `busy${i}`,
+      status: "running", claimed_by: "high",
+      claim_id: `c${i}`, heartbeat_at: nowSec })));
   assert.equal((await post(h, "/api/claim", {}, low)).status, 200);
   assert.equal(h.store.get("tasks")[0].claimed_by, "low");
 
