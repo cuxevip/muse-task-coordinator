@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.59
+
+- **GitHub Actions workflows ship with the repo**: `.github/workflows/release.yml` (pushing VERSION/CHANGELOG to main auto-creates the tag + Release, idempotent) and `.github/workflows/deploy-worker.yml` (pushes touching `cloudflare-worker/**` run the Worker tests, then `wrangler deploy`; skips cleanly without Cloudflare secrets) are now committed instead of requiring manual creation in the web UI; `docs/WORKER.md` / `docs/WORKER.en.md` updated in sync and the pasted copy removed. README top version synced to current.
+
 ## v0.7.58
 
 - **Inbox cursor pagination (both hubs)**: `GET /api/chat/inbox` gains `?before=<ts>:<id>` (older page) and `?after=<ts>:<id>` (incremental new messages); responses carry `count/has_more/next_before/next_after`, (ts,id) ordering never skips or repeats same-timestamp messages, bad cursors get 400; no cursor keeps the legacy shape. The Python hub no longer caps reads at the newest 1000.

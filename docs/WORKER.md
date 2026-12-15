@@ -31,86 +31,12 @@ Cloudflare Worker 版是协作中枢：Durable Object 单写队列保存任务�
 
 ### GitHub Actions 自动部署
 
-先按下方完整内容在仓库创建 `.github/workflows/deploy-worker.yml`（所有用户都要先建，仓库默认不带该文件）；建好后推送 `main` 且 `cloudflare-worker/**` 有变更、或手动 `workflow_dispatch` 时，先跑 Worker 测试再 `wrangler deploy`。在仓库 Settings → Secrets and variables → Actions 添加：
+仓库自带两个工作流（`.github/workflows/`，克隆/fork 即有，不用手动创建）：
 
-- `CLOUDFLARE_API_TOKEN`：Cloudflare API Token，权限 Workers Scripts: Edit（只给目标账号）。
-- `CLOUDFLARE_ACCOUNT_ID`：目标 Cloudflare 账号 ID。
-- `COORDINATOR_TOKEN`（可选）：设置后每次部署同步为 Worker Secret；不设置则保留控制台已有 Secret。
+- `deploy-worker.yml`：推送 `main` 且 `cloudflare-worker/**`（或该工作流本身）有变更、或手动 `workflow_dispatch` 时，先跑 Worker 测试再 `wrangler deploy`。在仓库 Settings → Secrets and variables → Actions 添加 `CLOUDFLARE_API_TOKEN`（Workers Scripts: Edit，只给目标账号）与 `CLOUDFLARE_ACCOUNT_ID` 后生效；可选 `COORDINATOR_TOKEN` / `COORDINATOR_OWNER_TOKEN` 设置后每次部署同步为 Worker Secret，不设置则保留控制台已有 Secret。没配 Cloudflare 两个 Secret 时任务自动跳过部署（不报红），fork 用户不配也能正常用其他路线。
+- `release.yml`：推送 `VERSION` / `CHANGELOG.md` / `CHANGELOG.en.md` 到 `main` 时，按 VERSION 自动建 tag + Release（幂等，已存在则跳过），说明取双语更新日志对应版本段。
 
-没配 Cloudflare 两个 Secret 时任务自动跳过部署（不报红）。创建方式：有 `workflow` 权限的令牌可直接提交该文件；没有就在 GitHub 网页端新建，内容用下方完整工作流。
-
-
-<details>
-<summary>完整工作流文件（网页端创建 `.github/workflows/deploy-worker.yml` 时粘贴）</summary>
-
-令牌无 `workflow` 权限时无法用脚本推送该文件，用下面完整内容在 GitHub 网页端新建即可，之后自动部署照常触发。
-
-```yaml
-name: Deploy Worker
-# Auto-deploy the Cloudflare Worker hub.
-# Required repository secrets (Settings > Secrets and variables > Actions):
-#   CLOUDFLARE_API_TOKEN   (Workers Scripts: Edit)
-#   CLOUDFLARE_ACCOUNT_ID
-# Optional:
-#   COORDINATOR_TOKEN      (synced as Worker secret when set)
-# Without the Cloudflare secrets the job skips cleanly (no red CI).
-on:
-  workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ["cloudflare-worker/**", ".github/workflows/deploy-worker.yml"]
-permissions:
-  contents: read
-concurrency:
-  group: deploy-worker
-  cancel-in-progress: false
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: cloudflare-worker
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Test
-        run: npm test
-      - name: Deploy (skips when Cloudflare secrets are not configured)
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          COORDINATOR_TOKEN: ${{ secrets.COORDINATOR_TOKEN }}
-          COORDINATOR_OWNER_TOKEN: ${{ secrets.COORDINATOR_OWNER_TOKEN }}
-        run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; skipping deploy. See docs/WORKER.md."
-            exit 0
-          fi
-          # Secrets ride the deploy itself (no window where new code
-          # runs with a stale/missing token); file is 600 + removed.
-          secrets_file=""
-          if [ -n "$COORDINATOR_TOKEN" ] || [ -n "$COORDINATOR_OWNER_TOKEN" ]; then
-            secrets_file="$(mktemp)"
-            chmod 600 "$secrets_file"
-            [ -z "$COORDINATOR_TOKEN" ] || printf 'COORDINATOR_TOKEN=%s
-' "$COORDINATOR_TOKEN" >> "$secrets_file"
-            [ -z "$COORDINATOR_OWNER_TOKEN" ] || printf 'COORDINATOR_OWNER_TOKEN=%s
-' "$COORDINATOR_OWNER_TOKEN" >> "$secrets_file"
-          fi
-          if [ -n "$secrets_file" ]; then
-            npx --yes wrangler@4 deploy --secrets-file "$secrets_file"
-            rm -f "$secrets_file"
-          else
-            echo "::notice::COORDINATOR_TOKEN secret not set; deploying code only, existing Worker secrets kept."
-            npx --yes wrangler@4 deploy
-          fi
-```
-
-</details>
+注意：用令牌推送 `.github/workflows/` 下文件需要令牌带 `workflow` 权限；没有该权限时改工作流请在 GitHub 网页端编辑。
 
 ### Workers Builds（Cloudflare 控制台连 Git）
 

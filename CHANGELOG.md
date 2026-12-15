@@ -1,5 +1,9 @@
 # 更新日志
 
+## v0.7.59
+
+- **GitHub Actions 工作流随仓库发布**：`.github/workflows/release.yml`（推送 VERSION/CHANGELOG 到 main 自动建 tag+Release，幂等）与 `.github/workflows/deploy-worker.yml`（推送 `cloudflare-worker/**` 先跑 Worker 测试再 `wrangler deploy`，未配 Cloudflare Secret 时干净跳过不报红）正式入库，不再需要用户手动在网页端创建；`docs/WORKER.md` / `docs/WORKER.en.md` 同步改说明，删去整段粘贴副本。README 顶部版本号同步到当前版。
+
 ## v0.7.58
 
 - **收件箱游标分页（双端）**：`GET /api/chat/inbox` 新增 `?before=<ts>:<id>`（更旧一页）与 `?after=<ts>:<id>`（增量新消息），响应带 `count/has_more/next_before/next_after`，(ts,id) 排序同时间戳不漏不重，坏游标 400；无游标保持旧形状。Python 侧不再只取最新 1000 条封顶。

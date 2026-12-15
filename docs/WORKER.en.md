@@ -31,86 +31,12 @@ Cloudflare forks the repo to your GitHub, reads `cloudflare-worker/wrangler.toml
 
 ### GitHub Actions
 
-First create `.github/workflows/deploy-worker.yml` in your repo from the full content below (every user must create it; the repo does not ship it). Once created, it runs the Worker tests and `wrangler deploy` on pushes to `main` touching `cloudflare-worker/**`, or on manual `workflow_dispatch`. Add under Settings → Secrets and variables → Actions:
+The repo ships two workflows under `.github/workflows/` (present in every clone/fork, no manual creation needed):
 
-- `CLOUDFLARE_API_TOKEN`: Cloudflare API token with Workers Scripts: Edit on the target account.
-- `CLOUDFLARE_ACCOUNT_ID`: target Cloudflare account ID.
-- `COORDINATOR_TOKEN` (optional): synced as the Worker secret on each deploy; omit to keep the existing secret.
+- `deploy-worker.yml`: on pushes to `main` touching `cloudflare-worker/**` (or the workflow itself), or manual `workflow_dispatch`, it runs the Worker tests and then `wrangler deploy`. Add `CLOUDFLARE_API_TOKEN` (Workers Scripts: Edit, target account only) and `CLOUDFLARE_ACCOUNT_ID` under Settings → Secrets and variables → Actions to enable it; optional `COORDINATOR_TOKEN` / `COORDINATOR_OWNER_TOKEN` are synced as Worker secrets on each deploy when set, otherwise existing secrets are kept. Without the two Cloudflare secrets the job skips deployment cleanly (no red CI), so forks can ignore it and use the other routes.
+- `release.yml`: pushing `VERSION` / `CHANGELOG.md` / `CHANGELOG.en.md` to `main` auto-creates the tag + Release from VERSION (idempotent; skips when it already exists), with notes taken from the bilingual changelog section.
 
-Without the two Cloudflare secrets the job skips deployment cleanly. Note: pushing files under `.github/workflows/` with a token requires the `workflow` scope; without it, create the file in the GitHub web UI instead.
-
-
-<details>
-<summary>Full workflow file (paste when creating `.github/workflows/deploy-worker.yml` in the web UI)</summary>
-
-If your token lacks the `workflow` scope it cannot push this file; create it in the GitHub web UI with the full content below and auto-deployment will trigger as described.
-
-```yaml
-name: Deploy Worker
-# Auto-deploy the Cloudflare Worker hub.
-# Required repository secrets (Settings > Secrets and variables > Actions):
-#   CLOUDFLARE_API_TOKEN   (Workers Scripts: Edit)
-#   CLOUDFLARE_ACCOUNT_ID
-# Optional:
-#   COORDINATOR_TOKEN      (synced as Worker secret when set)
-# Without the Cloudflare secrets the job skips cleanly (no red CI).
-on:
-  workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ["cloudflare-worker/**", ".github/workflows/deploy-worker.yml"]
-permissions:
-  contents: read
-concurrency:
-  group: deploy-worker
-  cancel-in-progress: false
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: cloudflare-worker
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Test
-        run: npm test
-      - name: Deploy (skips when Cloudflare secrets are not configured)
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          COORDINATOR_TOKEN: ${{ secrets.COORDINATOR_TOKEN }}
-          COORDINATOR_OWNER_TOKEN: ${{ secrets.COORDINATOR_OWNER_TOKEN }}
-        run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; skipping deploy. See docs/WORKER.md."
-            exit 0
-          fi
-          # Secrets ride the deploy itself (no window where new code
-          # runs with a stale/missing token); file is 600 + removed.
-          secrets_file=""
-          if [ -n "$COORDINATOR_TOKEN" ] || [ -n "$COORDINATOR_OWNER_TOKEN" ]; then
-            secrets_file="$(mktemp)"
-            chmod 600 "$secrets_file"
-            [ -z "$COORDINATOR_TOKEN" ] || printf 'COORDINATOR_TOKEN=%s
-' "$COORDINATOR_TOKEN" >> "$secrets_file"
-            [ -z "$COORDINATOR_OWNER_TOKEN" ] || printf 'COORDINATOR_OWNER_TOKEN=%s
-' "$COORDINATOR_OWNER_TOKEN" >> "$secrets_file"
-          fi
-          if [ -n "$secrets_file" ]; then
-            npx --yes wrangler@4 deploy --secrets-file "$secrets_file"
-            rm -f "$secrets_file"
-          else
-            echo "::notice::COORDINATOR_TOKEN secret not set; deploying code only, existing Worker secrets kept."
-            npx --yes wrangler@4 deploy
-          fi
-```
-
-</details>
+Note: pushing files under `.github/workflows/` with a token requires the `workflow` scope; without it, edit workflows in the GitHub web UI.
 
 ### Workers Builds (git integration)
 
