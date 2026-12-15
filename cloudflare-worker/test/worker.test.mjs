@@ -4653,11 +4653,11 @@ test("bounded reads: default page hydrates one page, export streams", async () =
   assert.equal(listed.offset, 9007199254740991);
   assert.equal(listed.has_more, false);
   assert.equal(listed.next_offset, null);
-  // board shows the active column only: all 300 are done, so
-  // no rows and no next-page link (v0.7.7)
+  // board active column empty (all 300 done): no next-page link;
+  // done tasks show in the 结果/产物 section instead (v0.7.22)
   let boardHtml = await (await get(h, "/?limit=2")).text();
   assert.doesNotMatch(boardHtml, />下一页<\/a>/);
-  assert.doesNotMatch(boardHtml, /p-0/);
+  assert.match(boardHtml, /结果\/产物/);
 
   // summary: whole-queue counts/total, one page of tasks and
   // markdown, one page of payloads hydrated
@@ -4682,8 +4682,8 @@ test("bounded reads: default page hydrates one page, export streams", async () =
   // board: same bounded page, with the queue total shown
   counter.reset();
   const board = await (await get(h, "/")).text();
-  assert.doesNotMatch(board, /result-p-99/);  // done leaves board
-  assert.equal(counter.keys, 0);
+  assert.match(board, /结果\/产物/);  // done visible in results
+  assert.equal(counter.keys, 0);  // no bulk payload hydration
 
   // export: complete report, streamed in small hydration
   // batches instead of accumulating every body
@@ -5007,9 +5007,10 @@ test("byte-budgeted pages: count and cumulative body bytes", async () => {
   assert.deepEqual(Object.keys(state.tasks), ids.slice(0, 4));
   assert.equal(state.next_offset, 4);
   assert.equal(state.page_byte_budget, BUDGET);
-  // board is the active column: done tasks leave it (v0.7.7)
+  // board active column + 结果/产物 section: done visible (v0.7.22)
   const board = await (await get(h, "/?limit=200")).text();
-  assert.doesNotMatch(board, /title-3/);
+  assert.match(board, /结果\/产物/);
+  assert.match(board, /title-3/);
 
   // a single task larger than the whole budget is returned
   // alone and untruncated; the next page continues after it

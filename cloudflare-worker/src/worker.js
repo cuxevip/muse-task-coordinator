@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.21";
+const VERSION = "0.7.22";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -507,6 +507,10 @@ const BOARD_CSS =
 `@media(min-width:861px){body.has-topbar{padding-left:208px}}` +
 `@media(max-width:860px){.sidebar{transform:translateX(-100%);transition:transform .2s}` +
 `.sidebar.open{transform:none;box-shadow:var(--shadow)}}` +
+`.page{display:none}.page.on{display:block}` +
+`.sidebar a.on{background:var(--accent-soft);color:var(--accent-soft-text);font-weight:600}` +
+`.result-item{border-bottom:1px solid var(--border);padding:8px 0}` +
+`.artifacts{margin:6px 0;padding-left:20px}` +
 `.menu{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px}` +
 `.menu a{padding:6px 14px;border-radius:999px;background:var(--surface);` +
 `border:1px solid var(--border);color:var(--text);font-size:13.5px}` +
@@ -591,6 +595,39 @@ const loginPage = (err = "") => new Response(
   { status: err ? 401 : 200, headers: { ...SEC_HEADERS,
     "content-type": "text/html; charset=utf-8",
     "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } });
+
+// Board artifact rendering: hub files (bare/file:/path file_id)
+// download through authenticated /api/files/<id> only -- never a
+// public link. External https references (PRs etc.) stay links.
+function artifactHref(a) {
+  const u = String(a?.url || "").trim();
+  const m = u.match(/^(?:file:)?([a-f0-9]{32})$/) ||
+    u.match(/^\/api\/files\/([a-f0-9]{32})$/);
+  if (m) return "/api/files/" + m[1];
+  if (/^https:\/\//.test(u)) return u;
+  return "";
+}
+function artifactListHtml(t) {
+  const items = (t.artifacts || []).map(a => {
+    const href = artifactHref(a);
+    const label = esc(a.name || a.url || "产物");
+    return href
+      ? `<li><a href="${esc(href)}">${label}</a>` +
+        (href.startsWith("/api/files/") ? "（中枢文件，点击下载）" : "") + "</li>"
+      : `<li>${label}</li>`;
+  }).join("");
+  return items ? `<ul class=artifacts>${items}</ul>`
+    : '<p class=muted>无产物文件</p>';
+}
+function taskResultHtml(t) {
+  const result = displayText(t.result || "");
+  const error = displayText(effectiveError(t) || "");
+  return (result ? `<h3>结果全文</h3><pre class=result-full>${esc(result)}</pre>` : "") +
+    (error ? `<h3>失败/错误</h3><pre class=result-full>${esc(error)}</pre>` : "") +
+    (!result && !error ? '<p class=muted>暂无结果</p>' : "") +
+    `<h3>产物文件</h3>` + artifactListHtml(t);
+}
+
 const displayText = (v) => typeof v === "string" ? v : v == null ? "" : JSON.stringify(v);
 
 // Artifact references: strings or {name,url|ref|path} -> [{name,url,kind?}], deduped.
@@ -5081,7 +5118,8 @@ export class CoordinatorHub {
         return new Response(JSON.stringify({ error: "rate limited" }),
           { status: 429, headers: { "content-type": "application/json",
             "retry-after": "60", ...SEC_HEADERS } });
-      if (req.method === "GET" && url.pathname === "/") return loginPage();
+      if (req.method === "GET" && (url.pathname === "/" ||
+          url.pathname.startsWith("/task/"))) return loginPage();
       return json({ error: "unauthorized" }, 401);
     }
     if (this.rateLimited(principal, req,
@@ -5444,21 +5482,61 @@ export class CoordinatorHub {
         (!q.get("type") || e.type === q.get("type")));
       return json({ events: evs.slice(-limit) });
     }
+    if (req.method === "GET" && url.pathname.startsWith("/task/")) {
+      const id = decodeURIComponent(url.pathname.slice("/task/".length));
+      let t = tasks.find(x => x.id === id);
+      if (!t && typeof this.state.storage.get === "function")
+        t = await this.state.storage.get(archivedTaskKey(id));
+      if (!t) return json({ error: "task not found" }, 404);
+      await this.hydratePayload(t);
+      const when = ts => ts ? new Date(ts * 1000).toLocaleString("zh-CN",
+        { timeZone: "Asia/Shanghai", hour12: false }) : "—";
+      return new Response(`<!doctype html><meta charset=utf-8>` +
+        `<meta name=viewport content="width=device-width,initial-scale=1">` +
+        `<title>${esc(t.title)} · Muse 中枢</title><style>${BOARD_CSS}</style>` +
+        `<body><main class=wrap><section class=card>` +
+        `<h1 class=card-title>任务详情</h1><div class=card-body>` +
+        `<p><a href="/">← 返回看板</a></p><h2>${esc(t.title)}</h2>` +
+        `<p>状态 <span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span>` +
+        ` · 执行者 ${esc(t.claimed_by || "—")} · 指派 ${esc(t.assigned_worker || "—")}</p>` +
+        `<p class=muted>创建 ${when(t.created_at)} · 更新 ${when(t.updated_at)}` +
+        ` · 完成 ${when(t.finished_at)}</p>` +
+        `<h3>任务内容</h3><pre class=result-full>${esc(displayText(t.prompt || ""))}</pre>` +
+        taskResultHtml(t) +
+        `<h3>事件链 Trace</h3><div class=table-wrap><table class=data>` +
+        `<thead><tr><th>#<th>事件<th>执行者<th>详情</thead><tbody>` +
+        events.filter(e => e.task_id === t.id).map(e =>
+          `<tr><td>#${e.seq}</td><td>${esc(e.type)}</td><td>${esc(e.worker || "—")}</td>` +
+          `<td class=muted>${esc(JSON.stringify(e.detail || {}).slice(0, 200))}</td></tr>`).join("") +
+        `</tbody></table></div>` +
+        `</div></section></main></body>`,
+        { headers: { ...SEC_HEADERS,
+          "content-type": "text/html; charset=utf-8",
+          "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'" } });
+    }
     if (req.method === "GET" && url.pathname === "/") {
-      const art = t => (t.artifacts || []).map(a =>
-        /^https?:\/\//.test(a.url || "")
-          ? `<a href="${esc(a.url)}">${esc(a.name)}</a>` : esc(a.name)).join(" ");
+      const art = t => (t.artifacts || []).map(a => {
+        const href = artifactHref(a);
+        return href ? `<a href="${esc(href)}">${esc(a.name)}</a>`
+          : esc(a.name);
+      }).join(" ");
       // Same byte-budgeted page as the JSON reads, rendered and
       // released batch by batch.
       const page = await this.renderBudgetedPage(
         tasks.filter(x => !["done","failed","canceled"].includes(x.status)),
         readPage,
-        t => ({ row: `<tr><td>${esc(t.title)}</td><td><span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span></td>` +
+        t => ({ row: `<tr><td><a href="/task/${esc(t.id)}">${esc(t.title)}</a></td><td><span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span></td>` +
                 `<td>${t.claimed_by ? `<span class="badge badge-gray">${esc(t.claimed_by)}</span>` : '<span class=muted>—</span>'}</td><td>${esc(displayText(t.result || effectiveError(t) || "").slice(0, 120))} ${art(t)}</td></tr>`,
                 md: markdownTaskLines(t).join("\n") }));
       const rows = page.rendered.map(r => r.row).join("");
-      const evs = events.slice(-30)
-        .map(e => `#${e.seq} ${e.type} task=${e.task_id} worker=${e.worker}`).join("\n");
+      const taskByIdEarly = new Map(tasks.map(t => [t.id, t]));
+      const evRows = events.slice(-100).reverse().map(e => {
+        const et = taskByIdEarly.get(e.task_id);
+        return `<tr><td>#${e.seq}</td><td>${esc(e.type)}</td>` +
+          `<td>${e.task_id ? `<a href="/task/${esc(e.task_id)}">${esc(et?.title || e.task_id.slice(0, 8))}</a>` : "—"}</td>` +
+          `<td>${esc(e.worker || "—")}</td>` +
+          `<td class=muted>${esc(JSON.stringify(e.detail || {}).slice(0, 160))}</td></tr>`;
+      }).join("");
       const nextPageLink = page.has_more
         ? ` <a href="/?limit=${page.limit}&amp;offset=` +
           `${page.next_offset}">下一页</a>` : "";
@@ -5556,7 +5634,7 @@ export class CoordinatorHub {
           `<span class=status id="conc-status-${esc(name)}"></span></td></tr>`;
       }).join("");
       const concHtml =
-        `<section class=card id=concurrency><h2 class=card-title><span data-zh="并发设置" data-en="Concurrency">并发设置</span>（每人同时任务数量，默认5，下限5，上限32）</h2>` +
+        `<section class="card page" id=concurrency><h2 class=card-title><span data-zh="并发设置" data-en="Concurrency">并发设置</span>（每人同时任务数量，默认5，下限5，上限32）</h2>` +
         `<div class=card-body><div class=table-wrap><table class=data>` +
         `<thead><tr><th>小弟<th>当前<th>任务数量<th>操作</thead>` +
         `<tbody>${concRows}</tbody></table></div>` +
@@ -5572,6 +5650,25 @@ export class CoordinatorHub {
         `const eff=back?back.max_concurrency:d.max_concurrency;` +
         `inp.value=eff;st.textContent="已保存，读回 "+eff+" 个任务";}` +
         `catch(e){st.textContent="保存失败："+e.message;}}</script>`;
+      // 结果/产物区（主人令）：已完成/失败/取消任务点开看结果全文
+      // 与产物下载，不再只剩截断 120 字。最近 50 条，展开看全文。
+      const terminal = tasks
+        .filter(x => ["done","failed","canceled"].includes(x.status))
+        .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
+        .slice(0, 50);
+      // No bulk hydration here: spilled payloads load on the
+      // detail page (one task), keeping the board byte-bounded.
+      const resultRows = terminal.map(t =>
+        `<details class=result-item><summary>` +
+        `<a href="/task/${esc(t.id)}">${esc(t.title)}</a> ` +
+        `<span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span> ` +
+        `<span class=muted>${esc(t.claimed_by || "")}</span></summary>` +
+        taskResultHtml(t) + `</details>`).join("");
+      const resultsHtml =
+        `<section class="card page" id=results><h2 class=card-title>` +
+        `<span data-zh="结果/产物" data-en="Results / artifacts">结果/产物</span>` +
+        `（最近 ${terminal.length} 条已结束任务，点标题看详情、展开看全文）</h2>` +
+        `<div class=card-body>${resultRows || '<p class=muted>暂无已结束任务</p>'}</div></section>`;
       const recipOpts = `<option value="all">全体（all）</option>` +
         workerNames.map(w => `<option value="${esc(w)}">${esc(w)}</option>`).join("") +
         (inbox?.threads || []).map(t =>
@@ -5616,11 +5713,12 @@ export class CoordinatorHub {
         `document.getElementById("task-status").textContent="已派活 "+(d.task?.id||"").slice(0,8);` +
         `setTimeout(()=>location.reload(),800);}` +
         `catch(e){document.getElementById("task-status").textContent="派活失败："+e.message;}}</script>`;
-      const chatHtml = composeHtml +
-        `<section class=card id=tally><h2 class=card-title><span data-zh="压测统计" data-en="Stress tally">压测统计</span>（图片/txt/zip，各 /20）</h2>` +
+      const dispatchHtml = `<div class=page id=page-dispatch>` + composeHtml + `</div>`;
+      const chatHtml =
+        `<section class="card page" id=tally><h2 class=card-title><span data-zh="压测统计" data-en="Stress tally">压测统计</span>（图片/txt/zip，各 /20）</h2>` +
         `<div class=card-body><div class=table-wrap><table class=data>` +
         `<thead><tr><th>发送者<th>图片<th>txt<th>zip</thead><tbody>${tallyRows}</tbody></table></div></div></section>` +
-        `<section class=card id=chat><h2 class=card-title><span data-zh="群聊" data-en="Group chat">群聊</span>（最近 ${inbox?.count ?? 0} 条）</h2>` +
+        `<section class="card page" id=chat><h2 class=card-title><span data-zh="群聊" data-en="Group chat">群聊</span>（最近 ${inbox?.count ?? 0} 条）</h2>` +
         `<div class=card-body><div class=wx>${chatRows || '<div class=wx-sys>暂无消息</div>'}</div>` +
         `<p class=muted>试试在上方发消息里选「全体」发：@老二 打开网页 https://example.com —— 自动派任务给老二打开并回传要点</p></div></section>`;
       const statChips = Object.entries(counts(tasks))
@@ -5637,22 +5735,25 @@ export class CoordinatorHub {
         `<button class="btn btn-sm" onclick="exportMarkdown()">导出汇总报告</button>` +
         `<form method=post action=/logout><button class="btn btn-sm">退出登录</button></form></header>` +
         `<aside class=sidebar>` +
-        `<a href="#tasks"><span data-zh="任务列表" data-en="Tasks">任务列表</span><span class=cnt>${page.total}</span></a>` +
-        `<a href="#chat"><span data-zh="群聊" data-en="Group chat">群聊</span><span class=cnt>${inbox?.count ?? 0}</span></a>` +
-        `<a href="#concurrency"><span data-zh="并发设置" data-en="Concurrency">并发设置</span><span class=cnt>${workerNames.length}</span></a>` +
-        `<a href="#tally"><span data-zh="压测统计" data-en="Stress tally">压测统计</span></a>` +
-        `<a href="#events"><span data-zh="事件" data-en="Events">事件</span></a>` +
+        `<a href="#tasks" data-page=tasks><span data-zh="任务" data-en="Tasks">任务</span><span class=cnt>${page.total}</span></a>` +
+        `<a href="#results" data-page=results><span data-zh="结果/产物" data-en="Results">结果/产物</span><span class=cnt>${terminal.length}</span></a>` +
+        `<a href="#chat" data-page=chat><span data-zh="群聊" data-en="Group chat">群聊</span><span class=cnt>${inbox?.count ?? 0}</span></a>` +
+        `<a href="#dispatch" data-page=dispatch><span data-zh="派活" data-en="Dispatch">派活</span></a>` +
+        `<a href="#events" data-page=events><span data-zh="事件 Trace" data-en="Event trace">事件 Trace</span></a>` +
+        `<a href="#concurrency" data-page=concurrency><span data-zh="并发设置" data-en="Concurrency">并发设置</span><span class=cnt>${workerNames.length}</span></a>` +
+        `<a href="#tally" data-page=tally><span data-zh="压测" data-en="Stress tally">压测</span></a>` +
         `<div class=spacer></div><div class=lang-seg>` +
         `<button id=lang-zh onclick="applyLang('zh')">中文</button>` +
         `<button id=lang-en onclick="applyLang('en')">English</button></div></aside>` +
         `<main class=wrap>` +
-        `<div class=stats>${statChips}</div>` + concHtml +
-        `<section class=card id=tasks><h1 class=card-title><span data-zh="任务看板" data-en="Tasks">任务看板</span></h1><div class=card-body>${pageNote}` +
+        `<div class=stats>${statChips}</div>` +
+        `<section class="card page" id=tasks><h1 class=card-title><span data-zh="任务看板" data-en="Tasks">任务看板</span></h1><div class=card-body>${pageNote}` +
         `<div class=table-wrap><table class=data><thead><tr><th>任务<th>状态<th>执行者<th>结果/产物</thead>` +
         `<tbody>${rows}</tbody></table></div></div></section>` +
-        chatHtml +
-        `<section class=card id=events><h2 class=card-title><span data-zh="事件" data-en="Events">事件</span> Trace</h2><div class=card-body>` +
-        `<pre>${esc(evs)}</pre><details><summary>汇总报告（Markdown）</summary>` +
+        resultsHtml + chatHtml + dispatchHtml + concHtml +
+        `<section class="card page" id=events><h2 class=card-title><span data-zh="事件 Trace" data-en="Event trace">事件 Trace</span>（最近100条，点任务看事件链）</h2><div class=card-body>` +
+        `<div class=table-wrap><table class=data><thead><tr><th>#<th>事件<th>任务<th>执行者<th>详情</thead><tbody>${evRows}</tbody></table></div>` +
+        `<details><summary>汇总报告（Markdown）</summary>` +
         `<pre id="summary">${esc(md)}</pre></details></div></section></main>` +
         // Export from the rendered summary; never store the bearer
         // token in localStorage, where any XSS could steal it.
@@ -5663,7 +5764,14 @@ export class CoordinatorHub {
         `function applyLang(l){document.querySelectorAll("[data-zh]").forEach(e=>{e.textContent=l==="en"?e.dataset.en:e.dataset.zh;});` +
         `document.getElementById("lang-zh").className=l==="en"?"":"on";document.getElementById("lang-en").className=l==="en"?"on":"";try{localStorage.setItem("hub-lang",l);}catch(e){}}` +
         `function toggleLang(){let cur="zh";try{cur=localStorage.getItem("hub-lang")||"zh";}catch(e){}applyLang(cur==="en"?"zh":"en");}` +
-        `try{applyLang(localStorage.getItem("hub-lang")||"zh");}catch(e){}</script></body>`,
+        `try{applyLang(localStorage.getItem("hub-lang")||"zh");}catch(e){}` +
+        `function showPage(){let id=(location.hash||"#tasks").slice(1);` +
+        `const map={dispatch:"page-dispatch"};let el=document.getElementById(map[id]||id);` +
+        `if(!el||!el.classList.contains("page")){id="tasks";el=document.getElementById("tasks");}` +
+        `document.querySelectorAll(".page").forEach(e=>e.classList.toggle("on",e===el));` +
+        `document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.classList.toggle("on",a.dataset.page===id));` +
+        `document.querySelector(".sidebar").classList.remove("open");}` +
+        `addEventListener("hashchange",showPage);showPage();</script></body>`,
         { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
           "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
     }
