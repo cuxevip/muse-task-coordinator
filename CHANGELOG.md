@@ -1,5 +1,9 @@
 # 更新日志
 
+## v0.7.60
+
+- **Web 群聊发不了消息修复**：Python 服务的 per-IP 并发上限 32 在 nginx 反代后把所有请求都算成 127.0.0.1，等于全站 32 并发——看板加载群聊几十张图片/视频占满后，主人点发送的 POST 被直接 reset（2026-12-16 实测复现）。回环反代豁免 per-IP 上限（全局上限仍在，真实限流归 nginx）；群聊图片改懒加载、视频改 preload=none 不再预拉；群聊发送 POST 网络错误自动退避重试 3 次（双端看板同步）。
+
 ## v0.7.59
 
 - **GitHub Actions 工作流随仓库发布**：`.github/workflows/release.yml`（推送 VERSION/CHANGELOG 到 main 自动建 tag+Release，幂等）与 `.github/workflows/deploy-worker.yml`（推送 `cloudflare-worker/**` 先跑 Worker 测试再 `wrangler deploy`，未配 Cloudflare Secret 时干净跳过不报红）正式入库，不再需要用户手动在网页端创建；`docs/WORKER.md` / `docs/WORKER.en.md` 同步改说明，删去整段粘贴副本。README 顶部版本号同步到当前版。

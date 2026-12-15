@@ -183,7 +183,7 @@ class TestChatUploadEntry(unittest.TestCase):
             with urllib.request.urlopen(urllib.request.Request(
                     base + "/", headers=auth)) as r:
                 board = r.read().decode()
-            self.assertIn(f'<img class=wx-img src="/api/files/{fid}"',
+            self.assertIn(f'<img class=wx-img loading=lazy decoding=async src="/api/files/{fid}"',
                           board)
             self.assertIn("shot.png", board)
             with urllib.request.urlopen(urllib.request.Request(
@@ -209,7 +209,7 @@ class TestChatUploadEntry(unittest.TestCase):
                     base + "/", headers=auth)) as r:
                 board = r.read().decode()
             self.assertIn(
-                f'<video class=wx-video controls preload=metadata '
+                f'<video class=wx-video controls preload=none '
                 f'playsinline src="/api/files/{vid}?inline=1">', board)
             with urllib.request.urlopen(urllib.request.Request(
                     base + f"/api/files/{vid}?inline=1",

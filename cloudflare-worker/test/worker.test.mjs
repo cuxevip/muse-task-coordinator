@@ -8129,7 +8129,7 @@ test("v0.7.52 group chat upload entry: attach, paste, image bubble", async () =>
     { to: "all", text: "", file_ids: [fid] }, auth);
   assert.equal(sent.status, 201);
   const board2 = await (await get(h, "/", auth)).text();
-  assert.ok(board2.includes(`<img class=wx-img src="/api/files/${fid}"`));
+  assert.ok(board2.includes(`<img class=wx-img loading=lazy decoding=async src="/api/files/${fid}"`));
   assert.ok(board2.includes("shot.png"));
   const dl = await get(h, "/api/files/" + fid, auth);
   assert.equal(dl.status, 200);
@@ -8147,7 +8147,7 @@ test("v0.7.52 group chat upload entry: attach, paste, image bubble", async () =>
     { to: "all", text: "看视频", file_ids: [vid] }, auth)).status, 201);
   const board3 = await (await get(h, "/", auth)).text();
   assert.ok(board3.includes(
-    `<video class=wx-video controls preload=metadata playsinline ` +
+    `<video class=wx-video controls preload=none playsinline ` +
     `src="/api/files/${vid}?inline=1">`));
   assert.ok((await get(h, "/", auth)).headers
     .get("content-security-policy").includes("media-src 'self' blob:"));

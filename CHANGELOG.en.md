@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.60
+
+- **Web group-chat send fix**: the Python server's per-IP concurrency cap (32) counted every request as 127.0.0.1 behind the nginx reverse proxy, i.e. a 32-connection cap for the whole hub -- once the board loaded dozens of chat images/videos, the owner's send POST was connection-reset (reproduced 2026-12-16). Loopback proxy peers are now exempt from the per-IP cap (global cap stays; real per-client limiting belongs in nginx); chat images lazy-load and videos use preload=none; group-chat send POSTs retry network errors 3 times with backoff (both boards).
+
 ## v0.7.59
 
 - **GitHub Actions workflows ship with the repo**: `.github/workflows/release.yml` (pushing VERSION/CHANGELOG to main auto-creates the tag + Release, idempotent) and `.github/workflows/deploy-worker.yml` (pushes touching `cloudflare-worker/**` run the Worker tests, then `wrangler deploy`; skips cleanly without Cloudflare secrets) are now committed instead of requiring manual creation in the web UI; `docs/WORKER.md` / `docs/WORKER.en.md` updated in sync and the pasted copy removed. README top version synced to current.
