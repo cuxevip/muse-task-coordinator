@@ -58,6 +58,11 @@ POST /api/enroll    no auth (rate-limited + failure lockout):
                     enrolled token (env tokens keep working)
 GET  /api/enroll/status owner-only: code states + enrolled workers
                     (no hashes, no tokens)
+GET  /api/client-config any authenticated principal: hub-pushed
+                    client config {version, hub_url, poll_seconds}
+                    for poller self-update
+POST /api/client-config owner-only: {hub_url, poll_seconds?}
+                    bumps version; pollers auto-apply
 POST /api/maintenance/retry-notifications owner-only: resend
                     undelivered terminal notifications ({} = all
                     pending oldest first, {"task_ids":[..]} and/or
@@ -1282,6 +1287,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._send(429, '{"error":"rate limited"}',
                                   headers={"Retry-After": "60"})
             if path not in ("/api/templates", "/api/whoami",
+                            "/api/client-config",
                             "/api/chat/inbox", "/api/threads") \
                     and not path.startswith("/api/files/") \
                     and not self._owner_authorized(principal):
@@ -1343,6 +1349,10 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                      "via": "token",
                      "token_expires": None,
                      "board_session_ttl_days": 7}))
+            elif path == "/api/client-config":
+                self._send(200, dumps_js_json(
+                    {"ok": True, **enroll.client_config()},
+                    ensure_ascii=False))
             elif path == "/api/enroll/status":
                 self._send(200, dumps_js_json(
                     {"ok": True, **enroll.status()},
@@ -1580,6 +1590,20 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._enroll_create_code(principal, body)
             elif path == "/api/enroll/switch-package":
                 return self._enroll_switch_package(principal, body)
+            elif path == "/api/client-config":
+                if not self._owner_authorized(principal):
+                    return self._send(403, '{"error":"owner token required"}')
+                try:
+                    hub_url=validate_hub_url(body.get("hub_url"))
+                    poll=body.get("poll_seconds",60)
+                    if type(poll) is not int or not 10<=poll<=3600:
+                        raise ValueError("poll_seconds must be an integer 10-3600")
+                except ValueError as e:
+                    return self._send(400, dumps_js_json({"error":str(e)}))
+                cfg=enroll.set_client_config(hub_url,poll)
+                queue.record_event("client_config_updated",detail={"version":cfg["version"],"hub_url":hub_url,"poll_seconds":poll})
+                persist()
+                return self._send(200, dumps_js_json({"ok":True,**cfg},ensure_ascii=False))
             elif path == "/api/chat":
                 return self._chat_send(principal, body)
             elif path == "/api/chat/read":

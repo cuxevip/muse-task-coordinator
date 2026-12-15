@@ -59,6 +59,7 @@ class TestSwitchScript(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.config = os.path.join(self.td.name, "config.json")
         self.creds = os.path.join(self.td.name, "credentials.json")
+        self.token_file = os.path.join(self.td.name, "token")
         with open(self.config, "w") as f:
             json.dump({"hub_url": "https://old.example.com",
                        "worker": "muse-2", "poll_seconds": 300}, f)
@@ -74,7 +75,8 @@ class TestSwitchScript(unittest.TestCase):
     def run_script(self, code=None):
         argv = [sys.executable, SCRIPT, "--hub", self.hub.base,
                 "--worker", "muse-2",
-                "--config", self.config, "--credentials", self.creds]
+                "--config", self.config, "--credentials", self.creds,
+                "--token-file", self.token_file]
         if code:
             argv += ["--code", code]
         return subprocess.run(argv, capture_output=True, text=True,
@@ -110,6 +112,12 @@ class TestSwitchScript(unittest.TestCase):
         self.assertNotIn(creds["token"], proc.stdout)
         self.assertNotIn(pkg["code"], proc.stdout)
         self.assertEqual(os.stat(self.creds).st_mode & 0o777, 0o600)
+        # redeemed token lands in the plain local token file (600)
+        with open(self.token_file) as f:
+            self.assertEqual(f.read().strip(), creds["token"])
+        self.assertEqual(os.stat(self.token_file).st_mode & 0o777,
+                         0o600)
+        self.assertEqual(config["token_file"], self.token_file)
         # timestamped backup holds the old config
         backups = [n for n in os.listdir(self.td.name)
                    if n.startswith("config.json.bak-")]
@@ -150,6 +158,8 @@ class TestSwitchScript(unittest.TestCase):
         with open(self.creds) as f:
             creds = json.load(f)
         self.assertEqual(creds["token"], token)  # unchanged
+        with open(self.token_file) as f:
+            self.assertEqual(f.read().strip(), token)
         self.assertEqual(creds["host"], hub.base.split("://", 1)[1])
         _, task, _ = hub.call("GET", f"/api/tasks/{wake_id}", tok=OWNER)
         self.assertEqual(task["task"]["status"], "done")
@@ -177,3 +187,53 @@ class TestSwitchScript(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestClientConfigSelfUpdate(unittest.TestCase):
+    def setUp(self):
+        self.hub = Hub(owner_token=OWNER)
+        self.td = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.hub.close()
+        self.td.cleanup()
+
+    def test_push_and_poller_follows(self):
+        hub = self.hub
+        # worker token via pairing
+        _, made, _ = hub.call("POST", "/api/enroll/codes",
+                              {"worker": "muse-2"}, OWNER)
+        _, redeemed, _ = hub.redeem(made["code"])
+        token = redeemed["token"]
+        # default config v0; worker cannot push, owner can
+        st, cfg, _ = hub.call("GET", "/api/client-config", tok=token)
+        self.assertEqual((st, cfg["version"]), (200, 0))
+        self.assertEqual(hub.call(
+            "POST", "/api/client-config",
+            {"hub_url": hub.base}, token)[0], 403)
+        st, cfg, _ = hub.call(
+            "POST", "/api/client-config",
+            {"hub_url": hub.base, "poll_seconds": 60}, OWNER)
+        self.assertEqual((st, cfg["version"]), (200, 1))
+        # local poller starts on a stale address copy of same hub
+        config = os.path.join(self.td.name, "config.json")
+        token_file = os.path.join(self.td.name, "token")
+        with open(config, "w") as f:
+            json.dump({"hub_url": hub.base, "worker": "muse-2",
+                       "poll_seconds": 300, "config_version": 0}, f)
+        with open(token_file, "w") as f:
+            f.write(token + "\n")
+        os.chmod(token_file, 0o600)
+        poll = os.path.join(os.path.dirname(__file__), "..",
+                            "scripts", "poll-hub.py")
+        proc = subprocess.run(
+            [sys.executable, poll, "--once", "--config", config,
+             "--token-file", token_file],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("自更新完成", proc.stdout)
+        self.assertNotIn(token, proc.stdout)
+        with open(config) as f:
+            local = json.load(f)
+        self.assertEqual(local["config_version"], 1)
+        self.assertEqual(local["poll_seconds"], 60)

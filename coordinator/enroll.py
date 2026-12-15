@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS enroll_codes(
  capabilities TEXT, max_concurrency INTEGER NOT NULL,
  created_at REAL NOT NULL, expires_at REAL NOT NULL,
  used_at REAL, superseded_at REAL);
+CREATE TABLE IF NOT EXISTS client_config(
+ id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL,
+ hub_url TEXT NOT NULL, poll_seconds INTEGER NOT NULL,
+ updated_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS enroll_workers(
  worker TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
  capabilities TEXT, max_concurrency INTEGER NOT NULL,
@@ -140,6 +144,21 @@ class EnrollStore:
         with self._lock:
             self._db.executescript(_SCHEMA)
             self._db.commit()
+
+    def client_config(self):
+        with self._lock:
+            row=self._db.execute("SELECT version,hub_url,poll_seconds,updated_at FROM client_config WHERE id=1").fetchone()
+        if not row: return {"version":0,"hub_url":"","poll_seconds":60,"updated_at":None}
+        return {"version":row[0],"hub_url":row[1],"poll_seconds":row[2],"updated_at":row[3]}
+
+    def set_client_config(self, hub_url, poll_seconds):
+        now=time.time()
+        with self._lock:
+            cur=self.client_config()
+            ver=cur["version"]+1
+            self._db.execute("INSERT INTO client_config(id,version,hub_url,poll_seconds,updated_at) VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version,hub_url=excluded.hub_url,poll_seconds=excluded.poll_seconds,updated_at=excluded.updated_at",(ver,hub_url,poll_seconds,now))
+            self._db.commit()
+        return {"version":ver,"hub_url":hub_url,"poll_seconds":poll_seconds,"updated_at":now}
 
     def create_code(self, worker, ttl_minutes, capabilities,
                     max_concurrency, now=None):
@@ -358,7 +377,7 @@ def switch_package(worker, hub_url, code=None, expires_at=None,
             f"原令牌先自测、不可用才兑换新令牌→health/whoami 自测→"
             f"领取唤醒任务→群聊报到；任一步失败自动回滚旧配置并"
             f"输出四要素）：\n{command}\n"
-            f"注意：令牌只存本机凭据文件，不要贴进聊天/群聊；切换成功后"
+            f"注意：兑换/保留的令牌会写本地 ~/.muse-hub/token（600），轮询脚本读本地文件、不再依赖安全库，以后换中枢只换 host；令牌不要贴进聊天/群聊；切换成功后"
             f"恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素"
             f"（现象/根因/证据/下一步）回报，不要退回旧地址乱试、"
             f"不要自己生成令牌。")
@@ -376,7 +395,7 @@ def switch_package(worker, hub_url, code=None, expires_at=None,
         f"请执行这一条命令完成切换（自动备份旧配置→只改中枢地址→"
         f"health/whoami 用原令牌自测→领取唤醒任务→群聊报到；"
         f"任一步失败自动回滚旧配置并输出四要素）：\n{command}\n"
-        f"注意：令牌只存本机凭据文件，不要贴进聊天/群聊；切换成功后"
+        f"注意：兑换/保留的令牌会写本地 ~/.muse-hub/token（600），轮询脚本读本地文件、不再依赖安全库，以后换中枢只换 host；令牌不要贴进聊天/群聊；切换成功后"
         f"恢复每 60 秒轮询收件箱与任务；whoami 401 说明原令牌不可用，"
         f"把四要素回报主人走配对码备用，不要自己生成令牌。")
     return {"prompt": prompt, "command": command, "mode": "host",

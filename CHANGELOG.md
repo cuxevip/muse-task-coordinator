@@ -1,4 +1,7 @@
 # 更新日志
+## v0.7.48
+- **令牌落本地文件，轮询不再依赖安全库**：`scripts/switch-hub.py` 新增 `--token-file`（默认 `~/.muse-hub/token`，纯文本、权限 600）；切换时优先读本地 token 文件，成功后（只换 host 保留原令牌或配对码兑换新令牌）都把令牌写回本地 token 文件，config 记录 `token_file` 路径，失败回滚含 token 文件。轮询脚本统一读本地文件，以后换中枢只换 host。双端切换包提示词同步明说。
+- **配置下发自更新**：新增 `GET/POST /api/client-config`（双端，主人下发新地址版本+1，看板「配置下发」可改）与 `scripts/poll-hub.py`（读本地 config+token，轮询查下发配置，变了自动改 host 自测回滚）。以后换中枢不用再发邮件手动切换。
 ## v0.7.47
 - **一键切换简化为只换 host（双端）**：原令牌服务端有效时不再兑换新令牌。`scripts/switch-hub.py` 的 `--code` 改可选，默认只改中枢地址、原令牌原样保留，health/whoami 自测→领唤醒→群聊报到，失败回滚四要素；whoami 401 且带 `--code` 时才走配对码备用入驻。`POST /api/enroll/switch-package` 默认 `mode:"host"`（不生成配对码，`code:null`，命令不带 `--code`），`mode:"pairing"` 为令牌丢失/401 备用；看板默认只换 host、勾选才生成配对码。教材中英主流程同步改只换 host。
 ## v0.7.46

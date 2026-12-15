@@ -1,4 +1,7 @@
 # Changelog
+## v0.7.48
+- **Token lands in a local file; polling no longer depends on a vault**: `scripts/switch-hub.py` gains `--token-file` (default `~/.muse-hub/token`, plain text, mode 600); it reads the local token file first and, on success (host-only keep or pairing redemption), writes the token back there, records `token_file` in config, and includes the token file in rollback. Polling scripts read the local file, so future hub moves only change the host. Switch-package prompts on both hubs say so.
+- **Pushed-config self-update**: new `GET/POST /api/client-config` (both hubs; owner pushes a new address, version increments, editable on the board) and `scripts/poll-hub.py` (reads local config+token, checks pushed config each round, auto-applies host changes with self-test and rollback). Future hub moves need no manual email switch.
 ## v0.7.47
 - **One-click switch simplified to host-only (both hubs)**: when the existing token is valid it is kept, no redemption. `scripts/switch-hub.py --code` is now optional; by default it only changes the hub address, self-tests health/whoami with the existing token, claims the wake task and checks in, with rollback + four-element report on failure; pairing redemption runs only on whoami 401 with `--code` supplied. `POST /api/enroll/switch-package` defaults to `mode:"host"` (no code minted, `code:null`, command without `--code`); `mode:"pairing"` is the lost/invalid-token fallback; the board defaults to host-only with an opt-in pairing checkbox. Connect guides updated.
 ## v0.7.46

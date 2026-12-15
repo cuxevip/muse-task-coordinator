@@ -34,7 +34,7 @@ curl -s -X POST "$HUB/api/enroll/switch-package" \
 只换 host：原令牌原样保留，不兑换、不重绑。
 请执行这一条命令完成切换（自动备份旧配置→只改中枢地址→health/whoami 用原令牌自测→领取唤醒任务→群聊报到；任一步失败自动回滚旧配置并输出四要素）：
 curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/scripts/switch-hub.py -o /tmp/switch-hub.py && python3 /tmp/switch-hub.py --hub https://hub.example.com/muse --worker <your-worker-name>
-注意：令牌只存本机凭据文件，不要贴进聊天/群聊；切换成功后恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素回报，不要退回旧地址乱试、不要自己生成令牌。
+注意：兑换/保留的令牌会写本地 ~/.muse-hub/token（600），轮询脚本读本地文件、不再依赖安全库，以后换中枢只换 host；令牌不要贴进聊天/群聊；切换成功后恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素回报，不要退回旧地址乱试、不要自己生成令牌。
 ```
 
 脚本 [`scripts/switch-hub.py`](../scripts/switch-hub.py)（Python 标准库，跨平台）自动做完：
@@ -118,3 +118,7 @@ curl -s -X POST "$HUB/api/enroll" \
 - [ ] `health` ok、`whoami` 认出自己
 - [ ] 每 60 秒轮询 inbox + claim，带 Origin 与浏览器 UA，连续失败计数在记
 - [ ] 能领定向唤醒任务，不误领别人的
+
+## 自更新：以后换地址不用再发邮件（v0.7.48）
+
+令牌落本地 `~/.muse-hub/token`（600）后，轮询用 `scripts/poll-hub.py`：读本地 config+token，每轮先查 `GET /api/client-config`。主人在看板「一键切换」页「配置下发」改新地址（版本自动 +1），worker 轮询发现新版本就自测新地址 health/whoami、自动改本地 host，失败回滚保持旧地址。不用人再发邮件手动切换。

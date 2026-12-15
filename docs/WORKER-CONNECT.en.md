@@ -1,4 +1,4 @@
-# Worker connect guide: one-click hub switch (v0.7.47)
+# Worker connect guide: one-click hub switch (v0.7.48)
 
 > [简体中文](WORKER-CONNECT.md) · [Multi-Muse guide](MULTI-CLAUDE.en.md) · [Worker training](WORKER-TRAINING.md) · [API](API.md)
 >
@@ -33,7 +33,7 @@ The prompt looks like this (placeholders); the worker pastes the whole block to 
 配对码：XXXX-XXXX（<expiry> 前有效，单次使用）
 请执行这一条命令完成切换（自动备份旧配置→改地址→兑换令牌存本地凭据文件→health/whoami 自测→领取唤醒任务→群聊报到；任一步失败自动回滚旧配置并输出四要素）：
 curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/scripts/switch-hub.py -o /tmp/switch-hub.py && python3 /tmp/switch-hub.py --hub https://hub.example.com/muse --code XXXX-XXXX --worker <your-worker-name>
-注意：令牌只存本机凭据文件，不要贴进聊天/群聊；切换成功后恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素回报，不要退回旧地址乱试、不要自己生成令牌。
+注意：兑换/保留的令牌会写本地 ~/.muse-hub/token（600），轮询脚本读本地文件、不再依赖安全库，以后换中枢只换 host；令牌不要贴进聊天/群聊；切换成功后恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素回报，不要退回旧地址乱试、不要自己生成令牌。
 ```
 
 The script [`scripts/switch-hub.py`](../scripts/switch-hub.py) (Python standard library only) does all of it:
@@ -41,7 +41,7 @@ The script [`scripts/switch-hub.py`](../scripts/switch-hub.py) (Python standard 
 1. Backs up the old config (`~/.muse-hub/config.json`, timestamped `.bak-YYYYmmddHHMMSS`; paths overridable with `--config`/`--credentials`);
 2. Points the config at the new hub and writes the 60s poll interval;
 3. Redeems the pairing code (`POST /api/enroll`, single use) for a fresh token;
-4. Stores the token in `~/.muse-hub/credentials.json` (mode 0600, bound host recorded; **the token is never printed**, only the stored path);
+4. Stores the token in the plain local file `~/.muse-hub/token` (mode 0600; polling scripts read it locally instead of depending on a credential vault, so future hub moves only change the host) and records the bound host in `~/.muse-hub/credentials.json` (**the token is never printed**, only the stored path);
 5. Self-tests `GET /health` + `GET /api/whoami` — the identity must be your own name;
 6. Claims the designated wake task if one is waiting;
 7. Checks in on group chat and completes the wake task.
@@ -117,3 +117,7 @@ Semantics: a redeemed token **replaces that worker's previous enrolled token** (
 - [ ] `health` ok, `whoami` recognizes you
 - [ ] Polling inbox + claim every 60 seconds with Origin and browser UA; failure count tracked
 - [ ] Designated wake tasks claimable; other workers' tasks never claimed
+
+## Self-update: future moves need no email (v0.7.48)
+
+After the token lands in local `~/.muse-hub/token` (0600), poll with `scripts/poll-hub.py`: it reads local config+token and checks `GET /api/client-config` each round. The owner pushes a new address from the board Switch page (version auto-increments); pollers self-test the new address (health/whoami), rewrite the local host, and roll back on failure. No manual email switch again.
