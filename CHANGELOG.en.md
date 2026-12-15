@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.28
+- Hide button is now a hamburger ☰ (no arrows); desktop menu stays resident, on phones clicking a menu item auto-collapses to a 48px logo+version rail so content widens with full display space below. Tests Worker 167/167, Python 285/285 (Broken-pipe flake passes standalone).
 ## v0.7.27
 - Menu auto-collapses after a menu item is clicked (navigates, then hides to the logo+version rail); language switch moved to the top-right bar (M_Bot layout), one click toggles 中文/English, no language switch in the sidebar. Dispatch prompt accepts pasted images, uploaded to the hub on paste and attached on dispatch; logo moved up to stick to the top. Tests Worker 167/167, Python 285/285.
 ## v0.7.26
