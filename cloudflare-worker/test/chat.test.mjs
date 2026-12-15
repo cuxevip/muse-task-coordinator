@@ -197,3 +197,87 @@ test("board results/artifacts visible + task detail",async()=>{
  for(const m of ["data-page=tasks","data-page=results","data-page=chat","data-page=dispatch","data-page=events","data-page=concurrency","data-page=tally","showPage","事件 Trace"]) assert.ok(html.includes(m),m);
  assert.match(dh,/事件链 Trace/);
 });
+test("v0.7.24 worker reads group thread, thread_id filter, ms since, uploads",async()=>{
+ const env5={...env,COORDINATOR_WORKER_TOKENS:JSON.stringify({"muse-2":{token:"worker2-token-0123456789abcdef0123"},"muse-5":{token:"worker5-token-0123456789abcdef0123"}})};
+ const h=new CoordinatorHub(makeState(new Map()),env5);
+ const w2="worker2-token-0123456789abcdef0123",w5="worker5-token-0123456789abcdef0123";
+ await post(h,"/api/workers",{worker:"muse-2"},w2);
+ await post(h,"/api/workers",{worker:"muse-5"},w5);
+ const th=await(await post(h,"/api/threads",{title:"五人全员",participants:["owner","muse-2","muse-5"]},w2)).json();
+ await post(h,"/api/chat",{thread_id:th.thread.id,text:"老五看这里"},w2);
+ await post(h,"/api/chat",{to:"owner",text:"私聊不进群"},w2);
+ // muse-5 worker identity reads the group thread
+ const inbox=await(await get(h,"/api/chat/inbox?thread_id="+th.thread.id,w5)).json();
+ assert.equal(inbox.worker,"muse-5");assert.equal(inbox.messages.length,1);
+ assert.equal(inbox.messages[0].text,"老五看这里");
+ assert.ok(inbox.threads.some(t=>t.id===th.thread.id));
+ // millisecond since must not read empty
+ const ms=await(await get(h,"/api/chat/inbox?since="+(Date.now()-3600e3),w5)).json();
+ assert.ok(ms.messages.length>=1);
+ // muse-5 speaks in thread + uploads file to thread
+ const up=await h.fetch(new Request(`https://x/api/files?name=s1.txt&to=thread:${th.thread.id}`,{method:"POST",headers:{...H(w5),"content-type":"text/plain"},body:"123"}));
+ assert.equal(up.status,201);const f=(await up.json()).file;
+ const msg=await post(h,"/api/chat",{thread_id:th.thread.id,text:"收到，开始压测60",file_ids:[f.id]},w5);
+ assert.equal(msg.status,201);
+ const back=await(await get(h,"/api/chat/inbox?thread_id="+th.thread.id,w2)).json();
+ assert.ok(back.messages.some(m=>m.from==="muse-5"&&m.files.length===1));
+});
+test("v0.7.24 twenty-person group: everyone reads, posts, uploads",async()=>{
+ const names=Array.from({length:20},(_,i)=>"muse-"+(i+1));
+ const toks={};for(const n of names)toks[n]={token:n+"-token-0123456789abcdef0123456"};
+ const h=new CoordinatorHub(makeState(new Map()),
+  {...env,COORDINATOR_WORKER_TOKENS:JSON.stringify(toks)});
+ for(const n of names)
+  assert.equal((await post(h,"/api/workers",{worker:n},toks[n].token)).status,201);
+ const th=await(await post(h,"/api/threads",
+  {title:"二十人全员",participants:["owner",...names]},toks["muse-1"].token)).json();
+ assert.equal(th.thread.participants.length,21);
+ await post(h,"/api/chat",{thread_id:th.thread.id,text:"全员集合"},toks["muse-1"].token);
+ for(const n of names){
+  const t=toks[n].token;
+  const inbox=await(await get(h,"/api/chat/inbox?thread_id="+th.thread.id,t)).json();
+  assert.equal(inbox.worker,n);
+  assert.ok(inbox.messages.some(m=>m.text==="全员集合"),n+" reads");
+  const up=await h.fetch(new Request(`https://x/api/files?name=${n}.txt&to=thread:${th.thread.id}`,
+   {method:"POST",headers:{...H(t),"content-type":"text/plain"},body:"123"}));
+  assert.equal(up.status,201,n+" uploads");
+  const f=(await up.json()).file;
+  const msg=await post(h,"/api/chat",
+   {thread_id:th.thread.id,text:n+" 收到",file_ids:[f.id]},t);
+  assert.equal(msg.status,201,n+" posts");
+ }
+ // last member sees all 20 posts with files; owner too
+ for(const t of [toks["muse-20"].token,"owner-token-0123456789abcdef0123456789"]){
+  const inbox=await(await get(h,"/api/chat/inbox?thread_id="+th.thread.id+"&limit=200",t)).json();
+  assert.equal(inbox.messages.filter(m=>m.files.length===1).length,20);
+ }
+});
+test("v0.7.24 unlimited members + late joiner closed loop",async()=>{
+ const names=Array.from({length:50},(_,i)=>"muse-"+(i+1));
+ const toks={};for(const n of names)toks[n]={token:n+"-token-0123456789abcdef0123456"};
+ const h=new CoordinatorHub(makeState(new Map()),
+  {...env,COORDINATOR_WORKER_TOKENS:JSON.stringify(toks)});
+ for(const n of names)await post(h,"/api/workers",{worker:n},toks[n].token);
+ // thread created with only muse-1; everyone else joins later
+ const th=await(await post(h,"/api/threads",{title:"不限人数",participants:["muse-1"]},toks["muse-1"].token)).json();
+ await post(h,"/api/chat",{thread_id:th.thread.id,text:"欢迎加入"},toks["muse-1"].token);
+ for(const n of names.slice(1)){
+  const j=await post(h,"/api/threads/join",{thread_id:th.thread.id},toks[n].token);
+  assert.equal(j.status,200,n+" joins");
+ }
+ const list=await(await get(h,"/api/threads",toks["muse-50"].token)).json();
+ assert.equal(list.threads[0].participants.length,50);
+ for(const n of ["muse-25","muse-50"]){
+  const t=toks[n].token;
+  const inbox=await(await get(h,"/api/chat/inbox?thread_id="+th.thread.id,t)).json();
+  assert.ok(inbox.messages.some(m=>m.text==="欢迎加入"),n+" reads after join");
+  const up=await h.fetch(new Request(`https://x/api/files?name=${n}.txt&to=thread:${th.thread.id}`,
+   {method:"POST",headers:{...H(t),"content-type":"text/plain"},body:"123"}));
+  assert.equal(up.status,201,n+" uploads after join");
+  const f=(await up.json()).file;
+  assert.equal((await post(h,"/api/chat",{thread_id:th.thread.id,text:n+" 到",file_ids:[f.id]},t)).status,201);
+ }
+ // join is idempotent, unknown thread 404
+ assert.equal((await post(h,"/api/threads/join",{thread_id:th.thread.id},toks["muse-50"].token)).status,200);
+ assert.equal((await post(h,"/api/threads/join",{thread_id:"0".repeat(32)},toks["muse-50"].token)).status,404);
+});

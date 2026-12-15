@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.23";
+const VERSION = "0.7.24";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -351,6 +351,10 @@ const uid = () => crypto.randomUUID().replaceAll("-", "");  // full UUID: no bir
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 
 const CHAT_TEXT_MAX = 8192;
+// Public hub: no participant limit (owner rule v0.7.24 --
+// however many people, all can join; a member who cannot
+// read the thread is a failure). Join/read/post/upload/claim
+// form one closed loop for every authenticated worker.
 const FILE_MAX_BYTES = 10 * 1024 * 1024;  // any file type, chunked in DO storage
 const FILE_CHUNK_BYTES = 256 * 1024;
 const safeFileName = (s) => String(s ?? "file").replace(/[\u0000-\u001f/\\]/g, "_").slice(0, 200) || "file";
@@ -4807,7 +4811,14 @@ export class CoordinatorHub {
     return json({ ok: true, message: msg, command }, 201);
   }
   async chatInboxData(principal, url) {
-    const since = Number(url.searchParams.get("since") || 0) || 0;
+    // since is unix seconds; accept milliseconds too (a ms value
+    // silently read as seconds returned an empty inbox -- muse-5
+    // could not see the group thread that way, v0.7.24).
+    let since = Number(url.searchParams.get("since") || 0) || 0;
+    if (since > 1e11) since = since / 1000;
+    const threadFilter = String(url.searchParams.get("thread_id") || "");
+    const limitRaw = Number(url.searchParams.get("limit") || 200) || 200;
+    const limit = Math.min(200, Math.max(1, Math.floor(limitRaw)));
     const me = await this.chatIdentity(principal,
       url.searchParams.get("worker") || "");
     if (!me) return null;
@@ -4820,6 +4831,7 @@ export class CoordinatorHub {
     const out = [];
     for (const msg of listed.values()) {
       if (!msg || msg.ts <= since) continue;
+      if (threadFilter && msg.thread_id !== threadFilter) continue;
       if (me === "owner" || msg.from === me || msg.to === me ||
           msg.to === "all" ||
           (msg.to.startsWith("thread:") && myThreads.has(msg.thread_id)))
@@ -4827,7 +4839,7 @@ export class CoordinatorHub {
     }
     out.sort((a, b) => a.ts - b.ts);
     const messages = [];
-    for (const msg of out.slice(-200)) {
+    for (const msg of out.slice(-limit)) {
       const files = [];
       for (const fid of msg.file_ids || []) {
         const meta = await this.state.storage.get("file:" + fid);
@@ -4999,6 +5011,37 @@ export class CoordinatorHub {
        t.participants.includes("all")));
     out.sort((a, b) => a.ts - b.ts);
     return json({ ok: true, threads: out });
+  }
+  async handleThreadJoin(principal, body) {
+    // Join closed loop: any authenticated worker can join a
+    // thread (public hub, unlimited members); owner/members
+    // may also add named participants. Idempotent.
+    const me = await this.chatIdentity(principal, body.from);
+    if (!me) return json({ error: "unknown or mismatched sender" }, 403);
+    const tid = String(body.thread_id || "");
+    if (!/^[a-f0-9]{32}$/.test(tid))
+      return json({ error: "bad thread id" }, 400);
+    const thread = await this.state.storage.get("thread:" + tid);
+    if (!thread) return json({ error: "thread not found" }, 404);
+    const workers = await this.loadWorkers();
+    const wanted = Array.isArray(body.participants)
+      ? [...new Set(body.participants.map(String))] : [me];
+    const isMember = me === "owner" ||
+      thread.participants.includes(me) ||
+      thread.participants.includes("all");
+    for (const w of wanted) {
+      if (w !== me && !isMember)
+        return json({ error: "join yourself first" }, 403);
+      if (w === "owner" || w === "all" || workers[w] ||
+          Object.keys(this.config().identities).includes(w)) {
+        if (!thread.participants.includes(w))
+          thread.participants.push(w);
+      }
+    }
+    if (!thread.participants.includes(me) && me !== "owner")
+      thread.participants.push(me);
+    await this.state.storage.put("thread:" + tid, thread);
+    return json({ ok: true, thread });
   }
   async handleSkillPublish(principal, body) {
     const from = await this.chatIdentity(principal, body.from);
@@ -5226,6 +5269,8 @@ export class CoordinatorHub {
       return this.handleChatRead(principal, body);
     if (req.method === "POST" && url.pathname === "/api/threads")
       return this.handleThreadCreate(principal, body);
+    if (req.method === "POST" && url.pathname === "/api/threads/join")
+      return this.handleThreadJoin(principal, body);
     if (req.method === "POST" && url.pathname === "/api/skills")
       return this.handleSkillPublish(principal, body);
     const hubSecrets = [cfg.token, cfg.owner,
