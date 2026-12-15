@@ -140,7 +140,8 @@ from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
 from .summary import summarize, summary_dict
 from .extras import ExtrasStore
 from .chatstore import (ChatStore, CHAT_TEXT_MAX, FILE_MAX_BYTES,
-                        file_meta, uid as chat_uid)
+                        FileQuotaExceeded, file_meta,
+                        uid as chat_uid)
 
 def _notification_channel_configured(notifier):
     """Is there a channel a notification could send through NOW?
@@ -636,7 +637,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if ctype.startswith("text/html") and not (
                     headers and "Content-Security-Policy" in headers):
                 self.send_header("Content-Security-Policy",
-                    "default-src 'none'; script-src 'unsafe-inline'; "
+                    "default-src 'none'; object-src 'none'; script-src 'unsafe-inline'; "
                     "connect-src 'self'; style-src 'unsafe-inline'; "
                     "base-uri 'none'; "
                     # form-action 'self', not 'none': the board's
@@ -708,7 +709,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 "<button type=submit>登录 / Log in</button></form>"),
                 "text/html; charset=utf-8",
                 headers={"Content-Security-Policy":
-                    "default-src 'none'; style-src 'unsafe-inline'; "
+                    "default-src 'none'; object-src 'none'; style-src 'unsafe-inline'; "
                     "base-uri 'none'; frame-ancestors 'none'; "
                     "form-action 'self'"})
         def _principal(self):
@@ -1212,7 +1213,13 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 ctype = "application/octet-stream"
             meta = file_meta(chat_uid(), qs.get("name") or "file",
                              body, ctype, sender, to)
-            chat.put_file(meta, body)
+            try:
+                chat.put_file(meta, body)
+            except FileQuotaExceeded as e:
+                return self._send(429, dumps_js_json(
+                    {"error": "file quota exceeded",
+                     "scope": e.scope, "limit": e.limit}),
+                    headers={"Retry-After": "3600"})
             return self._send(201, dumps_js_json(
                 {"ok": True, "file": meta}, ensure_ascii=False))
         def _client_ip(self):

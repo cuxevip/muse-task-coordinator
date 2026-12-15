@@ -17,9 +17,15 @@ Security: every request uses an opener that never follows
 redirects and never uses proxy env, and the hub URL (local or
 pushed) is validated before the token is sent anywhere, so a
 compromised old hub cannot repoint pollers at a fake hub or
-harvest their tokens via a 302.
+harvest their tokens via a 302. A pushed address on a DIFFERENT
+origin never receives the token automatically (GPT audit P1):
+cross-origin migration needs explicit local confirmation first
+(--allow-migration, MUSE_HUB_ALLOW_MIGRATION=1, or
+"allow_hub_migration": true in the local config -- all local,
+never hub-pushed). Same-origin path changes still auto-apply.
 
   python3 poll-hub.py [--once] [--config PATH] [--token-file PATH]
+                      [--allow-migration]
 """
 import argparse
 import ipaddress
@@ -184,7 +190,20 @@ def _clean_poll_seconds(value, default=60):
     return value if 10 <= value <= 3600 else default
 
 
-def self_update(config, config_path, token):
+def _origin(hub):
+    u = urlparse(hub)
+    return f"{u.scheme}://{u.netloc}".lower()
+
+
+def _migration_allowed(config, allow_migration=False):
+    if allow_migration:
+        return True
+    if os.environ.get("MUSE_HUB_ALLOW_MIGRATION") == "1":
+        return True
+    return config.get("allow_hub_migration") is True
+
+
+def self_update(config, config_path, token, allow_migration=False):
     """Apply hub-pushed config; return (config, note)."""
     raw_hub = config.get("hub_url") or ""
     try:
@@ -217,6 +236,18 @@ def self_update(config, config_path, token):
     except ValueError as e:
         return config, (f"下发新地址校验未通过（{e}），未探活、"
                         f"未发送令牌，保持旧地址 {hub}")
+    # P1 (GPT audit): never send the existing token to a different
+    # origin on the old hub's say-so -- a compromised/impersonated
+    # old hub could harvest every poller's token by pushing its
+    # own address. Cross-origin migration requires explicit local
+    # confirmation; without it keep the old address untouched.
+    if _origin(new_hub) != _origin(hub) and not _migration_allowed(
+            config, allow_migration):
+        return config, (
+            f"下发新地址 {new_hub} 与当前 {hub} 跨 origin，"
+            "未经本地确认拒绝自动迁移、未发送令牌，保持旧地址；"
+            "确认迁移请加 --allow-migration 或在本地 config 设 "
+            "allow_hub_migration=true 后重启 poller")
     poll_seconds = _clean_poll_seconds(pushed.get("poll_seconds"))
     if new_hub == hub and poll_seconds == \
             config.get("poll_seconds"):
@@ -242,8 +273,9 @@ def self_update(config, config_path, token):
     return config, f"自更新完成：{hub} -> {new_hub}（配置 v{version}）"
 
 
-def poll_once(config, config_path, token):
-    config, note = self_update(config, config_path, token)
+def poll_once(config, config_path, token, allow_migration=False):
+    config, note = self_update(config, config_path, token,
+                               allow_migration)
     print(note, flush=True)
     hub = (config.get("hub_url") or "").rstrip("/")
     worker = config.get("worker") or ""
@@ -268,6 +300,9 @@ def main(argv=None):
     ap.add_argument("--token-file",
                     default=os.path.expanduser("~/.muse-hub/token"))
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--allow-migration", action="store_true",
+                    help="本地确认：允许下发配置把 poller 迁到"
+                         "跨 origin 新地址（令牌会发往新地址）")
     args = ap.parse_args(argv)
     config_path = os.path.expanduser(args.config)
     token_path = os.path.expanduser(args.token_file)
@@ -284,7 +319,8 @@ def main(argv=None):
         return 1
     config = read_json(config_path)
     while True:
-        config = poll_once(config, config_path, token)
+        config = poll_once(config, config_path, token,
+                           args.allow_migration)
         if args.once:
             return 0
         time.sleep(max(10, _clean_poll_seconds(

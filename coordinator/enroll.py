@@ -23,8 +23,8 @@ import sqlite3
 import threading
 import time
 
-from .identity import (valid_worker_name, floor_concurrency,
-                       DEFAULT_MAX_CONCURRENCY)
+from .identity import (valid_worker_name, is_reserved_worker,
+                       floor_concurrency, DEFAULT_MAX_CONCURRENCY)
 from .queue import normalize_lone_surrogates
 
 # Crockford base32: no I/L/O/U, so a code read aloud or copied by
@@ -38,7 +38,6 @@ CODE_LEN = 8
 CLAIM_CODE_LEN = 16
 DEFAULT_TTL_MINUTES = 30
 MAX_TTL_MINUTES = 1440
-RESERVED_WORKERS = {"owner", "all", "system"}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS enroll_codes(
@@ -107,7 +106,7 @@ def parse_enroll_params(body):
     if not isinstance(body, dict):
         raise ValueError("body must be a JSON object")
     worker = body.get("worker")
-    if not valid_worker_name(worker) or worker in RESERVED_WORKERS:
+    if not valid_worker_name(worker) or is_reserved_worker(worker):
         raise ValueError("worker must be a valid worker name "
                          "(letters/digits/._-, max 64 chars, not reserved)")
     ttl = body.get("ttl_minutes", DEFAULT_TTL_MINUTES)
@@ -378,7 +377,7 @@ class EnrollStore:
         reason for the audit trace only. A missing/wrong code is
         refused exactly like no window at all."""
         now = time.time() if now is None else now
-        if not valid_worker_name(worker) or worker in RESERVED_WORKERS:
+        if not valid_worker_name(worker) or is_reserved_worker(worker):
             return None, "invalid_worker"
         normalized = normalize_claim_code(claim_code)
         if normalized is None:
