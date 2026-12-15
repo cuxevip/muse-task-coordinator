@@ -64,11 +64,12 @@ function makeState(store) {
       }
     },
     list: async ({ prefix = "", startAfter = null,
-                   limit = null } = {}) => {
+                   limit = null, reverse = false } = {}) => {
       let entries = [...store.entries()]
         .filter(([k]) => k.startsWith(prefix) &&
           (startAfter == null || k > startAfter))
         .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      if (reverse) entries.reverse();
       if (limit != null) entries = entries.slice(0, limit);
       return new Map(entries
         .map(([k, v]) => [k, structuredClone(v)]));
@@ -7980,4 +7981,64 @@ test("v0.7.23 board: no auto-refresh, sidebar logo, stat filter, dispatch upload
   assert.ok(html.includes('data-filter=pending'));
   assert.ok(html.includes('id=task-file'));
   assert.ok(html.includes("/api/files?name="));
+});
+
+test("rows-read budget: warm instance does not re-list events/chat/notified", async () => {
+  // v0.7.37 regression: every request used to list all
+  // event:<seq> records (and inbox all chat: records), which
+  // burned the Workers Free 5M rows-read/day account quota
+  // and 1101'd the whole hub. After one cold load, repeated
+  // summary/inbox polls must not list those prefixes again,
+  // and new events/messages still show up via the cache.
+  const store = new Map();
+  const h = new CoordinatorHub(makeState(store),
+    { ALLOW_NO_AUTH: "1" });
+  const lists = [];
+  const origList = h.state.storage.list;
+  h.state.storage.list = async (opts) => {
+    lists.push(opts?.prefix || "");
+    return origList(opts);
+  };
+  await post(h, "/api/workers", { worker: "muse-2" });
+  await post(h, "/api/tasks", { title: "A", prompt: "p" });
+  await post(h, "/api/chat", { from: "muse-2", to: "all",
+    text: "hello" });
+  assert.equal((await get(h, "/api/summary")).status, 200);
+  assert.equal((await get(h,
+    "/api/chat/inbox?worker=muse-2")).status, 200);
+  lists.length = 0;
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await get(h, "/api/summary")).status, 200);
+    const inbox = await (await get(h,
+      "/api/chat/inbox?worker=muse-2")).json();
+    assert.equal(inbox.messages.at(-1).text, "hello");
+  }
+  assert.deepEqual(lists.filter(x =>
+    ["event:", "chat:", "thread:", "notified:",
+     "notification-recovery:"].includes(x)), []);
+  // Writes through the warm instance stay visible and event
+  // seqs stay unique/monotonic.
+  await post(h, "/api/chat", { from: "muse-2", to: "all",
+    text: "second" });
+  const inbox = await (await get(h,
+    "/api/chat/inbox?worker=muse-2")).json();
+  assert.equal(inbox.messages.at(-1).text, "second");
+  await post(h, "/api/tasks", { title: "B", prompt: "p" });
+  const evs = await (await get(h, "/api/events?limit=100")).json();
+  const seqs = evs.events.map(e => e.seq);
+  assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b));
+  assert.equal(new Set(seqs).size, seqs.length);
+});
+
+test("rows quota error answers structured 503, not a throw", async () => {
+  const store = new Map();
+  const h = new CoordinatorHub(makeState(store),
+    { ALLOW_NO_AUTH: "1" });
+  h.state.storage.get = async () => {
+    throw new Error(
+      "Exceeded allowed rows read in Durable Objects free tier.");
+  };
+  const res = await get(h, "/api/summary");
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).code, "do_rows_quota_exceeded");
 });
