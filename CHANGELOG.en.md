@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.27
+- Menu auto-collapses after a menu item is clicked (navigates, then hides to the logo+version rail); language switch moved to the top-right bar (M_Bot layout), one click toggles 中文/English, no language switch in the sidebar. Dispatch prompt accepts pasted images, uploaded to the hub on paste and attached on dispatch; logo moved up to stick to the top. Tests Worker 167/167, Python 285/285.
 ## v0.7.26
 - Board left menu can be hidden: the Hide menu button under the logo collapses/expands it; collapsed keeps a 60px rail with logo and version always visible and widens the content; state persists in localStorage across reloads, on phone and desktop. Tests Worker 167/167, Python 285/285 (1 Broken-pipe flake passes standalone).
 ## v0.7.25
