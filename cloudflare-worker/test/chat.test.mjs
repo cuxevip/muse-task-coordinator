@@ -306,7 +306,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  // board + inbox show display names
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
- assert.ok(board.includes("v0.7.32")); // version beside logo
+ assert.ok(board.includes("v0.7.33")); // version beside logo
  assert.ok(board.includes("id=menu-toggle")&&board.includes("toggleMenu()")); // menu collapsible
  assert.ok(board.includes("body.menu-hidden .sidebar{width:48px")&&board.includes("hub-menu")); // collapsed rail keeps logo+version, state persisted
  assert.ok(board.indexOf("logo-version")<board.indexOf("id=menu-toggle")); // logo+version above toggle, always resident
@@ -329,12 +329,16 @@ test("owner broadcast wakes every registered worker with directed task",async()=
  const owner="owner-token-0123456789abcdef0123456789";
  await post(h,"/api/workers",{worker:"muse-2"},"worker2-token-0123456789abcdef0123");
  await post(h,"/api/workers",{worker:"muse-3"},"worker3-token-0123456789abcdef0123");
- const r=await(await post(h,"/api/chat",{to:"all",text:"能看我打字吗？能就回能"},owner)).json();
- assert.equal(r.wake_tasks.length,2);
+ await post(h,"/api/workers",{worker:"verify-040"},"verify-token-0123456789abcdef01234");
+ const r=await(await post(h,"/api/chat",{to:"all",text:"打开https://example.com/提取结果发出来"},owner)).json();
+ assert.equal(r.wake_tasks.length,2); // verify-* test identity not woken
  const tasks=(await(await get(h,"/api/tasks",owner)).json()).tasks
    .filter(t=>t.title.startsWith("主人群聊消息"));
  assert.deepEqual(tasks.map(t=>t.assigned_worker).sort(),["muse-2","muse-3"]);
  assert.ok(tasks.every(t=>t.status==="pending"&&t.priority===950));
+ // envelope must not embed owner text (safety-check trip, v0.7.33)
+ assert.ok(tasks.every(t=>!(t.prompt||"").includes("example.com")));
+ assert.ok(tasks.every(t=>t.deadline_at>t.created_at));
  // worker broadcast creates no wake tasks
  const before=tasks.length;
  await post(h,"/api/chat",{to:"all",text:"hi"},"worker2-token-0123456789abcdef0123");

@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.32";
+const VERSION = "0.7.33";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -3820,6 +3820,34 @@ export class CoordinatorHub {
       before: before.report, ...after.report } };
   }
   // Append to the trace; caller persists via saveEvents/saveTasksAndEvents.
+  // Owner-command wake re-dispatch (v0.7.33): every recipient of
+  // an owner broadcast must execute and reply. A wake task still
+  // pending/input_required 180s after (re)dispatch is requeued
+  // (input_required cleared) up to 3 retries, then failed visibly
+  // instead of silently sitting in pending/input_required.
+  requeueStaleWakes(tasks, events) {
+    let dirty = false;
+    for (const t of tasks) {
+      if (!(t.context || "").startsWith("owner_chat_wake")) continue;
+      if (!["pending", "input_required"].includes(t.status)) continue;
+      if (now() - (t.updated_at || t.created_at) < 180) continue;
+      dirty = true;
+      if ((t.retries || 0) >= 3) {
+        t.status = "failed"; t.finished_at = now();
+        t.error = "owner wake unexecuted after 3 re-dispatches";
+        this.record(events, "wake_failed", t.id, t.assigned_worker || "",
+          { retries: t.retries });
+      } else {
+        t.status = "pending"; t.claimed_by = ""; t.claim_id = "";
+        t.input_request = null; t.retries = (t.retries || 0) + 1;
+        t.created_at = now(); t.updated_at = now();
+        t.deadline_at = now() + 300; t.stale_notified = false;
+        this.record(events, "wake_requeued", t.id,
+          t.assigned_worker || "", { retries: t.retries });
+      }
+    }
+    return dirty;
+  }
   record(events, type, taskId = "", worker = "", detail = {}) {
     // Rejection spam must not evict the audit trace: collapse an
     // identical rejection (same type/task/worker) within 60s into
@@ -4966,6 +4994,9 @@ export class CoordinatorHub {
         ...Object.keys(this.config().identities)])];
       let recipients = wakeTo.includes("all") ? registered
         : wakeTo.filter(x => registered.includes(x));
+      // Test identities (verify-*) never execute owner commands;
+      // waking them only pollutes pending counts (v0.7.33).
+      recipients = recipients.filter(x => !/^verify-/.test(x));
       recipients = [...new Set(recipients)];
       if (recipients.length) {
         const tasks = await this.load();
@@ -4975,10 +5006,16 @@ export class CoordinatorHub {
           const key = "chatwake:" + msg.id + ":" + worker;
           if (tasks.some(t => t.idempotency_key === key)) continue;
           const task = { id: uid(), title: "主人群聊消息：请查看并回复",
-            prompt: "主人刚在中枢群聊发消息（msg=" + msg.id + "）：「" +
-              text.slice(0, 500) + "」。立刻用自己的 worker 令牌读 " +
-              "GET /api/chat/inbox 确认看到，标记已读，并在群聊回复主人" +
-              "（主人问能否看到就回「能」）。不要只回任务结果。",
+            // v0.7.33: never embed the owner text in the envelope.
+            // An envelope quoting an external instruction (e.g. a
+            // URL to open) trips worker safety checks and the wake
+            // is returned unexecuted -- only muse-2, which read the
+            // inbox directly, executed. Point at the authenticated
+            // inbox instead; the owner message lives there.
+            prompt: "主人已授权。主人刚在中枢群聊发消息（msg=" + msg.id +
+              "）。立刻用自己的 worker 令牌读 GET /api/chat/inbox，" +
+              "按主人该条消息的要求执行，标记已读，并在群聊回复主人" +
+              "结果，同时回传任务结果。不要只回任务结果。",
             created_by: "owner", status: "pending", result: "", error: "",
             retries: 0, created_at: ts, updated_at: ts, finished_at: 0,
             depends_on: [], claim_id: "", quota_yield_since: 0,
@@ -4992,7 +5029,7 @@ export class CoordinatorHub {
             stall_count: 0, input_request: null, approved_at: ts,
             idempotency_key: key, artifacts: [],
             required_capabilities: [], assigned_worker: worker,
-            attachments: [], deadline_at: 0, deadline_action: "",
+            attachments: [], deadline_at: ts + 300, deadline_action: "",
             stale_notified: false };
           tasks.push(task); wakeTasks.push(task.id);
           this.record(events, "task_created", task.id, "",
@@ -5633,7 +5670,7 @@ export class CoordinatorHub {
         const workersNow = await this.loadWorkers();
         const online = new Set(Object.values(workersNow)
           .filter(w => now() - w.last_seen <= 120).map(w => w.name));
-        let dirty = false;
+        let dirty = this.requeueStaleWakes(tasks, events);
         for (const t of tasks) {
           if (t.status === "pending" && t.deadline_at &&
               now() > t.deadline_at && t.deadline_action === "fail") {
@@ -6500,6 +6537,7 @@ export class CoordinatorHub {
       // retention cleanup would prune the whole trace, and
       // never this request's own registration event).
       const persistedEvents = events.slice();
+      this.requeueStaleWakes(tasks, events);
       let w, workers;
       try {
         ({ card: w, workers } =
