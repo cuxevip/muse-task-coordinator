@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.52";
+const VERSION = "0.7.53";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -609,8 +609,8 @@ const BOARD_CSS =
 `border-radius:.375rem;padding:9px 12px;font-size:13px;margin:1.2rem 0 0}` +
 `.login-note{color:#e5e7eb;font-size:12.5px;line-height:1.7;margin:1.4rem 0 0;overflow-wrap:anywhere}` +
 `@media(max-width:480px){.login-card{padding:1.5rem}.login-title{font-size:1.35rem}}` +
-`.topbar{height:54px;gap:clamp(6px,1.5vw,12px);padding:0 clamp(10px,2vw,16px);z-index:50}body.has-topbar{padding-top:54px}.logo-mark{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,var(--accent),#7c3aed);font-size:18px}.logo-text{font-size:clamp(16px,2.5vw,19px);letter-spacing:.5px}.logo-version{font-size:clamp(10px,1.5vw,11px)}.icon-btn{width:34px;height:34px;min-width:34px;padding:0;border:1px solid var(--border);border-radius:12px;color:var(--text-muted);font-size:14px}.icon-btn:hover{color:var(--text)}.icon-btn svg{width:17px;height:17px}#lang-toggle,#theme-toggle{width:auto;padding:0 10px}.topbar form .icon-btn{width:auto;padding:0 14px;color:var(--text)}#menu-toggle{display:none}.sidebar{top:54px;width:210px;padding:14px 10px;background:var(--topbar-bg)}.sidebar a{padding:9px 12px;margin-bottom:4px;border-radius:12px;min-height:42px;font-size:14px;gap:10px}.sidebar a .nav-ico{width:17px;font-size:15px}.sidebar a.on{background:var(--accent-soft);color:var(--accent-soft-text)}.card{border-radius:18px}.card-title{padding-top:17px}.btn{border-radius:12px;min-height:38px}@media(min-width:901px){body.has-topbar{padding-left:210px}}@media(max-width:1200px) and (min-width:901px){.sidebar{width:190px}body.has-topbar{padding-left:190px}}@media(max-width:900px){.topbar{gap:8px;padding:0 10px}.topbar .logo-text{font-size:17px}#menu-toggle{display:inline-flex}body.has-topbar{padding-left:0}.sidebar{top:0;width:240px;max-width:80vw;height:100dvh;z-index:150;transform:translateX(-105%);transition:transform .25s ease;box-shadow:4px 0 16px rgba(0,0,0,.25);padding:14px 10px}body.menu-open .sidebar{transform:translateX(0)}.menu-mask{z-index:140;background:rgba(0,0,0,.45)}body.menu-open .menu-mask{display:block}body:not(.menu-open) .menu-mask{display:none}.card{border-radius:16px}.card-body{padding-left:14px;padding-right:14px}}@media(max-width:640px){.topbar{height:52px}body.has-topbar{padding-top:52px}}.side-lang{display:none}@media(max-width:640px){#lang-toggle{display:inline-flex;width:auto;padding:0 7px;font-size:12px}.side-lang{display:none}.logo-version{display:none}.topbar a.icon-btn[href*=github]{display:none}.topbar{gap:5px;padding:0 8px}.icon-btn{width:32px;height:32px;min-width:32px}#theme-toggle{width:32px;padding:0}.topbar form .icon-btn{padding:0 10px}.logo{gap:6px}.topbar .logo-text{font-size:15px}.logo-version{font-size:10px}}` +
-`body{background:linear-gradient(160deg,var(--bg),var(--accent-soft) 140%) fixed}.topbar{background:color-mix(in srgb,var(--topbar-bg) 82%,transparent);backdrop-filter:blur(14px);border-bottom:1px solid var(--border);box-shadow:0 6px 24px rgb(37 99 235/.10)}.sidebar{background:color-mix(in srgb,var(--topbar-bg) 88%,transparent);backdrop-filter:blur(14px)}.logo-mark{background:linear-gradient(135deg,#06b6d4,#2563eb 55%,#7c3aed);box-shadow:0 4px 14px rgb(37 99 235/.45);color:#fff}.logo-text{background:linear-gradient(90deg,var(--text),var(--accent));-webkit-background-clip:text;background-clip:text;color:transparent}.card{border:1px solid color-mix(in srgb,var(--accent) 16%,var(--border));box-shadow:0 8px 28px rgb(37 99 235/.08),var(--shadow)}.stat{background:linear-gradient(150deg,var(--surface),var(--accent-soft));border:1px solid color-mix(in srgb,var(--accent) 22%,var(--border));box-shadow:0 6px 18px rgb(37 99 235/.10);transition:transform .15s ease,box-shadow .15s ease}.stat:hover{transform:translateY(-2px);box-shadow:0 10px 24px rgb(37 99 235/.22)}.stat b{background:linear-gradient(90deg,#0891b2,#2563eb,#7c3aed);-webkit-background-clip:text;background-clip:text;color:transparent}.btn-primary{background:linear-gradient(135deg,#0891b2,#2563eb 60%,#7c3aed);border:0;color:#fff;box-shadow:0 6px 16px rgb(37 99 235/.35)}.btn-primary:hover{filter:brightness(1.08)}.sidebar a.on{background:linear-gradient(90deg,var(--accent-soft),transparent);box-shadow:inset 3px 0 0 var(--accent)}.chip.on{background:linear-gradient(135deg,#0891b2,#2563eb);color:#fff;border-color:transparent;box-shadow:0 4px 12px rgb(37 99 235/.35)}.wx-bubble{box-shadow:0 4px 14px rgb(15 23 42/.08)}.wx-row.me .wx-bubble{background:linear-gradient(135deg,#22c55e,#16a34a);color:#fff}input:focus,select:focus,textarea:focus{outline:2px solid color-mix(in srgb,var(--accent) 55%,transparent);outline-offset:1px}:root[data-theme=dark]{--bg:#070d1f;--surface:#0e1730;--surface-hover:#16224a;--surface-muted:#0a1226;--border:#1e2c52;--text:#e6efff;--text-muted:#8fa8d8;--accent:#38bdf8;--accent-soft:#0c2a4a;--accent-soft-text:#bae6fd;--topbar-bg:#0b1430;--input-bg:#0a1226}@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#070d1f;--surface:#0e1730;--surface-hover:#16224a;--surface-muted:#0a1226;--border:#1e2c52;--text:#e6efff;--text-muted:#8fa8d8;--accent:#38bdf8;--accent-soft:#0c2a4a;--accent-soft-text:#bae6fd;--topbar-bg:#0b1430;--input-bg:#0a1226}}.chat-attach-btn{flex:0 0 auto;padding:7px 12px;font-size:16px}#chat-file{display:none}.chat-input-row{align-items:center}.chat-input-row #chat-text{flex:1;min-width:0}.chat-pending{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}.chat-pending:empty{display:none}.chat-pending-item{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);background:var(--surface-muted);border-radius:999px;padding:3px 6px 3px 10px;font-size:12.5px;max-width:100%;overflow-wrap:anywhere}.chat-pending-img{width:28px;height:28px;object-fit:cover;border-radius:6px}.chat-pending-x{border:0;background:transparent;color:var(--text-muted);font-size:15px;line-height:1;padding:2px 5px;cursor:pointer}.wx-img{display:block;max-width:min(260px,100%);max-height:260px;border-radius:8px;margin:4px 0}`;
+`.topbar{height:54px;gap:clamp(6px,1.5vw,12px);padding:0 clamp(10px,2vw,16px);z-index:50}body.has-topbar{padding-top:54px}.logo-mark{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,var(--accent),#7c3aed);font-size:18px}.logo-text{font-size:clamp(16px,2.5vw,19px);letter-spacing:.5px}.logo-version{font-size:clamp(10px,1.5vw,11px)}.icon-btn{width:34px;height:34px;min-width:34px;padding:0;border:1px solid var(--border);border-radius:12px;color:var(--text-muted);font-size:14px}.icon-btn:hover{color:var(--text)}.icon-btn svg{width:17px;height:17px}#lang-toggle,#theme-toggle{width:auto;padding:0 10px}.topbar form .icon-btn{width:auto;padding:0 14px;color:var(--text)}#menu-toggle{display:none}.sidebar{top:54px;width:210px;padding:14px 10px;background:var(--topbar-bg)}.sidebar a{padding:9px 12px;margin-bottom:4px;border-radius:12px;min-height:42px;font-size:14px;gap:10px}.sidebar a .nav-ico{width:17px;font-size:15px}.sidebar a.on{background:var(--accent-soft);color:var(--accent-soft-text)}.card{border-radius:18px}.card-title{padding-top:17px}.btn{border-radius:12px;min-height:38px}@media(min-width:901px){body.has-topbar{padding-left:210px}}@media(max-width:1200px) and (min-width:901px){.sidebar{width:190px}body.has-topbar{padding-left:190px}}@media(max-width:900px){.topbar{gap:8px;padding:0 10px}.topbar .logo-text{font-size:17px}#menu-toggle{display:inline-flex}body.has-topbar{padding-left:0}.sidebar{top:0;width:240px;max-width:80vw;height:100dvh;z-index:150;transform:translateX(-105%);transition:transform .25s ease;box-shadow:4px 0 16px rgba(0,0,0,.25);padding:14px 10px}body.menu-open .sidebar{transform:translateX(0)}.menu-mask{z-index:140;background:rgba(0,0,0,.45)}body.menu-open .menu-mask{display:block}body:not(.menu-open) .menu-mask{display:none}.card{border-radius:16px}.card-body{padding-left:14px;padding-right:14px}}@media(max-width:640px){.topbar{height:52px}body.has-topbar{padding-top:52px}}.side-lang{display:none}@media(max-width:640px){#lang-toggle{display:inline-flex;width:auto;padding:0 7px;font-size:12px}.side-lang{display:none}.logo-version{display:inline-flex;flex:0 0 auto}.topbar a.icon-btn[href*=github]{display:none}.topbar{gap:5px;padding:0 8px}.icon-btn{width:32px;height:32px;min-width:32px}#theme-toggle{width:32px;padding:0}.topbar form .icon-btn{padding:0 10px}.logo{gap:6px}.topbar .logo-text{font-size:15px}.logo-version{font-size:10px}}` +
+`body{background:linear-gradient(160deg,var(--bg),var(--accent-soft) 140%) fixed}.topbar{background:color-mix(in srgb,var(--topbar-bg) 82%,transparent);backdrop-filter:blur(14px);border-bottom:1px solid var(--border);box-shadow:0 6px 24px rgb(37 99 235/.10)}.sidebar{background:color-mix(in srgb,var(--topbar-bg) 88%,transparent);backdrop-filter:blur(14px)}.logo-mark{background:linear-gradient(135deg,#06b6d4,#2563eb 55%,#7c3aed);box-shadow:0 4px 14px rgb(37 99 235/.45);color:#fff}.logo-text{background:linear-gradient(90deg,var(--text),var(--accent));-webkit-background-clip:text;background-clip:text;color:transparent}.card{border:1px solid color-mix(in srgb,var(--accent) 16%,var(--border));box-shadow:0 8px 28px rgb(37 99 235/.08),var(--shadow)}.stat{background:linear-gradient(150deg,var(--surface),var(--accent-soft));border:1px solid color-mix(in srgb,var(--accent) 22%,var(--border));box-shadow:0 6px 18px rgb(37 99 235/.10);transition:transform .15s ease,box-shadow .15s ease}.stat:hover{transform:translateY(-2px);box-shadow:0 10px 24px rgb(37 99 235/.22)}.stat b{background:linear-gradient(90deg,#0891b2,#2563eb,#7c3aed);-webkit-background-clip:text;background-clip:text;color:transparent}.btn-primary{background:linear-gradient(135deg,#0891b2,#2563eb 60%,#7c3aed);border:0;color:#fff;box-shadow:0 6px 16px rgb(37 99 235/.35)}.btn-primary:hover{filter:brightness(1.08)}.sidebar a.on{background:linear-gradient(90deg,var(--accent-soft),transparent);box-shadow:inset 3px 0 0 var(--accent)}.chip.on{background:linear-gradient(135deg,#0891b2,#2563eb);color:#fff;border-color:transparent;box-shadow:0 4px 12px rgb(37 99 235/.35)}.wx-bubble{box-shadow:0 4px 14px rgb(15 23 42/.08)}.wx-row.me .wx-bubble{background:linear-gradient(135deg,#22c55e,#16a34a);color:#fff}input:focus,select:focus,textarea:focus{outline:2px solid color-mix(in srgb,var(--accent) 55%,transparent);outline-offset:1px}:root[data-theme=dark]{--bg:#070d1f;--surface:#0e1730;--surface-hover:#16224a;--surface-muted:#0a1226;--border:#1e2c52;--text:#e6efff;--text-muted:#8fa8d8;--accent:#38bdf8;--accent-soft:#0c2a4a;--accent-soft-text:#bae6fd;--topbar-bg:#0b1430;--input-bg:#0a1226}@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#070d1f;--surface:#0e1730;--surface-hover:#16224a;--surface-muted:#0a1226;--border:#1e2c52;--text:#e6efff;--text-muted:#8fa8d8;--accent:#38bdf8;--accent-soft:#0c2a4a;--accent-soft-text:#bae6fd;--topbar-bg:#0b1430;--input-bg:#0a1226}}.chat-attach-btn{flex:0 0 auto;padding:7px 12px;font-size:16px}#chat-file{display:none}.chat-input-row{align-items:center}.chat-input-row #chat-text{flex:1;min-width:0}.chat-pending{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}.chat-pending:empty{display:none}.chat-pending-item{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);background:var(--surface-muted);border-radius:999px;padding:3px 6px 3px 10px;font-size:12.5px;max-width:100%;overflow-wrap:anywhere}.chat-pending-img{width:28px;height:28px;object-fit:cover;border-radius:6px}.chat-pending-x{border:0;background:transparent;color:var(--text-muted);font-size:15px;line-height:1;padding:2px 5px;cursor:pointer}.wx-img{display:block;max-width:min(260px,100%);max-height:260px;border-radius:8px;margin:4px 0}.wx-video{display:block;width:min(420px,100%);max-height:320px;border-radius:8px;margin:4px 0;background:#000}html,body{max-width:100%;overflow-x:hidden}html{-webkit-text-size-adjust:100%;text-size-adjust:100%}body{touch-action:pan-x pan-y}@media(max-width:640px){input,select,textarea{font-size:16px}.topbar{gap:4px;padding:0 6px}.topbar a.icon-btn[href*=github]{display:inline-flex}.topbar .icon-btn{width:28px;height:28px;min-width:28px}.logo{gap:4px}.logo-mark{width:26px;height:26px}.topbar .logo-text{font-size:14px}#lang-toggle{padding:0 5px;font-size:11px}.topbar form .icon-btn{width:auto;padding:0 7px}}`;
 const statusBadge = (st) => st === "done" ? "badge-green"
   : ["failed", "canceled"].includes(st) ? "badge-red"
   : ["input_required", "pending"].includes(st) ? "badge-amber"
@@ -761,7 +761,7 @@ function applyBasePath(text, pfx) {
   return text;
 }
 const loginPage = (err = "", pfx = "") => new Response(
-  `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">` +
+  `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">` +
   `<title>登录 · Muse Task Coordinator</title><style>${BOARD_CSS}</style>` +
   `<body class=login-page><form class=login-card method=post action=${pfx}/login>` +
   `<a class=login-deploy href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare 一键部署</a>` +
@@ -789,7 +789,7 @@ const loginPage = (err = "", pfx = "") => new Response(
 // anyone who finds the URL could claim it -- same trust window as
 // any first-run installer.
 const setupPage = (err = "", generated = "", pfx = "") => new Response(
-  `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">` +
+  `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">` +
   `<title>首次设置 · Muse Task Coordinator</title><style>${BOARD_CSS}</style>` +
   `<body class=login-page><form class=login-card method=post action=${pfx}/setup>` +
   `<a class=login-deploy href="${DEPLOY_URL}" target=_blank rel=noopener>☁️ Deploy to Cloudflare 一键部署</a>` +
@@ -6690,7 +6690,7 @@ export class CoordinatorHub {
     return json({ error: "public links disabled: files and images " +
       "only via the hub (authenticated download)" }, 403);
   }
-  async handleFileDownload(principal, url) {
+  async handleFileDownload(principal, url, req) {
     const id = url.pathname.slice("/api/files/".length);
     if (!/^[a-f0-9]{32}$/.test(id))
       return json({ error: "file not found" }, 404);
@@ -6727,11 +6727,45 @@ export class CoordinatorHub {
     const encodedName = encodeURIComponent(dlName)
       .replace(/['()*]/g, c =>
         "%" + c.charCodeAt(0).toString(16).toUpperCase());
-    return new Response(buf, { status: 200, headers: {
-      "content-type": meta.content_type || "application/octet-stream",
-      "content-disposition": 'attachment; filename="' + asciiName +
+    const ctype = meta.content_type || "application/octet-stream";
+    // Inline playback (v0.7.53): chat <video> asks ?inline=1;
+    // only media types may go inline, the rest stays attachment.
+    const inline = url.searchParams.get("inline") === "1" &&
+      /^(video|image)\//.test(ctype);
+    const headers = {
+      "content-type": ctype,
+      "content-disposition": (inline ? "inline" : "attachment") +
+        '; filename="' + asciiName +
         "\"; filename*=UTF-8''" + encodedName,
-      "x-sha256": meta.sha256, ...SEC_HEADERS } });
+      "accept-ranges": "bytes",
+      "x-sha256": meta.sha256, ...SEC_HEADERS };
+    // Single-range support so <video> can seek (Safari refuses
+    // media endpoints without it).
+    const rng = req ? (req.headers.get("range") || "") : "";
+    const m = rng ? /^bytes=(\d*)-(\d*)$/.exec(rng.trim()) : null;
+    if (rng && (!m || (!m[1] && !m[2]))) {
+      headers["content-range"] = "bytes */" + buf.length;
+      return new Response(JSON.stringify({ error: "bad range" }),
+        { status: 416, headers });
+    }
+    if (m) {
+      let start, end;
+      if (m[1]) { start = Number(m[1]);
+        end = m[2] ? Number(m[2]) : buf.length - 1; }
+      else { start = Math.max(0, buf.length - Number(m[2]));
+        end = buf.length - 1; }
+      if (start >= buf.length || end < start) {
+        headers["content-range"] = "bytes */" + buf.length;
+        return new Response(JSON.stringify({ error: "bad range" }),
+          { status: 416, headers });
+      }
+      end = Math.min(end, buf.length - 1);
+      headers["content-range"] =
+        `bytes ${start}-${end}/${buf.length}`;
+      return new Response(buf.slice(start, end + 1),
+        { status: 206, headers });
+    }
+    return new Response(buf, { status: 200, headers });
   }
   async handleFileDelete(principal, url) {
     const id = url.pathname.slice("/api/files/".length);
@@ -7022,7 +7056,7 @@ export class CoordinatorHub {
         SESSION_TTL_SEC + "; HttpOnly; Secure; SameSite=Strict";
       if (generated)  // show once, with copy, before entering board
         return new Response(
-          `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">` +
+          `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">` +
           `<title>令牌已生成</title><style>${BOARD_CSS}</style><body class=login-page><div class=login-card>` +
           `<h1 class=login-title>主人令牌已生成（只显示一次）</h1>` +
           `<p class=login-subtitle>复制保存到密码管理器，关掉这页就再也看不到了。</p>` +
@@ -7290,7 +7324,7 @@ export class CoordinatorHub {
         url.pathname.endsWith("/link"))
       return this.handleFileLink(principal, url);
     if (req.method === "GET" && url.pathname.startsWith("/api/files/"))
-      return this.handleFileDownload(principal, url);
+      return this.handleFileDownload(principal, url, req);
     if (req.method === "GET" && url.pathname === "/api/threads")
       return this.handleThreadList(principal, url);
     if (req.method === "GET" && url.pathname === "/api/skills")
@@ -7588,7 +7622,7 @@ export class CoordinatorHub {
       const when = ts => ts ? new Date(ts * 1000).toLocaleString("zh-CN",
         { timeZone: "Asia/Shanghai", hour12: false }) : "—";
       return new Response(`<!doctype html><meta charset=utf-8>` +
-        `<meta name=viewport content="width=device-width,initial-scale=1">` +
+        `<meta name=viewport content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">` +
         `<title>${esc(t.title)} · Muse 中枢</title><style>${BOARD_CSS}</style>` +
         `<body><main class=wrap><section class=card>` +
         `<h1 class=card-title>任务详情</h1><div class=card-body>` +
@@ -7699,9 +7733,14 @@ export class CoordinatorHub {
         const files = (m.files || []).map(f => {
           const isImg = /^image\//.test(f.content_type || "") ||
             /\.(png|jpe?g|gif|webp)$/i.test(f.name || "");
+          const isVid = /^video\//.test(f.content_type || "") ||
+            /\.(mp4|webm|mov|m4v|ogv)$/i.test(f.name || "");
           return (isImg
             ? `<a href="/api/files/${esc(f.id)}" target=_blank rel=noopener>` +
               `<img class=wx-img src="/api/files/${esc(f.id)}" alt="${esc(f.name)}"></a>`
+            : isVid
+            ? `<video class=wx-video controls preload=metadata playsinline ` +
+              `src="/api/files/${esc(f.id)}?inline=1"></video>`
             : "") +
             `<div class=file><a href="/api/files/${esc(f.id)}">${esc(f.name)}</a>` +
             ` (${f.size}B, sha256:${esc(String(f.sha256 || "").slice(0, 12))}…)</div>`;
@@ -7946,7 +7985,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
       const statChips = Object.entries(counts(tasks))
         .map(([k, v]) => `<a class=stat href="#${["done","failed","canceled"].includes(k) ? "results" : "tasks"}" data-filter=${k} title="点击看${STATUS_ZH[k] || k}详情"><b>${v}</b><span>${statusLabel(k)}</span></a>`).join("");
       return new Response(applyBasePath(`<!doctype html><meta charset=utf-8>` +
-        `<meta name=viewport content="width=device-width,initial-scale=1">` +
+        `<meta name=viewport content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">` +
         `<title>Muse Task Coordinator</title><style>${BOARD_CSS}</style>` +
         `<script>try{var t=localStorage.getItem("hub-theme");if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>` +
         `<body class=has-topbar><header class=topbar>` +
@@ -8039,12 +8078,12 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `function chatNearBottom(wx){return wx.scrollHeight-wx.scrollTop-wx.clientHeight<120;}` +
         `function chatScrollBottom(){const wx=document.getElementById("chat-wx");if(wx)wx.scrollTop=wx.scrollHeight;const tip=document.getElementById("chat-new-tip");if(tip)tip.style.display="none";}` +
         `function chatAvatarClass(n){let h=0;const s=String(n||"?");for(let i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))>>>0;return "av"+(h%6);}` +
-        `function chatBubble(m){const me=m.from==="owner";const from=m.from_display||m.from||"?";const dest=String(m.to||"").startsWith("thread:")?"群聊":(m.to_display||((m.recipients||[]).filter(r=>r!=="all").join("、"))||m.to||"");const files=(m.files||[]).map(f=>{const img=/^image\\//.test(f.content_type||"")||/\\.(png|jpe?g|gif|webp)$/i.test(f.name||"");return (img?'<a href="/api/files/'+escHtml(f.id)+'" target=_blank rel=noopener><img class=wx-img src="/api/files/'+escHtml(f.id)+'" alt="'+escHtml(f.name)+'"></a>':"")+'<div class=file><a href="/api/files/'+escHtml(f.id)+'">'+escHtml(f.name)+'</a> ('+escHtml(f.size)+'B, sha256:'+escHtml(String(f.sha256||"").slice(0,12))+'…)</div>';}).join("");const mention=escHtml(m.text||"").replace(/@(老大|老二|老三|老四|老五|muse-main|muse-[2-5])/g,"<b>@$1</b>");const av=escHtml(String(from).slice(-1).toUpperCase());return '<div class="wx-row'+(me?" me":"")+'" data-mid="'+escHtml(m.id)+'"><div class="wx-av '+chatAvatarClass(m.from)+'">'+av+'</div><div class=wx-main><div class=wx-name>'+escHtml(from)+' <span class=muted>→ '+escHtml(dest)+'</span></div><div class=wx-bubble>'+mention+files+'</div></div></div>';}` +
+        `function chatBubble(m){const me=m.from==="owner";const from=m.from_display||m.from||"?";const dest=String(m.to||"").startsWith("thread:")?"群聊":(m.to_display||((m.recipients||[]).filter(r=>r!=="all").join("、"))||m.to||"");const files=(m.files||[]).map(f=>{const img=/^image\\//.test(f.content_type||"")||/\\.(png|jpe?g|gif|webp)$/i.test(f.name||"");const vid=/^video\\//.test(f.content_type||"")||/\\.(mp4|webm|mov|m4v|ogv)$/i.test(f.name||"");return (img?'<a href="/api/files/'+escHtml(f.id)+'" target=_blank rel=noopener><img class=wx-img src="/api/files/'+escHtml(f.id)+'" alt="'+escHtml(f.name)+'"></a>':vid?'<video class=wx-video controls preload=metadata playsinline src="/api/files/'+escHtml(f.id)+'?inline=1"></video>':"")+'<div class=file><a href="/api/files/'+escHtml(f.id)+'">'+escHtml(f.name)+'</a> ('+escHtml(f.size)+'B, sha256:'+escHtml(String(f.sha256||"").slice(0,12))+'…)</div>';}).join("");const mention=escHtml(m.text||"").replace(/@(老大|老二|老三|老四|老五|muse-main|muse-[2-5])/g,"<b>@$1</b>");const av=escHtml(String(from).slice(-1).toUpperCase());return '<div class="wx-row'+(me?" me":"")+'" data-mid="'+escHtml(m.id)+'"><div class="wx-av '+chatAvatarClass(m.from)+'">'+av+'</div><div class=wx-main><div class=wx-name>'+escHtml(from)+' <span class=muted>→ '+escHtml(dest)+'</span></div><div class=wx-bubble>'+mention+files+'</div></div></div>';}` +
         `async function pollChat(){const wx=document.getElementById("chat-wx");if(!wx||chatPolling||document.hidden)return;chatPolling=true;try{const r=await fetch("/api/chat/messages?since="+encodeURIComponent(Math.max(0,chatLastTs-2)));if(!r.ok)return;const d=await r.json();const fresh=(d.messages||[]).filter(m=>m.id&&!chatSeen.has(m.id));if(fresh.length){const near=chatNearBottom(wx);const empty=document.getElementById("chat-empty");if(empty)empty.remove();fresh.forEach(m=>{chatSeen.add(m.id);if(m.from==="system"){const s=document.createElement("div");s.className="wx-sys";s.dataset.mid=m.id;s.textContent=m.text||"";wx.appendChild(s);}else{wx.insertAdjacentHTML("beforeend",chatBubble(m));}if((m.ts||0)>chatLastTs)chatLastTs=m.ts;});if(near)chatScrollBottom();else{const tip=document.getElementById("chat-new-tip");if(tip)tip.style.display="";}}}catch(e){}finally{chatPolling=false;}}` +
         `chatInit();setInterval(pollChat,5000);document.addEventListener("visibilitychange",()=>{if(!document.hidden)pollChat();});` +
         `</script></body>`, forwardedPrefix(req)),
         { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
-          "content-security-policy": "default-src 'none'; object-src 'none'; img-src 'self' blob: https://deploy.workers.cloudflare.com; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
+          "content-security-policy": "default-src 'none'; object-src 'none'; img-src 'self' blob: https://deploy.workers.cloudflare.com; media-src 'self' blob:; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
     }
     if (req.method !== "POST") return json({ error: "not found" }, 404);
     if (url.pathname === "/api/workers/priority")

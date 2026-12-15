@@ -307,6 +307,15 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
  assert.ok(/logo-version>v\d+\.\d+\.\d+</.test(board)); // version beside logo
+ assert.ok(board.includes("logo-version>v0.7.53<")); // v0.7.53 topbar version
+ assert.ok(!board.includes(".logo-version{display:none}")); // visible on mobile
+ assert.ok(board.includes(".logo-version{display:inline-flex"));
+ assert.ok(board.includes("maximum-scale=1,user-scalable=no")); // zoom locked
+ assert.ok(board.includes("html,body{max-width:100%;overflow-x:hidden}"));
+ assert.ok(board.includes("-webkit-text-size-adjust:100%"));
+ assert.ok(board.includes("touch-action:pan-x pan-y"));
+ assert.ok(board.includes(
+   ".topbar a.icon-btn[href*=github]{display:inline-flex}"));
  assert.ok(board.indexOf("id=menu-toggle")<board.indexOf("class=logo-mark")); // M_Bot topbar: hamburger, logo, name, version (v0.7.43)
  assert.ok(board.indexOf("class=deploy-btn")>board.indexOf("<aside class=sidebar>")); // deploy button at sidebar foot
  assert.ok(board.includes("deploy.workers.cloudflare.com/?url="));

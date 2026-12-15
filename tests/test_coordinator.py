@@ -100,6 +100,20 @@ class TestCollaboration(unittest.TestCase):
             self.assertIn(needle, board)
         self.assertLess(board.index("id=menu-toggle"),
                         board.index("class=logo-mark"))
+        # v0.7.53: topbar version stays visible on mobile too
+        self.assertIn("logo-version>v0.7.53<", board)
+        self.assertNotIn(".logo-version{display:none}", board)
+        self.assertIn(".logo-version{display:inline-flex", board)
+        # v0.7.53: zoom locked, layout still adaptive, no x-overflow
+        self.assertIn("maximum-scale=1,user-scalable=no", board)
+        self.assertIn("html,body{max-width:100%;overflow-x:hidden}",
+                      board)
+        self.assertIn("-webkit-text-size-adjust:100%", board)
+        self.assertIn("touch-action:pan-x pan-y", board)
+        # GitHub icon restored on mobile topbar
+        self.assertIn(
+            ".topbar a.icon-btn[href*=github]{display:inline-flex}",
+            board)
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *a, **k): return None
         opener = urllib.request.build_opener(NoRedirect)
