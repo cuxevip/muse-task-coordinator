@@ -101,13 +101,13 @@ test("board login box + cookie session + chat view",async()=>{
  const html=await board.text();
  assert.match(html,/群聊/); assert.match(html,/hello &lt;b&gt;board&lt;\/b&gt;/);
  assert.ok(html.includes("/api/files/"+f.id));
- assert.match(html,/muse-2<\/span><\/td><td><span class=tally>1\/20/);
+ assert.match(html,/老二<\/span><\/td><td><span class=tally>1\/20/);
  assert.match(html,/class=topbar/); assert.match(html,/logo-mark/);
  assert.match(html,/prefers-color-scheme:dark/); assert.match(html,/table class=data/);
  assert.match(html,/action=\/logout/);
  // compose: send-message + dispatch forms with worker recipients
  assert.match(html,/发消息/); assert.match(html,/派活指挥/);
- assert.ok(html.includes('<option value="muse-2">muse-2</option>'));
+ assert.ok(html.includes('<option value="muse-2">老二（muse-2）</option>'));
  assert.ok(html.includes('id=msg-text')); assert.ok(html.includes('id=task-prompt'));
  // cookie download + inbox work; tampered cookie does not
  assert.equal((await h.fetch(new Request("https://x/api/files/"+f.id,{headers:{cookie:session}}))).status,200);
@@ -280,4 +280,38 @@ test("v0.7.24 unlimited members + late joiner closed loop",async()=>{
  // join is idempotent, unknown thread 404
  assert.equal((await post(h,"/api/threads/join",{thread_id:th.thread.id},toks["muse-50"].token)).status,200);
  assert.equal((await post(h,"/api/threads/join",{thread_id:"0".repeat(32)},toks["muse-50"].token)).status,404);
+});
+test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
+ const names=["alice","bob","carol","muse-2"];
+ const toks={};for(const n of names)toks[n]={token:n+"-token-0123456789abcdef0123456"};
+ const h=new CoordinatorHub(makeState(new Map()),
+  {...env,COORDINATOR_WORKER_TOKENS:JSON.stringify(toks)});
+ const reg=async(n,body={})=>{const r=await post(h,"/api/workers",{worker:n,...body},toks[n].token);
+  return {status:r.status,body:await r.json()};};
+ let r=await reg("alice");assert.equal(r.body.seq,1);
+ assert.equal(r.body.display_name,"muse01");assert.equal(r.body.default_name,"muse01");
+ r=await reg("bob",{display_name:"阿强"});assert.equal(r.body.seq,2);
+ assert.equal(r.body.display_name,"阿强");assert.equal(r.body.custom_name,"阿强");
+ r=await reg("muse-2");assert.equal(r.body.display_name,"老二"); // legacy compat
+ // rename later, unique + reserved museNN + impersonation
+ r=await post(h,"/api/workers/rename",{worker:"alice",display_name:"小红"},toks.alice.token)
+   .then(async x=>({status:x.status,body:await x.json()}));
+ assert.equal(r.body.display_name,"小红");
+ assert.equal((await post(h,"/api/workers/rename",{worker:"carol",display_name:"阿强"},toks.carol.token)).status,409);
+ assert.equal((await post(h,"/api/workers/rename",{worker:"carol",display_name:"muse01"},toks.carol.token)).status,409);
+ assert.equal((await post(h,"/api/workers/rename",{worker:"bob",display_name:"x"},toks.alice.token)).status,403);
+ // clear custom -> back to museNN; seq stable on re-register
+ r=await reg("bob",{display_name:""});assert.equal(r.body.display_name,"muse02");
+ r=await reg("alice");assert.equal(r.body.seq,1);assert.equal(r.body.display_name,"小红");
+ // board + inbox show display names
+ const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
+ assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
+ assert.ok(board.includes("v0.7.25")); // version beside logo
+ assert.ok(!board.includes("☰")&&!board.includes("translateX(-100%)")); // no hamburger-hidden menu
+ assert.ok(board.includes("position:sticky")&&board.includes("a.stat.on")); // stats persistent + highlight
+ const th=await(await post(h,"/api/threads",{title:"g",participants:["all"]},toks.alice.token)).json();
+ await post(h,"/api/chat",{thread_id:th.thread.id,text:"hi"},toks.alice.token);
+ const inbox=await(await get(h,"/api/chat/inbox",toks.bob.token)).json();
+ assert.equal(inbox.messages.at(-1).from_display,"小红");
+ assert.equal(inbox.display_names.alice,"小红");
 });

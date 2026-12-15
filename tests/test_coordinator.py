@@ -10162,3 +10162,23 @@ class V0723NoBarkInputTest(unittest.TestCase):
         self.assertEqual(got.assigned_worker, "muse-5")
         self.assertIsNone(q.claim_next("muse-3"))
         self.assertIsNotNone(q.claim_next("muse-5"))
+
+
+class V0725MemberSeqNamesTest(unittest.TestCase):
+    def test_seq_custom_rename_unique_legacy(self):
+        from coordinator.queue import TaskQueue
+        q = TaskQueue()
+        a = q.register_worker("alice")
+        self.assertEqual((a["seq"], a["display_name"]), (1, "muse01"))
+        b = q.register_worker("bob", display_name="阿强")
+        self.assertEqual((b["seq"], b["display_name"]), (2, "阿强"))
+        legacy = q.register_worker("muse-2")
+        self.assertEqual(legacy["display_name"], "老二")
+        a = q.register_worker("alice", display_name="小红")
+        self.assertEqual((a["seq"], a["display_name"]), (1, "小红"))
+        with self.assertRaises(ValueError):
+            q.register_worker("carol", display_name="阿强")
+        with self.assertRaises(ValueError):
+            q.register_worker("carol", display_name="muse01")
+        b = q.register_worker("bob", display_name="")
+        self.assertEqual(b["display_name"], "muse02")

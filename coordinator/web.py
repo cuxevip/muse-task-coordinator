@@ -650,7 +650,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 self._send(200, normalize_lone_surrogates(
                     f"""<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5>
 <title>Muse Task Coordinator</title><h1>任务看板 {queue.counts()}</h1>
-<p>协作者: {html.escape(", ".join(w["name"]+("●" if w["online"] else "○")+"["+",".join(w.get("capabilities") or [])+"]" for w in queue.workers()) or "无")}
+<p>协作者: {html.escape(", ".join(w.get("display_name", w["name"])+("●" if w["online"] else "○")+"["+",".join(w.get("capabilities") or [])+"]" for w in queue.workers()) or "无")}
 <button onclick="exportMarkdown()">导出汇总报告</button></p>
 <script>
 async function exportMarkdown() {{
@@ -697,7 +697,7 @@ async function exportMarkdown() {{
             try: body = self._json()
             except Exception: return self._send(400, '{"error":"bad json"}')
             if not isinstance(body, dict): body = {"value": body}
-            if path in ("/api/workers", "/api/claim", "/api/message"):
+            if path in ("/api/workers", "/api/workers/rename", "/api/claim", "/api/message"):
                 err = self._identity_gate(principal, body)
                 if err: return self._send(403, dumps_js_json({"error": err}))
             # Idempotency-key type check before body scan, reap,
@@ -741,11 +741,11 @@ async function exportMarkdown() {{
                             "/api/maintenance/retry-notifications",
                             "/api/maintenance/confirm-notifications"):
                 queue.reap_stale(heartbeat_timeout)
-            if path == "/api/workers":
+            if path in ("/api/workers", "/api/workers/rename"):
                 rejection = secret_rejection(
                     {k: body.get(k) for k in
                      ("capabilities", "caps", "tools", "meta", "metadata",
-                      "model_tier", "cost_level")}, "worker card")
+                      "display_name", "model_tier", "cost_level")}, "worker card")
                 if rejection:
                     return self._send(422, json.dumps({"error": rejection}))
                 try:
@@ -764,9 +764,12 @@ async function exportMarkdown() {{
                             identities[principal[1]].get(
                                 "capabilities") is not None),
                         owner_set_concurrency=
-                            principal[0] == "owner")
+                            principal[0] == "owner",
+                        display_name=body.get("display_name"))
                 except (ValueError, TypeError) as e:
-                    return self._send(400, dumps_js_json({"error": str(e)}))
+                    code = 409 if "already taken" in str(e) or \
+                        "reserved for its member" in str(e) else 400
+                    return self._send(code, dumps_js_json({"error": str(e)}))
                 persist(); self._send(201, dumps_js_json(w, ensure_ascii=False))
             elif path == "/api/tasks":
                 if not self._owner_authorized(principal):

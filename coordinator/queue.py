@@ -23,12 +23,48 @@ MAX_MAX_CONCURRENCY = 32
 
 def floor_concurrency(value):
     return max(MIN_MAX_CONCURRENCY, min(MAX_MAX_CONCURRENCY, value))
+
+# Member naming (owner rule v0.7.25, Worker parity): join order
+# muse01, muse02, ... unless a custom display name is set (at join
+# or renamed later). Internal names never change; legacy five keep
+# 老大..老五 as default display.
+LEGACY_DISPLAY = {"muse-main": "老大", "muse-2": "老二",
+                  "muse-3": "老三", "muse-4": "老四", "muse-5": "老五"}
+RESERVED_DISPLAY = {"owner", "all", "system", "主人", "系统",
+                    *LEGACY_DISPLAY.values()}
+_DISPLAY_NAME_RE = None  # compiled after re import below
+
+def seq_name(seq):
+    return "muse" + str(seq).zfill(2)
+
+def effective_display(w):
+    if w.get("display_name"):
+        return w["display_name"]
+    if w.get("name") in LEGACY_DISPLAY:
+        return LEGACY_DISPLAY[w["name"]]
+    seq = w.get("seq")
+    if type(seq) is int and seq > 0:
+        return seq_name(seq)
+    return str(w.get("name") or "?")
 # ===== 配置区结束 =====
 import copy, ipaddress, json, math, re, threading, time, uuid, weakref
 from urllib.parse import urlparse
 from .identity import valid_worker_name
 from dataclasses import dataclass, field
 from enum import Enum
+_DISPLAY_NAME_RE = re.compile(r"[^\W_][\w ._-]{0,31}\Z", re.UNICODE)
+
+def validate_display_name(value):
+    if not isinstance(value, str):
+        raise ValueError("display_name must be text <= 32 chars")
+    text = normalize_lone_surrogates(value).strip()
+    if text == "":
+        return ""  # empty clears back to museNN / legacy
+    if len(text) > 32 or not _DISPLAY_NAME_RE.match(text) \
+            or text.lower() in RESERVED_DISPLAY:
+        raise ValueError("display_name must be 1-32 letters/digits/"
+                         "space/._- and not reserved")
+    return text
 
 class TaskStatus(Enum):
     PENDING="pending"; RUNNING="running"; DONE="done"; FAILED="failed"
@@ -3792,7 +3828,7 @@ class TaskQueue:
                         weekly_free_quota_percent=None,
                         weekly_free_quota_resets_at=None,
                         capabilities_trusted=False, email=None,
-                        owner_set_concurrency=False):
+                        owner_set_concurrency=False, display_name=None):
         """Register/refresh a worker capability card.
 
         Card fields left as None keep their registered values; defaults are
@@ -3869,12 +3905,21 @@ class TaskQueue:
         norm_tools = normalize_capabilities(tools) \
             if tools is not None else None
         clean_email = normalize_email(email) if email is not None else None
+        clean_display = validate_display_name(display_name) \
+            if display_name is not None else None
         now=time.time()
         with self._lock:
             is_new=name not in self._workers
             if is_new and len(self._workers) >= MAX_WORKERS:
                 raise ValueError("worker quota exceeded")
+            self._ensure_member_seq_locked()
+            if clean_display:
+                self._assert_display_unique_locked(name, clean_display)
             w=self._workers.get(name, {"name":name,"registered_at":now,"tasks_done":0,"tasks_failed":0})
+            if type(w.get("seq")) is not int or w["seq"] <= 0:
+                w["seq"] = max([0] + [x["seq"] for x in
+                    self._workers.values()
+                    if type(x.get("seq")) is int]) + 1
             if norm_caps is not None: w["capabilities"]=norm_caps
             if norm_tools is not None: w["tools"]=norm_tools
             w.update(coerced_card)
@@ -3883,6 +3928,9 @@ class TaskQueue:
                 if owner_set_concurrency:
                     w["max_concurrency_owner"]=w["max_concurrency"]
             if clean_email is not None: w["email"]=clean_email
+            if clean_display is not None:
+                if clean_display: w["display_name"]=clean_display
+                else: w.pop("display_name", None)
             self._apply_quota_report_locked(
                 w, weekly_free_quota_percent,
                 weekly_free_quota_resets_at, now)
@@ -3895,8 +3943,37 @@ class TaskQueue:
             self._workers[name]=w; self._workers_revision+=1
             out=self._worker_dict_locked(w, now)
             if is_new: self.record_event("worker_registered", worker=name,
-                                         detail={"capabilities":norm_caps or []})
+                detail={"capabilities":norm_caps or [], "seq":w["seq"],
+                        "display_name":effective_display(w)})
             return out
+    def _ensure_member_seq_locked(self):
+        nxt = max([0] + [x["seq"] for x in self._workers.values()
+                         if type(x.get("seq")) is int and x["seq"] > 0])
+        missing = [x for x in self._workers.values()
+                   if type(x.get("seq")) is not int or x["seq"] <= 0]
+        missing.sort(key=lambda x: (x.get("registered_at") or 0,
+                                    str(x.get("name"))))
+        for x in missing:
+            nxt += 1; x["seq"] = nxt
+    def _assert_display_unique_locked(self, self_name, display):
+        want = display.lower()
+        self._ensure_member_seq_locked()
+        me = self._workers.get(self_name)
+        if re.fullmatch(r"muse\d+", want) and not (
+                me and type(me.get("seq")) is int
+                and seq_name(me["seq"]) == want):
+            raise ValueError("display_name " + display +
+                " is a join-order name reserved for its member")
+        for x in self._workers.values():
+            if x.get("name") == self_name:
+                continue
+            taken = [x.get("name"), x.get("display_name"),
+                     effective_display(x),
+                     LEGACY_DISPLAY.get(x.get("name")),
+                     seq_name(x["seq"]) if type(x.get("seq")) is int
+                     else ""]
+            if any(t and str(t).lower() == want for t in taken):
+                raise ValueError("display_name already taken: " + display)
     def _worker_dict_locked(self, w, now=None, active_counts=None):
         now=now or time.time()
         out=dict(w)
@@ -3917,6 +3994,11 @@ class TaskQueue:
         # (snapshot/workers), not one scan per card.
         if active_counts is None:
             active_counts=self._active_counts_locked()
+        seq = w.get("seq")
+        out["seq"] = seq if type(seq) is int and seq > 0 else None
+        out["default_name"] = seq_name(seq) if out["seq"] else w["name"]
+        out["custom_name"] = w.get("display_name") or ""
+        out["display_name"] = effective_display(w)
         out["active_count"]=active_counts.get(w["name"], 0)
         out["online"]=now-w.get("last_seen",0)<=WORKER_ONLINE_SEC
         return out
@@ -3951,6 +4033,10 @@ class TaskQueue:
                    "weekly_free_quota_resets_at":None,
                    "quota_reported_at":None,
                    "tasks_done":0,"tasks_failed":0}
+                self._ensure_member_seq_locked()
+                w["seq"] = max([0] + [x["seq"] for x in
+                    self._workers.values()
+                    if type(x.get("seq")) is int]) + 1
                 self._workers[name]=w
             w["last_seen"]=time.time()
             self._workers_revision+=1
@@ -3962,6 +4048,7 @@ class TaskQueue:
         work to whoever still has free quota."""
         now=time.time()
         with self._lock:
+            self._ensure_member_seq_locked()
             out=[]
             counts=self._active_counts_locked()
             for w in self._workers.values():
