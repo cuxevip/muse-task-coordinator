@@ -921,7 +921,6 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                                 + ":" + worker,
                             context="owner_chat_wake msg=" + msg["id"],
                             expected_output="群聊回复",
-                            acceptance="已读主人消息并在群聊回复",
                             deadline_seconds=300)
                         wake.append(t.id)
                     except Exception:

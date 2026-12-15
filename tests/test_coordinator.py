@@ -91,7 +91,7 @@ class TestCollaboration(unittest.TestCase):
         with urllib.request.urlopen(base + "/") as r:
             board = r.read().decode()
         self.assertIn("任务看板", board)
-        # M_Bot shell (v0.7.42): topbar hamburger/logo/version,
+        # M_Bot shell (v0.7.43): topbar hamburger/logo/version,
         # drawer sidebar + mask, dark toggle, github/settings/logout
         for needle in ("id=menu-toggle", "logo-mark", "logo-version",
                        "class=sidebar", "menu-mask", "id=theme-toggle",
