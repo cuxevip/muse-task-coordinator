@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.44
+- VPS Python board fully aligned with the Worker board: identical stylesheet (byte-for-byte, test-guarded), top bar + 240px drawer, seven menu pages (tasks/results/group chat/dispatch/event trace/concurrency/stress tally), Chinese stat chips (no raw dicts), task table management (search/batch/cancel/retry/reassign/approve), expandable results, WeChat-style chat bubbles with all/multi/single send bar, dispatch + message compose, concurrency/rename settings, stress tally, event trace table, and a `/task/<id>` detail page. 390px light/dark/drawer renders match the Worker board. Both boards gain a tech-glow look: gradient backdrop, glass top bar/drawer, neon-glow cards and stat chips, gradient primary buttons, deep-space dark theme.
 ## v0.7.43
 - Python chat wake tasks no longer carry an acceptance gate: worker results are not refused 422 for a missing `acceptance_passed=true`; replying in chat completes the wake.
 ## v0.7.42

@@ -1142,91 +1142,57 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 except ValueError:
                     return self._send(400, '{"error":"bad query"}')
                 self._send(200, dumps_js_json({"events": evs}, ensure_ascii=False))
+            elif path.startswith("/task/"):
+                from .board import (esc as _esc, status_badge,
+                                    status_label)
+                from .board_css import BOARD_CSS as _CSS
+                _t = queue.get(path[len("/task/"):])
+                if _t is None:
+                    self._send(404, "{}", "application/json")
+                else:
+                    _d = _task_dict(_t)
+                    _evs = "".join(
+                        f"<tr><td>#{e['seq']}</td><td>{_esc(e.get('type'))}"
+                        f"</td><td>{_esc(e.get('worker') or '—')}</td>"
+                        f"<td class=muted>{_esc(str(e.get('detail') or '')[:200])}"
+                        f"</td></tr>"
+                        for e in queue.events(task_id=_t.id, limit=100))
+                    self._send(200, normalize_lone_surrogates(
+                        f"<!doctype html><meta charset=utf-8>"
+                        f"<meta name=viewport content='width=device-width,"
+                        f"initial-scale=1'><title>{_esc(_d['title'])}</title>"
+                        f"<style>{_CSS}</style><body><main class=wrap>"
+                        f"<p><a href='/#tasks'>← 任务看板</a></p>"
+                        f"<section class=card><h1 class=card-title>"
+                        f"{_esc(_d['title'])}</h1><div class=card-body>"
+                        f"<p>状态 <span class='badge "
+                        f"{status_badge(_d['status'])}'>"
+                        f"{status_label(_d['status'])}</span> "
+                        f"执行者 {_esc(_d.get('claimed_by') or '—')}</p>"
+                        f"<h3>任务内容</h3><pre>{_esc(_d.get('prompt') or '')}</pre>"
+                        f"<h3>结果/产物</h3><pre>"
+                        f"{_esc(_d.get('result') or _d.get('error') or '')}</pre>"
+                        f"<h3>事件链</h3><div class=table-wrap><table class=data>"
+                        f"<thead><tr><th>#<th>事件<th>执行者<th>详情</thead>"
+                        f"<tbody>{_evs}</tbody></table></div>"
+                        f"</div></section></main></body>"),
+                        "text/html; charset=utf-8")
             elif path == "/":
-                def art(t):
-                    return " ".join(
-                        f'<a href="{html.escape(a["url"], quote=True)}">{html.escape(a["name"])}</a>'
-                        if a.get("url", "").startswith(("http://", "https://"))
-                        else html.escape(a["name"])
-                        for a in getattr(t, "artifacts", []) or [])
-                def result_text(t):
-                    value = t.result or t.error or ""
-                    if not isinstance(value, str):
-                        value = dumps_js_json(
-                            sanitize_text_value(value),
-                            ensure_ascii=False)
-                    return value[:120]
-                rows = "".join(f"<tr><td>{html.escape(t.title)}</td><td>{t.status.value}</td>"
-                               f"<td>{html.escape(t.claimed_by)}</td>"
-                               f"<td>{html.escape(result_text(t))} {art(t)}</td></tr>"
-                               for t in queue.all() if t.status.value not in ("done","failed","canceled"))
-                evs = "\n".join(f"#{e['seq']} {e['type']} task={e['task_id']} worker={e['worker']}"
-                                for e in queue.events(limit=30))
-                workers_line = html.escape(", ".join(
-                    w.get("display_name", w["name"])
-                    + ("●" if w["online"] else "○")
-                    + "[" + ",".join(w.get("capabilities") or []) + "]"
-                    for w in queue.workers()) or "无")
-                self._send(200, normalize_lone_surrogates(
-                    f"""<!doctype html><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1">
-<title>Muse Task Coordinator</title><style>{BOARD_CSS}</style>
-<script>try{{var t=localStorage.getItem("hub-theme");if(t)document.documentElement.dataset.theme=t;}}catch(e){{}}</script>
-<body class=has-topbar><header class=topbar>
-<button id=menu-toggle class=icon-btn onclick="toggleMenu()" aria-expanded=true title="菜单 / Menu">☰</button>
-<div class=logo><span class=logo-mark>M</span><span class=logo-text data-zh="Muse 中枢" data-en="Muse Hub">Muse 中枢</span><span class=logo-version>v{__version__}</span></div>
-<div class=topbar-spacer></div>
-<button id=lang-toggle class=icon-btn onclick="toggleLang()" title="切换语言 / Switch language">English</button>
-<button id=theme-toggle class=icon-btn onclick="toggleTheme()" title="深色模式 / Dark mode">🌙</button>
-<a class=icon-btn href="https://github.com/jimu2000/muse-task-coordinator" target=_blank rel=noopener title="GitHub"><svg viewBox="0 0 16 16" aria-hidden=true><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg></a>
-<a class=icon-btn href="#summary" title="设置 / Settings">⚙️</a>
-<form method=post action=/logout><button class=icon-btn><span data-zh="退出" data-en="Log out">退出</span></button></form></header>
-<div class=menu-mask onclick="closeMenu()"></div>
-<aside class=sidebar>
-<a href="#tasks" data-page=tasks><span class=nav-ico>📋</span><span class=nav-label data-zh="任务" data-en="Tasks">任务</span></a>
-<a href="#events" data-page=events><span class=nav-ico>🧾</span><span class=nav-label data-zh="事件 Trace" data-en="Event trace">事件 Trace</span></a>
-<a href="#summary" data-page=summary><span class=nav-ico>⚙️</span><span class=nav-label data-zh="汇总/设置" data-en="Summary">汇总/设置</span></a>
-<div class=spacer></div>
-<button id=lang-toggle-side class="btn side-lang" onclick="toggleLang()">English</button>
-<button class="btn side-export" onclick="exportMarkdown()"><span data-zh="导出汇总报告" data-en="Export report">导出汇总报告</span></button>
-</aside>
-<main class=wrap>
-<section class=card id=tasks><h1 class=card-title><span data-zh="任务看板" data-en="Tasks">任务看板</span> {queue.counts()}</h1>
-<div class=card-body><p class=muted><span data-zh="协作者" data-en="Workers">协作者</span>: {workers_line}</p>
-<div class=table-wrap><table class=data><thead><tr><th>任务<th>状态<th>执行者<th>结果/产物</thead><tbody>{rows}</tbody></table></div></div></section>
-<section class=card id=events><h2 class=card-title><span data-zh="事件 Trace" data-en="Event trace">事件 Trace</span></h2>
-<div class=card-body><pre>{html.escape(evs)}</pre></div></section>
-<section class=card><h2 class=card-title><span data-zh="汇总报告" data-en="Summary">汇总报告</span></h2>
-<div class=card-body><pre id="summary">{html.escape(summarize(queue))}</pre></div></section>
-</main>
-<script>
-async function exportMarkdown() {{
-  let md = document.getElementById("summary").textContent;
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([md], {{type: "text/markdown;charset=utf-8"}}));
-  a.download = "muse-summary-report.md"; a.click();
-}}
-function applyLang(l){{document.querySelectorAll("[data-zh]").forEach(e=>{{e.textContent=l==="en"?e.dataset.en:e.dataset.zh;}});
-document.querySelectorAll("#lang-toggle,#lang-toggle-side").forEach(b=>b.textContent=l==="en"?"中文":"English");try{{localStorage.setItem("hub-lang",l);}}catch(e){{}}}}
-function toggleLang(){{let cur="zh";try{{cur=localStorage.getItem("hub-lang")||"zh";}}catch(e){{}}applyLang(cur==="en"?"zh":"en");}}
-try{{applyLang(localStorage.getItem("hub-lang")||"zh");}}catch(e){{}}
-function syncMenu(){{const h=document.body.classList.contains("menu-open");
-const b=document.getElementById("menu-toggle");if(b)b.setAttribute("aria-expanded",h?"true":"false");}}
-function toggleMenu(){{document.body.classList.toggle("menu-open");syncMenu();}}
-function closeMenu(){{document.body.classList.remove("menu-open");syncMenu();}}
-syncMenu();
-function syncTheme(){{const d=document.documentElement.dataset.theme;
-const dark=d?d==="dark":matchMedia("(prefers-color-scheme: dark)").matches;
-const b=document.getElementById("theme-toggle");if(b)b.textContent=dark?"☀️":"🌙";}}
-function toggleTheme(){{const d=document.documentElement.dataset.theme;
-const dark=d?d==="dark":matchMedia("(prefers-color-scheme: dark)").matches;
-const next=dark?"light":"dark";document.documentElement.dataset.theme=next;
-try{{localStorage.setItem("hub-theme",next);}}catch(e){{}}syncTheme();}}syncTheme();
-function markPage(){{let id=(location.hash||"#tasks").slice(1);
-document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.classList.toggle("on",a.dataset.page===id));}}
-document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.addEventListener("click",()=>{{if(innerWidth>900)return;closeMenu();}}));
-addEventListener("hashchange",markPage);markPage();
-</script></body>"""),
+                from .board import render_board
+                _workers = queue.workers()
+                _names = sorted({w["name"] for w in _workers}
+                                | set(identities))
+                _msgs = chat.list_messages(limit=200)
+                self._send(200, normalize_lone_surrogates(render_board(
+                    version=__version__,
+                    tasks=[_task_dict(t) for t in queue.all()],
+                    counts=queue.counts(),
+                    workers=_workers,
+                    worker_names=_names,
+                    events=queue.events(limit=100),
+                    messages=_msgs,
+                    threads=chat.list_threads(),
+                    summary_md=summarize(queue))),
                     "text/html; charset=utf-8")
             else: self._send(404, "{}")
         def do_DELETE(self):
