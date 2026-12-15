@@ -226,3 +226,21 @@ test("switch-package: prompt, command, owner gate, redeemable", async () => {
                         "enroll-prompt", "copyEnrollPrompt"])
     assert.ok(board.includes(needle), needle);
 });
+
+test("client-config: owner pushes, worker reads, version bumps", async () => {
+  const h = hub();
+  const r0 = await get(h, "/api/client-config", OWNER);
+  assert.equal(r0.status, 200);
+  assert.equal((await r0.json()).version, 0);
+  assert.equal((await post(h, "/api/client-config",
+    { hub_url: "https://hub.example.com/muse" })).status, 401);
+  const r = await post(h, "/api/client-config",
+    { hub_url: "https://hub.example.com/muse", poll_seconds: 60 },
+    OWNER);
+  assert.equal(r.status, 200);
+  const cfg = await r.json();
+  assert.equal(cfg.version, 1);
+  assert.equal(cfg.hub_url, "https://hub.example.com/muse");
+  const board = await (await get(h, "/", OWNER)).text();
+  assert.ok(board.includes("pushClientConfig"));
+});

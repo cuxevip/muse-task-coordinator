@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-click hub switch for a worker (v0.7.47, stdlib only).
+"""One-click hub switch for a worker (v0.7.48, stdlib only).
 
   python3 switch-hub.py --hub https://hub.example.com/muse \
       --worker muse-2 [--code XXXX-XXXX]
@@ -13,8 +13,12 @@ for a lost/invalid token (whoami 401): then it is redeemed for
 a fresh token. Any failure rolls back and prints the
 four-element report; exit code 1.
 
-Paths are parameters: --config (default ~/.muse-hub/config.json)
-and --credentials (default ~/.muse-hub/credentials.json).
+Paths are parameters: --config (default ~/.muse-hub/config.json),
+--credentials (default ~/.muse-hub/credentials.json) and
+--token-file (default ~/.muse-hub/token, plain token, mode 600).
+The token always lands in the local token file so polling scripts
+read it locally instead of depending on a credential vault; future
+hub moves then only change the host.
 """
 import argparse
 import datetime
@@ -88,6 +92,29 @@ def atomic_write_json(path, obj, mode=0o600):
     os.chmod(path, mode)
 
 
+def atomic_write_text(path, text, mode=0o600):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    os.chmod(path, mode)
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
 def read_json(path):
     try:
         with open(path, encoding="utf-8") as f:
@@ -131,6 +158,10 @@ def main(argv=None):
     ap.add_argument("--credentials",
                     default=os.path.expanduser(
                         "~/.muse-hub/credentials.json"))
+    ap.add_argument("--token-file",
+                    default=os.path.expanduser("~/.muse-hub/token"),
+                    help="plain local token file (600); polling "
+                         "scripts read the token from here")
     ap.add_argument("--poll-seconds", type=int, default=60)
     ap.add_argument("--timeout", type=float, default=15)
     args = ap.parse_args(argv)
@@ -144,19 +175,23 @@ def main(argv=None):
         return 1
     config_path = os.path.expanduser(args.config)
     cred_path = os.path.expanduser(args.credentials)
+    token_path = os.path.expanduser(args.token_file)
     stamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
     backups = []
     redeemed = False
     try:
         cfg_bak = backup(config_path, stamp)
         cred_bak = backup(cred_path, stamp)
-        backups = [(config_path, cfg_bak), (cred_path, cred_bak)]
+        token_bak = backup(token_path, stamp)
+        backups = [(config_path, cfg_bak), (cred_path, cred_bak),
+                   (token_path, token_bak)]
         old_config = read_json(config_path)
         old_creds = read_json(cred_path)
         print(f"[1/7] 已备份旧配置"
               + (f"：{cfg_bak}" if cfg_bak else "（无旧配置）"))
         # Existing token sources, in order. Host-only switch keeps it.
-        token = (old_creds.get("token") or old_config.get("token")
+        token = (read_text(token_path) or old_creds.get("token")
+                 or old_config.get("token")
                  or os.environ.get("MUSE_HUB_TOKEN")
                  or os.environ.get("COORDINATOR_TOKEN") or "")
         if not isinstance(token, str):
@@ -165,6 +200,7 @@ def main(argv=None):
         new_config.update({
             "hub_url": hub, "worker": args.worker,
             "poll_seconds": args.poll_seconds,
+            "token_file": token_path,
             "switched_at": datetime.datetime.now(
                 datetime.timezone.utc).isoformat()})
         atomic_write_json(config_path, new_config)
@@ -231,7 +267,10 @@ def main(argv=None):
         if redeemed:
             new_creds["enrolled_at"] = new_creds["switched_at"]
         atomic_write_json(cred_path, new_creds)
-        print(f"[5/7] 凭据已更新 host 绑定 {parsed.netloc}（600，"
+        atomic_write_text(token_path, token + "\n")
+        print(f"[5/7] 令牌已落本地文件 {token_path}（600，轮询读本地、"
+              f"不再依赖安全库；以后只换 host）；凭据已更新 host 绑定 "
+              f"{parsed.netloc}（600，"
               f"令牌{'已换新' if redeemed else '原样保留'}）：{cred_path}")
         wake_note = "暂无待领唤醒任务"
         wake_task = None
@@ -282,7 +321,8 @@ def main(argv=None):
                 timeout=args.timeout)
         print("[7/7] 群聊报到成功")
         print(f"切换完成：worker={args.worker} hub={hub} "
-              f"config={config_path} credentials={cred_path}"
+              f"config={config_path} credentials={cred_path} "
+              f"token_file={token_path}"
               + (f" backup={cfg_bak}" if cfg_bak else ""))
         return 0
     except StepFailure as e:
