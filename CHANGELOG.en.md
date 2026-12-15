@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.58
+
+- **Inbox cursor pagination (both hubs)**: `GET /api/chat/inbox` gains `?before=<ts>:<id>` (older page) and `?after=<ts>:<id>` (incremental new messages); responses carry `count/has_more/next_before/next_after`, (ts,id) ordering never skips or repeats same-timestamp messages, bad cursors get 400; no cursor keeps the legacy shape. The Python hub no longer caps reads at the newest 1000.
+- **Claim/execution split (poll-hub.py)**: a poll round is bounded (25s default cap, per-request timeouts, at most 4 inbox pages) and never executes work -- new messages spool to `~/.muse-hub/inbox.jsonl`, claimed tasks to `claimed.jsonl` (600), drained by a separate executor, so long tasks no longer block claiming. Inbox reads are cursor-incremental (cursor in poll-state.json, first run baselines without replay) instead of re-downloading the newest 200 every round (the IncompleteRead root cause on big inboxes); truncated GETs retry once. New `--claim-only/--inbox-only/--round-timeout/--state-file/--spool-dir`.
+
 ## v0.7.57
 
 - Preauthorized claim is code-free by default: after the owner opens a window, a new Muse joins with one `--claim --worker muse-N` command (single-use, short TTL, rate-limit lockout unchanged); `require_code:true` restores claim-code mode. Scripts send a browser UA to avoid Cloudflare 1010.

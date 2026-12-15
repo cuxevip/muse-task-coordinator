@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.56";
+const VERSION = "0.7.58";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -6304,6 +6304,22 @@ export class CoordinatorHub {
     const threadFilter = String(url.searchParams.get("thread_id") || "");
     const limitRaw = Number(url.searchParams.get("limit") || 200) || 200;
     const limit = Math.min(200, Math.max(1, Math.floor(limitRaw)));
+    // Cursor pagination (v0.7.58, Python parity):
+    // ?before=<ts>:<id> older page, ?after=<ts>:<id> newer page
+    // (incremental poll); (ts,id) order never skips/repeats
+    // same-timestamp messages. No cursor = legacy newest page.
+    const parseCursor = (raw) => {
+      if (!raw) return null;
+      const i = raw.indexOf(":");
+      const ts = Number(raw.slice(0, i)), id = raw.slice(i + 1);
+      return i > 0 && Number.isFinite(ts) &&
+        /^[a-f0-9]{32}$/.test(id) ? { ts, id } : false;
+    };
+    const before = parseCursor(url.searchParams.get("before") || "");
+    const after = parseCursor(url.searchParams.get("after") || "");
+    if (before === false || after === false || (before && after))
+      return { __status: 400, error:
+        "before/after cursor must be <ts>:<32-hex id>, one at a time" };
     const me = await this.chatIdentity(principal,
       url.searchParams.get("worker") || "");
     if (!me) return null;
@@ -6323,10 +6339,24 @@ export class CoordinatorHub {
           (msg.to.startsWith("thread:") && myThreads.has(msg.thread_id)))
         out.push(msg);
     }
-    out.sort((a, b) => a.ts - b.ts);
+    out.sort((a, b) => a.ts - b.ts ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const cmp = (m, c) => m.ts !== c.ts ? m.ts - c.ts
+      : (m.id < c.id ? -1 : m.id > c.id ? 1 : 0);
+    let page, hasMore;
+    if (after) {
+      const rest = out.filter(m => cmp(m, after) > 0);
+      page = rest.slice(0, limit);
+      hasMore = rest.length > limit;
+    } else {
+      const rest = before ? out.filter(m => cmp(m, before) < 0) : out;
+      page = rest.slice(-limit);
+      hasMore = rest.length > limit;
+    }
+    const cur = (m) => m ? `${m.ts}:${m.id}` : null;
     const messages = [];
     if (!this._fileMetaCache) this._fileMetaCache = new Map();
-    for (const msg of out.slice(-limit)) {
+    for (const msg of page) {
       const files = [];
       for (const fid of msg.file_ids || []) {
         if (!this._fileMetaCache.has(fid)) {
@@ -6349,6 +6379,11 @@ export class CoordinatorHub {
         : nameOf(m.to);
     }
     return { ok: true, worker: me, count: messages.length,
+      has_more: hasMore,
+      next_before: messages.length && (hasMore || before)
+        ? cur(messages[0]) : null,
+      next_after: messages.length ? cur(messages[messages.length - 1])
+        : null,
       display_names: Object.fromEntries(Object.values(workers)
         .map(w => [w.name, effectiveDisplay(w)])),
       threads: [...myThreads.values()], messages };
@@ -6603,6 +6638,7 @@ export class CoordinatorHub {
   async handleChatInbox(principal, url) {
     const data = await this.chatInboxData(principal, url);
     if (!data) return json({ error: "unknown or mismatched worker" }, 403);
+    if (data.__status) return json({ error: data.error }, data.__status);
     return json(data);
   }
   async handleChatMessages(principal, url) {
@@ -6614,6 +6650,7 @@ export class CoordinatorHub {
       return json({ error: "owner token required" }, 403);
     const data = await this.chatInboxData(principal, url);
     if (!data) return json({ error: "unknown or mismatched worker" }, 403);
+    if (data.__status) return json({ error: data.error }, data.__status);
     return json({ ok: true, count: data.messages.length,
       messages: data.messages });
   }

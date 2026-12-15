@@ -307,7 +307,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
  assert.ok(/logo-version>v\d+\.\d+\.\d+</.test(board)); // version beside logo
- assert.ok(board.includes("logo-version>v0.7.56<")); // v0.7.53 topbar version
+ assert.ok(board.includes("logo-version>v0.7.58<")); // v0.7.53 topbar version
  assert.ok(!board.includes(".logo-version{display:none}")); // visible on mobile
  assert.ok(board.includes(".logo-version{display:inline-flex"));
  assert.ok(board.includes("maximum-scale=1,user-scalable=no")); // zoom locked
@@ -537,4 +537,29 @@ test("file total quota 429 member/total, delete frees (GPT P1)", async () => {
     { method: "DELETE",
       headers: H("worker2-token-0123456789abcdef0123") }))).status, 200);
   assert.equal((await up("worker3-token-0123456789abcdef0123", 8)).status, 201);
+});
+test("inbox cursor pagination before/after (v0.7.58)",async()=>{
+ const h=new CoordinatorHub(makeState(new Map()),env);
+ const owner="owner-token-0123456789abcdef0123456789";
+ for(let i=1;i<=5;i++)
+   assert.equal((await post(h,"/api/chat",{to:"all",text:"m"+i},owner)).status,201);
+ const p1=await(await get(h,"/api/chat/inbox?limit=2",owner)).json();
+ assert.deepEqual(p1.messages.map(m=>m.text),["m4","m5"]);
+ assert.equal(p1.has_more,true); assert.ok(p1.next_before);
+ const p2=await(await get(h,"/api/chat/inbox?limit=2&before="+encodeURIComponent(p1.next_before),owner)).json();
+ assert.deepEqual(p2.messages.map(m=>m.text),["m2","m3"]);
+ assert.equal(p2.has_more,true);
+ const p3=await(await get(h,"/api/chat/inbox?limit=2&before="+encodeURIComponent(p2.next_before),owner)).json();
+ assert.deepEqual(p3.messages.map(m=>m.text),["m1"]);
+ assert.equal(p3.has_more,false);
+ // incremental after: oldest-first page, no repeats
+ const a1=await(await get(h,"/api/chat/inbox?limit=2&after="+encodeURIComponent(p3.next_after),owner)).json();
+ assert.deepEqual(a1.messages.map(m=>m.text),["m2","m3"]);
+ assert.equal(a1.has_more,true);
+ const a2=await(await get(h,"/api/chat/inbox?limit=2&after="+encodeURIComponent(a1.next_after),owner)).json();
+ assert.deepEqual(a2.messages.map(m=>m.text),["m4","m5"]);
+ assert.equal(a2.has_more,false);
+ // bad cursor / both cursors -> 400
+ assert.equal((await get(h,"/api/chat/inbox?before=nope",owner)).status,400);
+ assert.equal((await get(h,"/api/chat/inbox?before="+encodeURIComponent(p1.next_before)+"&after="+encodeURIComponent(p3.next_after),owner)).status,400);
 });

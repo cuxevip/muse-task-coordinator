@@ -981,10 +981,36 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             return str(msg.get("to", "")).startswith("thread:") and \
                 msg.get("thread_id") in my_threads
         def _chat_inbox(self, principal, qs):
+            # Cursor pagination (v0.7.58, Worker parity): the inbox
+            # used to return only the newest `limit` with no way to
+            # page further (and pollers re-downloaded the whole
+            # tail every round -- IncompleteRead on big inboxes).
+            #   ?before=<ts>:<id>  page immediately older than cursor
+            #   ?after=<ts>:<id>   page immediately newer (incremental)
+            # Response adds count/has_more/next_before/next_after;
+            # no cursor keeps the legacy newest-page shape.
             me = self._chat_identity(principal, qs.get("worker", ""))
             if not me:
                 return self._send(403, dumps_js_json(
                     {"error": "unknown or mismatched worker"}))
+            def _cursor(raw):
+                if not raw:
+                    return None
+                ts, sep, mid = str(raw).partition(":")
+                try:
+                    ts = float(ts)
+                except ValueError:
+                    return False
+                if not sep or not _CHAT_ID_RE.match(mid):
+                    return False
+                return (ts, mid)
+            before = _cursor(qs.get("before", ""))
+            after = _cursor(qs.get("after", ""))
+            if before is False or after is False or \
+                    (before is not None and after is not None):
+                return self._send(400, dumps_js_json(
+                    {"error": "before/after cursor must be "
+                              "<ts>:<32-hex id>, one at a time"}))
             try:
                 since = float(qs.get("since") or 0)
             except ValueError:
@@ -998,17 +1024,53 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             limit = min(200, max(1, limit))
             my_threads = {t["id"] for t in chat.list_threads()
                           if self._thread_visible(t, me)}
-            msgs = [m for m in chat.list_messages(
-                        since=since,
-                        thread_id=qs.get("thread_id", ""))
-                    if self._msg_visible(m, me, my_threads)]
+            # Visibility filtering happens after the store fetch, so
+            # walk store batches with the cursor until limit+1
+            # visible messages are collected (the +1 proves
+            # has_more) or the store is exhausted.
+            want = limit + 1
+            visible = []
+            cur_before, cur_after = before, after
+            while len(visible) < want:
+                batch = chat.list_messages(
+                    since=since, thread_id=qs.get("thread_id", ""),
+                    limit=200, before=cur_before, after=cur_after)
+                if not batch:
+                    break
+                page = [m for m in batch
+                        if self._msg_visible(m, me, my_threads)]
+                if after is not None:
+                    visible.extend(page)
+                    edge = batch[-1]
+                    cur_after = (float(edge.get("ts") or 0),
+                                 edge["id"])
+                else:
+                    visible = page + visible
+                    edge = batch[0]
+                    cur_before = (float(edge.get("ts") or 0),
+                                  edge["id"])
+                if len(batch) < 200:
+                    break
+            has_more = len(visible) > limit
+            if after is not None:
+                msgs = visible[:limit]
+            else:
+                msgs = visible[-limit:] if visible else []
+            def _cur(m):
+                return f"{float(m.get('ts') or 0)}:{m['id']}" if m \
+                    else None
             out = []
-            for m in msgs[-limit:]:
+            for m in msgs:
                 files = [chat.get_file_meta(fid)
                          for fid in m.get("file_ids") or []]
                 out.append({**m, "files": [f for f in files if f]})
             return self._send(200, dumps_js_json(
-                {"ok": True, "messages": out}, ensure_ascii=False))
+                {"ok": True, "messages": out, "count": len(out),
+                 "has_more": has_more,
+                 "next_before": _cur(msgs[0]) if msgs and
+                 (has_more or before is not None) else None,
+                 "next_after": _cur(msgs[-1]) if msgs else None},
+                ensure_ascii=False))
         def _chat_messages(self, qs):
             # Owner-only incremental board feed (the GET gate above
             # already requires owner for non-whitelisted paths):
