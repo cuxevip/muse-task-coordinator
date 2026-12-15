@@ -306,7 +306,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  // board + inbox show display names
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
- assert.ok(board.includes("v0.7.30")); // version beside logo
+ assert.ok(board.includes("v0.7.31")); // version beside logo
  assert.ok(board.includes("id=menu-toggle")&&board.includes("toggleMenu()")); // menu collapsible
  assert.ok(board.includes("body.menu-hidden .sidebar{width:48px")&&board.includes("hub-menu")); // collapsed rail keeps logo+version, state persisted
  assert.ok(board.indexOf("logo-version")<board.indexOf("id=menu-toggle")); // logo+version above toggle, always resident
@@ -371,4 +371,21 @@ test("owner multi-select chat wakes only selected; board bottom bar",async()=>{
  assert.ok(!in2.messages.some(m=>m.text==="只给老三"));
  const board=await(await get(h,"/",owner)).text();
  assert.ok(board.includes("chat-bar")&&board.includes("toggleChip")&&board.includes("sendChatBar")&&board.includes('data-to=all'));
+});
+test("task management: retry/reassign/batch/cleanup owner-only",async()=>{
+ const h=new CoordinatorHub(makeState(new Map()),env);
+ const owner="owner-token-0123456789abcdef0123456789";
+ const t=await(await post(h,"/api/tasks",{title:"x",prompt:"p"},owner)).json();
+ const id=t.task.id;
+ assert.equal((await post(h,"/api/tasks/"+id+"/cancel",{},"worker2-token-0123456789abcdef0123")).status,403);
+ assert.equal((await post(h,"/api/tasks/"+id+"/reassign",{assigned_worker:"muse-3"},owner)).status,200);
+ await post(h,"/api/tasks/"+id+"/cancel",{},owner);
+ const r=await(await post(h,"/api/tasks/"+id+"/retry",{},owner)).json();
+ assert.equal(r.status,"pending");
+ const b=await(await post(h,"/api/tasks/batch",{action:"cancel",ids:[id]},owner)).json();
+ assert.equal(b.done.length,1);
+ const c=await(await post(h,"/api/tasks/batch",{action:"cleanup_terminal",ids:[]},owner)).json();
+ assert.ok(c.done.includes(id));
+ const board=await(await get(h,"/",owner)).text();
+ assert.ok(board.includes("task-search")&&board.includes("batchManage")&&board.includes("清理已完成"));
 });

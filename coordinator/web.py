@@ -1596,8 +1596,35 @@ async function exportMarkdown() {{
                                  'no tasks were moved"}')
                 self._send(200, dumps_js_json(
                     {"ok": True, **result}, ensure_ascii=False))
+            elif path == "/api/tasks/batch":
+                if not self._owner_authorized(principal):
+                    return self._send(403, '{"error":"owner token required"}')
+                action = str(body.get("action") or "")
+                if action not in ("cancel","approve","retry","delete",
+                                  "reassign","cleanup_terminal"):
+                    return self._send(400, '{"error":"bad batch action"}')
+                ids = [str(x) for x in body.get("ids") or []]
+                if action == "cleanup_terminal":
+                    ids = [t.id for t in queue.all()
+                           if t.status.value in ("done","canceled")]
+                done, skipped = [], []
+                for tid in ids[:500]:
+                    try:
+                        if action == "cancel": r = queue.cancel_task(tid)
+                        elif action == "approve":
+                            r = queue.approve_task(tid, {"batch": True})
+                        else: r = queue.manage_task(tid,
+                            "delete" if action=="cleanup_terminal" else action,
+                            str(body.get("assigned_worker") or ""))
+                    except ValueError:
+                        r = None
+                    (done if r is not None else skipped).append(tid)
+                persist()
+                self._send(200, dumps_js_json(
+                    {"ok": True, "action": action,
+                     "done": done, "skipped": skipped}))
             elif path.startswith("/api/tasks/") and path.rsplit("/", 1)[-1] in \
-                    ("approve", "cancel", "ledger"):
+                    ("approve", "cancel", "ledger", "retry", "reassign", "delete"):
                 parts = path.strip("/").split("/")
                 if len(parts) != 4: return self._send(404, "{}")
                 if not self._owner_authorized(principal):
@@ -1616,6 +1643,9 @@ async function exportMarkdown() {{
                         t = queue.approve_task(tid, response)
                     elif action == "cancel":
                         t = queue.cancel_task(tid, body.get("reason", ""))
+                    elif action in ("retry", "reassign", "delete"):
+                        t = queue.manage_task(tid, action,
+                            str(body.get("assigned_worker") or ""))
                     else:
                         t = queue.update_ledger(tid, body.get("task_ledger"),
                                                 body.get("progress_ledger"))
