@@ -342,6 +342,37 @@ class TestPreauthClaim(unittest.TestCase):
             {"worker": "muse-4", "code": pkg["code"]})[0], 200)
 
 
+class TestIdempotentClaim(unittest.TestCase):
+    """Lost claim response (deploy 502/503): same client token
+    hash retries idempotently; a different hash is refused."""
+
+    def test_claim_same_hash_retry_other_hash_refused(self):
+        import hashlib
+        store = EnrollStore()
+        store.preauthorize("muse-6", 30, None, 5, now=1000.0,
+                           no_code=True)
+        token = "a" * 64
+        th = hashlib.sha256(token.encode()).hexdigest()
+        got, spec = store.claim("muse-6", now=1001.0,
+                                token_hash=th)
+        self.assertEqual(got, "")  # client already holds token
+        self.assertEqual(
+            store.principal_for_token(token)[0], "muse-6")
+        # retry after lost response, even past window expiry
+        got, spec = store.claim("muse-6", now=99999.0,
+                                token_hash=th)
+        self.assertEqual(got, "")
+        self.assertTrue(spec["idempotent"])
+        other = hashlib.sha256(b"b" * 64).hexdigest()
+        got, reason = store.claim("muse-6", now=1002.0,
+                                  token_hash=other)
+        self.assertIsNone(got)
+        self.assertEqual(reason, "already_claimed")
+        got, reason = store.claim("muse-6", now=1002.0,
+                                  token_hash="not-a-hash")
+        self.assertIsNone(got)
+
+
 class TestEnrollStoreUnit(unittest.TestCase):
     def test_expiry_and_confusable_spelling(self):
         store = EnrollStore()

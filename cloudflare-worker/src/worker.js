@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.58";
+const VERSION = "0.7.59";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -5446,6 +5446,11 @@ export class CoordinatorHub {
       return json({ error: "invalid or expired pairing code" }, 401);
     };
     const code = normalizeEnrollCode(body.code);
+    const clientHash = typeof body.token_hash === "string" &&
+      /^[0-9a-f]{64}$/.test(body.token_hash)
+      ? body.token_hash : null;
+    if (body.token_hash != null && !clientHash)
+      return fail("invalid_token_hash");
     if (!code || !validWorkerName(worker))
       return fail("invalid_code");
     const codeHash = await tokenHash(code);
@@ -5454,15 +5459,26 @@ export class CoordinatorHub {
         "enroll:code:" + codeHash);
       const t = now();
       if (!rec) return fail("invalid_code");
+      if (rec.used_at != null && clientHash &&
+          rec.worker === worker) {
+        const prev0 = await this.state.storage.get(
+          "enroll:worker:" + worker);
+        if (prev0?.token_hash &&
+            timingSafeEq(prev0.token_hash, clientHash)) {
+          this.enrollResult(ip, true);
+          return json({ ok: true, worker, token: "",
+            idempotent: true });
+        }
+      }
       if (rec.used_at != null) return fail("already_used");
       if (rec.superseded_at != null) return fail("superseded");
       if (t >= rec.expires_at) return fail("expired");
       if (rec.worker !== worker) return fail("worker_mismatch");
       const bytes = new Uint8Array(32);
       crypto.getRandomValues(bytes);
-      const token = [...bytes]
+      const token = clientHash ? "" : [...bytes]
         .map(x => x.toString(16).padStart(2, "0")).join("");
-      const newHash = await tokenHash(token);
+      const newHash = clientHash || await tokenHash(token);
       const index = await this.enrollIndex();
       const prev = await this.state.storage.get(
         "enroll:worker:" + worker);
@@ -5701,24 +5717,37 @@ export class CoordinatorHub {
       body.claim_code ?? body.code);
     const claimCodeHash = claimCode
       ? await tokenHash(claimCode) : null;
+    const clientHash = typeof body.token_hash === "string" &&
+      /^[0-9a-f]{64}$/.test(body.token_hash)
+      ? body.token_hash : null;
+    if (body.token_hash != null && !clientHash)
+      return fail("invalid_token_hash");
     return this.withEnrollLock(async () => {
       const rec = await this.state.storage.get("enroll:preauth:" + worker);
       const t = now();
       if (!rec) return fail("not_preauthorized");
-      if (rec.claimed_at != null) return fail("already_claimed");
-      if (rec.revoked_at != null) return fail("revoked");
-      if (t >= rec.expires_at) return fail("expired");
-      // Legacy preauthorizations minted before claim codes have
-      // no hash: fail closed, owner re-preauthorizes.
-      // null hash = code-free window; hash present requires code.
       if (rec.claim_code_hash &&
           (!claimCodeHash ||
            !timingSafeEq(claimCodeHash, rec.claim_code_hash)))
         return fail("bad_claim_code");
+      if (rec.claimed_at != null && clientHash) {
+        const prev0 = await this.state.storage.get(
+          "enroll:worker:" + worker);
+        if (prev0?.token_hash &&
+            timingSafeEq(prev0.token_hash, clientHash)) {
+          this.enrollResult(ip, true);
+          return json({ ok: true, worker, token: "",
+            idempotent: true });
+        }
+      }
+      if (rec.claimed_at != null) return fail("already_claimed");
+      if (rec.revoked_at != null) return fail("revoked");
+      if (t >= rec.expires_at) return fail("expired");
       const bytes = new Uint8Array(32);
       crypto.getRandomValues(bytes);
-      const token = [...bytes].map(x => x.toString(16).padStart(2, "0")).join("");
-      const newHash = await tokenHash(token);
+      const token = clientHash ? "" : [...bytes]
+        .map(x => x.toString(16).padStart(2, "0")).join("");
+      const newHash = clientHash || await tokenHash(token);
       const index = await this.enrollIndex();
       const prev = await this.state.storage.get("enroll:worker:" + worker);
       const entries = {

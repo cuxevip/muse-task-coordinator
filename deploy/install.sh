@@ -215,17 +215,46 @@ if [ "$SKIP_SYSTEMD" != "1" ]; then
   id coordinator >/dev/null 2>&1 || useradd --system --home "$DST/data" --shell /usr/sbin/nologin coordinator
 fi
 
-# 程序文件：先清旧程序再复制；数据库在 data/ 子目录，不受影响
+# 程序文件：暂存区组装+校验后原子切换，绝不原地删旧代码
+# （原地 rm+cp 期间服务读不到模块，nginx 直接 502；tar 解包
+# 带来的 2770/660 权限也会让服务用户读不了代码同样 502）。
+# 数据库在 data/ 子目录，不受影响。旧代码保留到健康检查
+# 通过，失败自动切回旧版重启。
 mkdir -p "$DST" "$DST/data"
-rm -rf "$DST/coordinator" "$DST/worker_client.py" "$DST/app.py" "$DST/orchestrator_demo.py"
-cp -r coordinator "$DST"/
-cp worker_client.py app.py orchestrator_demo.py "$DST"/
-find "$DST/coordinator" -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
-# umask 077 made the copy 700/600 root: the service user could not read
-# its own code. Code is public: dirs 755, files 644 (data/ stays 700).
-find "$DST/coordinator" -type d -exec chmod 755 {} +
-find "$DST/coordinator" -type f -exec chmod 644 {} +
-chmod 644 "$DST/worker_client.py" "$DST/app.py" "$DST/orchestrator_demo.py"
+chmod 755 "$DST"
+STAGE="$DST/.staging.$$"
+OLD="$DST/.old.$$"
+rm -rf "$STAGE" "$OLD"
+mkdir -p "$STAGE" "$OLD"
+cp -r coordinator "$STAGE"/
+cp worker_client.py app.py orchestrator_demo.py "$STAGE"/
+find "$STAGE/coordinator" -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
+# umask 077 / tar modes made copies 700/600/2770: the service
+# user could not read its own code (502). Code is public:
+# dirs 755, files 644 (data/ stays 700, env stays 600).
+find "$STAGE" -type d -exec chmod 755 {} +
+find "$STAGE" -type f -exec chmod 644 {} +
+# Normalize anything a tar deploy left in $DST itself too
+# (top-level files/dirs only; data/ and symlinks untouched).
+find "$DST" -maxdepth 1 -type f -exec chmod 644 {} +
+find "$DST" -maxdepth 1 -mindepth 1 -type d \
+  ! -name data ! -name ".staging.$$" ! -name ".old.$$" \
+  -exec chmod 755 {} +
+# Pre-flight: staged code must import with the service
+# interpreter BEFORE the running service is touched.
+if ! PYTHONPATH="$STAGE" "$PYTHON_BIN" -c \
+    'import coordinator.server' 2>/dev/null; then
+  echo "暂存代码导入校验失败，未切换、旧服务原样保留" >&2
+  rm -rf "$STAGE" "$OLD"
+  exit 1
+fi
+# Atomic swap: rename old aside, rename staged in. Each mv is
+# a same-filesystem rename; there is no window with code absent.
+for _f in coordinator worker_client.py app.py orchestrator_demo.py; do
+  [ -e "$DST/$_f" ] && mv "$DST/$_f" "$OLD/$_f"
+  mv "$STAGE/$_f" "$DST/$_f"
+done
+rmdir "$STAGE" 2>/dev/null || rm -rf "$STAGE"
 
 gen_token() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 get_env() {  # $1=key -> value (systemd EnvironmentFile strips outer quotes)
@@ -302,6 +331,7 @@ if [ "$(get_env COORDINATOR_TOKEN)" = "$(get_env COORDINATOR_OWNER_TOKEN)" ]; th
 fi
 
 if [ "$SKIP_SYSTEMD" = "1" ]; then
+  rm -rf "$OLD"
   echo "已安装到 $DST（跳过 systemd）；配置 $ENV_FILE"
   exit 0
 fi
@@ -331,6 +361,7 @@ case "$port" in *[!0-9]*) echo "PORT 不是数字：$port" >&2; exit 1;; esac
 i=0
 while [ "$i" -lt 15 ]; do
   if PORT="$port" "$PYTHON_BIN" -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ['PORT']+'/health', timeout=2)" 2>/dev/null; then
+    rm -rf "$OLD"
     echo "部署完成：muse-coordinator 已启动，http://127.0.0.1:$port/health 正常"
     echo "看板默认只监听本机；对外请按 docs/VPS.md 配 HTTPS 反向代理，不要直接开放 $port"
     echo "协作者用 COORDINATOR_TOKEN 领取/回传；建任务/看板/汇总用 COORDINATOR_OWNER_TOKEN"
@@ -350,5 +381,14 @@ while [ "$i" -lt 15 ]; do
   fi
   i=$((i + 1)); sleep 1
 done
-echo "服务已启动但健康检查未通过，请看日志：journalctl -u muse-coordinator -n 50" >&2
+echo "新版健康检查未通过，自动切回旧版重启" >&2
+for _f in coordinator worker_client.py app.py orchestrator_demo.py; do
+  if [ -e "$OLD/$_f" ]; then
+    rm -rf "$DST/$_f"
+    mv "$OLD/$_f" "$DST/$_f"
+  fi
+done
+rm -rf "$OLD"
+systemctl restart muse-coordinator || true
+echo "已切回旧版；新版失败日志：journalctl -u muse-coordinator -n 50" >&2
 exit 1
