@@ -553,13 +553,13 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 if self._unauth_rate_limited():
                     return self._send(429, '{"error":"rate limited"}',
                                       headers={"Retry-After": "60"})
-                return self._send(401, '{"error":"unauthorized"}')
+                return self._send(401, '{"error":"unauthorized","hint":"hub tokens do not expire; check the token value / identity binding, or rotate it in hub secrets"}')
             if not self._anon_host_ok(principal):
                 return self._send(403, '{"error":"anon mode is loopback-only (Host check)"}')
             if self._rate_limited(principal):
                 return self._send(429, '{"error":"rate limited"}',
                                   headers={"Retry-After": "60"})
-            if path != "/api/templates" and not self._owner_authorized(principal):
+            if path not in ("/api/templates", "/api/whoami") and not self._owner_authorized(principal):
                 return self._send(403, '{"error":"owner token required"}')
             queue.reap_stale(heartbeat_timeout)
             if path == "/api/workers":
@@ -605,6 +605,13 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         {"task": _task_dict(_t),
                          "archived": queue.get_archived(_t.id) is not None},
                         ensure_ascii=False))
+            elif path == "/api/whoami":
+                self._send(200, dumps_js_json(
+                    {"ok": True, "role": principal[0],
+                     "name": principal[1] or None,
+                     "via": "token",
+                     "token_expires": None,
+                     "board_session_ttl_days": 7}))
             elif path == "/api/templates":
                 self._send(200, dumps_js_json(TEMPLATES, ensure_ascii=False))
             elif path == "/api/summary":
@@ -673,7 +680,7 @@ async function exportMarkdown() {{
                 if self._unauth_rate_limited():
                     return self._send(429, '{"error":"rate limited"}',
                                       headers={"Retry-After": "60"})
-                return self._send(401, '{"error":"unauthorized"}')
+                return self._send(401, '{"error":"unauthorized","hint":"hub tokens do not expire; check the token value / identity binding, or rotate it in hub secrets"}')
             if not self._anon_host_ok(principal):
                 return self._send(403, '{"error":"anon mode is loopback-only (Host check)"}')
             # CSRF / DNS-rebinding: a cross-site simple request cannot set

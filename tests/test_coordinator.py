@@ -1447,6 +1447,10 @@ class TestSecurityAudit(unittest.TestCase):
             self.assertEqual(self._req(base, "/", None, shared)[0], 403)
             self.assertEqual(self._req(base, "/api/maintenance/stalls", {}, shared)[0], 403)
             self.assertEqual(self._req(base, "/api/templates", None, shared)[0], 200)
+            code, me, _ = self._req(base, "/api/whoami", None, shared)
+            self.assertEqual(code, 200)
+            self.assertEqual(me["role"], "shared")
+            self.assertIsNone(me["token_expires"])  # tokens never expire
             # owner can create/read; list never exposes claim/idempotency
             code, env, _ = self._req(base, "/api/tasks",
                 {"title": "B", "prompt": "p", "idempotency_key": "k-secret"}, owner)

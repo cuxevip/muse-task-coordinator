@@ -1,4 +1,7 @@
 # Changelog
+## v0.7.30
+- WeChat-style bottom chat bar: one-tap All, member chips multi/single select, sending wakes only selected members (backend `recipients`, unselected members cannot see it).
+- Token expiry audit: owner/worker/shared hub tokens never expire (only secret rotation/revocation ends them); what expires is the board cookie (7 days, re-login renews) and heartbeat claim leases. New `GET /api/whoami` self-check (role/name/`token_expires: null`, Python+Worker), 401 hint points at token value / identity binding. Owner broadcast wake now also reaches configured-but-unregistered identities. Verified muse-main/muse-4 tokens post chat (201) and replied in group.
 ## v0.7.29
 - Fix owner chat invisibility: messages already reached every inbox (verified with all worker tokens), but a plain owner broadcast/direct/thread message created no task, so claim-only workers never saw it. Owner messages now create one directed wake task per recipient worker (all = every registered member, priority 950, idempotent per message+worker) prompting inbox read, read-mark, and a chat reply.
 ## v0.7.28
