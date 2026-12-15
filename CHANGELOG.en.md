@@ -3,6 +3,8 @@
 ## v0.7.59
 
 - **GitHub Actions workflows ship with the repo**: `.github/workflows/release.yml` (pushing VERSION/CHANGELOG to main auto-creates the tag + Release, idempotent) and `.github/workflows/deploy-worker.yml` (pushes touching `cloudflare-worker/**` run the Worker tests, then `wrangler deploy`; skips cleanly without Cloudflare secrets) are now committed instead of requiring manual creation in the web UI; `docs/WORKER.md` / `docs/WORKER.en.md` updated in sync and the pasted copy removed. README top version synced to current.
+- **Deploy-502 + claim-rollback fix**: `switch-hub.py` now generates its token locally and persists it (600, pending marker) BEFORE claiming, sending only the token's SHA-256; the claim/redeem endpoints (Python + Worker) are idempotent for the same `token_hash` -- if a deploy restart's 502/503 swallows the claim response, retrying or re-running the same command resumes successfully instead of consuming the window, holding the token only in memory, and rolling it back on whoami failure. Health/whoami/claim/report retry transient 502/503/504 and network drops with backoff; after a successful claim nothing rolls back local config or token. A different hash after the window is consumed is still refused.
+- **Atomic install.sh deploys**: new code is staged, permission-normalized (dirs 755/files 644, fixing tar-extracted 2770/660 modes that made code unreadable to the service user and caused 502s), import-checked, then rename-swapped atomically instead of deleting live code in place; the old version is kept until the health check passes and restored automatically on failure.
 
 ## v0.7.58
 
