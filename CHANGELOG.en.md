@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.29
+- Fix owner chat invisibility: messages already reached every inbox (verified with all worker tokens), but a plain owner broadcast/direct/thread message created no task, so claim-only workers never saw it. Owner messages now create one directed wake task per recipient worker (all = every registered member, priority 950, idempotent per message+worker) prompting inbox read, read-mark, and a chat reply.
 ## v0.7.28
 - Hide button is now a hamburger ☰ (no arrows); desktop menu stays resident, on phones clicking a menu item auto-collapses to a 48px logo+version rail so content widens with full display space below. Tests Worker 167/167, Python 285/285 (Broken-pipe flake passes standalone).
 ## v0.7.27

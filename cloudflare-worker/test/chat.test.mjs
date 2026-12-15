@@ -306,7 +306,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  // board + inbox show display names
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
- assert.ok(board.includes("v0.7.28")); // version beside logo
+ assert.ok(board.includes("v0.7.29")); // version beside logo
  assert.ok(board.includes("id=menu-toggle")&&board.includes("toggleMenu()")); // menu collapsible
  assert.ok(board.includes("body.menu-hidden .sidebar{width:48px")&&board.includes("hub-menu")); // collapsed rail keeps logo+version, state persisted
  assert.ok(board.indexOf("logo-version")<board.indexOf("id=menu-toggle")); // logo+version above toggle, always resident
@@ -323,4 +323,26 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  const inbox=await(await get(h,"/api/chat/inbox",toks.bob.token)).json();
  assert.equal(inbox.messages.at(-1).from_display,"小红");
  assert.equal(inbox.display_names.alice,"小红");
+});
+test("owner broadcast wakes every registered worker with directed task",async()=>{
+ const h=new CoordinatorHub(makeState(new Map()),env);
+ const owner="owner-token-0123456789abcdef0123456789";
+ await post(h,"/api/workers",{worker:"muse-2"},"worker2-token-0123456789abcdef0123");
+ await post(h,"/api/workers",{worker:"muse-3"},"worker3-token-0123456789abcdef0123");
+ const r=await(await post(h,"/api/chat",{to:"all",text:"能看我打字吗？能就回能"},owner)).json();
+ assert.equal(r.wake_tasks.length,2);
+ const tasks=(await(await get(h,"/api/tasks",owner)).json()).tasks
+   .filter(t=>t.title.startsWith("主人群聊消息"));
+ assert.deepEqual(tasks.map(t=>t.assigned_worker).sort(),["muse-2","muse-3"]);
+ assert.ok(tasks.every(t=>t.status==="pending"&&t.priority===950));
+ // worker broadcast creates no wake tasks
+ const before=tasks.length;
+ await post(h,"/api/chat",{to:"all",text:"hi"},"worker2-token-0123456789abcdef0123");
+ assert.equal((await(await get(h,"/api/tasks",owner)).json()).tasks
+   .filter(t=>t.title.startsWith("主人群聊消息")).length,before);
+ // both workers see owner message in inbox
+ for(const t of ["worker2-token-0123456789abcdef0123","worker3-token-0123456789abcdef0123"]){
+  const inbox=await(await get(h,"/api/chat/inbox",t)).json();
+  assert.ok(inbox.messages.some(m=>m.from==="owner"&&m.to==="all"));
+ }
 });

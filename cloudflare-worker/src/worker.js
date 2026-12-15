@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.28";
+const VERSION = "0.7.29";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -4841,6 +4841,7 @@ export class CoordinatorHub {
                    title: String(l.title || "").slice(0, 200) }));
     let to = String(body.to || "").trim();
     let threadId = String(body.thread_id || "");
+    let wakeTo = [];
     if (threadId) {
       if (!/^[a-f0-9]{32}$/.test(threadId))
         return json({ error: "bad thread id" }, 400);
@@ -4850,11 +4851,13 @@ export class CoordinatorHub {
           !thread.participants.includes("all"))
         return json({ error: "not a thread participant" }, 403);
       to = "thread:" + threadId;
+      wakeTo = thread.participants.filter(x => x !== "owner");
     } else {
       if (!to) return json({ error: "to required" }, 400);
       if (!(await this.chatKnownRecipient(to)) || to.startsWith("thread:"))
         return json({ error: "unknown recipient" }, 400);
       threadId = [from, to].sort().join(":");
+      wakeTo = [to];
     }
     const msg = { id: uid(), thread_id: threadId, from, to, text,
       file_ids: fileIds, links,
@@ -4911,13 +4914,61 @@ export class CoordinatorHub {
         await this.state.storage.put("chat:" + sys.id, sys);
       }
     }
+    // Owner chat wake (v0.7.29): a plain owner broadcast/direct/thread
+    // message was visible in every inbox but created no task, and
+    // workers that only poll claim_next never saw it (only muse-2
+    // replied). Create one directed wake task per recipient worker
+    // (all => every registered worker) so the per-minute claim loop
+    // surfaces it; idempotent per message+worker.
+    let wakeTasks = [];
+    if (from === "owner" && !command) {
+      const registered = Object.keys(await this.loadWorkers());
+      let recipients = wakeTo.includes("all") ? registered
+        : wakeTo.filter(x => registered.includes(x));
+      recipients = [...new Set(recipients)];
+      if (recipients.length) {
+        const tasks = await this.load();
+        const events = await this.loadEvents();
+        const ts = now();
+        for (const worker of recipients) {
+          const key = "chatwake:" + msg.id + ":" + worker;
+          if (tasks.some(t => t.idempotency_key === key)) continue;
+          const task = { id: uid(), title: "主人群聊消息：请查看并回复",
+            prompt: "主人刚在中枢群聊发消息（msg=" + msg.id + "）：「" +
+              text.slice(0, 500) + "」。立刻用自己的 worker 令牌读 " +
+              "GET /api/chat/inbox 确认看到，标记已读，并在群聊回复主人" +
+              "（主人问能否看到就回「能」）。不要只回任务结果。",
+            created_by: "owner", status: "pending", result: "", error: "",
+            retries: 0, created_at: ts, updated_at: ts, finished_at: 0,
+            depends_on: [], claim_id: "", quota_yield_since: 0,
+            notified: false, cascade_failed: false,
+            context: "owner_chat_wake msg=" + msg.id,
+            claimed_by: "", heartbeat_at: 0, priority: 950,
+            role: "general", expected_output: "群聊回复",
+            acceptance: "已读主人消息并在群聊回复", budget: {},
+            task_ledger: mergeLedger(defaultTaskLedger(), null),
+            progress_ledger: mergeLedger(defaultProgressLedger(), null),
+            stall_count: 0, input_request: null, approved_at: ts,
+            idempotency_key: key, artifacts: [],
+            required_capabilities: [], assigned_worker: worker,
+            attachments: [], deadline_at: 0, deadline_action: "",
+            stale_notified: false };
+          tasks.push(task); wakeTasks.push(task.id);
+          this.record(events, "task_created", task.id, "",
+            { title: task.title, via: "owner_chat_wake", msg_id: msg.id });
+        }
+        if (wakeTasks.length)
+          await this.saveTasksAndEvents(tasks, events, {}, [], null,
+                                        "reserve");
+      }
+    }
     const hook = this.env.NOTIFY_WEBHOOK_URL;
     if (hook) { try { await fetch(hook, { method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ event: "chat_message", from, to,
         msg_id: msg.id, body: text.slice(0, 500),
         files: fileIds.length }) }); } catch {} }
-    return json({ ok: true, message: msg, command }, 201);
+    return json({ ok: true, message: msg, command, wake_tasks: wakeTasks }, 201);
   }
   async chatInboxData(principal, url) {
     // since is unix seconds; accept milliseconds too (a ms value
