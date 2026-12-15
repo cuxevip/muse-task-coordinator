@@ -7,6 +7,11 @@
 #   - 已装 nginx：不重装、不覆盖现有站点。目标域名已有 server 块时，
 #     把反代 location 片段 include 插入/更新到那个块里；没有才新建
 #     独立站点文件。改前带时间戳备份，nginx -t 失败自动回滚。
+#   - 单文件 nginx.conf 自适应：nginx.conf 不 include sites-enabled
+#     （或 conf.d）时，新建的站点文件不会生效、certbot 也找不到
+#     server 块——检测到缺失就在 http 块结束前插入 include（备份、
+#     nginx -t 失败回滚、幂等不重复插入）；已有 include 则不动。
+#     目标域名 server 块直接写在 nginx.conf 里时，片段插入那个块。
 #   - 有域名且无证书：尝试 certbot 自动签发 HTTPS，失败不中断，
 #     给出手动步骤。无域名：只生成配置片段并提示如何启用。
 #   - 重跑幂等：片段原地更新，不重复添加。
@@ -139,25 +144,117 @@ rollback() {  # $1=file $2=backup(or empty=delete file)
   echo "nginx -t 失败，已回滚 $1" >&2
 }
 
+# 3b) 单文件 nginx.conf 自适应：确保 http 块 include 站点目录。
+# 缺 include 时 sites-enabled/conf.d 里的站点文件根本不生效，
+# certbot --nginx 也找不到 server 块。已有 include 不动（幂等）；
+# 插入前备份，nginx -t 失败回滚。
+NGINX_CONF="$ETC/nginx.conf"
+ensure_include() {  # $1=sites|confd
+  case "$1" in
+    sites) _inc_dir="sites-enabled"
+           _inc_line="    include $ETC/sites-enabled/*; # muse-hub" ;;
+    confd) _inc_dir="conf.d"
+           _inc_line="    include $ETC/conf.d/*.conf; # muse-hub" ;;
+    *) return 0 ;;
+  esac
+  if [ ! -f "$NGINX_CONF" ]; then
+    echo "未找到 $NGINX_CONF，跳过 include 检查" >&2
+    return 0
+  fi
+  if grep -Eq "^[[:space:]]*include[[:space:]]+[^;]*$_inc_dir" \
+       "$NGINX_CONF"; then
+    echo "nginx.conf 已 include $_inc_dir，不动"
+    return 0
+  fi
+  _inc_bak="$(backup "$NGINX_CONF")"
+  echo "nginx.conf 未 include $_inc_dir（单文件配置），插入 include（备份 $_inc_bak）…"
+  if ! python3 - "$NGINX_CONF" "$_inc_line" <<'PYEOF'
+import re, sys
+path, line = sys.argv[1:3]
+text = open(path).read()
+# Mask comments and quoted strings (same length) so braces or the
+# word http inside them cannot confuse the block scan.
+masked = list(text)
+i, state = 0, None
+while i < len(text):
+    c = text[i]
+    if state == '#':
+        if c == '\n':
+            state = None
+        else:
+            masked[i] = ' '
+    elif state in ('"', "'"):
+        if c == state:
+            state = None
+        elif c != '\n':
+            masked[i] = ' '
+    elif c in '#"\'':
+        state = c
+        masked[i] = ' '
+    i += 1
+masked = ''.join(masked)
+m = re.search(r'\bhttp\s*\{', masked)
+if not m:
+    open(path, 'w').write(text.rstrip('\n') + "\nhttp {\n" + line + "\n}\n")
+    sys.exit(0)
+depth, i = 1, m.end()
+while i < len(masked) and depth:
+    depth += {'{': 1, '}': -1}.get(masked[i], 0)
+    i += 1
+if depth:
+    sys.exit(1)
+sep = '' if text[i - 2:i - 1] == '\n' else '\n'
+open(path, 'w').write(text[:i - 1] + sep + line + "\n" + text[i - 1:])
+PYEOF
+  then
+    rollback "$NGINX_CONF" "$_inc_bak"
+    echo "未能定位 nginx.conf 的 http 块，已回滚" >&2
+    exit 1
+  fi
+  if ! nginx_test; then
+    rollback "$NGINX_CONF" "$_inc_bak"
+    exit 1
+  fi
+  echo "已插入 include $_inc_dir 到 nginx.conf 的 http 块"
+}
+
 # 4) 找目标域名的现有 server 块（已装适配：插入 include，不覆盖站点）
+# 单文件配置：server 块可能直接写在 nginx.conf 里，那个块一定生效，
+# 优先适配它，也就不需要再给 sites-enabled 补 include（免重复站点）。
 TARGET_FILE=""
-for d in "$ETC/sites-enabled" "$ETC/conf.d" "$ETC/sites-available"; do
-  [ -d "$d" ] || continue
-  for f in "$d"/*; do
-    [ -f "$f" ] || continue
-    case "$f" in *.muse-bak-*) continue ;; esac
-    if grep -Eq "server_name[^;]*[[:space:]]$DOMAIN([[:space:];]|$)" "$f" 2>/dev/null; then
-      # sites-available 里命中的文件要确认已启用；未启用则新建独立站点
-      if [ "$d" = "$ETC/sites-available" ] && [ ! -e "$ETC/sites-enabled/$(basename "$f")" ]; then
-        continue
+TARGET_KIND=""
+if [ -f "$NGINX_CONF" ] && \
+   grep -v '^[[:space:]]*#' "$NGINX_CONF" | \
+   grep -Eq "server_name[^;]*[[:space:]]$DOMAIN([[:space:];]|$)"; then
+  TARGET_FILE="$NGINX_CONF"
+fi
+if [ -z "$TARGET_FILE" ]; then
+  for d in "$ETC/sites-enabled" "$ETC/conf.d" "$ETC/sites-available"; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+      [ -f "$f" ] || continue
+      case "$f" in *.muse-bak-*) continue ;; esac
+      if grep -Eq "server_name[^;]*[[:space:]]$DOMAIN([[:space:];]|$)" "$f" 2>/dev/null; then
+        # sites-available 里命中的文件要确认已启用；未启用则新建独立站点
+        if [ "$d" = "$ETC/sites-available" ] && [ ! -e "$ETC/sites-enabled/$(basename "$f")" ]; then
+          continue
+        fi
+        # Resolve symlinks (sites-enabled -> sites-available) so
+        # backup/edit/rollback act on the real file.
+        TARGET_FILE="$(readlink -f "$f")"
+        case "$d" in
+          */conf.d) TARGET_KIND="confd" ;;
+          *) TARGET_KIND="sites" ;;
+        esac
+        break 2
       fi
-      # Resolve symlinks (sites-enabled -> sites-available) so
-      # backup/edit/rollback act on the real file.
-      TARGET_FILE="$(readlink -f "$f")"
-      break 2
-    fi
+    done
   done
-done
+fi
+# 站点文件所在目录必须被 nginx.conf include，否则建了也不生效。
+if [ "$TARGET_FILE" != "$NGINX_CONF" ]; then
+  ensure_include "${TARGET_KIND:-$LAYOUT}"
+fi
 
 INCLUDE_LINE="    include $SNIPPET; # muse-hub"
 if [ -n "$TARGET_FILE" ]; then

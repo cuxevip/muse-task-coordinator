@@ -10337,7 +10337,7 @@ class TestBoardParity(unittest.TestCase):
     def test_python_board_matches_worker_sections(self):
         from coordinator.board import render_board
         html = render_board(
-            version="0.7.44",
+            version="0.7.45",
             tasks=[{"id": "a" * 32, "title": "唤醒老二", "status": "pending",
                     "claimed_by": "", "assigned_worker": "muse-2",
                     "result": "", "error": "", "artifacts": [],
