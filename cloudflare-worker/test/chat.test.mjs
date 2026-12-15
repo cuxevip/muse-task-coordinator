@@ -306,7 +306,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  // board + inbox show display names
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
- assert.ok(board.includes("v0.7.31")); // version beside logo
+ assert.ok(board.includes("v0.7.32")); // version beside logo
  assert.ok(board.includes("id=menu-toggle")&&board.includes("toggleMenu()")); // menu collapsible
  assert.ok(board.includes("body.menu-hidden .sidebar{width:48px")&&board.includes("hub-menu")); // collapsed rail keeps logo+version, state persisted
  assert.ok(board.indexOf("logo-version")<board.indexOf("id=menu-toggle")); // logo+version above toggle, always resident
@@ -388,4 +388,9 @@ test("task management: retry/reassign/batch/cleanup owner-only",async()=>{
  assert.ok(c.done.includes(id));
  const board=await(await get(h,"/",owner)).text();
  assert.ok(board.includes("task-search")&&board.includes("batchManage")&&board.includes("清理已完成"));
+ // Mobile board: card rows, hidden header, truncated title, full-width toolbar.
+ assert.ok(board.includes("tasks-table")&&board.includes("task-actions")&&board.includes("row toolbar"));
+ assert.ok(board.includes("table.tasks-table thead{display:none}"));
+ assert.ok(board.includes(".toolbar #task-search,.toolbar #batch-target{flex:1 1 100%"));
+ assert.ok(board.includes("table.tasks-table .task-title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"));
 });

@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.31";
+const VERSION = "0.7.32";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -469,6 +469,32 @@ const BOARD_CSS =
 `.field{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}.field label{font-size:13px;color:var(--text-muted)}` +
 `.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row>*{flex:1;min-width:0}` +
 `.row .btn{flex:0 0 auto}.status{color:var(--text-muted);font-size:13px}` +
+`.toolbar{margin-bottom:12px}.toolbar #task-search{flex:2 1 220px;min-width:0}` +
+`.toolbar #batch-target{flex:1 1 140px;min-width:0}.toolbar .status{flex:1 1 100%}` +
+`.task-title{display:block;overflow-wrap:anywhere;font-weight:600}` +
+`.task-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}` +
+`.task-actions .btn{flex:0 0 auto}` +
+`table.data td.task-main{min-width:200px}table.data td.task-result{overflow-wrap:anywhere}` +
+`@media(max-width:720px){.toolbar #task-search,.toolbar #batch-target{flex:1 1 100%;width:100%}` +
+`.toolbar .btn{flex:1 1 calc(33.333% - 6px);justify-content:center;padding:6px 4px}` +
+`.toolbar .btn-wide{flex:1 1 100%}` +
+`#tasks .table-wrap{overflow:visible}table.tasks-table,table.tasks-table tbody{display:block}` +
+`table.tasks-table thead{display:none}` +
+`table.tasks-table tbody tr{display:grid;grid-template-columns:26px minmax(0,1fr) auto;` +
+`grid-template-areas:"check title title" "check status worker" "check actions actions" "check result result";` +
+`column-gap:8px;align-items:start;border:1px solid var(--border);border-radius:10px;` +
+`padding:10px 12px;margin-bottom:10px;background:var(--surface-muted)}` +
+`table.tasks-table td{display:block;border-bottom:none;padding:2px 0;min-width:0}` +
+`table.tasks-table td.task-check-cell{grid-area:check;padding-top:3px}` +
+`table.tasks-table td.task-main{display:contents}` +
+`table.tasks-table .task-title{grid-area:title;min-width:0}` +
+`table.tasks-table .task-actions{grid-area:actions;margin-top:4px}` +
+`table.tasks-table td.task-status{grid-area:status}` +
+`table.tasks-table td.task-worker{grid-area:worker;text-align:right}` +
+`table.tasks-table td.task-result{grid-area:result;color:var(--text-muted);font-size:12.5px}` +
+`table.tasks-table td.task-result:empty{display:none}` +
+`table.tasks-table .task-title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}` +
+`table.tasks-table .task-actions{flex-wrap:wrap}.task-check{width:18px;height:18px;margin:0}}` +
 `.tally{display:flex;align-items:center;gap:8px;white-space:nowrap}` +
 `.bar{width:72px;height:8px;border-radius:999px;background:var(--border);overflow:hidden;display:inline-block}` +
 `.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--accent),#7c3aed)}` +
@@ -5781,12 +5807,12 @@ export class CoordinatorHub {
       const page = await this.renderBudgetedPage(
         tasks.filter(x => !["done","failed","canceled"].includes(x.status)),
         readPage,
-        t => ({ row: `<tr data-status=${t.status} data-search="${esc((t.title+" "+t.status+" "+(t.claimed_by||"")+" "+(t.assigned_worker||"")).toLowerCase())}"><td><input type=checkbox class=task-check value=${esc(t.id)}></td><td><a href="/task/${esc(t.id)}">${esc(t.title)}</a>` +
-                `<div class=row><button class="btn btn-sm" onclick="manageTask('${esc(t.id)}','cancel')">取消</button>` +
+        t => ({ row: `<tr data-status=${t.status} data-search="${esc((t.title+" "+t.status+" "+(t.claimed_by||"")+" "+(t.assigned_worker||"")).toLowerCase())}"><td class=task-check-cell><input type=checkbox class=task-check value=${esc(t.id)}></td><td class=task-main><a class=task-title href="/task/${esc(t.id)}" title="${esc(t.title)}">${esc(t.title)}</a>` +
+                `<div class=task-actions><button class="btn btn-sm" onclick="manageTask('${esc(t.id)}','cancel')">取消</button>` +
                 `<button class="btn btn-sm" onclick="manageTask('${esc(t.id)}','retry')">重试</button>` +
                 (t.status==="input_required" ? `<button class="btn btn-sm" onclick="manageTask('${esc(t.id)}','approve')">放行</button>` : "") +
-                `<button class="btn btn-sm" onclick="manageTask('${esc(t.id)}','reassign')">改派</button></div></td><td><span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span></td>` +
-                `<td>${t.claimed_by ? `<span class="badge badge-gray">${esc(nameOf(t.claimed_by))}</span>` : '<span class=muted>—</span>'}</td><td>${esc(displayText(t.result || effectiveError(t) || "").slice(0, 120))} ${art(t)}</td></tr>`,
+                `<button class="btn btn-sm" onclick="manageTask('${esc(t.id)}','reassign')">改派</button></div></td><td class=task-status><span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span></td>` +
+                `<td class=task-worker>${t.claimed_by ? `<span class="badge badge-gray">${esc(nameOf(t.claimed_by))}</span>` : '<span class=muted>—</span>'}</td><td class=task-result>${[esc(displayText(t.result || effectiveError(t) || "").slice(0, 120)), art(t)].filter(Boolean).join(" ")}</td></tr>`,
                 md: markdownTaskLines(t).join("\n") }));
       const rows = page.rendered.map(r => r.row).join("");
       const taskByIdEarly = new Map(tasks.map(t => [t.id, t]));
@@ -6047,16 +6073,16 @@ export class CoordinatorHub {
         `<main class=wrap>` +
         `<div class=stats>${statChips}</div>` +
         `<section class="card page" id=tasks><h1 class=card-title><span data-zh="任务看板" data-en="Tasks">任务看板</span></h1><div class=card-body>${pageNote}` +
-        `<div class=row><input id=task-search placeholder="搜索任务/状态/成员" oninput="filterTasks()">` +
+        `<div class="row toolbar"><input id=task-search placeholder="搜索任务/状态/成员" oninput="filterTasks()">` +
         `<select id=batch-target><option value="">改派给…</option>${workerNames.map(w=>`<option value="${esc(w)}">${esc(nameOf(w))}</option>`).join("")}</select>` +
         `<button class="btn btn-sm" onclick="batchManage('cancel')">批量取消</button>` +
         `<button class="btn btn-sm" onclick="batchManage('approve')">批量放行</button>` +
         `<button class="btn btn-sm" onclick="batchManage('retry')">批量重试</button>` +
         `<button class="btn btn-sm" onclick="batchManage('reassign')">批量改派</button>` +
         `<button class="btn btn-sm" onclick="batchManage('delete')">批量删除</button>` +
-        `<button class="btn btn-sm" onclick="batchManage('cleanup_terminal')">清理已完成/已取消</button>` +
+        `<button class="btn btn-sm btn-wide" onclick="batchManage('cleanup_terminal')">清理已完成/已取消</button>` +
         `<span class=status id=manage-status></span></div>` +
-        `<div class=table-wrap><table class=data><thead><tr><th><th>任务/管理<th>状态<th>执行者<th>结果/产物</thead>` +
+        `<div class=table-wrap><table class="data tasks-table"><thead><tr><th><th>任务/管理<th>状态<th>执行者<th>结果/产物</thead>` +
         `<tbody>${rows}</tbody></table></div></div></section>` +
         resultsHtml + chatHtml + dispatchHtml + concHtml +
         `<section class="card page" id=events><h2 class=card-title><span data-zh="事件 Trace" data-en="Event trace">事件 Trace</span>（最近100条，点任务看事件链）</h2><div class=card-body>` +
