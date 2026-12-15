@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.26
+- 看板左侧菜单可隐藏：logo 下「隐藏菜单」按钮收起/展开，收起后留 60px 窄栏，logo 与版本号常驻，内容区随之变宽；状态存 localStorage 刷新保持，手机桌面都好用。测试 Worker 167/167、Python 285/285（1 个 Broken pipe flaky 单跑通过）。
 ## v0.7.25
 - 成员命名按加入顺序（公开版）：新成员自动分配 muse01、muse02…（`seq`/`default_name`），加入时可带自定义名 `display_name`，有自定义就用自定义，后续可改（`POST /api/workers/rename` 或注册卡带 `display_name`，留空恢复默认）；改名唯一校验（与他人内部名/显示名/顺序名冲突 409，museNN 顺序名保留给本人）。内部身份名不变，旧 muse-2 等兼容、默认显示老大..老五。看板/群聊/压测/派活选项显示显示名，inbox 带 `from_display`/`display_names`，@顺序名/自定义名可指挥。看板修复：统计选项卡固定常驻（sticky），点选只过滤任务/结果列表并高亮当前、再点取消，不再消失；手机端左侧栏常驻（最左 logo、菜单在 logo 下、版本号在 logo 旁），去掉汉堡藏菜单。Python/Worker 双端一致。测试 Worker 167/167、Python 285/285。
 ## v0.7.24

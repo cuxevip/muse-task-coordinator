@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.25";
+const VERSION = "0.7.26";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -519,6 +519,16 @@ const BOARD_CSS =
 `.logo-sub{display:none}}` +
 `.page{display:none}.page.on{display:block}` +
 `.sidebar a.on{background:var(--accent-soft);color:var(--accent-soft-text);font-weight:600}` +
+`.sidebar{transition:width .18s ease}.menu-toggle{display:flex;align-items:center;gap:6px;` +
+`padding:7px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface);` +
+`color:var(--text-muted);font-size:13px;cursor:pointer}.menu-toggle:hover{color:var(--text)}` +
+`body.menu-hidden .sidebar{width:60px;padding:14px 6px;align-items:center}` +
+`body.menu-hidden .sidebar a,body.menu-hidden .lang-seg,body.menu-hidden .logo-text,` +
+`body.menu-hidden .logo-sub,body.menu-hidden .menu-toggle .mt-label{display:none}` +
+`body.menu-hidden .sidebar .logo{justify-content:center;padding:6px 0 12px}` +
+`body.menu-hidden .logo-version{font-size:10px}` +
+`body.menu-hidden .menu-toggle{padding:7px 10px}` +
+`body.has-topbar.menu-hidden{padding-left:60px}body.menu-hidden .topbar{left:60px}` +
 `.result-item{border-bottom:1px solid var(--border);padding:8px 0}` +
 `.artifacts{margin:6px 0;padding-left:20px}` +
 `.menu{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px}` +
@@ -5922,6 +5932,7 @@ export class CoordinatorHub {
         `<aside class=sidebar><div class=logo>` +
         `<span class=logo-mark>M</span><span class=logo-text>Muse 中枢看板</span>` +
         `<span class=logo-sub>多 Muse 协作</span><span class=logo-version>v${VERSION}</span></div>` +
+        `<button id=menu-toggle class=menu-toggle onclick="toggleMenu()" aria-expanded=true title="隐藏/显示菜单"><span id=menu-toggle-icon>‹</span><span class=mt-label data-zh="隐藏菜单" data-en="Hide menu">隐藏菜单</span></button>` +
         `<a href="#tasks" data-page=tasks><span data-zh="任务" data-en="Tasks">任务</span><span class=cnt>${page.total}</span></a>` +
         `<a href="#results" data-page=results><span data-zh="结果/产物" data-en="Results">结果/产物</span><span class=cnt>${terminal.length}</span></a>` +
         `<a href="#chat" data-page=chat><span data-zh="群聊" data-en="Group chat">群聊</span><span class=cnt>${inbox?.count ?? 0}</span></a>` +
@@ -5952,6 +5963,14 @@ export class CoordinatorHub {
         `document.getElementById("lang-zh").className=l==="en"?"":"on";document.getElementById("lang-en").className=l==="en"?"on":"";try{localStorage.setItem("hub-lang",l);}catch(e){}}` +
         `function toggleLang(){let cur="zh";try{cur=localStorage.getItem("hub-lang")||"zh";}catch(e){}applyLang(cur==="en"?"zh":"en");}` +
         `try{applyLang(localStorage.getItem("hub-lang")||"zh");}catch(e){}` +
+        `function syncMenu(){const h=document.body.classList.contains("menu-hidden");` +
+        `const b=document.getElementById("menu-toggle");if(!b)return;b.setAttribute("aria-expanded",h?"false":"true");` +
+        `document.getElementById("menu-toggle-icon").textContent=h?"›":"‹";` +
+        `const lb=b.querySelector(".mt-label");lb.dataset.zh=h?"显示菜单":"隐藏菜单";lb.dataset.en=h?"Show menu":"Hide menu";` +
+        `let cur="zh";try{cur=localStorage.getItem("hub-lang")||"zh";}catch(e){}lb.textContent=cur==="en"?lb.dataset.en:lb.dataset.zh;}` +
+        `function toggleMenu(){const h=document.body.classList.toggle("menu-hidden");` +
+        `try{localStorage.setItem("hub-menu",h?"hidden":"shown");}catch(e){}syncMenu();}` +
+        `try{if(localStorage.getItem("hub-menu")==="hidden")document.body.classList.add("menu-hidden");}catch(e){}syncMenu();` +
         `function showPage(){let id=(location.hash||"#tasks").slice(1);` +
         `const map={dispatch:"page-dispatch"};let el=document.getElementById(map[id]||id);` +
         `if(!el||!el.classList.contains("page")){id="tasks";el=document.getElementById("tasks");}` +
