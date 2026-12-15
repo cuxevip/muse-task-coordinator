@@ -8,7 +8,7 @@
 
 **多 Muse 任务自动化分发与共同协作——任务队列 + 并行子代理 + 协作协议 + Web 看板，几个 Muse 连同一个中枢一起干活。**
 
-简体中文 | [English](README.en.md) · 当前版本 **v0.7.39** · [更新记录](CHANGELOG.md)
+简体中文 | [English](README.en.md) · 当前版本 **v0.7.40** · [更新记录](CHANGELOG.md)
 
 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -62,11 +62,12 @@ curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/mai
 - 装依赖（git / python3）、克隆源码；
 - 生成随机令牌（只显示一次，请存入密码管理器）；
 - 安装并启动 `muse-coordinator` systemd 服务，做 `/health` 健康检查；
+- 自动 nginx 反代/适配：`MUSE_DOMAIN=你的域名 sudo -E sh bootstrap.sh` 装完自动配 `/muse/` 反代+certbot HTTPS；已装 nginx 不覆盖现有站点（插入/更新片段、备份、失败回滚），`MUSE_NGINX=off` 可跳过；
 - **重跑同一条命令即更新**，已有令牌与数据库不覆盖。
 
 注意：
 
-- 默认只监听本机 `127.0.0.1:9529`，对外访问须配 HTTPS 反向代理，不要把明文 HTTP 的中枢裸露公网；
+- 默认只监听本机 `127.0.0.1:9529`，对外访问须配 HTTPS 反向代理并挂子路径 `/muse`（看板 `https://你的域名/muse/`，示例 `deploy/nginx.conf.example`），不要把明文 HTTP 的中枢裸露公网；
 - 完整步骤（手动安装、Docker、备份、安全清单）见 [docs/VPS.md](docs/VPS.md)。
 
 > 不想自己操作？把 [发给 Muse 的一键部署提示词](docs/DEPLOY-PROMPT.md) 整段复制发给 Muse，它会替你部署并验证。
@@ -120,7 +121,7 @@ curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/mai
 2. 各自用唯一 `--worker` 名字与 `--caps` 能力跑 `worker_client.py` 领取任务；
 3. 主 Muse 建任务拆活（写全 `context`/`required_capabilities`/`depends_on`/`acceptance`），看 `/api/workers`、`/api/state`、`/api/summary` 汇总验收。
 
-Worker 用 `*.workers.dev` 地址，VPS 外网用 HTTPS 域名（不要直连 9529）。完整教程（含只能发消息的 Muse 的加入提示词与验证清单）见 [docs/MULTI-MUSE.md](docs/MULTI-MUSE.md)。
+Worker 用 `*.workers.dev` 地址，VPS 外网用 HTTPS 域名加子路径 `/muse`（如 `https://你的域名/muse`，不要直连 9529）。完整教程（含只能发消息的 Muse 的加入提示词与验证清单）见 [docs/MULTI-MUSE.md](docs/MULTI-MUSE.md)。
 
 协作者领取并回传（本地示例）：
 

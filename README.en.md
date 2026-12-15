@@ -8,7 +8,7 @@
 
 **Automated multi-Muse task dispatch and collaboration — queue + parallel sub-agents + protocol + web board; several Muse agents work off one hub.**
 
-[简体中文](README.md) | English · Current version **v0.7.39** · [Changelog](CHANGELOG.en.md)
+[简体中文](README.md) | English · Current version **v0.7.40** · [Changelog](CHANGELOG.en.md)
 
 Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -62,11 +62,12 @@ The script automatically:
 - installs dependencies (git / python3) and clones the source;
 - generates a random token (shown once — store it in a password manager);
 - installs and starts the `muse-coordinator` systemd service and runs a `/health` check;
+- Automatic nginx reverse proxy / adaptation: `MUSE_DOMAIN=your-domain sudo -E sh bootstrap.sh` configures the `/muse/` proxy + certbot HTTPS after install; an existing nginx is adapted, never overwritten (snippet insert/update, backup, rollback on failure); `MUSE_NGINX=off` skips it;
 - **rerunning the same command updates** without overwriting your token or database.
 
 Notes:
 
-- It listens on `127.0.0.1:9529` by default; put an HTTPS reverse proxy in front for external access — never expose a plain-HTTP hub to the internet.
+- It listens on `127.0.0.1:9529` by default; put an HTTPS reverse proxy in front under the `/muse` subpath (board `https://your-domain/muse/`, see `deploy/nginx.conf.example`) — never expose a plain-HTTP hub to the internet.
 - Full guide (manual install, Docker, backup, security checklist): [docs/VPS.en.md](docs/VPS.en.md).
 
 > Rather not do it yourself? Copy the [deploy prompt for Muse](docs/DEPLOY-PROMPT.en.md) and send it to Muse; it will deploy and verify for you.
@@ -120,7 +121,7 @@ Deploy exactly one hub (Worker or VPS); do not deploy one hub per Muse.
 2. each runs `worker_client.py` under a unique `--worker` name and `--caps` to claim tasks;
 3. the lead Muse creates tasks (full `context`/`required_capabilities`/`depends_on`/`acceptance`) and collects via `/api/workers`, `/api/state`, and `/api/summary`.
 
-Worker uses the `*.workers.dev` URL; a remote VPS hub uses its HTTPS domain (never `9529` directly). Full guide, including the join prompt for a message-only Muse and the verification checklist: [docs/MULTI-CLAUDE.en.md](docs/MULTI-CLAUDE.en.md).
+Worker uses the `*.workers.dev` URL; a remote VPS hub uses its HTTPS domain plus the `/muse` subpath (e.g. `https://your-domain/muse`, never `9529` directly). Full guide, including the join prompt for a message-only Muse and the verification checklist: [docs/MULTI-CLAUDE.en.md](docs/MULTI-CLAUDE.en.md).
 
 Claim and report back (local example):
 

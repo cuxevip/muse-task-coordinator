@@ -12,6 +12,10 @@
 #   MUSE_BRANCH=main                # 分支
 #   MUSE_COMMIT=<40位SHA>           # 锁定提交（推荐：防分支被改写后 root 执行）
 #   MUSE_SRC_DIR=/opt/muse-task-coordinator-src   # 源码检出目录（须 root 所有）
+#   MUSE_DOMAIN=hub.example.com   # 对外域名：自动配 nginx 反代子路径 /muse
+#                                 # + certbot HTTPS（不填只生成反代片段）
+#   MUSE_PATH=/muse               # 反代子路径
+#   MUSE_NGINX=off                # 跳过 nginx 自动反代/适配
 # 安全提示：先下载脚本看一眼再 sudo 执行，勿 curl | sudo sh 管道直喂；更新时会校验既有
 # 检出的远程地址与预期一致，并禁用 git hooks/fsmonitor。
 set -eu
@@ -108,3 +112,11 @@ fi
 # 3) 安装 / 更新服务（生成令牌、写配置、启用并启动、健康检查都在 install.sh）
 cd "$SRC_DIR"
 COORDINATOR_TOKEN="${COORDINATOR_TOKEN:-}" COORDINATOR_OWNER_TOKEN="${COORDINATOR_OWNER_TOKEN:-}" sh deploy/install.sh
+
+# 4) nginx 自动反代 / 自动适配（已装不覆盖现有站点，失败不中断中枢）
+if [ "${MUSE_NGINX:-auto}" != "off" ]; then
+  if ! sh deploy/nginx-auto.sh; then
+    echo "警告：nginx 自动反代未完成，中枢本身已安装；按上方提示手动处理后可重跑" >&2
+    echo "  MUSE_DOMAIN=你的域名 sh deploy/nginx-auto.sh" >&2
+  fi
+fi

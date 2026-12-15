@@ -1,4 +1,10 @@
 # ===== 配置区（改域名与证书路径）=====
+# 推荐直接用 deploy/nginx-auto.sh 自动生成/适配（MUSE_DOMAIN=你的域名），
+# 本文件是同一份优化配置的手动版。
+# 中枢挂在子路径 /muse 下：看板 https://你的域名/muse/
+# 健康检查 https://你的域名/muse/health
+# The hub lives under the /muse subpath: board at
+# https://your-domain/muse/ , health at https://your-domain/muse/health
 server {
     listen 443 ssl;
     ssl_protocols TLSv1.2 TLSv1.3;
@@ -10,9 +16,49 @@ server {
     server_name coordinator.example.com;
     ssl_certificate     /etc/letsencrypt/live/coordinator.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/coordinator.example.com/privkey.pem;
+    client_max_body_size 16m;
+
+    location = /muse {
+        return 301 /muse/;
+    }
+    location /muse/ {
+        # Trailing slash strips the /muse prefix before the hub.
+        proxy_pass http://127.0.0.1:9529/;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 120s;
+        proxy_read_timeout 120s;
+        gzip on;
+        gzip_types text/css application/javascript application/json;
+        gzip_min_length 1024;
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+        add_header Referrer-Policy no-referrer always;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # The hub uses this for login redirects + session cookie path.
+        proxy_set_header X-Forwarded-Prefix /muse;
+        proxy_set_header Accept-Encoding "";
+        proxy_redirect / /muse/;
+        # Board JS uses absolute /api/... paths; rewrite them under
+        # the subpath so API calls stay inside /muse/.
+        sub_filter_once off;
+        sub_filter '"/api/' '"/muse/api/';
+        sub_filter '"/logout"' '"/muse/logout"';
+        sub_filter '"/login"' '"/muse/login"';
+        sub_filter 'action=/logout' 'action=/muse/logout';
+    }
+    # Optional: keep the root working too (same hub, no prefix).
+    # Delete this block if the domain root serves something else;
+    # then /muse/ above is the only entry.
     location / {
         proxy_pass http://127.0.0.1:9529;
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
