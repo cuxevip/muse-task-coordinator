@@ -1,5 +1,6 @@
 # Changelog
-## v0.7.35
+## v0.7.36
+- drain bounded oversize body before 413, fixing client BrokenPipe (full-function round 8).
 - Owner-authorization envelope Python parity + training case 10 (JS side shipped in v0.7.34).
 ## v0.7.34
 - Deploy to Cloudflare one-click button pinned at the very top: centered large button under the title, before badges, in both READMEs; board topbar leftmost and login page top; deployment guide and Worker README tops in sync. First-visit token setup: with no token configured, the first board visit opens a setup page (generate or set your own, copy and save, SHA-256 hash only, locks after); setting the COORDINATOR_OWNER_TOKEN secret overrides it for recovery. New illustrated tutorial docs/TUTORIAL.md/.en.md (deploy, token, members, dispatch/chat, task management), linked at the top of both READMEs.
