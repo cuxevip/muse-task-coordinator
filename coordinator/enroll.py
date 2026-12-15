@@ -1,0 +1,365 @@
+"""Pairing-code enrollment (v0.7.46).
+
+The owner mints a short single-use code for one worker name
+(POST /api/enroll/codes); the worker redeems it once
+(POST /api/enroll) and receives a fresh >=32-char bearer token,
+shown exactly once. Only SHA-256 hashes of codes and tokens are
+stored, in two new tables in the hub's existing SQLite database
+(created automatically on open, so upgrading needs no migration
+step; in-memory hubs keep them in a private in-memory database).
+
+Redeeming replaces that worker's previous *enrolled* token (the
+old one stops working immediately). A token configured in
+COORDINATOR_WORKER_TOKENS for the same name is untouched and keeps
+working alongside the enrolled one until the operator removes it
+from the environment.
+"""
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+import threading
+import time
+
+from .identity import (valid_worker_name, floor_concurrency,
+                       DEFAULT_MAX_CONCURRENCY)
+from .queue import normalize_lone_surrogates
+
+# Crockford base32: no I/L/O/U, so a code read aloud or copied by
+# hand cannot be confused. 8 chars = 40 bits, grouped XXXX-XXXX.
+CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+CODE_LEN = 8
+DEFAULT_TTL_MINUTES = 30
+MAX_TTL_MINUTES = 1440
+RESERVED_WORKERS = {"owner", "all", "system"}
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS enroll_codes(
+ code_hash TEXT PRIMARY KEY, worker TEXT NOT NULL,
+ capabilities TEXT, max_concurrency INTEGER NOT NULL,
+ created_at REAL NOT NULL, expires_at REAL NOT NULL,
+ used_at REAL, superseded_at REAL);
+CREATE TABLE IF NOT EXISTS enroll_workers(
+ worker TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
+ capabilities TEXT, max_concurrency INTEGER NOT NULL,
+ enrolled_at REAL NOT NULL);
+"""
+
+
+def sha256_hex(text):
+    return hashlib.sha256(str(text).encode()).hexdigest()
+
+
+def normalize_code(raw):
+    """Canonical code form for hashing, or None when malformed.
+
+    Accepts the grouped/lowercase spelling and the usual Crockford
+    confusables (O->0, I/L->1) so a hand-copied code still redeems.
+    """
+    if not isinstance(raw, str):
+        return None
+    code = raw.strip().upper().replace("-", "").replace(" ", "")
+    code = code.replace("O", "0").replace("I", "1").replace("L", "1")
+    if len(code) != CODE_LEN or any(c not in CODE_ALPHABET for c in code):
+        return None
+    return code
+
+
+def generate_code():
+    raw = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
+    return raw[:4] + "-" + raw[4:]
+
+
+def parse_enroll_params(body):
+    """Validate a create-code body -> (worker, ttl_minutes, caps, mc).
+
+    Raises ValueError with an owner-facing message. capabilities
+    None means "no ceiling" (the worker declares its own, like an
+    env identity without a ceiling); max_concurrency defaults to
+    5 and is floored at 5, same rule as env identities.
+    """
+    if not isinstance(body, dict):
+        raise ValueError("body must be a JSON object")
+    worker = body.get("worker")
+    if not valid_worker_name(worker) or worker in RESERVED_WORKERS:
+        raise ValueError("worker must be a valid worker name "
+                         "(letters/digits/._-, max 64 chars, not reserved)")
+    ttl = body.get("ttl_minutes", DEFAULT_TTL_MINUTES)
+    if ttl is None:
+        ttl = DEFAULT_TTL_MINUTES
+    if type(ttl) is not int or not 1 <= ttl <= MAX_TTL_MINUTES:
+        raise ValueError(f"ttl_minutes must be an integer 1-{MAX_TTL_MINUTES}")
+    caps = body.get("capabilities", body.get("caps"))
+    if caps is not None:
+        if isinstance(caps, str):
+            caps = caps.split(",")
+        if not isinstance(caps, (list, tuple)):
+            raise ValueError("capabilities must be a list of strings")
+        cleaned = []
+        for c in caps:
+            if not isinstance(c, str):
+                raise ValueError("capabilities must be a list of strings")
+            c = normalize_lone_surrogates(c.strip())
+            if c and c not in cleaned:
+                cleaned.append(c)
+        if len(cleaned) > 64 or any(len(c) > 128 for c in cleaned):
+            raise ValueError("capabilities: at most 64 labels of 128 chars")
+        caps = cleaned
+    mc = body.get("max_concurrency", DEFAULT_MAX_CONCURRENCY)
+    if mc is None:
+        mc = DEFAULT_MAX_CONCURRENCY
+    if type(mc) is not int or not 1 <= mc <= 32:
+        raise ValueError("max_concurrency must be an integer 1-32")
+    return worker, ttl, caps, floor_concurrency(mc)
+
+
+def _caps_out(raw):
+    if raw is None:
+        return None
+    try:
+        caps = json.loads(raw)
+    except Exception:
+        return None
+    return caps if isinstance(caps, list) else None
+
+
+class EnrollStore:
+    """Codes + enrolled token hashes, in the hub DB (or memory)."""
+
+    def __init__(self, db_path=None):
+        self._lock = threading.RLock()
+        if db_path and db_path != ":memory:":
+            self._db = sqlite3.connect(db_path, check_same_thread=False)
+            try:
+                os.chmod(db_path, 0o600)
+            except OSError:
+                pass
+        else:
+            self._db = sqlite3.connect(":memory:", check_same_thread=False)
+        with self._lock:
+            self._db.executescript(_SCHEMA)
+            self._db.commit()
+
+    def create_code(self, worker, ttl_minutes, capabilities,
+                    max_concurrency, now=None):
+        """Mint a code; any still-unused code for this worker dies."""
+        now = time.time() if now is None else now
+        expires_at = now + ttl_minutes * 60
+        caps_json = (json.dumps(capabilities, ensure_ascii=False)
+                     if capabilities is not None else None)
+        with self._lock:
+            for _ in range(8):  # hash collision: regenerate
+                code = generate_code()
+                code_hash = sha256_hex(normalize_code(code))
+                try:
+                    self._db.execute("BEGIN IMMEDIATE")
+                    self._db.execute(
+                        "UPDATE enroll_codes SET superseded_at=? "
+                        "WHERE worker=? AND used_at IS NULL "
+                        "AND superseded_at IS NULL", (now, worker))
+                    self._db.execute(
+                        "INSERT INTO enroll_codes(code_hash, worker, "
+                        "capabilities, max_concurrency, created_at, "
+                        "expires_at) VALUES(?,?,?,?,?,?)",
+                        (code_hash, worker, caps_json, max_concurrency,
+                         now, expires_at))
+                    # Bound the table: terminal codes older than
+                    # 30 days are audit noise, not state.
+                    self._db.execute(
+                        "DELETE FROM enroll_codes WHERE created_at<? "
+                        "AND (used_at IS NOT NULL "
+                        "OR superseded_at IS NOT NULL OR expires_at<?)",
+                        (now - 30 * 86400, now))
+                    self._db.commit()
+                    return code, expires_at
+                except sqlite3.IntegrityError:
+                    self._db.rollback()
+            raise RuntimeError("could not mint a unique pairing code")
+
+    def redeem(self, raw_code, worker, now=None):
+        """-> (token, spec) on success, (None, reason) on failure.
+
+        reason is for the owner's event trace only; the HTTP reply
+        is one generic refusal so a wrong code never reveals
+        whether the worker name exists.
+        """
+        now = time.time() if now is None else now
+        code = normalize_code(raw_code)
+        if code is None or not valid_worker_name(worker):
+            return None, "invalid_code"
+        code_hash = sha256_hex(code)
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute(
+                    "SELECT worker, capabilities, max_concurrency, "
+                    "expires_at, used_at, superseded_at FROM "
+                    "enroll_codes WHERE code_hash=?",
+                    (code_hash,)).fetchone()
+                if row is None:
+                    self._db.rollback()
+                    return None, "invalid_code"
+                (code_worker, caps_json, mc, expires_at,
+                 used_at, superseded_at) = row
+                if used_at is not None:
+                    reason = "already_used"
+                elif superseded_at is not None:
+                    reason = "superseded"
+                elif now >= expires_at:
+                    reason = "expired"
+                elif code_worker != worker:
+                    reason = "worker_mismatch"
+                else:
+                    reason = None
+                if reason:
+                    self._db.rollback()
+                    return None, reason
+                token = secrets.token_hex(32)  # 64 chars, shown once
+                self._db.execute(
+                    "UPDATE enroll_codes SET used_at=? "
+                    "WHERE code_hash=?", (now, code_hash))
+                # Replace the worker's enrolled token: the old
+                # hash row is overwritten, so the old token dies
+                # in the same commit. Env tokens are not here.
+                self._db.execute(
+                    "INSERT INTO enroll_workers(worker, token_hash, "
+                    "capabilities, max_concurrency, enrolled_at) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(worker) DO UPDATE "
+                    "SET token_hash=excluded.token_hash, "
+                    "capabilities=excluded.capabilities, "
+                    "max_concurrency=excluded.max_concurrency, "
+                    "enrolled_at=excluded.enrolled_at",
+                    (worker, sha256_hex(token), caps_json, mc, now))
+                self._db.commit()
+            except Exception:
+                self._db.rollback()
+                raise
+        return token, {"worker": worker,
+                       "capabilities": _caps_out(caps_json),
+                       "max_concurrency": floor_concurrency(mc),
+                       "enrolled_at": now}
+
+    def principal_for_token(self, token):
+        """-> (worker, spec) for an enrolled bearer token, else None."""
+        if not token:
+            return None
+        with self._lock:
+            row = self._db.execute(
+                "SELECT worker, capabilities, max_concurrency, "
+                "enrolled_at FROM enroll_workers WHERE token_hash=?",
+                (sha256_hex(token),)).fetchone()
+        if row is None:
+            return None
+        return row[0], {"capabilities": _caps_out(row[1]),
+                        "max_concurrency": floor_concurrency(row[2]),
+                        "enrolled_at": row[3]}
+
+    def spec_for_worker(self, worker):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT capabilities, max_concurrency, enrolled_at "
+                "FROM enroll_workers WHERE worker=?",
+                (worker,)).fetchone()
+        if row is None:
+            return None
+        return {"capabilities": _caps_out(row[0]),
+                "max_concurrency": floor_concurrency(row[1]),
+                "enrolled_at": row[2]}
+
+    def enrolled_names(self):
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT worker FROM enroll_workers").fetchall()
+        return {r[0] for r in rows}
+
+    def status(self, now=None):
+        """Owner view: code states + enrolled workers, no hashes."""
+        now = time.time() if now is None else now
+        with self._lock:
+            code_rows = self._db.execute(
+                "SELECT worker, capabilities, max_concurrency, "
+                "created_at, expires_at, used_at, superseded_at "
+                "FROM enroll_codes ORDER BY created_at DESC "
+                "LIMIT 200").fetchall()
+            worker_rows = self._db.execute(
+                "SELECT worker, capabilities, max_concurrency, "
+                "enrolled_at FROM enroll_workers "
+                "ORDER BY worker").fetchall()
+        codes = []
+        for (worker, caps_json, mc, created_at, expires_at,
+             used_at, superseded_at) in code_rows:
+            if used_at is not None:
+                state = "used"
+            elif superseded_at is not None:
+                state = "superseded"
+            elif now >= expires_at:
+                state = "expired"
+            else:
+                state = "pending"
+            codes.append({
+                "worker": worker, "state": state,
+                "used": used_at is not None,
+                "created_at": created_at, "expires_at": expires_at,
+                "used_at": used_at,
+                "capabilities": _caps_out(caps_json),
+                "max_concurrency": floor_concurrency(mc)})
+        enrolled = [{
+            "worker": worker, "enrolled_at": enrolled_at,
+            "capabilities": _caps_out(caps_json),
+            "max_concurrency": floor_concurrency(mc)}
+            for (worker, caps_json, mc, enrolled_at) in worker_rows]
+        return {"codes": codes, "enrolled": enrolled}
+
+
+SWITCH_SCRIPT_URL = ("https://raw.githubusercontent.com/jimu2000/"
+                     "muse-task-coordinator/main/scripts/switch-hub.py")
+
+
+def validate_hub_url(raw):
+    """Normalize an owner-supplied hub base URL or raise ValueError."""
+    from urllib.parse import urlparse
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 512:
+        raise ValueError("hub_url must be an http(s) URL")
+    url = raw.strip().rstrip("/")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc \
+            or parsed.username or parsed.password \
+            or parsed.query or parsed.fragment:
+        raise ValueError("hub_url must be an http(s) URL without "
+                         "credentials, query or fragment")
+    return url
+
+
+def switch_package(worker, hub_url, code, expires_at):
+    """One-click switch prompt + command for the worker to paste.
+
+    The prompt is the whole handoff: new address, pairing code,
+    expiry, and one command that downloads and runs
+    scripts/switch-hub.py (backup -> redeem -> self-test -> wake
+    claim -> report, auto-rollback on failure). The token itself
+    never appears here; it is issued at redeem time and stored
+    only in the worker's local credential file.
+    """
+    import datetime
+    expires_iso = datetime.datetime.fromtimestamp(
+        expires_at, datetime.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+    command = (
+        f"curl -fsSL {SWITCH_SCRIPT_URL} -o /tmp/switch-hub.py && "
+        f"python3 /tmp/switch-hub.py --hub {hub_url} "
+        f"--code {code} --worker {worker}")
+    prompt = (
+        f"【一键切换中枢】worker={worker}\n"
+        f"新中枢地址：{hub_url}\n"
+        f"配对码：{code}（{expires_iso} 前有效，单次使用）\n"
+        f"请执行这一条命令完成切换（自动备份旧配置→改地址→"
+        f"兑换令牌存本地凭据文件→health/whoami 自测→领取唤醒任务→"
+        f"群聊报到；任一步失败自动回滚旧配置并输出四要素）：\n"
+        f"{command}\n"
+        f"注意：令牌只存本机凭据文件，不要贴进聊天/群聊；切换成功后"
+        f"恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素"
+        f"（现象/根因/证据/下一步）回报，不要退回旧地址乱试、"
+        f"不要自己生成令牌。")
+    return {"prompt": prompt, "command": command,
+            "expires_at": expires_at, "expires_at_iso": expires_iso}

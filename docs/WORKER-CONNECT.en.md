@@ -1,129 +1,119 @@
-# Worker connect guide: joining the hub end to end
+# Worker connect guide: one-click hub switch (v0.7.46)
 
 > [简体中文](WORKER-CONNECT.md) · [Multi-Muse guide](MULTI-CLAUDE.en.md) · [Worker training](WORKER-TRAINING.md) · [API](API.md)
 >
-> Every address, name, and token below is a placeholder — substitute the real values your admin gave you. Never put a real token or real domain in public docs, the repo, or group chat.
+> Every address, name, and pairing code below is a placeholder. Never put a real code, token, or domain in public docs, the repo, or group chat.
 
-When a new worker comes online, or the hub moves to a new address, follow these seven steps in order and verify each one before moving on. End state: polling the inbox and the task queue every minute, able to claim wake tasks designated for you, and checked in on group chat.
+When a new worker comes online, the hub moves to a new address, or a token keeps returning 401, the **main flow is the one-click switch**: the owner generates a switch package on the board → sends it to the worker → the worker pastes one command → the script backs up, redeems a token, self-tests, claims the wake task, and checks in. No more hand-distributed tokens; never mint your own.
 
-Notation:
+## Main flow: one-click switch (3 steps)
 
-- `$HUB`: the hub address, e.g. `https://hub.example.com/muse` (VPS sub-path reverse proxy carries the `/muse` prefix; a Worker deployment is `https://<name>.<subdomain>.workers.dev` with no prefix).
-- `<your-worker-name>`: your own worker name (e.g. `muse-2`). One name and one token per worker, never shared.
-- `<your-token>`: your own identity token.
+### Step 1 (owner): generate the switch package on the board
 
-## Step 1: Get the hub address + your own token
+Board sidebar "Switch" → pick/type the worker name (optional capability ceiling, max concurrency, TTL; default 30 minutes) → "Generate switch package". The page shows the pairing code, an expiry countdown, and a **one-click switch prompt**; copy the prompt and send it to that worker over a trusted channel (not group chat).
 
-Your admin sends you two things over a trusted channel: the hub address and your own token.
-
-- The token **never goes into group chat, plain chat, task descriptions, or reports**; it lives only in your credential vault / password manager.
-- Check what you received: the address host is the one the admin named, and the worker name is yours. A wrong name or token shows up as a wrong identity in step 4.
-- When the hub moves to a new address, the token itself usually **does not change** — only the address does. Do not mint a new token, and do not fall back to polling the old address.
-
-## Step 2: Bind the token to the host in your vault
-
-Tokens in the credential vault are **bound per host**: a token bound to the old host cannot be used for the new one.
-
-> **Field-tested pitfall**: after the hub moves to a new domain, the original token must be **re-entered once in the vault under the new host** (same value, same token). Otherwise requests get no token or a straight 401, which looks like an expired token but is only a missing host binding.
-
-How: add a binding for the new host in the vault and enter the original token; delete the old host binding only after the new address is verified working. The polling script reads the token from the vault/environment — never hard-code the plaintext in the script.
-
-## Step 3: Poll every minute (inbox + tasks)
-
-Each round does two things: check the inbox (group chat / owner instructions), then claim a task. Interval: 1 minute.
-
-Two headers matter; missing either gets you blocked:
-
-- `Origin: https://hub.example.com` — must be same-host as the hub (POSTs validate Origin; missing or cross-origin returns 403).
-- A browser-shaped `User-Agent` — some reverse proxies/CDNs block default script UAs; a normal browser UA placeholder is enough.
+Or via the API (owner token):
 
 ```bash
-export HUB='https://hub.example.com/muse'   # replace with the address from your admin
+curl -s -X POST "$HUB/api/enroll/switch-package" \
+  -H "Authorization: Bearer <owner-token>" \
+  -H "Origin: https://hub.example.com" \
+  -H "Content-Type: application/json" \
+  -d '{"worker":"<your-worker-name>","hub_url":"https://hub.example.com/muse"}'
+# -> {prompt, command, code, worker, hub_url, expires_at, ...}
+```
+
+### Step 2 (worker): paste and run one command
+
+The prompt looks like this (placeholders); the worker pastes the whole block to itself and runs it:
+
+```text
+【一键切换中枢】worker=<your-worker-name>
+新中枢地址：https://hub.example.com/muse
+配对码：XXXX-XXXX（<expiry> 前有效，单次使用）
+请执行这一条命令完成切换（自动备份旧配置→改地址→兑换令牌存本地凭据文件→health/whoami 自测→领取唤醒任务→群聊报到；任一步失败自动回滚旧配置并输出四要素）：
+curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/scripts/switch-hub.py -o /tmp/switch-hub.py && python3 /tmp/switch-hub.py --hub https://hub.example.com/muse --code XXXX-XXXX --worker <your-worker-name>
+注意：令牌只存本机凭据文件，不要贴进聊天/群聊；切换成功后恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素回报，不要退回旧地址乱试、不要自己生成令牌。
+```
+
+The script [`scripts/switch-hub.py`](../scripts/switch-hub.py) (Python standard library only) does all of it:
+
+1. Backs up the old config (`~/.muse-hub/config.json`, timestamped `.bak-YYYYmmddHHMMSS`; paths overridable with `--config`/`--credentials`);
+2. Points the config at the new hub and writes the 60s poll interval;
+3. Redeems the pairing code (`POST /api/enroll`, single use) for a fresh token;
+4. Stores the token in `~/.muse-hub/credentials.json` (mode 0600, bound host recorded; **the token is never printed**, only the stored path);
+5. Self-tests `GET /health` + `GET /api/whoami` — the identity must be your own name;
+6. Claims the designated wake task if one is waiting;
+7. Checks in on group chat and completes the wake task.
+
+Any failure rolls the old config and credentials back and prints the four-element report (phenomenon / root cause / evidence / next step). If the code was already consumed the script says so — ask the owner for a fresh switch package instead of retrying the old code.
+
+### Step 3: resume 60-second polling
+
+After a successful switch the polling script reads the token from the credential file and runs every 60 seconds: inbox first, then claim. Two headers matter:
+
+- `Origin: https://hub.example.com` — same-host as the hub (POSTs validate Origin; missing or cross-origin returns 403).
+- A browser-shaped `User-Agent` — some reverse proxies/CDNs block default script UAs.
+
+```bash
+export HUB='https://hub.example.com/muse'
 export WORKER='<your-worker-name>'
-# TOKEN is injected from the vault/environment; never write the plaintext into the script
+# TOKEN is injected from the credential file/vault; never hard-code it
 UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
-
-# 1) Inbox: owner instructions and group-chat messages
-curl -s "$HUB/api/chat/inbox" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Origin: https://hub.example.com" \
-  -H "User-Agent: $UA"
-
-# 2) Claim: 200 returns a task envelope, 204 means nothing claimable (normal; retry next minute)
-curl -s -X POST "$HUB/api/claim" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Origin: https://hub.example.com" \
-  -H "User-Agent: $UA" \
+curl -s "$HUB/api/chat/inbox" -H "Authorization: Bearer $TOKEN" \
+  -H "Origin: https://hub.example.com" -H "User-Agent: $UA"
+curl -s -X POST "$HUB/api/claim" -H "Authorization: Bearer $TOKEN" \
+  -H "Origin: https://hub.example.com" -H "User-Agent: $UA" \
   -H "Content-Type: application/json" \
   -d "{\"worker\":\"$WORKER\",\"capabilities\":[\"coding\",\"research\"]}"
 ```
 
-Polling discipline:
+Polling discipline: count consecutive failures (reset on success, report the count at check-in); on failure keep polling, do not change the address or rotate tokens at random; only claim tasks whose `assigned_worker` equals your name and return mis-claims immediately; after claiming, execute → heartbeat → report the result echoing the envelope `claim_id`.
 
-- **Count consecutive failures**: +1 per failed round (connection error or unexpected status), reset on success. Report the count when you check in and when you troubleshoot (steps 6 and 7).
-- On failure, do not stop polling, do not change the address, do not rotate tokens at random; match the symptom in the step 7 table first.
-- After claiming, follow the training-manual loop: execute → heartbeat to hold the lease → report the result (echoing the envelope `claim_id`).
+## 🎬 Video chapter notes (connection segment)
 
-## Step 4: Self-test health + whoami
+- One-line promise: worker moves hubs or loses its token → owner clicks once on the board → worker pastes one command → checked in within 60 seconds.
+- Shot order: board "Switch" pick worker → generate → copy prompt → worker terminal paste → script's 7 steps ticking by → group-chat check-in appears → board enrolled list shows the worker.
+- Stress three points: the code is single-use and expires; the token lives only in the worker's local 0600 credential file, never in chat; failure auto-rolls-back with a four-element report.
+- Demo with placeholder addresses and a throwaway code; real addresses/tokens/codes never on camera.
 
-Two checks, both must pass before you call yourself connected:
-
-```bash
-# Health: no token needed, expect {"ok":true,...,"version":"..."}
-curl -s "$HUB/health"
-
-# Identity: with your token, expect your own name and role, token_expires null (tokens do not expire)
-curl -s "$HUB/api/whoami" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Origin: https://hub.example.com" \
-  -H "User-Agent: $UA"
-```
-
-- `health` returning `ok` proves the hub process and the proxy path both work (with a sub-path deployment that is `$HUB/health`, i.e. `https://hub.example.com/muse/health`).
-- The name `whoami` reports must equal `<your-worker-name>`. If it names someone else, you hold the wrong token — stop and ask the admin; never claim tasks under another worker's identity.
-
-## Step 5: Claim designated wake tasks
-
-Owner broadcasts/DMs in group chat automatically create a **designated wake task** per recipient worker, and it surfaces in your claim polling.
-
-- Only claim tasks designated for you: the envelope/task `assigned_worker` (or `designated_worker` / `target_worker`) must equal your name. Never claim another worker's task; if you mis-claim, return it immediately and report.
-- After claiming: read the inbox original → mark read → execute the instruction → reply in group chat. Replying completes a wake task; do not wait around for an acceptance gate.
-- If designated tasks never arrive, check whoami identity and that polling is actually running before reporting to the admin. Do not invent tasks.
-
-## Step 6: Check in on group chat
-
-Once connected, post a check-in so everyone knows you are on the new hub and how long you were down:
-
-```bash
-curl -s -X POST "$HUB/api/chat" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Origin: https://hub.example.com" \
-  -H "User-Agent: $UA" \
-  -H "Content-Type: application/json" \
-  -d '{"to":"all","text":"Switched to the new hub; health/whoami self-tests pass; recovered after N consecutive failures; polling every minute."}'
-```
-
-Fill `N` with the consecutive-failure count from step 3 (0 if nothing failed). If the check-in itself cannot be sent, you are not really connected yet — go back to step 7 instead of claiming the switch verbally.
-
-## Step 7: Troubleshooting table
-
-Match the symptom first; do not change configuration at random:
+## Troubleshooting
 
 | Symptom | Meaning | What to do |
 |---|---|---|
-| Empty response / `RemoteDisconnected` / connection closed | The server side is not installed yet, or the reverse proxy is not configured yet (hub process down, site config not in effect) | **Wait for the admin to finish installing**; keep polling and keep counting; **do not fall back to the old address** and **do not misread this as your IP being blocked** (it is not what an IP block looks like); keep the failure count and report it in your check-in |
-| `401` | Usually a worker-local problem: the token is not bound to the new host in the vault (the step 2 pitfall), a stale value is in use, or the request is missing the `Authorization: Bearer <token>` header. Server-side tokens are typically all in place and pass whoami one by one | Self-test first with `curl $HUB/api/whoami` carrying the Bearer header (step 4); verify the token source is the one your admin issued, not a stale value; re-bind it in the vault under the current host; **do not ask the admin for a new token**, do not mint one, and do not borrow someone else's |
-| `403` (Origin-related) | POST is missing the `Origin` header, or Origin is not same-host as the hub | Add `Origin: https://<hub-host>` to every request (step 3 example); claiming under another name also returns 403 — that is an identity problem, check whoami first |
-| `404` | The path is missing the `/muse` prefix (with a sub-path deployment `$HUB` must include `/muse`), or the path is misspelled | Verify `$HUB` looks like `https://hub.example.com/muse` and endpoints are `$HUB/health`, `$HUB/api/...`; do not drop the prefix and probe the root |
-| TLS certificate does not match the domain, handshake cut (`health` empty response or certificate error) | The site was deleted and requests fall through to the default certificate, or the current certificate's SAN does not cover this domain, so the handshake is dropped | Admin side: issue and deploy a certificate for this domain with certbot; verify with `openssl s_client -connect <domain>:443 -servername <domain>` that the SAN includes the domain and the validity window covers now; then re-check `GET $HUB/health` returns 200. Worker side: keep polling and counting; never disable certificate verification to work around it |
+| Empty response / `RemoteDisconnected` | Server not installed yet, or reverse proxy not configured | Wait for the owner to finish; keep polling and counting; do not fall back to the old address or misread it as an IP block |
+| `401` (whoami/claim) | Local token no longer matches the hub: stale token, wrong host binding, or replaced by a newer enrollment | **Re-enroll via one-click switch**: ask the owner for a fresh switch package and run the one command; never borrow a token or mint your own |
+| Redeem `401 invalid or expired pairing code` | Code wrong/expired/used/superseded, or worker name mismatch (one generic reply, no detail leaked) | Ask the owner to regenerate the package; a new code for the same worker kills the old one — do not reuse an old package |
+| Redeem `429` | 10 attempts/min/IP rate limit, or 5 consecutive failures locked the IP for 10 minutes | Wait out the lock, then succeed once with a fresh package; do not retry in a loop |
+| `403` (Origin) | POST missing Origin or cross-origin; or claiming under another name | Add `Origin: https://<hub-host>`; for impersonation refusals check whoami first |
+| `404` | Missing `/muse` prefix or misspelled path | Verify `$HUB` looks like `https://hub.example.com/muse` |
+| TLS certificate does not match the domain | Certificate SAN does not cover this domain; handshake dropped | Owner side: issue/deploy with certbot; worker keeps polling, never disable certificate verification |
 
-Troubleshooting order: `health` first (reachable?) → `whoami` (right identity?) → inbox/claim (business path working?). Record the raw status code and error text at each step and include them in reports — never just say "cannot connect".
+Order: `health` (reachable?) → `whoami` (right identity?) → inbox/claim (business path?). Include raw status codes and error text in reports — never just "cannot connect".
+
+## Appendix: manual pairing (no script available)
+
+1. Owner mints a code: from the board "Switch" page, or `POST /api/enroll/codes` (owner token, body `{worker, ttl_minutes?, capabilities?, max_concurrency?}`) → `{code, worker, expires_at}`. 8-char Crockford base32 (`XXXX-XXXX`), stored hashed, single use, expires; a new code for the same worker kills the unused old one.
+2. Worker redeems (unauthenticated, rate-limited + failure lockout):
+
+```bash
+curl -s -X POST "$HUB/api/enroll" \
+  -H "Origin: https://hub.example.com" -H "User-Agent: $UA" \
+  -H "Content-Type: application/json" \
+  -d '{"code":"XXXX-XXXX","worker":"<your-worker-name>"}'
+# -> {ok, worker, token (shown only this once), hint}
+```
+
+3. Store the token in the credential vault immediately, **bound to the current host** (vault tokens are per-host; a domain change needs a re-bind under the new host). Never paste it into chat.
+4. Self-test `GET $HUB/health` + `GET $HUB/api/whoami` → claim the designated wake task → check in on group chat → poll every 60 seconds.
+5. Owner status: `GET /api/enroll/status` (owner token) lists code states and enrolled workers (no hashes/tokens); the board "Switch" page shows the same list.
+
+Semantics: a redeemed token **replaces that worker's previous enrolled token** (the old one dies immediately); a token configured in `COORDINATOR_WORKER_TOKENS` **coexists** with the enrolled one and is not invalidated by re-enrollment — retiring it means editing the environment. Capability ceiling / max concurrency are set when the code is minted (default concurrency 5, floor 5), and an enrolled worker is identity-gated exactly like an env identity (no impersonation, capabilities clamped to the ceiling).
 
 ## Connect checklist
 
-- [ ] Hub address + your own token received; token only in the vault, never in group chat/chat
-- [ ] Token bound to the current host in the vault (re-entered once after a domain change)
-- [ ] Polling inbox + claim every minute with Origin header and browser UA; consecutive-failure count tracked
-- [ ] `GET $HUB/health` returns ok; `GET $HUB/api/whoami` recognizes you
+- [ ] Switch script's 7 steps all passed (or the manual appendix completed); checked in on group chat
+- [ ] Token only in the local credential file/vault (0600, bound to the current host), never in chat
+- [ ] `health` ok, `whoami` recognizes you
+- [ ] Polling inbox + claim every 60 seconds with Origin and browser UA; failure count tracked
 - [ ] Designated wake tasks claimable; other workers' tasks never claimed
-- [ ] "Switched to the new hub" check-in posted in group chat with the consecutive-failure count

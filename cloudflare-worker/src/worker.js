@@ -339,7 +339,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.45";
+const VERSION = "0.7.46";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -2007,6 +2007,102 @@ function parseWorkerTokens(raw) {
   return { identities, error: null, configured: true };
 }
 
+// Pairing-code enrollment (v0.7.46): the owner mints a short
+// single-use code for one worker (POST /api/enroll/codes); the
+// worker redeems it once (POST /api/enroll, unauthenticated but
+// rate-limited + failure-locked) for a fresh bearer token shown
+// exactly once. Only SHA-256 hashes are stored, under enroll:*
+// keys: enroll:code:<codeHash>, enroll:token:<tokenHash> (the
+// principal lookup is this ONE get, never a list), enroll:worker:
+// <name> (current enrolled record, to retire the old token), and
+// enroll:index ({codes:[hash...], workers:[name...],
+// pending:{worker:codeHash}}) so status/board listing needs no
+// list() scan either. Redeeming replaces the worker's previous
+// enrolled token immediately; a COORDINATOR_WORKER_TOKENS entry
+// for the same name is untouched and keeps working alongside.
+const ENROLL_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const ENROLL_RESERVED = new Set(["owner", "all", "system"]);
+function normalizeEnrollCode(raw) {
+  if (typeof raw !== "string") return null;
+  const code = raw.trim().toUpperCase().replace(/[- ]/g, "")
+    .replaceAll("O", "0").replaceAll("I", "1").replaceAll("L", "1");
+  if (code.length !== 8 ||
+      [...code].some(c => !ENROLL_CODE_ALPHABET.includes(c)))
+    return null;
+  return code;
+}
+function generateEnrollCode() {
+  const b = new Uint8Array(8); crypto.getRandomValues(b);
+  const raw = [...b].map(x => ENROLL_CODE_ALPHABET[x % 32]).join("");
+  return raw.slice(0, 4) + "-" + raw.slice(4);
+}
+function parseEnrollParams(body) {
+  // -> {worker, ttlMinutes, capabilities, maxConcurrency} | {error}
+  if (!isObj(body)) return { error: "body must be a JSON object" };
+  const worker = body.worker;
+  if (!validWorkerName(worker) || ENROLL_RESERVED.has(worker))
+    return { error: "worker must be a valid worker name " +
+      "(letters/digits/._-, max 64 chars, not reserved)" };
+  let ttl = body.ttl_minutes ?? 30;
+  if (!Number.isInteger(ttl) || ttl < 1 || ttl > 1440)
+    return { error: "ttl_minutes must be an integer 1-1440" };
+  let caps = body.capabilities ?? body.caps ?? null;
+  if (caps != null) {
+    const list = typeof caps === "string" ? caps.split(",") : caps;
+    if (!Array.isArray(list) ||
+        list.some(c => typeof c !== "string"))
+      return { error: "capabilities must be a list of strings" };
+    try { caps = normalizeCaps(list); }
+    catch (e) { return { error: e.message }; }
+  }
+  let mc = body.max_concurrency ?? 5;
+  if (!Number.isInteger(mc) || mc < 1 || mc > 32)
+    return { error: "max_concurrency must be an integer 1-32" };
+  return { worker, ttlMinutes: ttl, capabilities: caps,
+           maxConcurrency: floorConcurrency(mc) };
+}
+const SWITCH_SCRIPT_URL =
+  "https://raw.githubusercontent.com/jimu2000/" +
+  "muse-task-coordinator/main/scripts/switch-hub.py";
+function validateHubUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim() || raw.length > 512)
+    return null;
+  let u;
+  try { u = new URL(raw.trim()); } catch { return null; }
+  if (!["http:", "https:"].includes(u.protocol) || !u.host ||
+      u.username || u.password || u.search || u.hash)
+    return null;
+  return raw.trim().replace(/\/+$/, "");
+}
+function switchPackage(worker, hubUrl, code, expiresAt) {
+  // One-click switch handoff (Python parity): the prompt carries
+  // the new address, pairing code, expiry and one command that
+  // downloads and runs scripts/switch-hub.py. The token never
+  // appears here; it is issued at redeem time.
+  const expiresIso = new Date(expiresAt * 1000).toISOString()
+    .replace(/\.\d{3}Z$/, "Z");
+  const command = `curl -fsSL ${SWITCH_SCRIPT_URL} ` +
+    `-o /tmp/switch-hub.py && python3 /tmp/switch-hub.py ` +
+    `--hub ${hubUrl} --code ${code} --worker ${worker}`;
+  const prompt =
+    `【一键切换中枢】worker=${worker}\n` +
+    `新中枢地址：${hubUrl}\n` +
+    `配对码：${code}（${expiresIso} 前有效，单次使用）\n` +
+    `请执行这一条命令完成切换（自动备份旧配置→改地址→` +
+    `兑换令牌存本地凭据文件→health/whoami 自测→领取唤醒任务→` +
+    `群聊报到；任一步失败自动回滚旧配置并输出四要素）：\n` +
+    `${command}\n` +
+    `注意：令牌只存本机凭据文件，不要贴进聊天/群聊；切换成功后` +
+    `恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素` +
+    `（现象/根因/证据/下一步）回报，不要退回旧地址乱试、` +
+    `不要自己生成令牌。`;
+  return { prompt, command, expires_at: expiresAt,
+           expires_at_iso: expiresIso };
+}
+const enrollCodeState = (rec, t) => rec.used_at != null ? "used"
+  : rec.superseded_at != null ? "superseded"
+  : t >= rec.expires_at ? "expired" : "pending";
+
 /** Durable Object hub: single-writer queue, strongly consistent claims. */
 export class CoordinatorHub {
   constructor(state, env) {
@@ -2049,6 +2145,14 @@ export class CoordinatorHub {
     this._chatCache = null;     // Map id -> message
     this._threadCache = null;   // Map id -> thread
     this._notifCache = null;    // {notified:Map, recovery:Set}
+    // Enrollment: tokenHash -> {name, capabilities,
+    // max_concurrency} cache so an enrolled worker's per-minute
+    // polls do not each spend a DO row read; this instance is
+    // the only writer, and redeem evicts the replaced hash.
+    this._enrollTokenCache = new Map();
+    this._enrollGuard = new Map();  // ip -> attempt/failure state
+    this._enrollNames = null;       // enrolled worker names (index)
+    this._enrollChain = Promise.resolve();  // mutation mutex
   }
   setTasksBaseline(tasks) {
     const bytes = storageTasksBytes(tasks);
@@ -4941,6 +5045,287 @@ export class CoordinatorHub {
     }
     return { confirmed, skipped, pending };
   }
+  // --- Pairing-code enrollment (v0.7.46) -------------------------
+  withEnrollLock(fn) {
+    // Serialize create/redeem inside this DO instance (the only
+    // writer) so index read-modify-write and single-use marking
+    // cannot interleave between concurrent requests.
+    const run = this._enrollChain.then(fn, fn);
+    this._enrollChain = run.then(() => {}, () => {});
+    return run;
+  }
+  enrollAttempt(ip) {
+    // -> retry-after seconds when blocked, else 0 (attempt counted):
+    // 10 attempts/min/IP; lockout state checked first.
+    const t = Date.now();
+    let st = this._enrollGuard.get(ip);
+    if (!st) { st = { hits: [], fails: 0, lockedUntil: 0,
+                      failEventAt: 0 };
+               this._enrollGuard.set(ip, st); }
+    if (t < st.lockedUntil)
+      return Math.max(1, Math.ceil((st.lockedUntil - t) / 1000));
+    st.hits = st.hits.filter(x => t - x < 60000);
+    if (st.hits.length >= 10) return 60;
+    st.hits.push(t);
+    if (this._enrollGuard.size > 4096)
+      for (const [k, v] of this._enrollGuard)
+        if (t >= v.lockedUntil &&
+            (!v.hits.length || t - v.hits[v.hits.length - 1] >= 60000))
+          this._enrollGuard.delete(k);
+    return 0;
+  }
+  enrollResult(ip, ok) {
+    // 5 consecutive failures lock the IP for 10 minutes; success
+    // resets. Returns true when a failure event should be traced
+    // (throttled to one per IP per minute: guessing must not
+    // flood or evict the audit trace).
+    const t = Date.now();
+    let st = this._enrollGuard.get(ip);
+    if (!st) { st = { hits: [], fails: 0, lockedUntil: 0,
+                      failEventAt: 0 };
+               this._enrollGuard.set(ip, st); }
+    if (ok) { st.fails = 0; st.lockedUntil = 0; return false; }
+    st.fails += 1;
+    if (st.fails >= 5) { st.lockedUntil = t + 600000; st.fails = 0; }
+    if (t - st.failEventAt >= 60000) { st.failEventAt = t; return true; }
+    return false;
+  }
+  async enrollIndex() {
+    const idx = await this.state.storage.get("enroll:index");
+    return { codes: Array.isArray(idx?.codes) ? idx.codes : [],
+             workers: Array.isArray(idx?.workers) ? idx.workers : [],
+             pending: isObj(idx?.pending) ? idx.pending : {} };
+  }
+  async enrolledNames() {
+    if (!this._enrollNames)
+      this._enrollNames = (await this.enrollIndex()).workers;
+    return this._enrollNames;
+  }
+  async handleEnrollCreate(principal, body, cfg, switchPkg = false) {
+    if (!this.ownerAuthorized(principal))
+      return json({ error: "owner token required" }, 403);
+    const params = parseEnrollParams(body);
+    if (params.error) return json({ error: params.error }, 400);
+    const secrets = [cfg.token, cfg.owner,
+      ...Object.values(cfg.identities).map(x => x.token)]
+      .filter(Boolean);
+    if (containsSecret({ capabilities: params.capabilities },
+                       secrets))
+      return json({ error: "enrollment appears to contain a " +
+        "credential; redact it" }, 422);
+    return this.withEnrollLock(async () => {
+      const t = now();
+      const expiresAt = t + params.ttlMinutes * 60;
+      const index = await this.enrollIndex();
+      const entries = {}, deletes = [];
+      // A new code kills the worker's still-unused old code.
+      const oldHash = index.pending[params.worker];
+      if (oldHash) {
+        const old = await this.state.storage.get(
+          "enroll:code:" + oldHash);
+        if (old && old.used_at == null &&
+            old.superseded_at == null)
+          entries["enroll:code:" + oldHash] =
+            { ...old, superseded_at: t };
+        delete index.pending[params.worker];
+      }
+      let code, codeHash;
+      for (let i = 0; i < 8; i++) {
+        code = generateEnrollCode();
+        codeHash = await tokenHash(normalizeEnrollCode(code));
+        if (!index.codes.includes(codeHash) &&
+            !(await this.state.storage.get("enroll:code:" + codeHash)))
+          break;
+        code = null;
+      }
+      if (!code)
+        return json({ error: "could not mint a unique pairing code" },
+                    500);
+      entries["enroll:code:" + codeHash] = {
+        worker: params.worker, capabilities: params.capabilities,
+        max_concurrency: params.maxConcurrency,
+        created_at: t, expires_at: expiresAt,
+        used_at: null, superseded_at: null };
+      index.codes.push(codeHash);
+      index.pending[params.worker] = codeHash;
+      // Bound the index: past 200 codes, drop the oldest terminal
+      // records (pending ones stay redeemable and indexed).
+      if (index.codes.length > 200) {
+        const excess = index.codes.slice(0, index.codes.length - 200);
+        const recs = await this.state.storage.get(
+          excess.map(h => "enroll:code:" + h));
+        const drop = new Set(excess.filter(h => {
+          const rec = recs?.get?.("enroll:code:" + h);
+          return !rec || enrollCodeState(rec, t) !== "pending";
+        }));
+        index.codes = index.codes.filter(h => !drop.has(h));
+        for (const h of drop) deletes.push("enroll:code:" + h);
+      }
+      entries["enroll:index"] = index;
+      const events = await this.loadEvents();
+      this.record(events, "enroll_code_created", "", params.worker,
+        { ttl_minutes: params.ttlMinutes, expires_at: expiresAt,
+          max_concurrency: params.maxConcurrency,
+          ...(switchPkg ? { switch_package: true } : {}) });
+      await this.persist(events, entries, deletes);
+      return json({ ok: true, code, worker: params.worker,
+                    expires_at: expiresAt }, 201);
+    });
+  }
+  async handleEnrollSwitchPackage(principal, body, cfg, url) {
+    // Mint a code (same path as /api/enroll/codes) and pack the
+    // one-click switch prompt for the owner to paste to the worker.
+    const hubUrl = body?.hub_url
+      ? validateHubUrl(body.hub_url) : url.origin;
+    if (!hubUrl)
+      return json({ error: "hub_url must be an http(s) URL " +
+        "without credentials, query or fragment" }, 400);
+    const res = await this.handleEnrollCreate(principal, body, cfg, true);
+    if (res.status !== 201) return res;
+    const made = await res.json();
+    return json({ ok: true, worker: made.worker, code: made.code,
+      hub_url: hubUrl,
+      ...switchPackage(made.worker, hubUrl, made.code,
+                       made.expires_at) }, 201);
+  }
+  async handleEnrollRedeem(req, crossOrigin) {
+    // Unauthenticated by design; one generic refusal for wrong /
+    // expired / used / mismatched codes, so the reply never
+    // reveals whether the worker name exists. The issued token
+    // appears only in this response.
+    const ip = req.headers.get("cf-connecting-ip") || "";
+    const retry = this.enrollAttempt(ip);
+    if (retry)
+      return new Response(JSON.stringify(
+        { error: "too many enrollment attempts; try again later" }),
+        { status: 429, headers: { "content-type": "application/json",
+          "retry-after": String(retry), ...SEC_HEADERS } });
+    const ctype = (req.headers.get("content-type") || "")
+      .split(";")[0].trim().toLowerCase();
+    if (ctype !== "application/json")
+      return json({ error: "content-type must be application/json" },
+                  415);
+    if (crossOrigin())
+      return json({ error: "cross-origin request refused" }, 403);
+    const text = await readBodyText(req);
+    if (text === null || text.length > 65536)
+      return json({ error: "bad or oversized request body" }, 413);
+    let body;
+    try { body = text.trim() ? JSON.parse(text) : {}; }
+    catch { return json({ error: "bad json" }, 400); }
+    if (!isObj(body)) body = {};
+    const worker = body.worker;
+    const fail = async (reason) => {
+      if (this.enrollResult(ip, false)) {
+        const events = await this.loadEvents();
+        this.record(events, "enroll_failed", "",
+          validWorkerName(worker) ? worker : "", { reason });
+        await this.persist(events, {});
+      }
+      return json({ error: "invalid or expired pairing code" }, 401);
+    };
+    const code = normalizeEnrollCode(body.code);
+    if (!code || !validWorkerName(worker))
+      return fail("invalid_code");
+    const codeHash = await tokenHash(code);
+    return this.withEnrollLock(async () => {
+      const rec = await this.state.storage.get(
+        "enroll:code:" + codeHash);
+      const t = now();
+      if (!rec) return fail("invalid_code");
+      if (rec.used_at != null) return fail("already_used");
+      if (rec.superseded_at != null) return fail("superseded");
+      if (t >= rec.expires_at) return fail("expired");
+      if (rec.worker !== worker) return fail("worker_mismatch");
+      const bytes = new Uint8Array(32);
+      crypto.getRandomValues(bytes);
+      const token = [...bytes]
+        .map(x => x.toString(16).padStart(2, "0")).join("");
+      const newHash = await tokenHash(token);
+      const index = await this.enrollIndex();
+      const prev = await this.state.storage.get(
+        "enroll:worker:" + worker);
+      const entries = {
+        ["enroll:code:" + codeHash]: { ...rec, used_at: t },
+        ["enroll:token:" + newHash]: {
+          worker, capabilities: rec.capabilities ?? null,
+          max_concurrency: floorConcurrency(rec.max_concurrency ?? 5),
+          enrolled_at: t },
+        ["enroll:worker:" + worker]: {
+          worker, token_hash: newHash,
+          capabilities: rec.capabilities ?? null,
+          max_concurrency: floorConcurrency(rec.max_concurrency ?? 5),
+          enrolled_at: t },
+      };
+      const deletes = [];
+      // Replacing the enrolled token retires the old hash in the
+      // same commit; env-configured tokens are not stored here
+      // and keep working.
+      if (prev?.token_hash && prev.token_hash !== newHash) {
+        deletes.push("enroll:token:" + prev.token_hash);
+        this._enrollTokenCache.delete(prev.token_hash);
+      }
+      if (index.pending[worker] === codeHash)
+        delete index.pending[worker];
+      if (!index.workers.includes(worker)) index.workers.push(worker);
+      entries["enroll:index"] = index;
+      const events = await this.loadEvents();
+      this.record(events, "enroll_redeemed", "", worker,
+        { max_concurrency: floorConcurrency(rec.max_concurrency ?? 5) });
+      await this.persist(events, entries, deletes);
+      this._enrollTokenCache.set(newHash, {
+        name: worker, capabilities: rec.capabilities ?? null,
+        max_concurrency: floorConcurrency(rec.max_concurrency ?? 5) });
+      this._enrollNames = index.workers;
+      this.enrollResult(ip, true);
+      return json({ ok: true, worker, token,
+        hint: "store this token in your credential vault bound " +
+          "to this hub host; it is shown only once and replaces " +
+          "your previous enrolled token" });
+    });
+  }
+  async handleEnrollStatus() {
+    // Owner-only (route gate): code states + enrolled workers,
+    // never hashes or tokens. Batch gets via the index -- no
+    // list() scan of enroll:*.
+    const index = await this.enrollIndex();
+    const t = now();
+    const getMany = async (keys) => {
+      const out = new Map();
+      for (let i = 0; i < keys.length; i += 128) {
+        const part = await this.state.storage.get(
+          keys.slice(i, i + 128));
+        if (part) for (const [k, v] of part) out.set(k, v);
+      }
+      return out;
+    };
+    const codeRecs = await getMany(
+      index.codes.map(h => "enroll:code:" + h));
+    const codes = index.codes
+      .map(h => codeRecs.get("enroll:code:" + h))
+      .filter(Boolean)
+      .sort((a, b) => b.created_at - a.created_at)
+      .slice(0, 200)
+      .map(rec => ({ worker: rec.worker,
+        state: enrollCodeState(rec, t),
+        used: rec.used_at != null,
+        created_at: rec.created_at, expires_at: rec.expires_at,
+        used_at: rec.used_at ?? null,
+        capabilities: rec.capabilities ?? null,
+        max_concurrency: floorConcurrency(rec.max_concurrency ?? 5) }));
+    const workerRecs = await getMany(
+      index.workers.map(w => "enroll:worker:" + w));
+    const enrolled = index.workers
+      .map(w => workerRecs.get("enroll:worker:" + w))
+      .filter(Boolean)
+      .sort((a, b) => a.worker.localeCompare(b.worker))
+      .map(rec => ({ worker: rec.worker,
+        enrolled_at: rec.enrolled_at,
+        capabilities: rec.capabilities ?? null,
+        max_concurrency: floorConcurrency(rec.max_concurrency ?? 5) }));
+    this._enrollNames = index.workers;
+    return json({ ok: true, codes, enrolled });
+  }
   bearerOk(req, expected) {
     const auth = req.headers.get("authorization") || "";
     if (!expected || !auth.startsWith("Bearer ")) return false;
@@ -4979,6 +5364,33 @@ export class CoordinatorHub {
       return { role: (cfg.owner || cfg.ownerHash) ? "owner" : "shared", name: "", via: "cookie" };
     for (const [name, spec] of Object.entries(cfg.identities))
       if (this.bearerOk(req, spec.token)) return { role: "worker", name };
+    // Enrolled (pairing-code) token: ONE storage get keyed by the
+    // token hash (cached in-instance after first sight), never a
+    // list scan. Checked even when env identities are configured
+    // (both may exist for one name) and when they are not
+    // (owner-only hub: enrollment is how a worker gets in).
+    {
+      const auth = req.headers.get("authorization") || "";
+      if (auth.startsWith("Bearer ") && auth.length > 7) {
+        const hash = await tokenHash(auth.slice(7));
+        let found = this._enrollTokenCache.get(hash);
+        if (!found) {
+          const rec = await this.state.storage.get(
+            "enroll:token:" + hash);
+          if (rec && validWorkerName(rec.worker)) {
+            found = { name: rec.worker,
+              capabilities: rec.capabilities ?? null,
+              max_concurrency:
+                floorConcurrency(rec.max_concurrency ?? 5) };
+            this._enrollTokenCache.set(hash, found);
+          }
+        }
+        if (found)
+          return { role: "worker", name: found.name,
+                   spec: { capabilities: found.capabilities,
+                           max_concurrency: found.max_concurrency } };
+      }
+    }
     if (cfg.identitiesConfigured) return null;
     if (cfg.token && this.bearerOk(req, cfg.token))
       return { role: "shared", name: "" };
@@ -5046,9 +5458,15 @@ export class CoordinatorHub {
   // its configured ceiling is bounded by trusted config, so
   // the request-card caps do not apply to it (see
   // normalizeCaps); every other declaration stays capped.
+  workerSpec(principal, cfg) {
+    // Ceiling spec: env identity first, else the enrolled record
+    // the principal carried in.
+    return cfg.identities[principal.name] || principal.spec ||
+      { capabilities: null, max_concurrency: 5 };
+  }
   trustedCaps(principal, cfg) {
     return principal.role === "worker" &&
-      cfg.identities[principal.name]?.capabilities != null;
+      this.workerSpec(principal, cfg).capabilities != null;
   }
   identityGate(principal, cfg, body) {
     // Worker token: may omit worker (filled from token), never name
@@ -5058,7 +5476,7 @@ export class CoordinatorHub {
     if (body.worker != null && body.worker !== "" && body.worker !== name)
       return `token is bound to worker ${name}; cannot act as ${body.worker}`;
     body.worker = name;
-    const spec = cfg.identities[name];
+    const spec = this.workerSpec(principal, cfg);
     // worker:<self> is the worker's own routing label, not a
     // grantable capability: the ceiling filter must not strip it
     // (that stranded designated tasks), and worker:<other> must
@@ -5122,14 +5540,17 @@ export class CoordinatorHub {
     if (!name || name === "owner" || name === "all" ||
         !validWorkerName(name)) return "";
     const workers = await this.loadWorkers();
-    return workers[name] ? name : "";
+    return workers[name] ||
+      Object.hasOwn(this.config().identities, name) ||
+      (await this.enrolledNames()).includes(name) ? name : "";
   }
   async chatKnownRecipient(to) {
     if (to === "owner" || to === "all") return true;
     if (to.startsWith("thread:")) return true;
     const workers = await this.loadWorkers();
     return !!workers[to] ||
-      Object.hasOwn(this.config().identities, to);
+      Object.hasOwn(this.config().identities, to) ||
+      (await this.enrolledNames()).includes(to);
   }
   async fileAccessible(meta, me) {
     if (me === "owner" || meta.from === me || meta.to === me ||
@@ -5264,7 +5685,8 @@ export class CoordinatorHub {
     if (from === "owner" && !command) {
       const registered = [...new Set([
         ...Object.keys(await this.loadWorkers()),
-        ...Object.keys(this.config().identities)])];
+        ...Object.keys(this.config().identities),
+        ...(await this.enrolledNames())])];
       let recipients = wakeTo.includes("all") ? registered
         : wakeTo.filter(x => registered.includes(x));
       // Test identities (verify-*) never execute owner commands;
@@ -5521,9 +5943,11 @@ export class CoordinatorHub {
     const workers = await this.loadWorkers();
     let participants = Array.isArray(body.participants)
       ? [...new Set(body.participants.map(String))] : [];
+    const enrolled = await this.enrolledNames();
     participants = participants.filter(x =>
       x === "owner" || x === "all" || workers[x] ||
-      Object.keys(this.config().identities).includes(x));
+      Object.keys(this.config().identities).includes(x) ||
+      enrolled.includes(x));
     if (from !== "owner" && !participants.includes(from) &&
         !participants.includes("all")) participants.push(from);
     if (!participants.length) participants = ["all"];
@@ -5557,6 +5981,7 @@ export class CoordinatorHub {
     const thread = await this.state.storage.get("thread:" + tid);
     if (!thread) return json({ error: "thread not found" }, 404);
     const workers = await this.loadWorkers();
+    const enrolled = await this.enrolledNames();
     const wanted = Array.isArray(body.participants)
       ? [...new Set(body.participants.map(String))] : [me];
     const isMember = me === "owner" ||
@@ -5566,7 +5991,8 @@ export class CoordinatorHub {
       if (w !== me && !isMember)
         return json({ error: "join yourself first" }, 403);
       if (w === "owner" || w === "all" || workers[w] ||
-          Object.keys(this.config().identities).includes(w)) {
+          Object.keys(this.config().identities).includes(w) ||
+          enrolled.includes(w)) {
         if (!thread.participants.includes(w))
           thread.participants.push(w);
       }
@@ -5765,6 +6191,8 @@ export class CoordinatorHub {
     if (principal?.via === "cookie" && req.method !== "GET" &&
         req.method !== "HEAD" && crossOriginBrowser())
       return json({ error: "cross-origin request refused" }, 403);
+    if (req.method === "POST" && url.pathname === "/api/enroll")
+      return this.handleEnrollRedeem(req, crossOriginBrowser);
     if (!principal) {
       // Unauthenticated attempts count too (bounded IP bucket):
       // config parse + per-token compare must not be free to hammer.
@@ -5864,6 +6292,16 @@ export class CoordinatorHub {
       return json({ ok: true, role: principal.role,
         name: principal.name || null, via: principal.via || "token",
         token_expires: null, board_session_ttl_days: 7 });
+    if (req.method === "GET" && url.pathname === "/api/enroll/status") {
+      if (!this.ownerAuthorized(principal))
+        return json({ error: "owner token required" }, 403);
+      return this.handleEnrollStatus();
+    }
+    if (req.method === "POST" && url.pathname === "/api/enroll/codes")
+      return this.handleEnrollCreate(principal, body, cfg);
+    if (req.method === "POST" &&
+        url.pathname === "/api/enroll/switch-package")
+      return this.handleEnrollSwitchPackage(principal, body, cfg, url);
     if (req.method === "GET" && url.pathname === "/api/chat/inbox")
       return this.handleChatInbox(principal, url);
     if (req.method === "GET" && url.pathname.startsWith("/api/files/") &&
@@ -6191,6 +6629,7 @@ export class CoordinatorHub {
     }
     if (req.method === "GET" && url.pathname === "/") {
       const boardWorkers = ensureMemberSeq(await this.loadWorkers());
+      const boardEnrolled = await this.enrolledNames();
       const nameOf = (n) => boardWorkers[n]
         ? effectiveDisplay(boardWorkers[n]) : displayName(n);
       const art = t => (t.artifacts || []).map(a => {
@@ -6293,7 +6732,8 @@ export class CoordinatorHub {
       }).join("");
       const workerNames = [...new Set([
         ...Object.keys(boardWorkers),
-        ...Object.keys(this.config().identities)])]
+        ...Object.keys(this.config().identities),
+        ...boardEnrolled])]
         .sort((a, b) => (boardWorkers[a]?.seq || 1e9) -
           (boardWorkers[b]?.seq || 1e9) || a.localeCompare(b));
       // 并发设置（主人令）：每人任务数量可改，默认5、下限5上限32，
@@ -6343,6 +6783,46 @@ export class CoordinatorHub {
         `try{const d=await postJson("/api/workers/rename",{worker:name,display_name:inp.value});` +
         `st.textContent="已改名："+d.display_name;}` +
         `catch(e){st.textContent="改名失败："+e.message;}}</script>`;
+      // 配对入驻（主人令，v0.7.46）：生成短码发给 worker 兑换，
+      // 已入驻/待兑换列表走 GET /api/enroll/status 实时读。
+      const enrollHtml =
+        `<section class="card page" id=enroll><h2 class=card-title>` +
+        `<span data-zh="一键切换包" data-en="One-click switch package">一键切换包</span>` +
+        `（选 worker 生成提示词，发给它粘贴一条命令即完成切换）</h2>` +
+        `<div class=card-body>` +
+        `<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:100%">` +
+        `<div class=field style="flex:1 1 160px;min-width:0"><label for=enroll-worker>worker 名</label>` +
+        `<input id=enroll-worker list=enroll-worker-list placeholder="如 muse-2" style="width:100%;box-sizing:border-box">` +
+        `<datalist id=enroll-worker-list>${workerNames.map(w => `<option value="${esc(w)}">`).join("")}</datalist></div>` +
+        `<div class=field style="flex:0 1 110px;min-width:0"><label for=enroll-ttl>有效期（分钟）</label>` +
+        `<input id=enroll-ttl type=number min=1 max=1440 value=30 style="width:100%;box-sizing:border-box"></div>` +
+        `<div class=field style="flex:0 1 110px;min-width:0"><label for=enroll-mc>并发上限</label>` +
+        `<input id=enroll-mc type=number min=5 max=32 value=5 style="width:100%;box-sizing:border-box"></div>` +
+        `<div class=field style="flex:1 1 180px;min-width:0"><label for=enroll-caps>能力上限（可选，逗号分隔）</label>` +
+        `<input id=enroll-caps placeholder="留空不限" style="width:100%;box-sizing:border-box"></div>` +
+        `<div class=field style="flex:1 1 220px;min-width:0"><label for=enroll-hub>新中枢地址</label>` +
+        `<input id=enroll-hub style="width:100%;box-sizing:border-box"></div>` +
+        `<button class="btn btn-primary" onclick="createSwitchPackage()">生成一键切换包</button></div>` +
+        `<div id=enroll-code-box style="display:none;flex-wrap:wrap;gap:12px;align-items:center;margin-top:14px;padding:14px;border:1px dashed var(--accent);border-radius:14px;max-width:100%;box-sizing:border-box">` +
+        `<span id=enroll-code style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:30px;font-weight:700;letter-spacing:3px;overflow-wrap:anywhere"></span>` +
+        `<button class=btn onclick="copyEnrollCode()">复制</button>` +
+        `<span class=muted id=enroll-countdown></span></div>` +
+        `<div id=enroll-prompt-box style="display:none;margin-top:12px;max-width:100%">` +
+        `<label for=enroll-prompt>一键切换提示词（复制发给 worker）</label>` +
+        `<textarea id=enroll-prompt readonly rows=8 style="width:100%;box-sizing:border-box"></textarea>` +
+        `<button class=btn onclick="copyEnrollPrompt()">复制提示词</button></div>` +
+        `<p class=status id=enroll-status></p><h3>已入驻 / 待兑换</h3>` +
+        `<div id=enroll-list><p class=muted>读取中…</p></div>` +
+        `<p class=muted>配对码单次使用、过期作废；同一 worker 生成新码会使旧码失效。兑换签发的新令牌替换该 worker 旧的入驻令牌；环境变量里配置的令牌不受影响、继续可用。</p>` +
+        `</div></section>` +
+        `<script>let enrollExpiresAt=0,enrollTimer=null;` +
+        `function escHtml(x){return String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}` +
+        `function enrollCountdown(){const el=document.getElementById("enroll-countdown");if(!el)return;const left=Math.max(0,Math.round(enrollExpiresAt-Date.now()/1000));el.textContent=left>0?("剩余 "+Math.floor(left/60)+" 分 "+(left%60)+" 秒，过期作废"):"已过期，请重新生成";if(left<=0&&enrollTimer){clearInterval(enrollTimer);enrollTimer=null;}}` +
+        `async function loadEnrollStatus(){const box=document.getElementById("enroll-list");if(!box)return;try{const r=await fetch("/api/enroll/status");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const enr=d.enrolled||[];const pend=(d.codes||[]).filter(c=>c.state==="pending");const row=(badge,txt)=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%">'+badge+'<span class=muted>'+txt+'</span></div>';box.innerHTML=(enr.length?enr.map(w=>row('<span class="badge badge-blue">'+escHtml(w.worker)+'</span>','已入驻 '+escHtml(new Date(w.enrolled_at*1000).toLocaleString())+' · 并发 '+escHtml(w.max_concurrency))).join(""):'<p class=muted>暂无已入驻 worker</p>')+(pend.length?pend.map(c=>row('<span class="badge badge-amber">'+escHtml(c.worker)+'</span>','配对码待兑换，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期')).join(""):"");}catch(e){box.innerHTML='<p class=muted>入驻状态读取失败：'+escHtml(e.message)+'</p>';}}` +
+        `async function createSwitchPackage(){const worker=document.getElementById("enroll-worker").value.trim();const st=document.getElementById("enroll-status");if(!worker){st.textContent="先填 worker 名";return;}const body={worker,hub_url:document.getElementById("enroll-hub").value.trim(),ttl_minutes:Number(document.getElementById("enroll-ttl").value)||30,max_concurrency:Number(document.getElementById("enroll-mc").value)||5};const caps=document.getElementById("enroll-caps").value.trim();if(caps)body.capabilities=caps.split(",").map(x=>x.trim()).filter(Boolean);try{const d=await postJson("/api/enroll/switch-package",body);document.getElementById("enroll-code").textContent=d.code;document.getElementById("enroll-code-box").style.display="flex";document.getElementById("enroll-prompt").value=d.prompt;document.getElementById("enroll-prompt-box").style.display="block";enrollExpiresAt=d.expires_at;enrollCountdown();if(enrollTimer)clearInterval(enrollTimer);enrollTimer=setInterval(enrollCountdown,1000);st.textContent="一键切换包已生成，复制提示词发给 "+d.worker+" 粘贴执行";loadEnrollStatus();}catch(e){st.textContent="生成失败："+e.message;}}` +
+        `async function copyEnrollPrompt(){const st=document.getElementById("enroll-status");try{await navigator.clipboard.writeText(document.getElementById("enroll-prompt").value);st.textContent="一键切换提示词已复制";}catch(e){document.getElementById("enroll-prompt").select();st.textContent="复制失败，已选中提示词请手动复制";}}` +
+        `async function copyEnrollCode(){const code=document.getElementById("enroll-code").textContent;const st=document.getElementById("enroll-status");try{await navigator.clipboard.writeText(code);st.textContent="配对码已复制";}catch(e){st.textContent="复制失败，请手动抄写："+code;}}` +
+        `document.getElementById("enroll-hub").value=location.origin;loadEnrollStatus();</script>`;
       // 结果/产物区（主人令）：已完成/失败/取消任务点开看结果全文
       // 与产物下载，不再只剩截断 120 字。最近 50 条，展开看全文。
       const terminal = tasks
@@ -6469,6 +6949,7 @@ export class CoordinatorHub {
         `<a href="#dispatch" data-page=dispatch><span class=nav-ico>🚀</span><span class=nav-label data-zh="派活" data-en="Dispatch">派活</span></a>` +
         `<a href="#events" data-page=events><span class=nav-ico>🧾</span><span class=nav-label data-zh="事件 Trace" data-en="Event trace">事件 Trace</span></a>` +
         `<a href="#concurrency" data-page=concurrency><span class=nav-ico>⚙️</span><span class=nav-label data-zh="并发设置" data-en="Concurrency">并发设置</span><span class=cnt>${workerNames.length}</span></a>` +
+        `<a href="#enroll" data-page=enroll><span class=nav-ico>🔑</span><span class=nav-label data-zh="一键切换" data-en="Switch">一键切换</span></a>` +
         `<a href="#tally" data-page=tally><span class=nav-ico>📊</span><span class=nav-label data-zh="压测" data-en="Stress tally">压测</span></a>` +
         `<div class=spacer></div>` +
         `<button id=lang-toggle-side class="btn side-lang" onclick="toggleLang()">English</button>` +
@@ -6488,7 +6969,7 @@ export class CoordinatorHub {
         `<span class=status id=manage-status></span></div>` +
         `<div class=table-wrap><table class="data tasks-table"><thead><tr><th><th>任务/管理<th>状态<th>执行者<th>结果/产物</thead>` +
         `<tbody>${rows}</tbody></table></div></div></section>` +
-        resultsHtml + chatHtml + dispatchHtml + concHtml +
+        resultsHtml + chatHtml + dispatchHtml + concHtml + enrollHtml +
         `<section class="card page" id=events><h2 class=card-title><span data-zh="事件 Trace" data-en="Event trace">事件 Trace</span>（最近100条，点任务看事件链）</h2><div class=card-body>` +
         `<div class=table-wrap><table class=data><thead><tr><th>#<th>事件<th>任务<th>执行者<th>详情</thead><tbody>${evRows}</tbody></table></div>` +
         `<details><summary>汇总报告（Markdown）</summary>` +
