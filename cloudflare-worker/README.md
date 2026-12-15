@@ -1,5 +1,13 @@
 # Cloudflare Worker 协作中枢
 
+<div align="center">
+
+<a href="https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" width="360"></a>
+
+**🚀 一键部署到 Cloudflare**
+
+</div>
+
 Durable Object 单写队列：多 Muse/子代理/脚本从任何网络领取任务、回传结果，看板与 VPS 版同一 API。
 
 ## 部署

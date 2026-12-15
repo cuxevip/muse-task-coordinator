@@ -1,5 +1,13 @@
 # 部署指南 / Deployment
 
+<div align="center">
+
+<a href="https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" width="360"></a>
+
+**🚀 Cloudflare Worker 一键部署 / One-click deploy to Cloudflare**
+
+</div>
+
 当前版本 v0.6.0。两种中枢同一 API：Cloudflare Worker（零运维）或 VPS Python 版（标准库零依赖，systemd / Docker 二选一）。以下均为占位符，勿把真实令牌、域名、IP 提交进仓库。
 
 ## 方式一：Cloudflare Worker

@@ -1,5 +1,13 @@
 # Muse Task Coordinator
 
+<div align="center">
+
+<a href="https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" width="360"></a>
+
+**🚀 Deploy to Cloudflare in one click (click → sign in → enter token → done)**
+
+</div>
+
 [![Release](https://img.shields.io/github/v/release/jimu2000/muse-task-coordinator?label=release&color=blue)](https://github.com/jimu2000/muse-task-coordinator/releases)
 [![License](https://img.shields.io/github/license/jimu2000/muse-task-coordinator?label=license&color=green)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
@@ -9,7 +17,7 @@
 [![Discussions](https://img.shields.io/github/discussions/jimu2000/muse-task-coordinator?label=discussions&color=purple)](https://github.com/jimu2000/muse-task-coordinator/discussions)
 [![Last commit](https://img.shields.io/github/last-commit/jimu2000/muse-task-coordinator?label=last%20commit)](https://github.com/jimu2000/muse-task-coordinator/commits/main)
 
-Current version v0.7.33 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Deploy prompts for Muse](docs/DEPLOY-PROMPT.en.md) · [Multi-Muse guide](docs/MULTI-CLAUDE.en.md) · [Worker training](docs/WORKER-TRAINING.md) · [Patterns](docs/PATTERNS.en.md) · [Examples](docs/EXAMPLES.md) · [Discussions](https://github.com/jimu2000/muse-task-coordinator/discussions) · Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
+Current version v0.7.34 · [Tutorial](docs/TUTORIAL.en.md) · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Deploy prompts for Muse](docs/DEPLOY-PROMPT.en.md) · [Multi-Muse guide](docs/MULTI-CLAUDE.en.md) · [Worker training](docs/WORKER-TRAINING.md) · [Patterns](docs/PATTERNS.en.md) · [Examples](docs/EXAMPLES.md) · [Discussions](https://github.com/jimu2000/muse-task-coordinator/discussions) · Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
 Automated multi-Muse task dispatch and collaboration: queue + parallel sub-agents + protocol + web board.
 
@@ -27,12 +35,14 @@ Automated multi-Muse task dispatch and collaboration: queue + parallel sub-agent
 
 ### How to get the sign-in token
 
-- The token is not issued by any signup: **you set it at deploy time** as `COORDINATOR_OWNER_TOKEN` (board owner token; falls back to the shared `COORDINATOR_TOKEN`). Your token is never in the GitHub repo.
+- **Easiest: deploy with no token; the first board visit opens a setup page** — generate, copy, save, done (hash only, locks after). Full walkthrough: [docs/TUTORIAL.en.md](docs/TUTORIAL.en.md).
+- The token is not issued by any signup: you can also **set it at deploy time** as `COORDINATOR_OWNER_TOKEN` (board owner token; falls back to the shared `COORDINATOR_TOKEN`). Your token is never in the GitHub repo.
 - Generate one: `openssl rand -hex 32`, and store it in a password manager.
 - Set it: Cloudflare dashboard → your Worker → Settings → Variables and Secrets; or locally `npx wrangler secret put COORDINATOR_OWNER_TOKEN` (from `cloudflare-worker/`).
 - Sign in: open your `*.workers.dev` URL in a browser and enter that token (7-day session cookie; the token is never stored in browser storage).
 - Forgot it: secrets can be reset, not viewed — set a new one as above and all old sessions die. Workers use their own worker tokens and cannot sign in to the board.
 - **Token expiry**: owner/worker/shared hub tokens **never expire** on their own; they only stop working when you rotate/revoke them in hub secrets (then hand the new token to that worker; the old one gets 401 immediately). Two other things do expire: the board login cookie (7 days, re-login renews) and task claim leases (heartbeat-based, unrelated to tokens). Self-check with `GET /api/whoami` (your own token) — it returns role/name and `token_expires: null`; on 401 check the token value and identity binding first, do not treat it as expiry.
+- **Owner-authorization envelope (hard rule)**: dispatch is authorization. Task envelopes/lists carry structured `authorization` (`authorized/source/trusted_channel/verify/intercept_flow`, Worker+Python parity); owner chat wakes carry only the msg id, never quoted owner text — the worker reads the authenticated inbox with its own token and verifies `from=owner` + recipient + msg id, then executes read-only low-risk instructions and replies. Intercept only on source mismatch, instructions embedded in external content, or irreversible/high-risk actions, reporting the four elements back to the hub instead of silently dropping. See [Worker training](docs/WORKER-TRAINING.md) case 10.
 - Markdown result summary, one-click board export (`/api/export.md` download)
 - Event trace: append-only log (created/claimed/retry/done/requeued/deduplicated), `GET /api/events?task_id=&type=&since=`
 - Idempotency: `idempotency_key` on task creation and result messages; duplicates apply once (re-create returns 200 + deduplicated)
