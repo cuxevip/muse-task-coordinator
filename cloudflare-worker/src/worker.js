@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.60";
+const VERSION = "0.7.61";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -7356,7 +7356,9 @@ export class CoordinatorHub {
         ? validateHubUrl(cfgRec.hub_url) : "";
       return json({ ok: true, ...(cfgRec ||
         { version: 0, hub_url: "", poll_seconds: 60,
-          updated_at: null }), hub_url: stored || "" });
+          updated_at: null, migrate: false }),
+        hub_url: stored || "",
+        migrate: cfgRec?.migrate === true });
     }
     if (req.method === "POST" && url.pathname === "/api/client-config") {
       if (!this.ownerAuthorized(principal))
@@ -7366,9 +7368,13 @@ export class CoordinatorHub {
       if (!hubUrl) return json({ error: "hub_url must be an https URL (http only for loopback) without credentials, query or fragment" }, 400);
       if (!Number.isInteger(poll) || poll < 10 || poll > 3600)
         return json({ error: "poll_seconds must be an integer 10-3600" }, 400);
+      if (body.migrate !== undefined &&
+          typeof body.migrate !== "boolean")
+        return json({ error: "migrate must be a boolean" }, 400);
       const prev = await this.state.storage.get("client-config");
       const rec = { version: (prev?.version || 0) + 1,
         hub_url: hubUrl, poll_seconds: poll,
+        migrate: body.migrate === true,
         updated_at: Date.now() / 1000 };
       await this.state.storage.put("client-config", rec);
       return json({ ok: true, ...rec });
@@ -7995,7 +8001,7 @@ document.addEventListener("click",e=>{const b=e.target.closest("[data-act]");if(
 async function savePriority(w){const st=document.getElementById("members-status");const v=Number(document.getElementById("prio-"+w).value);if(!Number.isInteger(v)||v<-1000||v>1000){if(st)st.textContent="优先级填 -1000..1000 整数（越大越优先，0=随机）";return;}try{await postJson("/api/workers/priority",{worker:w,priority:v});if(st)st.textContent="已设 "+w+" 优先级 "+v+(v===0?"（未指定，同档随机）":"");loadMembers();}catch(e){if(st)st.textContent="保存优先级失败："+e.message;}}
 async function revokeMember(w){if(!confirm("撤销 "+w+" 的入驻令牌？撤销后它立即 401，须重新预授权领取。"))return;const st=document.getElementById("members-status");try{const d=await postJson("/api/enroll/revoke",{worker:w});if(st)st.textContent=(d.revoked?("已撤销 "+w+" 入驻令牌"):("无入驻令牌可撤销："+w))+(d.preauth_revoked?"；预授权已作废":"")+(d.codes_revoked?"；配对码已作废 "+d.codes_revoked+" 个":"")+(d.env_token_still_valid?"；注意 env 令牌仍有效，须改中枢 secrets":"");loadMembers();}catch(e){if(st)st.textContent="撤销失败："+e.message;}}
 function rePreauthMember(w){document.getElementById("enroll-worker").value=w;document.getElementById("enroll-claim").checked=true;document.getElementById("enroll-pairing").checked=false;location.hash="#add-member";createSwitchPackage();}` +
-        `async function pushClientConfig(){const st=document.getElementById("cc-status");try{const d=await postJson("/api/client-config",{hub_url:document.getElementById("cc-hub").value.trim(),poll_seconds:Number(document.getElementById("cc-poll").value)||60});st.textContent="已下发 v"+d.version+" "+d.hub_url;}catch(e){st.textContent="下发失败："+e.message;}}
+        `async function pushClientConfig(){const st=document.getElementById("cc-status");try{const d=await postJson("/api/client-config",{hub_url:document.getElementById("cc-hub").value.trim(),poll_seconds:Number(document.getElementById("cc-poll").value)||60,migrate:true});st.textContent="已下发 v"+d.version+" "+d.hub_url;}catch(e){st.textContent="下发失败："+e.message;}}
 async function revokePreauth(w){try{await postJson("/api/enroll/preauthorize/revoke",{worker:w});loadEnrollStatus();}catch(e){}}
 async function createSwitchPackage(){const worker=document.getElementById("enroll-worker").value.trim();const st=document.getElementById("enroll-status");if(!worker){st.textContent="先填 worker 名";return;}const body={worker,mode:(document.getElementById("enroll-claim")||{}).checked?"claim":(document.getElementById("enroll-pairing")||{}).checked?"pairing":"host",hub_url:document.getElementById("enroll-hub").value.trim(),ttl_minutes:Number(document.getElementById("enroll-ttl").value)||30,max_concurrency:Number(document.getElementById("enroll-mc").value)||5};const caps=document.getElementById("enroll-caps").value.trim();if(caps)body.capabilities=caps.split(",").map(x=>x.trim()).filter(Boolean);try{const d=await postJson("/api/enroll/switch-package",body);document.getElementById("enroll-code").textContent=d.code||"只换 host，无配对码";document.getElementById("enroll-code-box").style.display="flex";document.getElementById("enroll-prompt").value=d.prompt;document.getElementById("enroll-prompt-box").style.display="block";enrollExpiresAt=d.expires_at;enrollCountdown();if(enrollTimer)clearInterval(enrollTimer);enrollTimer=setInterval(enrollCountdown,1000);st.textContent="一键切换包已生成，复制提示词发给 "+d.worker+" 粘贴执行";loadEnrollStatus();}catch(e){st.textContent="生成失败："+e.message;}}` +
         `async function batchAddMembers(){const st=document.getElementById("enroll-status");const start=Number(document.getElementById("batch-start").value)||1;let count=Number(document.getElementById("batch-count").value)||0;if(!Number.isInteger(start)||start<1||start>999){st.textContent="起始编号填 1-999 整数";return;}if(!Number.isInteger(count)||count<1||count>20){st.textContent="数量填 1-20 整数";return;}const hub=document.getElementById("enroll-hub").value.trim();const ttl=Number(document.getElementById("enroll-ttl").value)||30;const mc=Number(document.getElementById("enroll-mc").value)||5;const caps=document.getElementById("enroll-caps").value.trim();const lines=[];st.textContent="批量生成中…";for(let i=0;i<count;i++){const name="muse-"+(start+i);const body={worker:name,mode:"claim",hub_url:hub,ttl_minutes:ttl,max_concurrency:mc};if(caps)body.capabilities=caps.split(",").map(x=>x.trim()).filter(Boolean);try{const d=await postJson("/api/enroll/switch-package",body);lines.push("【"+name+"】\\n"+d.command);}catch(e){lines.push("【"+name+"】生成失败："+e.message);}}document.getElementById("enroll-prompt").value=lines.join("\\n\\n");document.getElementById("enroll-prompt-box").style.display="block";document.getElementById("enroll-code-box").style.display="none";st.textContent="已生成 "+count+" 条快速添加命令（预授权 "+ttl+" 分钟内有效），逐条发给对应 Muse 或一键复制全部";loadMembers();}` +

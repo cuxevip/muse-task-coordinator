@@ -183,6 +183,12 @@ class EnrollStore:
             # time; the owner re-preauthorizes to mint a code.
             cols = {r[1] for r in self._db.execute(
                 "PRAGMA table_info(enroll_preauth)")}
+            cc_cols = {r[1] for r in self._db.execute(
+                "PRAGMA table_info(client_config)")}
+            if "migrate" not in cc_cols:
+                self._db.execute(
+                    "ALTER TABLE client_config "
+                    "ADD COLUMN migrate INTEGER NOT NULL DEFAULT 0")
             if "claim_code_hash" not in cols:
                 self._db.execute(
                     "ALTER TABLE enroll_preauth "
@@ -191,18 +197,18 @@ class EnrollStore:
 
     def client_config(self):
         with self._lock:
-            row=self._db.execute("SELECT version,hub_url,poll_seconds,updated_at FROM client_config WHERE id=1").fetchone()
-        if not row: return {"version":0,"hub_url":"","poll_seconds":60,"updated_at":None}
-        return {"version":row[0],"hub_url":row[1],"poll_seconds":row[2],"updated_at":row[3]}
+            row=self._db.execute("SELECT version,hub_url,poll_seconds,updated_at,migrate FROM client_config WHERE id=1").fetchone()
+        if not row: return {"version":0,"hub_url":"","poll_seconds":60,"updated_at":None,"migrate":False}
+        return {"version":row[0],"hub_url":row[1],"poll_seconds":row[2],"updated_at":row[3],"migrate":bool(row[4])}
 
-    def set_client_config(self, hub_url, poll_seconds):
+    def set_client_config(self, hub_url, poll_seconds, migrate=False):
         now=time.time()
         with self._lock:
             cur=self.client_config()
             ver=cur["version"]+1
-            self._db.execute("INSERT INTO client_config(id,version,hub_url,poll_seconds,updated_at) VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version,hub_url=excluded.hub_url,poll_seconds=excluded.poll_seconds,updated_at=excluded.updated_at",(ver,hub_url,poll_seconds,now))
+            self._db.execute("INSERT INTO client_config(id,version,hub_url,poll_seconds,updated_at,migrate) VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version,hub_url=excluded.hub_url,poll_seconds=excluded.poll_seconds,updated_at=excluded.updated_at,migrate=excluded.migrate",(ver,hub_url,poll_seconds,now,1 if migrate else 0))
             self._db.commit()
-        return {"version":ver,"hub_url":hub_url,"poll_seconds":poll_seconds,"updated_at":now}
+        return {"version":ver,"hub_url":hub_url,"poll_seconds":poll_seconds,"updated_at":now,"migrate":bool(migrate)}
 
     def create_code(self, worker, ttl_minutes, capabilities,
                     max_concurrency, now=None):

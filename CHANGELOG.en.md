@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.61
+
+- Poller heartbeat/claim retry with backoff on 502/503/504 (xiaodou/muse-6 claim 503 never reached origin while GET inbox worked); wider heartbeat timeout.
+- Multi-entry hub: a cross-origin pushed hub_url without the migrate flag is treated as an alternate entry -- keep the working entry and ack the version instead of warning every round; board pushes carry migrate=true and real migration still needs local confirmation. client-config gains the migrate flag on both ends.
+
 ## v0.7.60
 
 - **Web group-chat send fix**: the Python server's per-IP concurrency cap (32) counted every request as 127.0.0.1 behind the nginx reverse proxy, i.e. a 32-connection cap for the whole hub -- once the board loaded dozens of chat images/videos, the owner's send POST was connection-reset (reproduced 2026-12-16). Loopback proxy peers are now exempt from the per-IP cap (global cap stays; real per-client limiting belongs in nginx); chat images lazy-load and videos use preload=none; group-chat send POSTs retry network errors 3 times with backoff (both boards).
