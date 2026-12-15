@@ -164,7 +164,7 @@ new_sqlite_classes = ["CoordinatorHub"]
 - `name` 决定默认的 `*.workers.dev` 地址；改名会部署成另一个 Worker。
 - `COORDINATOR` 绑定与 `CoordinatorHub` 类名不要随意改，否则会指向新的 Durable Object 命名空间。
 - 可在 `[vars]` 覆盖：`MAX_RETRIES`（默认 `2`）、`HEARTBEAT_TIMEOUT_SEC`（默认 `300`）、`STALL_TIMEOUT_SEC`（默认 `900`）。
-- 自定义域名可取消注释示例 `routes`，把 `coordinator.example.com` 换成自己已接入 Cloudflare 的域名；也可在 Cloudflare 控制台的 Worker 设置中绑定。
+- 自定义域名可取消注释示例 `routes`，把 `coordinator.example.com` 换成自己已接入 Cloudflare 的域名；也可在 Cloudflare 控制台的 Worker 设置中绑定。**证书不用管**：`*.workers.dev` 与自定义域名都由 Cloudflare 自动签发/续期 HTTPS 证书，无需 certbot；绑自定义域名后等 DNS/证书生效即可（通常几分钟）。添加新 Muse：部署完打开看板「添加新 Muse」生成快速添加命令（单个或批量起始编号+数量），发给新 Muse 粘贴执行即入驻；后期换自定义域名不用重装，绑新域名后看板「配置下发」新地址 worker 自动跟随。
 
 ## 4. 设置令牌并部署
 

@@ -338,8 +338,15 @@ const floorConcurrency = (n) =>
   Math.max(MIN_MAX_CONCURRENCY, Math.min(MAX_MAX_CONCURRENCY, n));
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
+// Reserved identities (H4): owner/all/system (any case) are hub
+// roles, never worker names -- an env identity or enrolled token
+// under one of these names would speak as owner in chat and
+// trigger owner wake dispatch.
+const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
+const isReservedWorkerName = (n) =>
+  typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.49";
+const VERSION = "0.7.50";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -1247,9 +1254,11 @@ function activeCounts(tasks) {
       counts.set(t.claimed_by, (counts.get(t.claimed_by) || 0) + 1);
   return counts;
 }
-// Quota-first dispatch (Python parity): exhausted claims nothing
-// non-urgent; low/unknown yields to a fresh high-quota worker with a
-// free slot who holds the required capabilities; urgent bypasses.
+// Quota-first dispatch (Python parity): quota is priority order
+// only, never starvation. Low/unknown yields to a fresh high-quota
+// worker, exhausted (lowest priority) yields to any eligible
+// non-exhausted worker, each with a free slot who holds the
+// required capabilities; directed and urgent tasks bypass.
 // Anti-starvation: a task yields only within
 // QUOTA_YIELD_WINDOW_SEC of its FIRST yield
 // (task.quota_yield_since, stamped by the caller that actually
@@ -1274,11 +1283,14 @@ function activeCounts(tasks) {
 // alone decides, as in shared/anon mode (identities == null).
 // The identity concurrency ceiling folds into the card's limit.
 // `counts` is the caller's once-per-claim activeCounts().
+const dispatchPriority = (card) =>
+  Number.isInteger(card?.dispatch_priority) &&
+  card.dispatch_priority >= -1000 && card.dispatch_priority <= 1000
+    ? card.dispatch_priority : 0;
 function quotaYieldReason(worker, task, workers, counts, identities) {
   if ((task.priority || 0) >= QUOTA_URGENT_PRIORITY) return null;
   const tier = quotaTier(workers[worker] || {});
-  if (tier === "exhausted") return "quota_exhausted";
-  if (tier === "high") return null;
+  const myPriority = dispatchPriority(workers[worker]);
   if (designatedWorker(task) === worker)
     return null;  // directed: no one else may take it, no yield
   const yieldSince = validQuotaValue(task.quota_yield_since, null) || 0;
@@ -1287,7 +1299,18 @@ function quotaYieldReason(worker, task, workers, counts, identities) {
     return null;  // window over (a future stamp never yields)
   const required = task.required_capabilities || [];
   for (const [name, other] of Object.entries(workers)) {
-    if (name === worker || quotaTier(other) !== "high") continue;
+    if (name === worker) continue;
+    const otherTier = quotaTier(other);
+    const otherPriority = dispatchPriority(other);
+    // Outrank = owner priority first, then quota pair.
+    if (otherPriority < myPriority) continue;
+    if (otherPriority === myPriority) {
+      if (tier === "exhausted") {
+        if (otherTier === "exhausted") continue;
+      } else if (tier === "low" || tier === "unknown") {
+        if (otherTier !== "high") continue;
+      } else continue;  // high, equal priority: no yield
+    }
     if (identities && !Object.hasOwn(identities, name)) continue;
     if (now() - (other.last_seen || 0) > QUOTA_YIELD_FRESH_SEC) continue;
     const spec = identities ? identities[name] : null;
@@ -1328,12 +1351,17 @@ function stampQuotaYield(task) {
 function dispatchOrder(workers, tasks) {
   ensureMemberSeq(workers);
   const rank = { high: 0, low: 1, unknown: 2, exhausted: 3 };
-  return Object.values(workers).map(w => workerDict(w, tasks))
-    .sort((a, b) => rank[a.quota_tier] - rank[b.quota_tier] ||
+  const list = Object.values(workers).map(w => workerDict(w, tasks));
+  for (let i = list.length - 1; i > 0; i--) {  // equal: random
+    const j = Math.floor(Math.random() * (i + 1));
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list
+    .sort((a, b) => b.dispatch_priority - a.dispatch_priority ||
+      rank[a.quota_tier] - rank[b.quota_tier] ||
       (b.weekly_free_quota_percent || 0) -
         (a.weekly_free_quota_percent || 0) ||
-      Number(b.online) - Number(a.online) ||
-      a.name.localeCompare(b.name))
+      Number(b.online) - Number(a.online))
     .map((w, i) => ({ ...w, dispatch_rank: i + 1 }));
 }
 function normalizeWorker(w) {
@@ -1352,6 +1380,7 @@ function normalizeWorker(w) {
     validQuotaValue(w.weekly_free_quota_resets_at, null);
   w.quota_reported_at = validQuotaValue(w.quota_reported_at, null);
   delete w.quota_tier; delete w.dispatch_rank;  // derived, never stored
+  w.dispatch_priority = dispatchPriority(w);
   // Legacy stored values: floor so a stored 1.5 can never admit a 2nd
   // lease; owner floor raises any stored 1-4 card to 5 on load.
   w.max_concurrency = floorConcurrency(
@@ -1383,6 +1412,7 @@ function workerDict(w, tasks) {
     max_concurrency: Number.isInteger(w.max_concurrency_owner)
       ? floorConcurrency(w.max_concurrency_owner) : w.max_concurrency,
     quota_tier: quotaTier(w),
+    dispatch_priority: dispatchPriority(w),
     active_count: activeCount(tasks, w.name),
     completed_count: w.tasks_done, failed_count: w.tasks_failed,
     online: now() - w.last_seen <= 120 };
@@ -1979,7 +2009,7 @@ function parseWorkerTokens(raw) {
     return { identities: {}, configured: true, error: "COORDINATOR_WORKER_TOKENS must be a JSON object" };
   const identities = Object.create(null), seen = new Map();
   for (const [name, specRaw] of Object.entries(obj)) {
-    if (!validWorkerName(name))
+    if (!validWorkerName(name) || isReservedWorkerName(name))
       return { identities: {}, configured: true, error: `invalid worker name: ${name}` };
     const spec = typeof specRaw === "string" ? { token: specRaw } : specRaw;
     if (!isObj(spec) || typeof spec.token !== "string" || !spec.token)
@@ -2021,26 +2051,37 @@ function parseWorkerTokens(raw) {
 // enrolled token immediately; a COORDINATOR_WORKER_TOKENS entry
 // for the same name is untouched and keeps working alongside.
 const ENROLL_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const ENROLL_RESERVED = new Set(["owner", "all", "system"]);
-function normalizeEnrollCode(raw) {
+function normalizeCrockford(raw, length) {
   if (typeof raw !== "string") return null;
   const code = raw.trim().toUpperCase().replace(/[- ]/g, "")
     .replaceAll("O", "0").replaceAll("I", "1").replaceAll("L", "1");
-  if (code.length !== 8 ||
+  if (code.length !== length ||
       [...code].some(c => !ENROLL_CODE_ALPHABET.includes(c)))
     return null;
   return code;
 }
+const normalizeEnrollCode = (raw) => normalizeCrockford(raw, 8);
 function generateEnrollCode() {
   const b = new Uint8Array(8); crypto.getRandomValues(b);
   const raw = [...b].map(x => ENROLL_CODE_ALPHABET[x % 32]).join("");
   return raw.slice(0, 4) + "-" + raw.slice(4);
 }
+// Preauthorization claim code (H1): 16 Crockford chars (80 bits),
+// shown once to the owner and embedded in the switch command;
+// only its hash is stored with the preauthorization record, so
+// knowing the (predictable) worker name alone can no longer
+// claim the token during the preauthorization window.
+const normalizeClaimCode = (raw) => normalizeCrockford(raw, 16);
+function generateClaimCode() {
+  const b = new Uint8Array(16); crypto.getRandomValues(b);
+  const raw = [...b].map(x => ENROLL_CODE_ALPHABET[x % 32]).join("");
+  return [0, 4, 8, 12].map(i => raw.slice(i, i + 4)).join("-");
+}
 function parseEnrollParams(body) {
   // -> {worker, ttlMinutes, capabilities, maxConcurrency} | {error}
   if (!isObj(body)) return { error: "body must be a JSON object" };
   const worker = body.worker;
-  if (!validWorkerName(worker) || ENROLL_RESERVED.has(worker))
+  if (!validWorkerName(worker) || isReservedWorkerName(worker))
     return { error: "worker must be a valid worker name " +
       "(letters/digits/._-, max 64 chars, not reserved)" };
   let ttl = body.ttl_minutes ?? 30;
@@ -2064,34 +2105,96 @@ function parseEnrollParams(body) {
 const SWITCH_SCRIPT_URL =
   "https://raw.githubusercontent.com/jimu2000/" +
   "muse-task-coordinator/main/scripts/switch-hub.py";
+// Strong hub_url validation (H6): the value is interpolated into
+// a shell command the worker pastes, and handed to pollers as a
+// redirect target, so it must be a plain origin+path and nothing
+// else. https only (http only for loopback), no userinfo, query
+// or fragment, host is LDH labels or an IP literal, path chars
+// are whitelisted with no dot segments. Returns the normalized
+// URL (lowercase scheme/host, no trailing slash) or null.
 function validateHubUrl(raw) {
-  if (typeof raw !== "string" || !raw.trim() || raw.length > 512)
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  if (!s || s.length > 512 || /[\s\x00-\x1f\x7f\\]/.test(s))
     return null;
+  const m = s.match(/^(https?):\/\/([^/?#]+)(\/[^?#]*)?$/i);
+  if (!m) return null;
+  const scheme = m[1].toLowerCase(), authority = m[2];
+  const path = m[3] || "";
+  if (authority.includes("@")) return null;  // userinfo
+  let host, port = "", loopback = false, hostOut;
+  if (authority.startsWith("[")) {
+    const v6 = authority.match(/^\[([0-9a-fA-F:]+)\](?::(\d{1,5}))?$/);
+    if (!v6 || !v6[1].includes(":")) return null;
+    host = v6[1].toLowerCase(); port = v6[2] || "";
+    loopback = host === "::1" || host === "0:0:0:0:0:0:0:1";
+    hostOut = "[" + host + "]";
+  } else {
+    const hp = authority.match(/^([^:]+)(?::(\d{1,5}))?$/);
+    if (!hp) return null;
+    host = hp[1].toLowerCase(); port = hp[2] || "";
+    if (/^[0-9.]+$/.test(host)) {
+      // IPv4 literal: four octets, no leading zeros (octal traps).
+      const octets = host.split(".");
+      if (octets.length !== 4 || octets.some(o =>
+          !/^(0|[1-9]\d{0,2})$/.test(o) || Number(o) > 255))
+        return null;
+      loopback = octets[0] === "127";
+    } else {
+      if (host.length > 253) return null;
+      const labels = host.split(".");
+      if (labels.some(l => l.length < 1 || l.length > 63 ||
+          !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(l)))
+        return null;
+      loopback = host === "localhost" ||
+        host.endsWith(".localhost");
+    }
+    hostOut = host;
+  }
+  if (port && (Number(port) < 1 || Number(port) > 65535))
+    return null;
+  if (scheme === "http" && !loopback) return null;
+  if (path) {
+    if (!/^[A-Za-z0-9._~\/-]+$/.test(path)) return null;
+    const segments = path.split("/").slice(1);
+    if (segments.some((seg, i) => seg === "." || seg === ".." ||
+        (seg === "" && i !== segments.length - 1)))
+      return null;
+  }
   let u;
-  try { u = new URL(raw.trim()); } catch { return null; }
-  if (!["http:", "https:"].includes(u.protocol) || !u.host ||
-      u.username || u.password || u.search || u.hash)
-    return null;
-  return raw.trim().replace(/\/+$/, "");
+  try { u = new URL(s); } catch { return null; }
+  if (u.protocol !== scheme + ":" || u.username || u.password ||
+      u.search || u.hash) return null;
+  return scheme + "://" + hostOut + (port ? ":" + port : "") +
+    path.replace(/\/+$/, "");
 }
+// POSIX shell single-quote escaping for every value interpolated
+// into a generated paste-and-run command (H6 defense in depth on
+// top of validateHubUrl / worker-name validation).
+const shellQuote = (v) =>
+  "'" + String(v).replaceAll("'", "'\\''") + "'";
 function switchPackage(worker, hubUrl, code, expiresAt,
                        mode = "host") {
   // One-click switch handoff (Python parity). Default host-only:
   // only the address changes, existing token kept, no code.
-  // mode "pairing" is the lost/invalid-token fallback.
+  // mode "pairing" is the lost/invalid-token fallback; mode
+  // "claim" carries the one-time claim code (H1). Every
+  // interpolated value is shell-quoted (H6).
   if (mode === "claim") {
     const expiresIso = new Date(expiresAt * 1000).toISOString()
       .replace(/\.\d{3}Z$/, "Z");
-    const command = `curl -fsSL ${SWITCH_SCRIPT_URL} ` +
+    const command = `curl -fsSL ${shellQuote(SWITCH_SCRIPT_URL)} ` +
       `-o /tmp/switch-hub.py && python3 /tmp/switch-hub.py ` +
-      `--hub ${hubUrl} --claim --worker ${worker}`;
+      `--hub ${shellQuote(hubUrl)} --claim ` +
+      `--worker ${shellQuote(worker)} ` +
+      `--claim-code ${shellQuote(code)}`;
     const prompt =
       `【一键切换中枢·预授权领取】worker=${worker}\n` +
       `新中枢地址：${hubUrl}\n` +
       `主人已预授权你领取新令牌（${expiresIso} 前有效，` +
-      `单次领取，无配对码）。\n` +
+      `单次领取，领取码已嵌在命令里）。\n` +
       `请执行这一条命令完成切换（自动备份旧配置→改地址→` +
-      `无码领取新令牌写本地 ~/.muse-hub/token（600）→` +
+      `凭一次性领取码领取新令牌写本地 ~/.muse-hub/token（600）→` +
       `health/whoami 自测→领取唤醒任务→群聊报到；` +
       `任一步失败自动回滚并输出四要素）：\n${command}\n` +
       `注意：令牌不要贴进聊天/群聊；切换成功后恢复每 60 秒` +
@@ -2103,9 +2206,10 @@ function switchPackage(worker, hubUrl, code, expiresAt,
   if (mode === "pairing") {
     const expiresIso = new Date(expiresAt * 1000).toISOString()
       .replace(/\.\d{3}Z$/, "Z");
-    const command = `curl -fsSL ${SWITCH_SCRIPT_URL} ` +
+    const command = `curl -fsSL ${shellQuote(SWITCH_SCRIPT_URL)} ` +
       `-o /tmp/switch-hub.py && python3 /tmp/switch-hub.py ` +
-      `--hub ${hubUrl} --code ${code} --worker ${worker}`;
+      `--hub ${shellQuote(hubUrl)} --code ${shellQuote(code)} ` +
+      `--worker ${shellQuote(worker)}`;
     const prompt =
       `【一键切换中枢·配对码备用】worker=${worker}\n` +
       `新中枢地址：${hubUrl}\n` +
@@ -2122,9 +2226,9 @@ function switchPackage(worker, hubUrl, code, expiresAt,
     return { prompt, command, mode, expires_at: expiresAt,
              expires_at_iso: expiresIso };
   }
-  const command = `curl -fsSL ${SWITCH_SCRIPT_URL} ` +
+  const command = `curl -fsSL ${shellQuote(SWITCH_SCRIPT_URL)} ` +
     `-o /tmp/switch-hub.py && python3 /tmp/switch-hub.py ` +
-    `--hub ${hubUrl} --worker ${worker}`;
+    `--hub ${shellQuote(hubUrl)} --worker ${shellQuote(worker)}`;
   const prompt =
     `【一键切换中枢】worker=${worker}\n` +
     `新中枢地址：${hubUrl}\n` +
@@ -2192,6 +2296,16 @@ export class CoordinatorHub {
     this._enrollGuard = new Map();  // ip -> attempt/failure state
     this._enrollNames = null;       // enrolled worker names (index)
     this._enrollChain = Promise.resolve();  // mutation mutex
+    // Locks/schedules/priority read-modify-write mutex (H3): the
+    // extras objects are whole-value load->mutate->save, so
+    // without serialization concurrent claims both win and
+    // concurrent schedule creates overwrite each other.
+    this._extrasChain = Promise.resolve();
+  }
+  withExtrasLock(fn) {
+    const run = this._extrasChain.then(fn, fn);
+    this._extrasChain = run.then(() => {}, () => {});
+    return run;
   }
   setTasksBaseline(tasks) {
     const bytes = storageTasksBytes(tasks);
@@ -5215,11 +5329,11 @@ export class CoordinatorHub {
   async handleEnrollSwitchPackage(principal, body, cfg, url) {
     // Mint a code (same path as /api/enroll/codes) and pack the
     // one-click switch prompt for the owner to paste to the worker.
-    const hubUrl = body?.hub_url
-      ? validateHubUrl(body.hub_url) : url.origin;
+    const hubUrl = validateHubUrl(body?.hub_url || url.origin);
     if (!hubUrl)
-      return json({ error: "hub_url must be an http(s) URL " +
-        "without credentials, query or fragment" }, 400);
+      return json({ error: "hub_url must be an https URL " +
+        "(http only for loopback) without credentials, query " +
+        "or fragment" }, 400);
     const mode = body?.mode || "host";
     if (!["host", "pairing", "claim"].includes(mode))
       return json({ error: "mode must be host, pairing or claim" }, 400);
@@ -5227,9 +5341,10 @@ export class CoordinatorHub {
       const res = await this.handleEnrollPreauthorize(principal, body, cfg, true);
       if (res.status !== 201) return res;
       const made = await res.json();
-      return json({ ok: true, worker: made.worker, code: null,
+      return json({ ok: true, worker: made.worker,
+        code: made.claim_code, claim_code: made.claim_code,
         hub_url: hubUrl,
-        ...switchPackage(made.worker, hubUrl, null,
+        ...switchPackage(made.worker, hubUrl, made.claim_code,
                          made.expires_at, "claim") }, 201);
     }
     if (mode === "host") {
@@ -5362,11 +5477,17 @@ export class CoordinatorHub {
       const index = await this.enrollIndex();
       if (!index.preauth.includes(params.worker))
         index.preauth.push(params.worker);
+      // One-time claim code (H1): only the hash is stored; the
+      // code itself appears in this response exactly once.
+      const claimCode = generateClaimCode();
+      const claimCodeHash =
+        await tokenHash(normalizeClaimCode(claimCode));
       const entries = {
         ["enroll:preauth:" + params.worker]: {
           worker: params.worker, capabilities: params.capabilities,
           max_concurrency: params.maxConcurrency,
           created_at: t, expires_at: expiresAt,
+          claim_code_hash: claimCodeHash,
           claimed_at: null, revoked_at: null },
         "enroll:index": index };
       const events = await this.loadEvents();
@@ -5376,6 +5497,7 @@ export class CoordinatorHub {
           ...(switchPkg ? { switch_package: true } : {}) });
       await this.persist(events, entries, []);
       return json({ ok: true, worker: params.worker,
+                    claim_code: claimCode,
                     expires_at: expiresAt }, 201);
     });
   }
@@ -5398,6 +5520,99 @@ export class CoordinatorHub {
       }
       return json({ ok: true, worker, revoked });
     });
+  }
+  async handleEnrollRevoke(principal, body, cfg) {
+    // Owner revokes a worker completely (H2): the enrolled token
+    // dies immediately AND any pending preauthorization and
+    // unused pairing codes for the name are voided in the same
+    // commit, so neither can resurrect a token afterwards; the
+    // worker's resource locks are released too. An env-configured
+    // token for the same name is not stored here and keeps
+    // working -- the response says so explicitly instead of
+    // letting revoked:true imply the name is fully dead.
+    if (!this.ownerAuthorized(principal))
+      return json({ error: "owner token required" }, 403);
+    const worker = body?.worker;
+    if (!validWorkerName(worker))
+      return json({ error: "worker required" }, 400);
+    const envTokenStillValid =
+      !!(cfg && Object.hasOwn(cfg.identities || {}, worker));
+    // Enroll lock outside, extras lock inside (locks release);
+    // no path takes them in the opposite order.
+    return this.withEnrollLock(() => this.withExtrasLock(async () => {
+      const t = now();
+      const rec = await this.state.storage.get("enroll:worker:" + worker);
+      const revoked = !!rec;
+      const index = await this.enrollIndex();
+      const entries = {}, deletes = [];
+      if (revoked) {
+        index.workers = index.workers.filter(w => w !== worker);
+        deletes.push("enroll:worker:" + worker);
+        if (rec.token_hash) {
+          deletes.push("enroll:token:" + rec.token_hash);
+          this._enrollTokenCache.delete(rec.token_hash);
+        }
+      }
+      let preauthRevoked = false;
+      const pre = await this.state.storage.get(
+        "enroll:preauth:" + worker);
+      if (pre && pre.claimed_at == null && pre.revoked_at == null) {
+        entries["enroll:preauth:" + worker] =
+          { ...pre, revoked_at: t };
+        preauthRevoked = true;
+      }
+      // Every still-unused pairing code for this worker, not
+      // just the pending one (defense in depth: create normally
+      // supersedes the previous code, but a legacy index may
+      // hold more than one live code).
+      let codesRevoked = 0;
+      if (index.codes.length) {
+        const codeRecs = await this.state.storage.get(
+          index.codes.map(h => "enroll:code:" + h));
+        for (const h of index.codes) {
+          const codeRec = codeRecs?.get?.("enroll:code:" + h);
+          if (codeRec && codeRec.worker === worker &&
+              codeRec.used_at == null &&
+              codeRec.superseded_at == null) {
+            entries["enroll:code:" + h] =
+              { ...codeRec, superseded_at: t };
+            if (t < codeRec.expires_at) codesRevoked++;
+            if (index.pending[worker] === h)
+              delete index.pending[worker];
+          }
+        }
+      }
+      if (index.pending[worker]) delete index.pending[worker];
+      let locksReleased = 0;
+      const locks = await this.state.storage.get("extras:locks");
+      if (isObj(locks)) {
+        const kept = {};
+        for (const [resource, lock] of Object.entries(locks)) {
+          if (lock && lock.worker === worker) locksReleased++;
+          else kept[resource] = lock;
+        }
+        if (locksReleased) entries["extras:locks"] = kept;
+      }
+      if (revoked || preauthRevoked || codesRevoked ||
+          locksReleased || entries["enroll:preauth:" + worker] ||
+          Object.keys(entries).some(k =>
+            k.startsWith("enroll:code:"))) {
+        entries["enroll:index"] = index;
+        const events = await this.loadEvents();
+        this.record(events, "enroll_revoked", "", worker,
+          { preauth_revoked: preauthRevoked,
+            codes_revoked: codesRevoked,
+            locks_released: locksReleased,
+            env_token_still_valid: envTokenStillValid });
+        await this.persist(events, entries, deletes);
+        this._enrollNames = index.workers;
+      }
+      return json({ ok: true, worker, revoked,
+        preauth_revoked: preauthRevoked,
+        codes_revoked: codesRevoked,
+        locks_released: locksReleased,
+        env_token_still_valid: envTokenStillValid });
+    }));
   }
   async handleEnrollClaim(req, crossOrigin) {
     const ip = req.headers.get("cf-connecting-ip") || "";
@@ -5430,9 +5645,16 @@ export class CoordinatorHub {
       }
       return json({ error: "no active preauthorization for this worker" }, 403);
     };
-    if (!validWorkerName(worker) ||
-        ["owner", "all", "system"].includes(worker))
+    if (!validWorkerName(worker) || isReservedWorkerName(worker))
       return fail("invalid_worker");
+    // The one-time claim code is the credential (H1): the worker
+    // name alone -- predictable muse-N -- claims nothing. A
+    // missing/malformed/wrong code gets the same generic 403 as
+    // every other refusal and counts toward the failure lockout.
+    const claimCode = normalizeClaimCode(
+      body.claim_code ?? body.code);
+    if (!claimCode) return fail("invalid_claim_code");
+    const claimCodeHash = await tokenHash(claimCode);
     return this.withEnrollLock(async () => {
       const rec = await this.state.storage.get("enroll:preauth:" + worker);
       const t = now();
@@ -5440,6 +5662,11 @@ export class CoordinatorHub {
       if (rec.claimed_at != null) return fail("already_claimed");
       if (rec.revoked_at != null) return fail("revoked");
       if (t >= rec.expires_at) return fail("expired");
+      // Legacy preauthorizations minted before claim codes have
+      // no hash: fail closed, owner re-preauthorizes.
+      if (!rec.claim_code_hash ||
+          !timingSafeEq(claimCodeHash, rec.claim_code_hash))
+        return fail("bad_claim_code");
       const bytes = new Uint8Array(32);
       crypto.getRandomValues(bytes);
       const token = [...bytes].map(x => x.toString(16).padStart(2, "0")).join("");
@@ -5584,7 +5811,8 @@ export class CoordinatorHub {
         if (!found) {
           const rec = await this.state.storage.get(
             "enroll:token:" + hash);
-          if (rec && validWorkerName(rec.worker)) {
+          if (rec && validWorkerName(rec.worker) &&
+              !isReservedWorkerName(rec.worker)) {
             found = { name: rec.worker,
               capabilities: rec.capabilities ?? null,
               max_concurrency:
@@ -5741,10 +5969,14 @@ export class CoordinatorHub {
     }
     if (principal.role === "worker") {
       if (claimed && claimed !== principal.name) return "";
+      // Chat identity never returns a reserved name (H4), even
+      // for a legacy env/enrolled identity minted before the
+      // reserved-name rejection: it must not speak as owner.
+      if (isReservedWorkerName(principal.name)) return "";
       return principal.name;
     }
     const name = String(claimed || "").trim();
-    if (!name || name === "owner" || name === "all" ||
+    if (!name || isReservedWorkerName(name) ||
         !validWorkerName(name)) return "";
     const workers = await this.loadWorkers();
     return workers[name] ||
@@ -6010,10 +6242,269 @@ export class CoordinatorHub {
         .map(w => [w.name, effectiveDisplay(w)])),
       threads: [...myThreads.values()], messages };
   }
+  // ---- resource locks + interval schedules (Python parity) ----
+  async loadLocks() {
+    const all = (await this.state.storage.get("extras:locks")) || {};
+    const t = now();
+    const live = {};
+    for (const [k, v] of Object.entries(all))
+      if (v && v.expires_at > t) live[k] = v;
+    return live;
+  }
+  async handleLocksList() {
+    const live = await this.loadLocks();
+    return json({ ok: true,
+      locks: Object.values(live)
+        .sort((a, b) => a.claimed_at - b.claimed_at) });
+  }
+  handleWorkerPriority(principal, body, tasks) {
+    // Serialized (H3): the workers object is whole-value
+    // load->mutate->save; concurrent priority edits must not
+    // overwrite each other (or a concurrent lock/schedule save
+    // sharing the events commit).
+    return this.withExtrasLock(() =>
+      this.handleWorkerPriorityLocked(principal, body, tasks));
+  }
+  async handleWorkerPriorityLocked(principal, body, tasks) {
+    // Owner-set member priority; workers can never set their
+    // own (register ignores dispatch_priority).
+    if (!this.ownerAuthorized(principal))
+      return json({ error: "owner token required" }, 403);
+    const name = body.worker, priority = body.priority;
+    if (!validWorkerName(name))
+      return json({ error: "invalid worker name" }, 400);
+    if (!Number.isInteger(priority) || priority < -1000 ||
+        priority > 1000)
+      return json({ error: "priority must be an integer -1000..1000" }, 400);
+    const workers = await this.loadWorkers();
+    if (!workers[name] &&
+        Object.keys(workers).length >= MAX_WORKERS)
+      return json({ error: "worker quota exceeded" }, 429);
+    ensureMemberSeq(workers);
+    const w = normalizeWorker(workers[name] ||
+      { name, registered_at: now(), tasks_done: 0, tasks_failed: 0 });
+    if (!(Number.isInteger(w.seq) && w.seq > 0))
+      w.seq = Math.max(0, ...Object.values(workers)
+        .map(x => Number.isInteger(x.seq) ? x.seq : 0)) + 1;
+    w.dispatch_priority = priority;
+    workers[name] = w;
+    const events = [];
+    this.record(events, "worker_priority_set", "", name,
+      { priority });
+    await this.saveEvents(events, { workers });
+    return json(workerDict(w, await this.load()), 200);
+  }
+  handleLockOp(principal, body, isClaim) {
+    // Serialized (H3): concurrent claims on one resource must
+    // produce exactly one winner, not two 200s.
+    return this.withExtrasLock(() =>
+      this.handleLockOpLocked(principal, body, isClaim));
+  }
+  async handleLockOpLocked(principal, body, isClaim) {
+    const owner = this.ownerAuthorized(principal);
+    const worker = body.worker ||
+      (principal.role === "worker" ? principal.name : "");
+    if (principal.role === "worker" && worker !== principal.name)
+      return json({ error: "worker can only lock/release its own" }, 403);
+    if (!worker || typeof worker !== "string")
+      return json({ error: "worker is required" }, 400);
+    const resource = String(body.resource || body.path || "").trim();
+    if (!resource || resource.length > 512 ||
+        /[\x00-\x1f]/.test(resource))
+      return json({ error: "resource must be a string of 1-512 chars" },
+        400);
+    const live = await this.loadLocks();
+    const cur = live[resource];
+    const events = await this.loadEvents();
+    if (isClaim) {
+      const ttl = body.ttl ?? 300;
+      if (!Number.isInteger(ttl) || ttl < 10 || ttl > 86400)
+        return json({ error: "ttl must be an integer 10-86400 seconds" },
+          400);
+      if (cur && cur.worker !== worker) {
+        this.record(events, "lock_conflict", cur.task_id || "", worker,
+          { resource, holder: cur.worker,
+            expires_at: cur.expires_at });
+        await this.saveEvents(events);
+        return json({ ok: false, error: "resource locked",
+          holder: cur }, 409);
+      }
+      const lock = { resource, worker,
+        task_id: String(body.task_id || "").slice(0, 128),
+        claimed_at: cur ? cur.claimed_at : now(),
+        expires_at: now() + ttl, renewed: !!cur };
+      live[resource] = lock;
+      this.record(events, "lock_claimed", lock.task_id, worker,
+        { resource, expires_at: lock.expires_at,
+          renewed: lock.renewed });
+      await this.saveEvents(events, { "extras:locks": live });
+      return json({ ok: true, lock });
+    }
+    if (cur && cur.worker !== worker && !owner)
+      return json({ ok: false, error: "locked by another worker",
+        holder: cur }, 403);
+    if (!cur) return json({ ok: true, released: false });
+    delete live[resource];
+    this.record(events, "lock_released", cur.task_id || "", worker,
+      { resource, holder: cur.worker,
+        forced: !!(owner && cur.worker !== worker) });
+    await this.saveEvents(events, { "extras:locks": live });
+    return json({ ok: true, released: true });
+  }
+  async loadSchedules() {
+    return (await this.state.storage.get("extras:schedules")) || [];
+  }
+  handleScheduleCreate(principal, body, cfg) {
+    // Serialized (H3): concurrent creates must not overwrite
+    // each other's whole-list save.
+    return this.withExtrasLock(() =>
+      this.handleScheduleCreateLocked(principal, body, cfg));
+  }
+  async handleScheduleCreateLocked(principal, body, cfg) {
+    if (!this.ownerAuthorized(principal))
+      return json({ error: "owner token required" }, 403);
+    const title = body.title, prompt = body.prompt;
+    const interval = body.interval_minutes;
+    if (typeof title !== "string" || !title.trim() ||
+        title.length > 500)
+      return json({ error: "title must be a string of 1-500 chars" },
+        400);
+    if (typeof prompt !== "string" || !prompt.trim() ||
+        prompt.length > 200000)
+      return json({ error: "prompt must be a non-empty string" }, 400);
+    if (!Number.isInteger(interval) || interval < 1 ||
+        interval > 10080)
+      return json({ error:
+        "interval_minutes must be an integer 1-10080" }, 400);
+    const assigned = body.assigned_worker || "";
+    if (typeof assigned !== "string" || assigned.length > 64)
+      return json({ error: "assigned_worker must be a worker name" },
+        400);
+    const caps = body.required_capabilities || [];
+    if (!Array.isArray(caps) || caps.length > 64 ||
+        !caps.every(c => typeof c === "string" && c.length <= 64))
+      return json({ error: "required_capabilities must be a list" },
+        400);
+    // Secret scan (M4): a schedule prompt is dispatched to a
+    // worker verbatim on every tick, so a credential pasted
+    // into it would be handed out repeatedly. Same guard as
+    // task/chat creation, including the hub's own tokens.
+    const secrets = cfg ? [cfg.token, cfg.owner,
+      ...Object.values(cfg.identities || {}).map(x => x.token)]
+      .filter(Boolean) : [];
+    if (containsSecret({ title, prompt, assigned_worker: assigned,
+          required_capabilities: caps }, secrets))
+      return json({ error: "schedule appears to contain a " +
+        "credential; redact it" }, 422);
+    const t = now();
+    const rec = { id: uid().slice(0, 16), title: title.trim(), prompt,
+      interval_minutes: interval, assigned_worker: assigned,
+      required_capabilities: caps,
+      enabled: body.enabled !== false, created_at: t,
+      last_run_at: 0, next_run_at: t + interval * 60,
+      run_count: 0 };
+    const list = await this.loadSchedules();
+    list.push(rec);
+    const events = await this.loadEvents();
+    this.record(events, "schedule_created", "", "",
+      { schedule_id: rec.id, title: rec.title,
+        interval_minutes: interval });
+    await this.saveEvents(events, { "extras:schedules": list });
+    return json({ ok: true, schedule: rec }, 201);
+  }
+  handleScheduleDelete(principal, body) {
+    return this.withExtrasLock(() =>
+      this.handleScheduleDeleteLocked(principal, body));
+  }
+  async handleScheduleDeleteLocked(principal, body) {
+    if (!this.ownerAuthorized(principal))
+      return json({ error: "owner token required" }, 403);
+    const list = await this.loadSchedules();
+    const kept = list.filter(s => s.id !== String(body.id || ""));
+    const gone = kept.length !== list.length;
+    if (gone) {
+      const events = await this.loadEvents();
+      this.record(events, "schedule_deleted", "", "",
+        { schedule_id: String(body.id || "") });
+      await this.saveEvents(events, { "extras:schedules": kept });
+    }
+    return json({ ok: true, deleted: gone });
+  }
+  tickSchedules(tasks, events) {
+    // Serialized with schedule create/delete (H3) so a tick's
+    // load->advance->save cannot clobber a concurrent create.
+    return this.withExtrasLock(() =>
+      this.tickSchedulesLocked(tasks, events));
+  }
+  async tickSchedulesLocked(tasks, events) {
+    // Lazy tick on authenticated requests (members poll every
+    // minute): due interval templates materialize one task each,
+    // missed slots collapse. Returns true when tasks changed.
+    const t = now();
+    if (this._schedTickAt && t - this._schedTickAt < 20) return false;
+    this._schedTickAt = t;
+    const list = await this.loadSchedules();
+    let changed = false;
+    for (const rec of list) {
+      if (!rec.enabled || rec.next_run_at > t) continue;
+      const slot = rec.next_run_at;
+      while (rec.next_run_at <= t)
+        rec.next_run_at += rec.interval_minutes * 60;
+      rec.last_run_at = t;
+      rec.run_count = (rec.run_count || 0) + 1;
+      changed = true;
+      const key = `schedule:${rec.id}:${Math.trunc(slot)}`;
+      if (tasks.some(x => x.idempotency_key === key)) continue;
+      if (tasks.length >= MAX_TASKS) continue;
+      let id = uid();
+      while (tasks.some(x => x.id === id)) id = uid();
+      const task = { id, title: rec.title, prompt: rec.prompt,
+        created_by: "schedule", status: "pending", result: "",
+        error: "", retries: 0, created_at: t, updated_at: t,
+        finished_at: 0, depends_on: [], claim_id: "",
+        quota_yield_since: 0, notified: false,
+        cascade_failed: false,
+        context: "定时派活模板 " + rec.id, claimed_by: "",
+        heartbeat_at: 0, priority: 0, role: "general",
+        expected_output: "", acceptance: "", budget: {},
+        task_ledger: mergeLedger(defaultTaskLedger(), null),
+        progress_ledger: mergeLedger(defaultProgressLedger(), null),
+        stall_count: 0, input_request: null, approved_at: null,
+        idempotency_key: key, artifacts: [],
+        required_capabilities: normalizeCaps(
+          rec.required_capabilities),
+        assigned_worker: rec.assigned_worker || "",
+        attachments: [], deadline_at: 0, deadline_action: "",
+        stale_notified: false };
+      tasks.push(task);
+      this.record(events, "schedule_dispatched", id, "",
+        { schedule_id: rec.id,
+          interval_minutes: rec.interval_minutes });
+      this.record(events, "task_created", id, "",
+        { title: rec.title, priority: 0, depends_on: [],
+          role: "general" });
+    }
+    if (changed)
+      await this.saveTasksAndEvents(tasks, events,
+        { "extras:schedules": list }, [], null, "hard");
+    return changed;
+  }
   async handleChatInbox(principal, url) {
     const data = await this.chatInboxData(principal, url);
     if (!data) return json({ error: "unknown or mismatched worker" }, 403);
     return json(data);
+  }
+  async handleChatMessages(principal, url) {
+    // Owner-only incremental board feed: messages after ?since=
+    // (unix seconds); the board appends bubbles, never reloads.
+    // The GET gate already requires owner for this path; re-check
+    // here so the handler is safe wherever it is mounted.
+    if (!this.ownerAuthorized(principal))
+      return json({ error: "owner token required" }, 403);
+    const data = await this.chatInboxData(principal, url);
+    if (!data) return json({ error: "unknown or mismatched worker" }, 403);
+    return json({ ok: true, count: data.messages.length,
+      messages: data.messages });
   }
   async handleChatRead(principal, body) {
     const me = await this.chatIdentity(principal, body.worker);
@@ -6121,10 +6612,19 @@ export class CoordinatorHub {
     const buf = new Uint8Array(total);
     let off = 0;
     for (const p of parts) { buf.set(p, off); off += p.length; }
+    // RFC 5987 (M9): a non-ASCII (e.g. Chinese) filename in a
+    // raw header value throws / 500s; send an ASCII fallback
+    // plus the UTF-8 filename* form browsers prefer.
+    const dlName = String(meta.name || "file")
+      .replace(/["\r\n]/g, "") || "file";
+    const asciiName = dlName.replace(/[^\x20-\x7e]/g, "_");
+    const encodedName = encodeURIComponent(dlName)
+      .replace(/['()*]/g, c =>
+        "%" + c.charCodeAt(0).toString(16).toUpperCase());
     return new Response(buf, { status: 200, headers: {
       "content-type": meta.content_type || "application/octet-stream",
-      "content-disposition": 'attachment; filename="' +
-        meta.name.replace(/["\r\n]/g, "") + '"',
+      "content-disposition": 'attachment; filename="' + asciiName +
+        "\"; filename*=UTF-8''" + encodedName,
       "x-sha256": meta.sha256, ...SEC_HEADERS } });
   }
   async handleFileDelete(principal, url) {
@@ -6424,6 +6924,7 @@ export class CoordinatorHub {
         url.pathname !== "/api/client-config" &&
         url.pathname !== "/api/chat/inbox" &&
         url.pathname !== "/api/threads" &&
+        url.pathname !== "/api/locks" &&
         url.pathname !== "/api/skills" &&
         !url.pathname.startsWith("/api/files/") &&
         !this.ownerAuthorized(principal))
@@ -6504,16 +7005,21 @@ export class CoordinatorHub {
         token_expires: null, board_session_ttl_days: 7 });
     if (req.method === "GET" && url.pathname === "/api/client-config") {
       const cfgRec = await this.state.storage.get("client-config");
+      // Re-validate on the way out (H6): a hub_url stored before
+      // the strong validation (or by another writer) that fails
+      // it now is never handed to pollers as a redirect target.
+      const stored = cfgRec?.hub_url
+        ? validateHubUrl(cfgRec.hub_url) : "";
       return json({ ok: true, ...(cfgRec ||
         { version: 0, hub_url: "", poll_seconds: 60,
-          updated_at: null }) });
+          updated_at: null }), hub_url: stored || "" });
     }
     if (req.method === "POST" && url.pathname === "/api/client-config") {
       if (!this.ownerAuthorized(principal))
         return json({ error: "owner token required" }, 403);
       const hubUrl = validateHubUrl(body.hub_url);
       const poll = body.poll_seconds ?? 60;
-      if (!hubUrl) return json({ error: "hub_url must be an http(s) URL without credentials, query or fragment" }, 400);
+      if (!hubUrl) return json({ error: "hub_url must be an https URL (http only for loopback) without credentials, query or fragment" }, 400);
       if (!Number.isInteger(poll) || poll < 10 || poll > 3600)
         return json({ error: "poll_seconds must be an integer 10-3600" }, 400);
       const prev = await this.state.storage.get("client-config");
@@ -6537,10 +7043,32 @@ export class CoordinatorHub {
         url.pathname === "/api/enroll/preauthorize/revoke")
       return this.handleEnrollPreauthRevoke(principal, body);
     if (req.method === "POST" &&
+        url.pathname === "/api/enroll/revoke")
+      return this.handleEnrollRevoke(principal, body, cfg);
+    if (req.method === "POST" &&
         url.pathname === "/api/enroll/switch-package")
       return this.handleEnrollSwitchPackage(principal, body, cfg, url);
     if (req.method === "GET" && url.pathname === "/api/chat/inbox")
       return this.handleChatInbox(principal, url);
+    if (req.method === "GET" && url.pathname === "/api/chat/messages")
+      return this.handleChatMessages(principal, url);
+    if (req.method === "GET" && url.pathname === "/api/locks")
+      return this.handleLocksList();
+    if (req.method === "GET" && url.pathname === "/api/schedules") {
+      if (!this.ownerAuthorized(principal))
+        return json({ error: "owner token required" }, 403);
+      return json({ ok: true,
+        schedules: await this.loadSchedules() });
+    }
+    if (req.method === "POST" && url.pathname === "/api/locks/claim")
+      return this.handleLockOp(principal, body, true);
+    if (req.method === "POST" && url.pathname === "/api/locks/release")
+      return this.handleLockOp(principal, body, false);
+    if (req.method === "POST" && url.pathname === "/api/schedules")
+      return this.handleScheduleCreate(principal, body, cfg);
+    if (req.method === "POST" &&
+        url.pathname === "/api/schedules/delete")
+      return this.handleScheduleDelete(principal, body);
     if (req.method === "GET" && url.pathname.startsWith("/api/files/") &&
         url.pathname.endsWith("/link"))
       return this.handleFileLink(principal, url);
@@ -6642,6 +7170,7 @@ export class CoordinatorHub {
        url.pathname === "/api/maintenance/confirm-notifications");
     if (!skipReap && await this.reap(tasks, events))
       await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
+    await this.tickSchedules(tasks, events);
     if (req.method === "GET" && url.pathname === "/api/workers") {
       const workers = await this.loadWorkers();
       return json({ workers: dispatchOrder(workers, tasks) });
@@ -6862,7 +7391,7 @@ export class CoordinatorHub {
         `</div></section></main></body>`,
         { headers: { ...SEC_HEADERS,
           "content-type": "text/html; charset=utf-8",
-          "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'" } });
+          "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
     }
     if (req.method === "GET" && url.pathname === "/") {
       const boardWorkers = ensureMemberSeq(await this.loadWorkers());
@@ -6942,7 +7471,7 @@ export class CoordinatorHub {
         }
         lastTs = m.ts;
         if (m.from === "system")
-          return html + `<div class=wx-sys>${esc(m.text || "")}</div>`;
+          return html + `<div class=wx-sys data-mid="${esc(m.id || "")}">${esc(m.text || "")}</div>`;
         const me = m.from === "owner";
         const dest = m.to.startsWith("thread:")
           ? "群聊「" + (threadTitle[m.thread_id] ||
@@ -6961,7 +7490,7 @@ export class CoordinatorHub {
         const mention = esc(m.text || "").replace(
           /@(老大|老二|老三|老四|老五|muse-main|muse-[2-5])/g,
           '<b>@$1</b>');
-        return html + `<div class="wx-row${me ? " me" : ""}">` +
+        return html + `<div class="wx-row${me ? " me" : ""}" data-mid="${esc(m.id || "")}">` +
           `<div class="wx-av ${avatarClass(m.from)}">${esc(avatarChar(m.from))}</div>` +
           `<div class=wx-main><div class=wx-name>${esc(nameOf(m.from))}` +
           ` <span class=muted>→ ${esc(dest)}</span></div>` +
@@ -7023,42 +7552,56 @@ export class CoordinatorHub {
       // 配对入驻（主人令，v0.7.47）：生成短码发给 worker 兑换，
       // 已入驻/待兑换列表走 GET /api/enroll/status 实时读。
       const enrollHtml =
-        `<section class="card page" id=enroll><h2 class=card-title>` +
-        `<span data-zh="一键切换包" data-en="One-click switch package">一键切换包</span>` +
-        `（默认只换 host、原令牌保留；勾选配对码备用才生成码）</h2>` +
+        `<section class="card page" id=add-member><h2 class=card-title>` +
+        `<span data-zh="添加新 Muse 成员" data-en="Add a new Muse member">添加新 Muse 成员</span>` +
+        `（一步到位：填名字生成一条命令，新 Muse 粘贴执行即入驻报到）</h2>` +
         `<div class=card-body>` +
         `<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:100%">` +
-        `<div class=field style="flex:1 1 160px;min-width:0"><label for=enroll-worker>worker 名</label>` +
-        `<input id=enroll-worker list=enroll-worker-list placeholder="如 muse-2" style="width:100%;box-sizing:border-box">` +
+        `<div class=field style="flex:1 1 160px;min-width:0"><label for=enroll-worker><span data-zh="新 Muse 名字" data-en="New Muse name">新 Muse 名字</span></label>` +
+        `<input id=enroll-worker list=enroll-worker-list placeholder="如 muse-6" style="width:100%;box-sizing:border-box">` +
         `<datalist id=enroll-worker-list>${workerNames.map(w => `<option value="${esc(w)}">`).join("")}</datalist></div>` +
-        `<div class=field style="flex:0 1 110px;min-width:0"><label for=enroll-ttl>有效期（分钟）</label>` +
+        `<div class=field style="flex:0 1 110px;min-width:0"><label for=enroll-ttl><span data-zh="有效期（分钟）" data-en="Valid for (minutes)">有效期（分钟）</span></label>` +
         `<input id=enroll-ttl type=number min=1 max=1440 value=30 style="width:100%;box-sizing:border-box"></div>` +
-        `<div class=field style="flex:0 1 110px;min-width:0"><label for=enroll-mc>并发上限</label>` +
+        `<div class=field style="flex:0 1 110px;min-width:0"><label for=enroll-mc><span data-zh="并发上限" data-en="Max concurrency">并发上限</span></label>` +
         `<input id=enroll-mc type=number min=5 max=32 value=5 style="width:100%;box-sizing:border-box"></div>` +
-        `<div class=field style="flex:1 1 180px;min-width:0"><label for=enroll-caps>能力上限（可选，逗号分隔）</label>` +
-        `<input id=enroll-caps placeholder="留空不限" style="width:100%;box-sizing:border-box"></div>` +
-        `<div class=field style="flex:1 1 220px;min-width:0"><label for=enroll-hub>新中枢地址</label>` +
+        `<div class=field style="flex:1 1 180px;min-width:0"><label for=enroll-caps><span data-zh="能力上限（可选，逗号分隔）" data-en="Capability cap (optional, comma-separated)">能力上限（可选，逗号分隔）</span></label>` +
+        `<input id=enroll-caps placeholder="留空不限 / blank = no cap" style="width:100%;box-sizing:border-box"></div>` +
+        `<div class=field style="flex:1 1 220px;min-width:0"><label for=enroll-hub><span data-zh="中枢地址" data-en="Hub URL">中枢地址</span></label>` +
         `<input id=enroll-hub style="width:100%;box-sizing:border-box"></div>` +
-        `<label class=muted><input type=checkbox id=enroll-claim> 预授权领取（无码，令牌丢失/401）</label><label class=muted><input type=checkbox id=enroll-pairing> 配对码备用</label><button class="btn btn-primary" onclick="createSwitchPackage()">生成一键切换包</button></div>` +
+        `<label class=muted><input type=checkbox id=enroll-claim checked> <span data-zh="预授权领取（推荐：一次性领取码添加/轮换令牌）" data-en="Preauthorized claim (recommended: one-time claim code)">预授权领取（推荐：一次性领取码添加/轮换令牌）</span></label><label class=muted><input type=checkbox id=enroll-pairing> <span data-zh="配对码备用" data-en="Pairing code fallback">配对码备用</span></label><button class="btn btn-primary" onclick="createSwitchPackage()"><span data-zh="生成添加命令" data-en="Generate add command">生成添加命令</span></button></div>` +
+        `<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:100%;margin-top:14px"><div class=field style="flex:0 1 130px;min-width:0"><label for=batch-start><span data-zh="批量起始编号" data-en="Batch start number">批量起始编号</span></label><input id=batch-start type=number min=1 max=999 value=1 style="width:100%;box-sizing:border-box"></div><div class=field style="flex:0 1 130px;min-width:0"><label for=batch-count><span data-zh="数量（1-20）" data-en="Count (1-20)">数量（1-20）</span></label><input id=batch-count type=number min=1 max=20 value=3 style="width:100%;box-sizing:border-box"></div><button class=btn onclick="batchAddMembers()"><span data-zh="批量生成添加命令" data-en="Generate batch commands">批量生成添加命令</span></button><span class=muted>如起始 1 数量 3 → muse-1…muse-3 各一条，逐条复制或复制全部</span></div>` +
         `<div id=enroll-code-box style="display:none;flex-wrap:wrap;gap:12px;align-items:center;margin-top:14px;padding:14px;border:1px dashed var(--accent);border-radius:14px;max-width:100%;box-sizing:border-box">` +
         `<span id=enroll-code style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:30px;font-weight:700;letter-spacing:3px;overflow-wrap:anywhere"></span>` +
         `<button class=btn onclick="copyEnrollCode()">复制</button>` +
         `<span class=muted id=enroll-countdown></span></div>` +
         `<div id=enroll-prompt-box style="display:none;margin-top:12px;max-width:100%">` +
-        `<label for=enroll-prompt>一键切换提示词（复制发给 worker）</label>` +
+        `<label for=enroll-prompt><span data-zh="添加提示词（复制发给新 Muse，它粘贴执行即入驻）" data-en="Add prompt (send to the new Muse; it pastes and joins)">添加提示词（复制发给新 Muse，它粘贴执行即入驻）</span></label>` +
         `<textarea id=enroll-prompt readonly rows=8 style="width:100%;box-sizing:border-box"></textarea>` +
-        `<button class=btn onclick="copyEnrollPrompt()">复制提示词</button></div>` +
-        `<p class=status id=enroll-status></p><h3>配置下发（自更新）</h3><p class=muted>改新地址后版本+1，worker 轮询时自动改本地 host 并自测回滚，不用人再发邮件。</p><div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:100%"><div class=field style="flex:1 1 220px;min-width:0"><label for=cc-hub>下发中枢地址</label><input id=cc-hub style="width:100%;box-sizing:border-box"></div><div class=field style="flex:0 1 110px;min-width:0"><label for=cc-poll>轮询秒</label><input id=cc-poll type=number min=10 max=3600 value=60 style="width:100%;box-sizing:border-box"></div><button class="btn btn-primary" onclick="pushClientConfig()">下发配置</button><span class=status id=cc-status></span></div><h3>已入驻 / 待兑换</h3>` +
+        `<button class=btn onclick="copyEnrollPrompt()"><span data-zh="复制提示词" data-en="Copy prompt">复制提示词</span></button></div>` +
+        `<p class=status id=enroll-status></p><h3><span data-zh="配置下发（自更新）" data-en="Config push (self-update)">配置下发（自更新）</span></h3><p class=muted>改新地址后版本+1，worker 轮询时自动改本地 host 并自测回滚，不用人再发邮件。</p><div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:100%"><div class=field style="flex:1 1 220px;min-width:0"><label for=cc-hub><span data-zh="下发中枢地址" data-en="Push hub URL">下发中枢地址</span></label><input id=cc-hub style="width:100%;box-sizing:border-box"></div><div class=field style="flex:0 1 110px;min-width:0"><label for=cc-poll><span data-zh="轮询秒" data-en="Poll seconds">轮询秒</span></label><input id=cc-poll type=number min=10 max=3600 value=60 style="width:100%;box-sizing:border-box"></div><button class="btn btn-primary" onclick="pushClientConfig()"><span data-zh="下发配置" data-en="Push config">下发配置</span></button><span class=status id=cc-status></span></div>` +
+        `<p class=muted>添加新成员默认预授权领取：窗口单次、过期作废、可在「管理 Muse」撤销。老成员只换中枢地址时取消勾选（只换 host、原令牌保留）；配对码仅备用。</p></div></section>` +
+        `<section class="card page" id=members><h2 class=card-title><span data-zh="管理 Muse 成员" data-en="Manage Muse members">管理 Muse 成员</span>（在线/能力/并发/任务，重新预授权轮换令牌，撤销入驻令牌）</h2><div class=card-body>` +
+        `<div class=row><button class=btn onclick="loadMembers()"><span data-zh="刷新成员" data-en="Refresh members">刷新成员</span></button><a class=btn href="#add-member">➕ 添加新 Muse</a><a class=btn href="#concurrency"><span data-zh="改并发 / 改名" data-en="Concurrency / rename">改并发 / 改名</span></a><span class=status id=members-status></span></div>` +
         `<div id=enroll-list><p class=muted>读取中…</p></div>` +
-        `<p class=muted>默认只换 host：原令牌有效就不要兑换。配对码备用仅令牌丢失/401 时勾选生成，单次使用、过期作废。</p>` +
-        `</div></section>` +
+        `<h3><span data-zh="资源占用锁" data-en="Resource locks">资源占用锁</span></h3><div id=locks-list><p class=muted>读取中…</p></div><p class=muted>撤销入驻令牌后该 Muse 立即 401（环境变量绑定的令牌不受影响，须改 Secret/env）。重新预授权=生成新领取命令，领取后旧令牌失效。</p></div></section>` +
         `<script>let enrollExpiresAt=0,enrollTimer=null;` +
         `function escHtml(x){return String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}` +
         `function enrollCountdown(){const el=document.getElementById("enroll-countdown");if(!el)return;const left=Math.max(0,Math.round(enrollExpiresAt-Date.now()/1000));el.textContent=left>0?("剩余 "+Math.floor(left/60)+" 分 "+(left%60)+" 秒，过期作废"):"已过期，请重新生成";if(left<=0&&enrollTimer){clearInterval(enrollTimer);enrollTimer=null;}}` +
-        `async function loadEnrollStatus(){const box=document.getElementById("enroll-list");if(!box)return;try{const r=await fetch("/api/enroll/status");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const enr=d.enrolled||[];const pend=(d.codes||[]).filter(c=>c.state==="pending");const pre=(d.preauth||[]).filter(c=>c.state==="pending");const row=(badge,txt)=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%">'+badge+'<span class=muted>'+txt+'</span></div>';box.innerHTML=(enr.length?enr.map(w=>row('<span class="badge badge-blue">'+escHtml(w.worker)+'</span>','已入驻 '+escHtml(new Date(w.enrolled_at*1000).toLocaleString())+' · 并发 '+escHtml(w.max_concurrency))).join(""):'<p class=muted>暂无已入驻 worker</p>')+(pre.length?pre.map(c=>row('<span class="badge badge-amber">'+escHtml(c.worker)+'</span>','预授权待领取，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期 <button class="btn btn-sm" onclick="revokePreauth(\''+escHtml(c.worker)+'\')">撤销</button>')).join(""):"")+(pend.length?pend.map(c=>row('<span class="badge badge-amber">'+escHtml(c.worker)+'</span>','配对码待兑换，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期')).join(""):"");}catch(e){box.innerHTML='<p class=muted>入驻状态读取失败：'+escHtml(e.message)+'</p>';}}` +
+        `async function loadMembers(){const box=document.getElementById("enroll-list");if(!box)return;try{const [r1,r2]=await Promise.all([fetch("/api/enroll/status"),fetch("/api/workers")]);const d=await r1.json();if(!r1.ok)throw new Error(d.error||r1.status);const wk=((await r2.json()).workers)||[];const byName={};wk.forEach(w=>byName[w.name]=w);const enr=d.enrolled||[];const seen=new Set(enr.map(w=>w.worker));const rows=enr.map(w=>{const live=byName[w.worker]||{};return {name:w.worker,enrolled:true,online:!!live.online,caps:(live.capabilities||w.capabilities||[]),mc:live.max_concurrency||w.max_concurrency,done:live.tasks_done??"-",prio:live.dispatch_priority||0,quota:live.weekly_free_quota_percent,tier:live.quota_tier,enrolled_at:w.enrolled_at,last_seen:live.last_seen};}).concat(wk.filter(w=>!seen.has(w.name)).map(w=>({name:w.name,enrolled:false,online:!!w.online,caps:w.capabilities||[],mc:w.max_concurrency,done:w.tasks_done??"-",prio:w.dispatch_priority||0,quota:w.weekly_free_quota_percent,tier:w.quota_tier,enrolled_at:null,last_seen:w.last_seen})));
+const fmt=t=>t?escHtml(new Date(t*1000).toLocaleString()):"-";
+const pend=(d.codes||[]).filter(c=>c.state==="pending");const pre=(d.preauth||[]).filter(c=>c.state==="pending");
+box.innerHTML=(rows.length?'<div class=table-wrap><table class=data><thead><tr><th>成员<th>状态<th>能力<th>并发<th><span data-zh="优先级" data-en="Priority">优先级</span><th><span data-zh="免费额度" data-en="Free quota">免费额度</span><th><span data-zh="已完成" data-en="Done">已完成</span><th>入驻 / 最后在线<th>操作</thead><tbody>'+rows.map(w=>'<tr><td><span class="badge badge-blue">'+escHtml(w.name)+'</span>'+(w.enrolled?"":' <span class=muted>环境令牌</span>')+'</td><td>'+(w.online?'<span class="badge badge-green">在线</span>':'<span class="badge badge-gray">离线</span>')+'</td><td>'+escHtml((w.caps||[]).join(",")||"-")+'</td><td>'+escHtml(w.mc??"-")+'</td><td><input type=number min=-1000 max=1000 value='+escHtml(w.prio||0)+' id="prio-'+escHtml(w.name)+'" style="width:64px" title="越大越优先，0=未指定随机"> <button class="btn btn-sm" data-act="prio" data-name="'+escHtml(w.name)+'">保存</button></td><td>'+(w.quota==null?escHtml(w.tier||"unknown"):escHtml(w.quota)+"% ("+escHtml(w.tier||"")+")")+'</td><td>'+escHtml(w.done)+'</td><td class=muted>'+fmt(w.enrolled_at)+' / '+fmt(w.last_seen)+'</td><td><button class="btn btn-sm" data-act="repreauth" data-name="'+escHtml(w.name)+'">重新预授权</button> '+(w.enrolled?'<button class="btn btn-sm" data-act="revoke" data-name="'+escHtml(w.name)+'">撤销令牌</button> ':"")+'<a class="btn btn-sm" href="#concurrency">并发/改名</a></td></tr>').join("")+'</tbody></table></div>':'<p class=muted>暂无成员，去「添加新 Muse」生成第一条添加命令</p>')
++(pre.length?pre.map(c=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%"><span class="badge badge-amber">'+escHtml(c.worker)+'</span><span class=muted>预授权待领取，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期</span><button class="btn btn-sm" data-act="revoke-preauth" data-name="'+escHtml(c.worker)+'">撤销窗口</button></div>').join(""):"")
++(pend.length?pend.map(c=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%"><span class="badge badge-amber">'+escHtml(c.worker)+'</span><span class=muted>配对码待兑换，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期</span></div>').join(""):"");}catch(e){box.innerHTML='<p class=muted>成员列表读取失败：'+escHtml(e.message)+'</p>';}}
+async function loadEnrollStatus(){return loadMembers();}
+document.addEventListener("click",e=>{const b=e.target.closest("[data-act]");if(!b)return;const n=b.dataset.name;if(b.dataset.act==="prio")savePriority(n);else if(b.dataset.act==="repreauth")rePreauthMember(n);else if(b.dataset.act==="revoke")revokeMember(n);else if(b.dataset.act==="revoke-preauth")revokePreauth(n);});
+async function savePriority(w){const st=document.getElementById("members-status");const v=Number(document.getElementById("prio-"+w).value);if(!Number.isInteger(v)||v<-1000||v>1000){if(st)st.textContent="优先级填 -1000..1000 整数（越大越优先，0=随机）";return;}try{await postJson("/api/workers/priority",{worker:w,priority:v});if(st)st.textContent="已设 "+w+" 优先级 "+v+(v===0?"（未指定，同档随机）":"");loadMembers();}catch(e){if(st)st.textContent="保存优先级失败："+e.message;}}
+async function revokeMember(w){if(!confirm("撤销 "+w+" 的入驻令牌？撤销后它立即 401，须重新预授权领取。"))return;const st=document.getElementById("members-status");try{const d=await postJson("/api/enroll/revoke",{worker:w});if(st)st.textContent=(d.revoked?("已撤销 "+w+" 入驻令牌"):("无入驻令牌可撤销："+w))+(d.preauth_revoked?"；预授权已作废":"")+(d.codes_revoked?"；配对码已作废 "+d.codes_revoked+" 个":"")+(d.env_token_still_valid?"；注意 env 令牌仍有效，须改中枢 secrets":"");loadMembers();}catch(e){if(st)st.textContent="撤销失败："+e.message;}}
+function rePreauthMember(w){document.getElementById("enroll-worker").value=w;document.getElementById("enroll-claim").checked=true;document.getElementById("enroll-pairing").checked=false;location.hash="#add-member";createSwitchPackage();}` +
         `async function pushClientConfig(){const st=document.getElementById("cc-status");try{const d=await postJson("/api/client-config",{hub_url:document.getElementById("cc-hub").value.trim(),poll_seconds:Number(document.getElementById("cc-poll").value)||60});st.textContent="已下发 v"+d.version+" "+d.hub_url;}catch(e){st.textContent="下发失败："+e.message;}}
 async function revokePreauth(w){try{await postJson("/api/enroll/preauthorize/revoke",{worker:w});loadEnrollStatus();}catch(e){}}
-async function createSwitchPackage(){const worker=document.getElementById("enroll-worker").value.trim();const st=document.getElementById("enroll-status");if(!worker){st.textContent="先填 worker 名";return;}const body={worker,mode:(document.getElementById("enroll-claim")||{}).checked?"claim":(document.getElementById("enroll-pairing")||{}).checked?"pairing":"host",hub_url:document.getElementById("enroll-hub").value.trim(),ttl_minutes:Number(document.getElementById("enroll-ttl").value)||30,max_concurrency:Number(document.getElementById("enroll-mc").value)||5};const caps=document.getElementById("enroll-caps").value.trim();if(caps)body.capabilities=caps.split(",").map(x=>x.trim()).filter(Boolean);try{const d=await postJson("/api/enroll/switch-package",body);document.getElementById("enroll-code").textContent=d.code||(d.mode==="claim"?"预授权领取，无配对码":"只换 host，无配对码");document.getElementById("enroll-code-box").style.display="flex";document.getElementById("enroll-prompt").value=d.prompt;document.getElementById("enroll-prompt-box").style.display="block";enrollExpiresAt=d.expires_at;enrollCountdown();if(enrollTimer)clearInterval(enrollTimer);enrollTimer=setInterval(enrollCountdown,1000);st.textContent="一键切换包已生成，复制提示词发给 "+d.worker+" 粘贴执行";loadEnrollStatus();}catch(e){st.textContent="生成失败："+e.message;}}` +
+async function createSwitchPackage(){const worker=document.getElementById("enroll-worker").value.trim();const st=document.getElementById("enroll-status");if(!worker){st.textContent="先填 worker 名";return;}const body={worker,mode:(document.getElementById("enroll-claim")||{}).checked?"claim":(document.getElementById("enroll-pairing")||{}).checked?"pairing":"host",hub_url:document.getElementById("enroll-hub").value.trim(),ttl_minutes:Number(document.getElementById("enroll-ttl").value)||30,max_concurrency:Number(document.getElementById("enroll-mc").value)||5};const caps=document.getElementById("enroll-caps").value.trim();if(caps)body.capabilities=caps.split(",").map(x=>x.trim()).filter(Boolean);try{const d=await postJson("/api/enroll/switch-package",body);document.getElementById("enroll-code").textContent=d.code||"只换 host，无配对码";document.getElementById("enroll-code-box").style.display="flex";document.getElementById("enroll-prompt").value=d.prompt;document.getElementById("enroll-prompt-box").style.display="block";enrollExpiresAt=d.expires_at;enrollCountdown();if(enrollTimer)clearInterval(enrollTimer);enrollTimer=setInterval(enrollCountdown,1000);st.textContent="一键切换包已生成，复制提示词发给 "+d.worker+" 粘贴执行";loadEnrollStatus();}catch(e){st.textContent="生成失败："+e.message;}}` +
+        `async function batchAddMembers(){const st=document.getElementById("enroll-status");const start=Number(document.getElementById("batch-start").value)||1;let count=Number(document.getElementById("batch-count").value)||0;if(!Number.isInteger(start)||start<1||start>999){st.textContent="起始编号填 1-999 整数";return;}if(!Number.isInteger(count)||count<1||count>20){st.textContent="数量填 1-20 整数";return;}const hub=document.getElementById("enroll-hub").value.trim();const ttl=Number(document.getElementById("enroll-ttl").value)||30;const mc=Number(document.getElementById("enroll-mc").value)||5;const caps=document.getElementById("enroll-caps").value.trim();const lines=[];st.textContent="批量生成中…";for(let i=0;i<count;i++){const name="muse-"+(start+i);const body={worker:name,mode:"claim",hub_url:hub,ttl_minutes:ttl,max_concurrency:mc};if(caps)body.capabilities=caps.split(",").map(x=>x.trim()).filter(Boolean);try{const d=await postJson("/api/enroll/switch-package",body);lines.push("【"+name+"】\\n"+d.command);}catch(e){lines.push("【"+name+"】生成失败："+e.message);}}document.getElementById("enroll-prompt").value=lines.join("\\n\\n");document.getElementById("enroll-prompt-box").style.display="block";document.getElementById("enroll-code-box").style.display="none";st.textContent="已生成 "+count+" 条快速添加命令（预授权 "+ttl+" 分钟内有效），逐条发给对应 Muse 或一键复制全部";loadMembers();}` +
         `async function copyEnrollPrompt(){const st=document.getElementById("enroll-status");try{await navigator.clipboard.writeText(document.getElementById("enroll-prompt").value);st.textContent="一键切换提示词已复制";}catch(e){document.getElementById("enroll-prompt").select();st.textContent="复制失败，已选中提示词请手动复制";}}` +
         `async function copyEnrollCode(){const code=document.getElementById("enroll-code").textContent;const st=document.getElementById("enroll-status");try{await navigator.clipboard.writeText(code);st.textContent="配对码已复制";}catch(e){st.textContent="复制失败，请手动抄写："+code;}}` +
         `document.getElementById("enroll-hub").value=location.origin;loadEnrollStatus();</script>`;
@@ -7115,10 +7658,10 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `async function sendMsg(){const to=document.getElementById("msg-to").value;` +
         `const text=document.getElementById("msg-text").value.trim();if(!text)return;` +
         `const body=to.startsWith("thread:")?{thread_id:to.slice(7),text}:{to,text};` +
-        `try{await postJson("/api/chat",body);document.getElementById("msg-status").textContent="已发送（不自动刷新）";}` +
+        `try{await postJson("/api/chat",body);document.getElementById("msg-status").textContent="已发送";pollChat();}` +
         `catch(e){document.getElementById("msg-status").textContent="发送失败："+e.message;}}` +
         `function toggleChip(el){if(el.dataset.to==="all"){document.querySelectorAll(".chip").forEach(c=>c.classList.remove("on"));el.classList.add("on");}else{document.querySelector('.chip[data-to="all"]')?.classList.remove("on");el.classList.toggle("on");if(!document.querySelector(".chip.on"))document.querySelector('.chip[data-to="all"]').classList.add("on");}}` +
-        `async function sendChatBar(){const text=document.getElementById("chat-text").value.trim();if(!text)return;const sel=[...document.querySelectorAll(".chip.on")].map(c=>c.dataset.to);const body=sel.includes("all")||!sel.length?{to:"all",text}:{recipients:sel,text};try{const d=await postJson("/api/chat",body);document.getElementById("chat-text").value="";document.getElementById("chat-status").textContent="已发送，唤醒 "+(d.wake_tasks||[]).length+" 人（不自动刷新）";}catch(e){document.getElementById("chat-status").textContent="发送失败："+e.message;}}` +
+        `async function sendChatBar(){const text=document.getElementById("chat-text").value.trim();if(!text)return;const sel=[...document.querySelectorAll(".chip.on")].map(c=>c.dataset.to);const body=sel.includes("all")||!sel.length?{to:"all",text}:{recipients:sel,text};try{const d=await postJson("/api/chat",body);const inp=document.getElementById("chat-text");inp.value="";inp.focus();document.getElementById("chat-status").textContent="已发送，唤醒 "+(d.wake_tasks||[]).length+" 人";pollChat();}catch(e){document.getElementById("chat-status").textContent="发送失败："+e.message;}}` +
         `function filterTasks(){const q=document.getElementById("task-search").value.toLowerCase();document.querySelectorAll("tr[data-search]").forEach(r=>r.style.display=r.dataset.search.includes(q)?"":"none");}` +
         `async function manageTask(id,action){const body=action==="reassign"?{assigned_worker:document.getElementById("batch-target").value}:{};try{await postJson("/api/tasks/"+id+"/"+action,body);document.getElementById("manage-status").textContent="已"+action+"（刷新看最新）";}catch(e){document.getElementById("manage-status").textContent="失败："+e.message;}}` +
         `async function batchManage(action){const ids=[...document.querySelectorAll(".task-check:checked")].map(c=>c.value);if(action!=="cleanup_terminal"&&!ids.length){document.getElementById("manage-status").textContent="先勾选任务";return;}try{const d=await postJson("/api/tasks/batch",{action,ids,assigned_worker:document.getElementById("batch-target").value});document.getElementById("manage-status").textContent="完成 "+d.done.length+"，跳过 "+d.skipped.length+"（刷新看最新）";}catch(e){document.getElementById("manage-status").textContent="失败："+e.message;}}` +
@@ -7156,7 +7699,8 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `<div class=card-body><div class=table-wrap><table class=data>` +
         `<thead><tr><th>发送者<th>图片<th>txt<th>zip</thead><tbody>${tallyRows}</tbody></table></div></div></section>` +
         `<section class="card page" id=chat><h2 class=card-title><span data-zh="群聊" data-en="Group chat">群聊</span>（最近 ${inbox?.count ?? 0} 条）</h2>` +
-        `<div class=card-body><div class=wx>${chatRows || '<div class=wx-sys>暂无消息</div>'}</div>` +
+        `<div class=card-body><div class=wx id=chat-wx data-last-ts="${Math.max(0, ...(inbox?.messages || []).map(m => m.ts || 0))}">${chatRows || '<div class=wx-sys id=chat-empty>暂无消息</div>'}</div>` +
+        `<button type=button id=chat-new-tip class="btn btn-sm" style="display:none" onclick="chatScrollBottom()">新消息 ↓</button>` +
         `<p class=muted>@老二 打开网页 https://example.com —— 自动派任务给老二打开并回传要点</p>` + `<div class=chat-bar><div class=chip-row>` +
         `<button type=button class="chip on" data-to=all onclick="toggleChip(this)">全体</button>` +
         workerNames.map(w => `<button type=button class=chip data-to="${esc(w)}" onclick="toggleChip(this)">${esc(nameOf(w))}</button>`).join("") +
@@ -7188,7 +7732,10 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `<a href="#dispatch" data-page=dispatch><span class=nav-ico>🚀</span><span class=nav-label data-zh="派活" data-en="Dispatch">派活</span></a>` +
         `<a href="#events" data-page=events><span class=nav-ico>🧾</span><span class=nav-label data-zh="事件 Trace" data-en="Event trace">事件 Trace</span></a>` +
         `<a href="#concurrency" data-page=concurrency><span class=nav-ico>⚙️</span><span class=nav-label data-zh="并发设置" data-en="Concurrency">并发设置</span><span class=cnt>${workerNames.length}</span></a>` +
-        `<a href="#enroll" data-page=enroll><span class=nav-ico>🔑</span><span class=nav-label data-zh="一键切换" data-en="Switch">一键切换</span></a>` +
+        `<a href="#add-member" data-page=add-member><span class=nav-ico>➕</span><span class=nav-label data-zh="添加新 Muse" data-en="Add Muse">添加新 Muse</span></a>` +
+        `<a href="#members" data-page=members><span class=nav-ico>👥</span><span class=nav-label data-zh="管理 Muse" data-en="Manage Muse">管理 Muse</span><span class=cnt>${workerNames.length}</span></a>` +
+        `<a href="#dag" data-page=dag><span class=nav-ico>🕸️</span><span class=nav-label data-zh="依赖图" data-en="Dependency graph">依赖图</span></a>` +
+        `<a href="#activity" data-page=activity><span class=nav-ico>📡</span><span class=nav-label data-zh="活动" data-en="Activity">活动</span></a>` +
         `<a href="#tally" data-page=tally><span class=nav-ico>📊</span><span class=nav-label data-zh="压测" data-en="Stress tally">压测</span></a>` +
         `<div class=spacer></div>` +
         `<button id=lang-toggle-side class="btn side-lang" onclick="toggleLang()">English</button>` +
@@ -7208,7 +7755,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `<span class=status id=manage-status></span></div>` +
         `<div class=table-wrap><table class="data tasks-table"><thead><tr><th><th>任务/管理<th>状态<th>执行者<th>结果/产物</thead>` +
         `<tbody>${rows}</tbody></table></div></div></section>` +
-        resultsHtml + chatHtml + dispatchHtml + concHtml + enrollHtml +
+        resultsHtml + chatHtml + dispatchHtml + concHtml + enrollHtml + "<section class=\"card page\" id=dag><h2 class=card-title><span data-zh=\"任务依赖图\" data-en=\"Task dependency graph\">任务依赖图</span>（上游完成下游才可领取，点节点看详情）</h2><div class=card-body><div class=row><button class=btn onclick=\"loadDag()\">刷新依赖图</button></div><div id=dag-box><p class=muted>读取中…</p></div></div></section><section class=\"card page\" id=activity><h2 class=card-title><span data-zh=\"实时活动\" data-en=\"Live activity\">实时活动</span>（每 5 秒增量追加，不整页刷新）</h2><div class=card-body><div id=activity-list style=\"max-height:60vh;overflow-y:auto;max-width:100%\"><p class=muted id=activity-empty>等待活动…</p></div><h3><span data-zh=\"定时派活\" data-en=\"Scheduled dispatch\">定时派活</span></h3><div style=\"display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:100%\"><div class=field style=\"flex:1 1 160px;min-width:0\"><label for=sched-title>标题</label><input id=sched-title style=\"width:100%;box-sizing:border-box\"></div><div class=field style=\"flex:0 1 120px;min-width:0\"><label for=sched-interval>周期（分钟）</label><input id=sched-interval type=number min=1 max=10080 value=60 style=\"width:100%;box-sizing:border-box\"></div><div class=field style=\"flex:0 1 140px;min-width:0\"><label for=sched-target>定向成员（可空）</label><input id=sched-target placeholder=\"公共池\" style=\"width:100%;box-sizing:border-box\"></div></div><div class=field><label for=sched-prompt>任务内容</label><textarea id=sched-prompt rows=3 style=\"width:100%;box-sizing:border-box\"></textarea></div><div class=row><button class=\"btn btn-primary\" onclick=\"createSchedule()\">创建定时派活</button><span class=status id=sched-status></span></div><div id=schedules-list><p class=muted>读取中…</p></div></div></section>" + "<script>" + "async function loadLocks(){const box=document.getElementById(\"locks-list\");if(!box)return;try{const r=await fetch(\"/api/locks\");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const locks=d.locks||[];box.innerHTML=locks.length?'<div class=table-wrap><table class=data><thead><tr><th>资源<th>占用者<th>关联任务<th>占用自<th>过期<th>操作</thead><tbody>'+locks.map(l=>'<tr><td>'+escHtml(l.resource)+'<td>'+escHtml(l.worker)+'<td>'+(l.task_id?'<a href=\"/task/'+encodeURIComponent(l.task_id)+'\">'+escHtml(l.task_id.slice(0,8))+'</a>':\"-\")+'<td>'+escHtml(new Date(l.claimed_at*1000).toLocaleString())+'<td>'+escHtml(new Date(l.expires_at*1000).toLocaleString())+'<td><button class=\"btn btn-sm\" data-lock-release=\"'+escHtml(l.resource)+'\" data-lock-worker=\"'+escHtml(l.worker)+'\">强制释放</button></tr>').join(\"\")+\"</tbody></table></div>\":'<p class=muted>暂无资源占用。成员编辑同一文件/资源前先 POST /api/locks/claim 占锁，冲突会回报占用者。</p>';box.querySelectorAll(\"[data-lock-release]\").forEach(b=>b.addEventListener(\"click\",()=>forceReleaseLock(b.dataset.lockRelease,b.dataset.lockWorker)));}catch(e){box.innerHTML='<p class=muted>占用表读取失败：'+escHtml(e.message)+\"</p>\";}}\nasync function forceReleaseLock(resource,worker){if(!confirm(\"强制释放 \"+resource+\"（占用者 \"+worker+\"）？\"))return;try{await postJson(\"/api/locks/release\",{resource,worker});loadLocks();}catch(e){alert(\"释放失败：\"+e.message);}}\nasync function loadDag(){const box=document.getElementById(\"dag-box\");if(!box)return;try{const r=await fetch(\"/api/tasks?include_terminal=1&limit=500\");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const tasks=d.tasks||[];const byId={};tasks.forEach(t=>byId[t.id]=t);const edges=[];tasks.forEach(t=>(t.depends_on||[]).forEach(dep=>{if(byId[dep])edges.push([dep,t.id]);}));if(!edges.length){box.innerHTML='<p class=muted>暂无依赖关系。派活时填 depends_on（上游任务 id），这里会画出依赖图：上游完成下游才可领取。</p>';return;}const involved=new Set();edges.forEach(e=>{involved.add(e[0]);involved.add(e[1]);});const depth={};const calc=(id,seen)=>{if(depth[id]!=null)return depth[id];if(seen.has(id))return 0;seen.add(id);const deps=(byId[id].depends_on||[]).filter(x=>byId[x]);depth[id]=deps.length?Math.max(...deps.map(x=>calc(x,seen)))+1:0;return depth[id];};[...involved].forEach(id=>calc(id,new Set()));const cols={};[...involved].forEach(id=>{(cols[depth[id]]=cols[depth[id]]||[]).push(id);});const W=190,H=54,GX=70,GY=18;const maxCol=Math.max(...Object.keys(cols).map(Number));const maxRow=Math.max(...Object.values(cols).map(c=>c.length));const pos={};Object.entries(cols).forEach(([c,ids])=>ids.forEach((id,i)=>pos[id]={x:10+Number(c)*(W+GX),y:10+i*(H+GY)}));const color={done:\"#16a34a\",running:\"#2563eb\",pending:\"#d97706\",failed:\"#dc2626\",canceled:\"#6b7280\",input_required:\"#9333ea\"};let svg='<svg width=\"'+(20+(maxCol+1)*W+maxCol*GX)+'\" height=\"'+(20+maxRow*H+(maxRow-1)*GY)+'\" role=img>';edges.forEach(([a,b])=>{const p=pos[a],q=pos[b];svg+='<line x1=\"'+(p.x+W)+'\" y1=\"'+(p.y+H/2)+'\" x2=\"'+q.x+'\" y2=\"'+(q.y+H/2)+'\" stroke=\"#9ca3af\" stroke-width=\"1.5\" marker-end=\"url(#dag-arrow)\"/>';});svg+='<defs><marker id=dag-arrow markerWidth=8 markerHeight=8 refX=7 refY=3 orient=auto><path d=\"M0,0 L7,3 L0,6\" fill=\"#9ca3af\"/></marker></defs>';[...involved].forEach(id=>{const t=byId[id],p=pos[id],c=color[t.status]||\"#6b7280\";const title=String(t.title||id).slice(0,18);svg+='<a href=\"/task/'+encodeURIComponent(id)+'\"><g><rect x='+p.x+' y='+p.y+' width='+W+' height='+H+' rx=10 fill=\"none\" stroke=\"'+c+'\" stroke-width=\"2\"/><text x='+(p.x+10)+' y='+(p.y+22)+' font-size=13 fill=\"currentColor\">'+escHtml(title)+'</text><text x='+(p.x+10)+' y='+(p.y+42)+' font-size=11 fill=\"'+c+'\">'+escHtml(t.status)+(t.claimed_by?\" · \"+escHtml(t.claimed_by):\"\")+'</text></g></a>';});box.innerHTML='<div style=\"overflow-x:auto;max-width:100%\">'+svg+\"</svg></div>\";}catch(e){box.innerHTML='<p class=muted>依赖图读取失败：'+escHtml(e.message)+\"</p>\";}}\nlet actLastSeq=0,actPolling=false;\nconst ACT_LABEL={task_created:\"派活\",task_claimed:\"领取\",task_done:\"完成\",task_failed:\"失败\",task_canceled:\"取消\",enroll_claimed:\"成员入驻\",enroll_revoked:\"撤销令牌\",worker_registered:\"成员注册\",input_required:\"待确认\",task_requeued:\"回收重派\",lock_claimed:\"占锁\",lock_released:\"放锁\",lock_conflict:\"锁冲突\",schedule_dispatched:\"定时派活\",worker_priority_set:\"设优先级\"};\nasync function pollActivity(){const box=document.getElementById(\"activity-list\");if(!box||actPolling||document.hidden)return;actPolling=true;try{const r=await fetch(\"/api/events?since=\"+actLastSeq+\"&limit=100\");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const evs=(d.events||[]).filter(e=>e.seq>actLastSeq);if(evs.length){const empty=document.getElementById(\"activity-empty\");if(empty)empty.remove();box.insertAdjacentHTML(\"beforeend\",evs.map(e=>'<div style=\"display:flex;flex-wrap:wrap;gap:8px;padding:5px 0;border-bottom:1px solid var(--border)\"><span class=muted>'+escHtml(new Date(e.ts*1000).toLocaleTimeString())+'</span><span class=\"badge badge-blue\">'+escHtml(ACT_LABEL[e.type]||e.type)+'</span>'+(e.worker?'<span>'+escHtml(e.worker)+'</span>':\"\")+(e.task_id?'<a href=\"/task/'+encodeURIComponent(e.task_id)+'\">'+escHtml(e.task_id.slice(0,8))+'</a>':\"\")+'<span class=muted>'+escHtml(String((e.detail&&e.detail.title)||(e.detail&&e.detail.resource)||\"\").slice(0,60))+\"</span></div>\").join(\"\"));actLastSeq=Math.max(...evs.map(e=>e.seq));box.scrollTop=box.scrollHeight;}}catch(e){}actPolling=false;}\nasync function loadSchedules(){const box=document.getElementById(\"schedules-list\");if(!box)return;try{const r=await fetch(\"/api/schedules\");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const list=d.schedules||[];box.innerHTML=list.length?'<div class=table-wrap><table class=data><thead><tr><th>标题<th>周期<th>定向<th>下次<th>已派<th>操作</thead><tbody>'+list.map(s=>'<tr><td>'+escHtml(s.title)+'<td>每 '+s.interval_minutes+' 分钟<td>'+escHtml(s.assigned_worker||\"公共池\")+'<td>'+escHtml(new Date(s.next_run_at*1000).toLocaleString())+'<td>'+s.run_count+'<td><button class=\"btn btn-sm\" data-sched-del=\"'+escHtml(s.id)+'\">删除</button></tr>').join(\"\")+\"</tbody></table></div>\":'<p class=muted>暂无定时派活。填标题/内容/周期分钟数创建，到点自动建任务（成员每分钟轮询，延迟约 1 分钟内）。</p>';box.querySelectorAll(\"[data-sched-del]\").forEach(b=>b.addEventListener(\"click\",async()=>{if(!confirm(\"删除这个定时派活？\"))return;await postJson(\"/api/schedules/delete\",{id:b.dataset.schedDel});loadSchedules();}));}catch(e){box.innerHTML='<p class=muted>定时派活读取失败：'+escHtml(e.message)+\"</p>\";}}\nasync function createSchedule(){const st=document.getElementById(\"sched-status\");const body={title:document.getElementById(\"sched-title\").value.trim(),prompt:document.getElementById(\"sched-prompt\").value.trim(),interval_minutes:Number(document.getElementById(\"sched-interval\").value),assigned_worker:document.getElementById(\"sched-target\").value.trim()};if(!body.title||!body.prompt||!Number.isInteger(body.interval_minutes)||body.interval_minutes<1){st.textContent=\"标题、内容、周期分钟数（≥1 整数）都要填\";return;}try{await postJson(\"/api/schedules\",body);st.textContent=\"定时派活已创建\";loadSchedules();}catch(e){st.textContent=\"创建失败：\"+e.message;}}\nloadLocks();loadDag();loadSchedules();pollActivity();setInterval(pollActivity,5000);document.addEventListener(\"visibilitychange\",()=>{if(!document.hidden)pollActivity();});\n" + "</script>" +
         `<section class="card page" id=events><h2 class=card-title><span data-zh="事件 Trace" data-en="Event trace">事件 Trace</span>（最近100条，点任务看事件链）</h2><div class=card-body>` +
         `<div class=table-wrap><table class=data><thead><tr><th>#<th>事件<th>任务<th>执行者<th>详情</thead><tbody>${evRows}</tbody></table></div>` +
         `<details><summary>汇总报告（Markdown）</summary>` +
@@ -7236,7 +7783,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `const next=dark?"light":"dark";document.documentElement.dataset.theme=next;` +
         `try{localStorage.setItem("hub-theme",next);}catch(e){}syncTheme();}syncTheme();` +
         `function showPage(){let id=(location.hash||"#tasks").slice(1);` +
-        `const map={dispatch:"page-dispatch"};let el=document.getElementById(map[id]||id);` +
+        `const map={dispatch:"page-dispatch",enroll:"add-member"};let el=document.getElementById(map[id]||id);` +
         `if(!el||!el.classList.contains("page")){id="tasks";el=document.getElementById("tasks");}` +
         `document.querySelectorAll(".page").forEach(e=>e.classList.toggle("on",e===el));` +
         `document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.classList.toggle("on",a.dataset.page===id));` +
@@ -7249,11 +7796,22 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `document.querySelectorAll("#tasks [data-status],#results [data-status]").forEach(e=>{e.style.display=(!was&&e.dataset.status!==st)?"none":"";});` +
         `},50);}));` +
         `document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.addEventListener("click",()=>{if(innerWidth>900)return;closeMenu();}));` +
-        `addEventListener("hashchange",showPage);showPage();</script></body>`,
+        `addEventListener("hashchange",showPage);showPage();` +
+        `let chatSeen=new Set(),chatLastTs=0,chatPolling=false;` +
+        `function chatInit(){const wx=document.getElementById("chat-wx");if(!wx)return;chatLastTs=Number(wx.dataset.lastTs||0);wx.querySelectorAll("[data-mid]").forEach(e=>chatSeen.add(e.dataset.mid));}` +
+        `function chatNearBottom(wx){return wx.scrollHeight-wx.scrollTop-wx.clientHeight<120;}` +
+        `function chatScrollBottom(){const wx=document.getElementById("chat-wx");if(wx)wx.scrollTop=wx.scrollHeight;const tip=document.getElementById("chat-new-tip");if(tip)tip.style.display="none";}` +
+        `function chatAvatarClass(n){let h=0;const s=String(n||"?");for(let i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))>>>0;return "av"+(h%6);}` +
+        `function chatBubble(m){const me=m.from==="owner";const from=m.from_display||m.from||"?";const dest=String(m.to||"").startsWith("thread:")?"群聊":(m.to_display||m.to||"");const files=(m.files||[]).map(f=>'<div class=file><a href="/api/files/'+escHtml(f.id)+'">'+escHtml(f.name)+'</a> ('+escHtml(f.size)+'B, sha256:'+escHtml(String(f.sha256||"").slice(0,12))+'…)</div>').join("");const mention=escHtml(m.text||"").replace(/@(老大|老二|老三|老四|老五|muse-main|muse-[2-5])/g,"<b>@$1</b>");const av=escHtml(String(from).slice(-1).toUpperCase());return '<div class="wx-row'+(me?" me":"")+'" data-mid="'+escHtml(m.id)+'"><div class="wx-av '+chatAvatarClass(m.from)+'">'+av+'</div><div class=wx-main><div class=wx-name>'+escHtml(from)+' <span class=muted>→ '+escHtml(dest)+'</span></div><div class=wx-bubble>'+mention+files+'</div></div></div>';}` +
+        `async function pollChat(){const wx=document.getElementById("chat-wx");if(!wx||chatPolling||document.hidden)return;chatPolling=true;try{const r=await fetch("/api/chat/messages?since="+encodeURIComponent(Math.max(0,chatLastTs-2)));if(!r.ok)return;const d=await r.json();const fresh=(d.messages||[]).filter(m=>m.id&&!chatSeen.has(m.id));if(fresh.length){const near=chatNearBottom(wx);const empty=document.getElementById("chat-empty");if(empty)empty.remove();fresh.forEach(m=>{chatSeen.add(m.id);if(m.from==="system"){const s=document.createElement("div");s.className="wx-sys";s.dataset.mid=m.id;s.textContent=m.text||"";wx.appendChild(s);}else{wx.insertAdjacentHTML("beforeend",chatBubble(m));}if((m.ts||0)>chatLastTs)chatLastTs=m.ts;});if(near)chatScrollBottom();else{const tip=document.getElementById("chat-new-tip");if(tip)tip.style.display="";}}}catch(e){}finally{chatPolling=false;}}` +
+        `chatInit();setInterval(pollChat,5000);document.addEventListener("visibilitychange",()=>{if(!document.hidden)pollChat();});` +
+        `</script></body>`,
         { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
           "content-security-policy": "default-src 'none'; img-src https://deploy.workers.cloudflare.com; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
     }
     if (req.method !== "POST") return json({ error: "not found" }, 404);
+    if (url.pathname === "/api/workers/priority")
+      return this.handleWorkerPriority(principal, body, tasks);
     if (url.pathname === "/api/workers" ||
         url.pathname === "/api/workers/rename") {
       // Card fields persist and echo to owner reads: scan before store.
@@ -7740,7 +8298,6 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         const reason = quotaYieldReason(worker, candidate,
                                         allWorkers, counts,
                                         identities);
-        if (reason === "quota_exhausted") continue;
         if (reason === "quota_priority") {
           // Stamp only this actually-skipped candidate; when
           // the stamp plus the lease this scan may still grant

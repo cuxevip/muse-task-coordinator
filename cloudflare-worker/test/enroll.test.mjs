@@ -211,15 +211,15 @@ test("switch-package: prompt, command, owner gate, redeemable", async () => {
   assert.equal(pkg.code, null);
   assert.ok(!pkg.command.includes("--code"));
   for (const needle of ["一键切换中枢", "只换 host", pkg.hub_url,
-      "switch-hub.py", "--worker muse-2", "不要贴进聊天"])
+      "switch-hub.py", "--worker 'muse-2'", "不要贴进聊天"])
     assert.ok(pkg.prompt.includes(needle), needle);
-  assert.ok(pkg.command.includes("--hub " + pkg.hub_url));
+  assert.ok(pkg.command.includes("--hub '" + pkg.hub_url + "'"));
   const r2 = await post(h, "/api/enroll/switch-package",
     { worker: "muse-2", hub_url: "https://hub.example.com/muse",
       mode: "pairing" }, OWNER);
   const pkg2 = await r2.json();
   assert.equal(pkg2.mode, "pairing");
-  assert.ok(pkg2.command.includes(pkg2.code));
+  assert.ok(pkg2.command.includes("--code '" + pkg2.code + "'"));
   assert.equal((await redeem(h, pkg2.code)).status, 200);
   const board = await (await get(h, "/", OWNER)).text();
   for (const needle of ["一键切换包", "createSwitchPackage",
@@ -251,31 +251,74 @@ test("preauth claim: window once, revoke, switch-package claim", async () => {
     { worker: "muse-2" })).status, 403);
   assert.equal((await post(h, "/api/enroll/preauthorize",
     { worker: "muse-2" })).status, 401);
-  assert.equal((await post(h, "/api/enroll/preauthorize",
-    { worker: "muse-2", ttl_minutes: 1440 }, OWNER)).status, 201);
+  const pre = await (await post(h, "/api/enroll/preauthorize",
+    { worker: "muse-2", ttl_minutes: 1440 }, OWNER)).json();
+  assert.match(pre.claim_code,
+    /^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$/);
   const st = await (await get(h, "/api/enroll/status", OWNER)).json();
   assert.equal(st.preauth[0].state, "pending");
-  const r = await post(h, "/api/enroll/claim", { worker: "muse-2" });
+  assert.ok(!JSON.stringify(st).includes(pre.claim_code));
+  // worker name alone claims nothing (H1)
+  assert.equal((await post(h, "/api/enroll/claim",
+    { worker: "muse-2" })).status, 403);
+  const r = await post(h, "/api/enroll/claim",
+    { worker: "muse-2", claim_code: pre.claim_code });
   assert.equal(r.status, 200);
   const { token } = await r.json();
   assert.ok(token.length >= 32);
   const me = await (await get(h, "/api/whoami", token)).json();
   assert.equal(me.name, "muse-2");
   assert.equal((await post(h, "/api/enroll/claim",
-    { worker: "muse-2" })).status, 403);
-  await post(h, "/api/enroll/preauthorize",
-    { worker: "muse-3", ttl_minutes: 60 }, OWNER);
+    { worker: "muse-2", claim_code: pre.claim_code })).status, 403);
+  const pre3 = await (await post(h, "/api/enroll/preauthorize",
+    { worker: "muse-3", ttl_minutes: 60 }, OWNER)).json();
   const rv = await (await post(h, "/api/enroll/preauthorize/revoke",
     { worker: "muse-3" }, OWNER)).json();
   assert.equal(rv.revoked, true);
   assert.equal((await post(h, "/api/enroll/claim",
-    { worker: "muse-3" })).status, 403);
+    { worker: "muse-3", claim_code: pre3.claim_code })).status, 403);
   const pkg = await (await post(h, "/api/enroll/switch-package",
     { worker: "muse-4", hub_url: "https://hub.example.com/muse",
       mode: "claim", ttl_minutes: 1440 }, OWNER)).json();
   assert.equal(pkg.mode, "claim");
-  assert.equal(pkg.code, null);
+  assert.match(pkg.code,
+    /^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$/);
+  assert.equal(pkg.claim_code, pkg.code);
   assert.ok(pkg.command.includes("--claim"));
+  assert.ok(pkg.command.includes(
+    "--claim-code '" + pkg.code + "'"));
   assert.equal((await post(h, "/api/enroll/claim",
-    { worker: "muse-4" })).status, 200);
+    { worker: "muse-4" })).status, 403);
+  assert.equal((await post(h, "/api/enroll/claim",
+    { worker: "muse-4", claim_code: pkg.code })).status, 200);
+});
+
+test("revoke enrolled token: owner-only, token dies, board menus", async () => {
+  const h = hub();
+  const pre6 = await (await post(h, "/api/enroll/preauthorize",
+    { worker: "muse-6" }, OWNER)).json();
+  const r = await post(h, "/api/enroll/claim",
+    { worker: "muse-6", code: pre6.claim_code });
+  assert.equal(r.status, 200);
+  const { token } = await r.json();
+  assert.equal((await get(h, "/api/whoami", token)).status, 200);
+  assert.equal((await post(h, "/api/enroll/revoke",
+    { worker: "muse-6" }, token)).status, 403);
+  const rv = await (await post(h, "/api/enroll/revoke",
+    { worker: "muse-6" }, OWNER)).json();
+  assert.equal(rv.revoked, true);
+  assert.equal((await get(h, "/api/whoami", token)).status, 401);
+  const st = await (await get(h, "/api/enroll/status", OWNER)).json();
+  assert.deepEqual(st.enrolled, []);
+  const rv2 = await (await post(h, "/api/enroll/revoke",
+    { worker: "muse-6" }, OWNER)).json();
+  assert.equal(rv2.revoked, false);
+  assert.equal((await post(h, "/api/enroll/revoke",
+    { worker: "bad name!" }, OWNER)).status, 400);
+  const board = await (await get(h, "/", OWNER)).text();
+  for (const needle of ["data-page=add-member", "data-page=members",
+      "添加新 Muse", "管理 Muse", "id=add-member", "id=members",
+      "enroll-claim checked", "生成添加命令", "loadMembers",
+      "revokeMember", "/api/enroll/revoke"])
+    assert.ok(board.includes(needle), needle);
 });

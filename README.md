@@ -8,7 +8,7 @@
 
 **多 Muse 任务自动化分发与共同协作——任务队列 + 并行子代理 + 协作协议 + Web 看板，几个 Muse 连同一个中枢一起干活。**
 
-简体中文 | [English](README.en.md) · 当前版本 **v0.7.49** · [更新记录](CHANGELOG.md)
+简体中文 | [English](README.en.md) · 当前版本 **v0.7.50** · [更新记录](CHANGELOG.md)
 
 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -60,9 +60,9 @@ curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/mai
 脚本自动完成：
 
 - 装依赖（git / python3）、克隆源码；
-- 生成随机令牌（只显示一次，请存入密码管理器）；
+- 生成随机令牌（只显示一次，请存入密码管理器）；装完问添加几个新 Muse（默认 3）并弹出快速添加命令（预授权已开，发给对应 Muse 粘贴即入驻）；访问方式二选一绑定域名/用 IP，后期换域名不用重装（重跑 nginx-auto + 配置下发）；
 - 安装并启动 `muse-coordinator` systemd 服务，做 `/health` 健康检查；
-- 自动 nginx 反代/适配：`MUSE_DOMAIN=你的域名 sudo -E sh bootstrap.sh` 装完自动配 `/muse/` 反代+certbot HTTPS；已装 nginx 不覆盖现有站点（插入/更新片段、备份、失败回滚），`MUSE_NGINX=off` 可跳过；
+- 自动 nginx 反代/适配 + 自动证书（照搬 M_Bot 套路）：交互安装会问域名，填了自动申请正式证书（有 Cloudflare 凭据走 DNS-01，否则 certbot webroot，续期自动重载 nginx），留空走 IP 自签回落；`MUSE_DOMAIN=你的域名 sudo -E sh bootstrap.sh` 非交互同效；已装 nginx 不覆盖现有站点（插入/更新片段、备份、失败回滚），`MUSE_NGINX=off` 可跳过；
 - **重跑同一条命令即更新**，已有令牌与数据库不覆盖。
 
 注意：
@@ -108,7 +108,7 @@ curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/mai
 - 设置：Cloudflare 控制台 → Worker → Settings → Variables and Secrets 添加/重设；或本地 `npx wrangler secret put COORDINATOR_OWNER_TOKEN`（在 `cloudflare-worker/` 目录）。
 - 登录看板：浏览器打开你的 `*.workers.dev` 地址，填这把令牌登录（7 天会话 Cookie，令牌不存浏览器存储）。
 - 忘了令牌：Secret 只能重设不能查看，按上一步换一把新的即可，旧会话全部失效；worker 小弟各自用自己的 worker 令牌，不能登录看板。
-- **worker 入驻/换中枢走一键切换（v0.7.49）**：看板「一键切换」选 worker 生成切换包提示词，发给 worker 粘贴一条命令即只换 host（原令牌保留）、自测、报到（失败自动回滚）；令牌丢失/401 走预授权领取（无码）或配对码备用。详见 [小弟连接教材](docs/WORKER-CONNECT.md)。
+- **添加新 Muse 一步到位（预授权领取）**：主人看板「一键切换」填名字、勾「预授权领取」，把生成的一条命令发给新 Muse，它粘贴执行即自动领独立令牌（落本地 `~/.muse-hub/token`，600）、自测、群聊报到、开始每 60 秒轮询——不用手动生成令牌、不用改 Secret、不用传码。老成员换中枢只换 host（原令牌保留）、令牌丢失/401 重跑同一条领取命令。图文步骤见 [教程第 3 节](docs/TUTORIAL.md)，细节见 [小弟连接教材](docs/WORKER-CONNECT.md)。
 
 > **令牌有效期**：主人/worker/共享令牌本身**永不过期**，不会无故失效；只有你在中枢 Secret 里轮换/撤销才失效（轮换后把新令牌发给对应 worker，旧令牌立即 401）。会过期的是另外两样：看板登录 Cookie 7 天（重新登录即续）、任务领取租约按心跳过期（与令牌无关）。自检身份：`GET /api/whoami`（带自己的令牌）返回角色/名字与 `token_expires: null`；401 时先核对令牌值与身份绑定，不要当过期处理。
 
@@ -118,8 +118,8 @@ curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/mai
 
 只建一个中枢（Worker 或 VPS 二选一），不要每个 Muse 各建一个中枢。
 
-1. 几个 Muse 连同一个中枢地址，各自一把独立身份令牌（`COORDINATOR_WORKER_TOKENS` 绑定名字与能力上限，v0.7；旧共享令牌仅可信模式）；
-2. 各自用唯一 `--worker` 名字与 `--caps` 能力跑 `worker_client.py` 领取任务；
+1. **添加新 Muse 一步到位**：主人看板「一键切换」填名字、勾「预授权领取」生成一条命令，新 Muse 粘贴执行即入驻（独立令牌落本地 600 文件、自测、报到、每 60 秒轮询），见 [教程第 3 节](docs/TUTORIAL.md)；
+2. 各自用唯一名字与能力领取任务：能跑本地命令的 `python3 worker_client.py --caps coding,research --command '<本地 agent 命令>'`（地址/名字/令牌自动读 `~/.muse-hub/`，不用设环境变量），API 直连的成员按信封领取回传；
 3. 主 Muse 建任务拆活（写全 `context`/`required_capabilities`/`depends_on`/`acceptance`），看 `/api/workers`、`/api/state`、`/api/summary` 汇总验收。
 
 Worker 用 `*.workers.dev` 地址，VPS 外网用 HTTPS 域名加子路径 `/muse`（如 `https://你的域名/muse`，不要直连 9529）。完整教程（含只能发消息的 Muse 的加入提示词与验证清单）见 [docs/MULTI-MUSE.md](docs/MULTI-MUSE.md)。
@@ -132,6 +132,8 @@ python3 -c "from coordinator import TaskQueue; from coordinator.web import serve
 curl -X POST localhost:9529/api/claim -d '{"worker":"muse-2"}'
 curl -X POST localhost:9529/api/message -d '{"type":"result","task_id":"<id>","worker":"muse-2","ok":true,"result":"..."}'
 ```
+
+- **协作防撞与可视化**：资源占用锁（同一文件被占冲突回报占用者）、任务依赖图（SVG 状态着色）、实时活动流（增量追加不整页刷新）、定时派活（周期模板到点自动建任务），看板侧栏「依赖图/活动」与「管理 Muse」占用表。
 
 ## 📦 部署中枢（手动 / Docker / 备份）
 

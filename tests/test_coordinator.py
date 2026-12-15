@@ -9565,7 +9565,7 @@ class TestCodeRabbitPR5Round1(unittest.TestCase):
         import coordinator.web as web
         q = TaskQueue()
         srv, base = self._srv(q, owner_token=self.OWNER,
-            worker_tokens={"owner": self.WIDE,
+            worker_tokens={"owner-2": self.WIDE,
                            "unauth": "unauth-token-0123456789abcdef012"})
         old = web.RATE_LIMIT_PER_MIN
         web.RATE_LIMIT_PER_MIN = 3
@@ -9575,7 +9575,8 @@ class TestCodeRabbitPR5Round1(unittest.TestCase):
                     None, self.OWNER)[0], 200)
             self.assertEqual(self._req(base, "/api/tasks",
                 None, self.OWNER)[0], 429)
-            # worker named "owner" keeps its own quota
+            # a worker keeps its own quota (the name "owner"
+            # itself is reserved and refused at parse time)
             self.assertEqual(self._req(base, "/api/workers",
                 {}, self.WIDE)[0], 201)
             # exhaust the unauthenticated IP bucket

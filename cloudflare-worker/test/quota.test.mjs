@@ -68,3 +68,59 @@ test("new percent with expired old reset stays unknown (Python parity)", async (
     weekly_free_quota_resets_at: nowSec + 86400 });
   assert.equal((await tierOf("w")).quota_tier, "high");
 });
+
+test("exhausted never starves: alone and directed claim at once", async () => {
+  // Only worker left, at 0%: claims immediately.
+  let h = hub();
+  await post(h, "/api/workers", { worker: "zero",
+    capabilities: ["coding"], weekly_free_quota_percent: 0 });
+  await post(h, "/api/tasks", { title: "A", prompt: "p",
+    required_capabilities: ["coding"] });
+  let claim = await (await post(h, "/api/claim",
+    { worker: "zero" })).json();
+  assert.equal(claim.task.title, "A");
+  // Directed to the exhausted worker: no yield to high.
+  h = hub();
+  for (const [worker, pct] of [["zero", 0], ["high", 90]])
+    await post(h, "/api/workers", { worker,
+      capabilities: ["coding"], weekly_free_quota_percent: pct });
+  await post(h, "/api/tasks", { title: "D", prompt: "p",
+    required_capabilities: ["coding"], assigned_worker: "zero" });
+  claim = await (await post(h, "/api/claim",
+    { worker: "zero" })).json();
+  assert.equal(claim.task.title, "D");
+});
+
+test("owner priority beats quota, default zero is random", async () => {
+  const h = hub();
+  for (const [worker, pct] of [["boss", 0], ["hand", 90]])
+    await post(h, "/api/workers", { worker,
+      capabilities: ["coding"], weekly_free_quota_percent: pct });
+  const set = await post(h, "/api/workers/priority",
+    { worker: "boss", priority: 10 });
+  assert.equal(set.status, 200);
+  assert.equal((await set.json()).dispatch_priority, 10);
+  // Self-register cannot raise own priority.
+  const reg = await (await post(h, "/api/workers", { worker: "hand",
+    capabilities: ["coding"], dispatch_priority: 99 })).json();
+  assert.equal(reg.dispatch_priority, 0);
+  await post(h, "/api/tasks", { title: "A", prompt: "p",
+    required_capabilities: ["coding"] });
+  assert.equal((await post(h, "/api/claim",
+    { worker: "hand" })).status, 204);  // yields to priority
+  const claim = await (await post(h, "/api/claim",
+    { worker: "boss" })).json();
+  assert.equal(claim.task.title, "A");
+  // Equal members: dispatch order is not fixed by name.
+  const h2 = hub();
+  for (const worker of ["aaa", "bbb"])
+    await post(h2, "/api/workers", { worker,
+      capabilities: ["coding"], weekly_free_quota_percent: 90 });
+  const firsts = new Set();
+  for (let i = 0; i < 30; i++) {
+    const workers = (await (await h2.fetch(
+      new Request("https://localhost/api/workers"))).json()).workers;
+    firsts.add(workers[0].name);
+  }
+  assert.equal(firsts.size, 2);
+});

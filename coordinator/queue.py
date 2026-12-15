@@ -24,6 +24,13 @@ MAX_MAX_CONCURRENCY = 32
 def floor_concurrency(value):
     return max(MIN_MAX_CONCURRENCY, min(MAX_MAX_CONCURRENCY, value))
 
+def dispatch_priority(card):
+    """Owner-set member priority (bigger claims first, default
+    0 = unspecified). Only the owner endpoint writes it; a
+    worker registering itself can never raise its own."""
+    v=(card or {}).get("dispatch_priority")
+    return v if type(v) is int and -1000<=v<=1000 else 0
+
 # Member naming (owner rule v0.7.25, Worker parity): join order
 # muse01, muse02, ... unless a custom display name is set (at join
 # or renamed later). Internal names never change; legacy five keep
@@ -47,7 +54,7 @@ def effective_display(w):
         return seq_name(seq)
     return str(w.get("name") or "?")
 # ===== 配置区结束 =====
-import copy, ipaddress, json, math, re, threading, time, uuid, weakref
+import copy, ipaddress, json, math, random, re, threading, time, uuid, weakref
 from urllib.parse import urlparse
 from .identity import valid_worker_name
 from dataclasses import dataclass, field
@@ -3725,8 +3732,9 @@ class TaskQueue:
                                     counts=None):
         """Eligible yield targets for one claim, computed once.
 
-        A low/unknown worker yields only to a worker who could
-        actually take the task NOW: high tier, seen within
+        A yielding worker (low/unknown to high; exhausted, the
+        lowest priority, to any non-exhausted tier) yields only
+        to a worker who could actually take the task NOW: seen within
         QUOTA_YIELD_FRESH_SEC, and -- when identity_limits carries
         the current identity configuration -- still configured
         there (a revoked worker's stale high card must not attract
@@ -3738,16 +3746,30 @@ class TaskQueue:
         running-count scan, shared by every candidate check.
         """
         now=time.time()
-        tier=quota_tier(self._workers.get(worker) or {}, now)
+        me=self._workers.get(worker) or {}
+        tier=quota_tier(me, now)
+        my_priority=dispatch_priority(me)
         candidates=[]
-        if tier not in ("high", "exhausted"):
+        if True:
             for name, other in self._workers.items():
                 if name == worker: continue
                 spec=None
                 if identity_limits is not None:
                     spec=identity_limits.get(name)
                     if spec is None: continue  # revoked / unconfigured
-                if quota_tier(other, now) != "high": continue
+                other_tier=quota_tier(other, now)
+                other_priority=dispatch_priority(other)
+                # Outrank = owner priority first, then quota pair
+                # (low/unknown yield to high; exhausted yields to
+                # any non-exhausted). Equal everything: no yield,
+                # whoever polls first claims (random by race).
+                if other_priority < my_priority: continue
+                if other_priority == my_priority:
+                    if tier == "exhausted":
+                        if other_tier == "exhausted": continue
+                    elif tier in ("low", "unknown"):
+                        if other_tier != "high": continue
+                    else: continue  # high, equal priority: no yield
                 if now - (other.get("last_seen") or 0) \
                         > QUOTA_YIELD_FRESH_SEC:
                     continue
@@ -3763,16 +3785,19 @@ class TaskQueue:
                             not self._has_owner_concurrency_locked(name):
                         limit=min(limit, floor_concurrency(cap_mc))
                 candidates.append((name, caps, limit))
+        random.shuffle(candidates)  # no fixed-name bias
         return {"tier":tier, "candidates":candidates, "now":now,
                 "counts":counts if counts is not None
                 else self._active_counts_locked()}
     def _quota_yield_reason_locked(self, worker, task, context=None):
         """None = may claim; else why this worker must yield.
 
-        Spend collaborators' weekly free quota first: an exhausted
-        worker claims nothing (non-urgent); a low/unknown worker
-        yields a task to a currently-eligible high-quota (>=50%
-        free left) worker (see _quota_yield_context_locked) who
+        Spend collaborators' weekly free quota first, but never
+        starve anyone: quota is priority order only. A low/unknown
+        worker yields to a currently-eligible high-quota (>=50%
+        free left) worker, and an exhausted worker (lowest
+        priority) yields to any eligible non-exhausted worker
+        (see _quota_yield_context_locked) who
         holds the task's required capabilities and has a free
         slot. Capability mismatch excludes a candidate BEFORE its
         running count is consulted. High-quota workers never
@@ -3789,9 +3814,10 @@ class TaskQueue:
         move the stamp, so the window cannot be extended by
         polling. Once it has passed, a low/unknown worker may
         claim even though the high candidate is still eligible
-        -- the high worker had its minute. An exhausted worker
-        is not yielding but hard-blocked (non-urgent), so it
-        neither starts the window nor is released by it.
+        -- the preferred worker had its minute. Exhausted
+        yields under the same window, and with no eligible
+        non-exhausted candidate (alone, everyone exhausted,
+        others offline/full/incapable) it claims at once.
         Claiming (any worker) and terminal transitions clear
         the stamp, so the next pending round yields afresh.
         """
@@ -3799,8 +3825,6 @@ class TaskQueue:
             return None
         if context is None:
             context=self._quota_yield_context_locked(worker)
-        if context["tier"] == "exhausted": return "quota_exhausted"
-        if context["tier"] == "high": return None
         if (getattr(task,"assigned_worker","") or "") == worker:
             return None  # directed: no one else may take it, no yield
         required=set(getattr(task, "required_capabilities", []) or [])
@@ -3990,6 +4014,7 @@ class TaskQueue:
         out.setdefault("weekly_free_quota_resets_at",None)
         out.setdefault("quota_reported_at",None)
         out["quota_tier"]=quota_tier(out, now)
+        out["dispatch_priority"]=dispatch_priority(out)
         # One shared running-count scan for a whole card list
         # (snapshot/workers), not one scan per card.
         if active_counts is None:
@@ -4006,6 +4031,21 @@ class TaskQueue:
         with self._lock:
             w=self._workers.get(name)
             return self._worker_dict_locked(w) if w else None
+    def set_worker_priority(self, name, priority):
+        """Owner-only member priority (bigger claims first,
+        0 = unspecified/random). Presetting a not-yet-joined
+        member creates its bare card."""
+        if not valid_worker_name(name):
+            raise ValueError("invalid worker name")
+        if type(priority) is not int or not -1000<=priority<=1000:
+            raise ValueError("priority must be an integer -1000..1000")
+        with self._lock:
+            if name not in self._workers:
+                if not self.touch_worker(name):
+                    raise ValueError("worker registry full")
+            self._workers[name]["dispatch_priority"]=priority
+            self._workers_revision+=1
+            return self._worker_dict_locked(self._workers[name])
     def touch_worker(self, name, create=True):
         """Refresh a worker card's last_seen; create it only if allowed.
 
@@ -4042,10 +4082,10 @@ class TaskQueue:
             self._workers_revision+=1
             return True
     def workers(self, online_sec=WORKER_ONLINE_SEC):
-        """Worker cards in dispatch order: high weekly-free-quota
-        first, then low, unknown (ask them), exhausted last; within
-        a tier more quota first. The lead reads this order to assign
-        work to whoever still has free quota."""
+        """Worker cards in dispatch order: owner-set priority
+        first, then quota tier (high, low, unknown, exhausted),
+        more quota first; fully equal members shuffle randomly
+        (default all-zero priority = random, no name bias)."""
         now=time.time()
         with self._lock:
             self._ensure_member_seq_locked()
@@ -4056,9 +4096,11 @@ class TaskQueue:
                 d["online"]=now-w.get("last_seen",0)<=online_sec
                 out.append(d)
             rank={"high":0,"low":1,"unknown":2,"exhausted":3}
-            out.sort(key=lambda d: (rank[d["quota_tier"]],
+            random.shuffle(out)  # equal members: random, no name bias
+            out.sort(key=lambda d: (-d["dispatch_priority"],
+                                    rank[d["quota_tier"]],
                                     -(d["weekly_free_quota_percent"] or 0),
-                                    not d["online"], d["name"]))
+                                    not d["online"]))
             for i, d in enumerate(out): d["dispatch_rank"]=i+1
             return out
     # ---- owner / maintenance operations ----

@@ -32,8 +32,14 @@
 | POST | `/api/enroll/switch-package` | 主人专用：一键切换包 `{worker,hub_url,ttl_minutes?,capabilities?,max_concurrency?}` → `{prompt,command,code,worker,hub_url,expires_at}`（v0.7.46） |
 | POST | `/api/enroll/codes` | 主人专用：生成单次配对码 `{worker,ttl_minutes?=30,capabilities?,max_concurrency?}` → `{code,worker,expires_at}`；同 worker 新码使旧未用码失效 |
 | POST | `/api/enroll` | 免鉴权兑换 `{code,worker}` → `{ok,worker,token,hint}`（令牌只出现一次）；同 IP 10 次/分钟、连续失败 5 次锁 10 分钟；错/过期/已用统一 401 不泄露 worker 是否存在 |
-| POST | `/api/enroll/preauthorize` | 主人专用：开预授权领取窗口 `{worker,ttl_minutes?}`（v0.7.49，无码）；`POST /api/enroll/preauthorize/revoke` 撤销未领取窗口 |
+| POST | `/api/enroll/preauthorize` | 主人专用：开预授权领取窗口 `{worker,ttl_minutes?}`（响应含一次性 claim_code，只出现一次）；`POST /api/enroll/preauthorize/revoke` 撤销未领取窗口 |
 | POST | `/api/enroll/claim` | 免鉴权领取 `{worker}` → 窗口内一次性 `{ok,worker,token}`，窗口外统一 403，限速锁定同兑换 |
+| POST | `/api/enroll/revoke` | 主人专用：撤销已入驻令牌 `{worker}` → `{ok,worker,revoked}`，令牌立即失效，环境变量令牌不受影响，事件 `enroll_revoked` |
+| POST | `/api/locks/claim` | 占资源锁 `{resource,worker,task_id?,ttl?}`（ttl 秒 10–86400 默认 300）；被他人占用回 409 `{holder}`；重占自己的续租；worker 只能锁自己的 |
+| POST | `/api/locks/release` | 放锁 `{resource,worker}`；放别人的 403，主人可强制释放 |
+| GET | `/api/locks` | 当前占用表（任意已鉴权成员可读，过期自动清） |
+| GET/POST | `/api/schedules` | 主人专用：定时派活模板列表/创建 `{title,prompt,interval_minutes,assigned_worker?,required_capabilities?}`，到点自动建任务 |
+| POST | `/api/schedules/delete` | 主人专用：删除定时模板 `{id}` |
 | GET | `/api/enroll/status` | 主人专用：配对码状态（worker/状态/过期/已用）+ 已入驻 worker，不含哈希/令牌 |
 
 **配对入驻（v0.7.46，双端）**：配对码为 8 位 Crockford base32（`XXXX-XXXX`），服务端只存 SHA-256 哈希；兑换签发 >=32 字符新令牌（只存哈希、只回一次），**替换该 worker 旧入驻令牌**（旧的立即失效），环境变量 `COORDINATOR_WORKER_TOKENS` 的令牌并存不受影响。入驻 worker 与环境身份同等受身份门约束（能力上限/并发上限生成时定，默认并发 5、下限 5）。事件 Trace 记 `enroll_code_created`/`enroll_redeemed`/`enroll_failed`（不含码/令牌明文）。存储：Python 端 hub SQLite 新增 `enroll_codes`/`enroll_workers` 两表（打开自动建表，无迁移步骤）；Worker 端 DO `enroll:*` 键（principal 按令牌哈希单 key 查询，不 list 全表）。一键切换流程见 [WORKER-CONNECT](WORKER-CONNECT.md)。
@@ -71,7 +77,7 @@
 {"worker": "muse-2", "capabilities": ["research", "coding"], "tools": ["web", "git"], "model_tier": "high", "cost_level": "standard", "max_concurrency": 1, "weekly_free_quota_percent": 80, "weekly_free_quota_resets_at": 1765684800}
 ```
 
-**周免费额度优先派活**：注册/领取可带 `weekly_free_quota_percent`（本周免费额度剩余 0–100 的数字，字符串/布尔返回 400）与 `weekly_free_quota_resets_at`（重置 epoch 秒），服务端记 `quota_reported_at` 并分档 `quota_tier`：`high` ≥50、`low` >0、`exhausted` =0、`unknown` 未报/报告超 7 天/已过重置。`GET /api/workers` 按派活顺序返回（high→low→unknown→exhausted，带 `dispatch_rank`），`GET /api/summary` 带 `workers.dispatch_order`。领取让行：`exhausted` 不领非紧急任务；`low`/`unknown` 把任务让给 15 分钟内活跃、有空位、能力匹配的 `high` 协作者（返回 204，可领其不匹配的任务）；**防饿死**：让行只在首次让行后 60 秒窗口内有效（首次让行时间持久化在任务的 `quota_yield_since` 上，领取/终态清除），窗口过后合格的 `low`/`unknown` 执行者可直接领取——`high` 协作者刷新登记/轮询保持活跃不延长窗口；`exhausted` 仍不领非紧急任务，`priority>=900` 紧急任务绕过让行。先问每个协作者的周免费额度再派活，`unknown` 不要瞎派。`capabilities` 是领取匹配依据；能力卡 `tools`、`model_tier`、`cost_level`、`max_concurrency` 必须放请求顶层（放进 `meta` 不会被读取，工具列表为空、层级为 `unknown`）；`meta` 仅作自由格式补充信息。首次 `claim` 也会自动注册；显式注册可先发布完整能力卡。能力声明只是声明，不是沙箱证明，协作者须自行约束工具权限。
+**周免费额度优先派活**：注册/领取可带 `weekly_free_quota_percent`（本周免费额度剩余 0–100 的数字，字符串/布尔返回 400）与 `weekly_free_quota_resets_at`（重置 epoch 秒），服务端记 `quota_reported_at` 并分档 `quota_tier`：`high` ≥50、`low` >0、`exhausted` =0、`unknown` 未报/报告超 7 天/已过重置。`GET /api/workers` 按派活顺序返回（high→low→unknown→exhausted，带 `dispatch_rank`），`GET /api/summary` 带 `workers.dispatch_order`。成员优先级：主人 `POST /api/workers/priority`（`{worker, priority}` 整数 -1000..1000，越大越优先，默认 0 未指定；worker 注册不能改自己的），派活顺序定向 > 指定优先级 > 额度档位 > 同档随机。领取让行（额度只是优先顺序，不饿死任何人）：`low`/`unknown` 把任务让给 15 分钟内活跃、有空位、能力匹配的 `high` 协作者，`exhausted` 最低优先、让给任何有资格的非 `exhausted` 成员（返回 204，可领其不匹配的任务）；**防饿死**：让行只在首次让行后 60 秒窗口内有效（首次让行时间持久化在任务的 `quota_yield_since` 上，领取/终态清除），窗口过后合格执行者可直接领取——刷新登记/轮询保持活跃不延长窗口；没有有资格候选（只剩自己/全部用完/其他离线并发满能力不匹配）时 `exhausted` 立即可领，定向给自己的任务不让行，`priority>=900` 紧急任务绕过让行。先问每个协作者的周免费额度再派活，`unknown` 不要瞎派。`capabilities` 是领取匹配依据；能力卡 `tools`、`model_tier`、`cost_level`、`max_concurrency` 必须放请求顶层（放进 `meta` 不会被读取，工具列表为空、层级为 `unknown`）；`meta` 仅作自由格式补充信息。首次 `claim` 也会自动注册；显式注册可先发布完整能力卡。能力声明只是声明，不是沙箱证明，协作者须自行约束工具权限。
 
 ## 领取 `POST /api/claim`
 
