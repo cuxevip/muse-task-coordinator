@@ -1577,7 +1577,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if rejection:
                 return self._send(422, json.dumps({"error": rejection}))
             expires_at, claim_code = enroll.preauthorize(
-                worker, ttl, caps, mc)
+                worker, ttl, caps, mc,
+                no_code=not body.get("require_code"))
             queue.record_event(
                 "enroll_preauthorized", worker=worker,
                 detail={"ttl_minutes": ttl,
@@ -1682,7 +1683,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     {"error": "mode must be host, pairing or claim"}))
             if mode == "claim":
                 expires_at, claim_code = enroll.preauthorize(
-                    worker, ttl, caps, mc)
+                    worker, ttl, caps, mc,
+                    no_code=not body.get("require_code"))
                 queue.record_event(
                     "enroll_preauthorized", worker=worker,
                     detail={"ttl_minutes": ttl,

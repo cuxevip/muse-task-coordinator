@@ -289,7 +289,7 @@ class EnrollStore:
                        "enrolled_at": now}
 
     def preauthorize(self, worker, ttl_minutes, capabilities,
-                     max_concurrency, now=None):
+                     max_concurrency, now=None, no_code=False):
         """Owner pre-authorizes one claim for this worker (v0.7.49).
 
         -> (expires_at, claim_code). The claim code is the secret
@@ -302,8 +302,11 @@ class EnrollStore:
         """
         now = time.time() if now is None else now
         expires_at = now + ttl_minutes * 60
-        claim_code = generate_claim_code()
-        code_hash = sha256_hex(normalize_claim_code(claim_code))
+        # no_code: owner opened a code-free window (v0.7.57);
+        # single-use + short TTL + rate limit still apply.
+        claim_code = None if no_code else generate_claim_code()
+        code_hash = (None if no_code else
+                     sha256_hex(normalize_claim_code(claim_code)))
         caps_json = (json.dumps(capabilities, ensure_ascii=False)
                      if capabilities is not None else None)
         with self._lock:
@@ -380,8 +383,6 @@ class EnrollStore:
         if not valid_worker_name(worker) or is_reserved_worker(worker):
             return None, "invalid_worker"
         normalized = normalize_claim_code(claim_code)
-        if normalized is None:
-            return None, "invalid_claim_code"
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -396,10 +397,13 @@ class EnrollStore:
                     return None, "not_preauthorized"
                 (caps_json, mc, expires_at, claimed_at, revoked_at,
                  code_hash) = row
-                # Constant-time hash compare; a pre-upgrade row
-                # with no hash fails closed (re-preauthorize).
-                if not code_hash or not hmac.compare_digest(
-                        code_hash, sha256_hex(normalized)):
+                # No hash = owner opened a code-free window
+                # (v0.7.57): claim by worker name inside the
+                # single-use window. Hash present: code required,
+                # constant-time compare.
+                if code_hash and (normalized is None or
+                        not hmac.compare_digest(
+                            code_hash, sha256_hex(normalized))):
                     self._db.rollback()
                     return None, "invalid_claim_code"
                 if claimed_at is not None:
@@ -635,21 +639,22 @@ def switch_package(worker, hub_url, code=None, expires_at=None,
     import shlex
     q = lambda v: shlex.quote(str(v))
     if mode == "claim":
-        if not code:
-            raise ValueError("claim mode requires the one-time "
-                             "claim code")
         expires_iso = datetime.datetime.fromtimestamp(
             expires_at, datetime.timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ")
         command = (
             f"curl -fsSL {q(SWITCH_SCRIPT_URL)} -o /tmp/switch-hub.py && "
             f"python3 /tmp/switch-hub.py --hub {q(hub_url)} "
-            f"--claim --claim-code {q(code)} --worker {q(worker)}")
+            f"--claim"
+            + (f" --claim-code {q(code)}" if code else "")
+            + f" --worker {q(worker)}")
         prompt = (
             f"【一键切换中枢·预授权领取】worker={worker}\n"
             f"新中枢地址：{hub_url}\n"
             f"主人已预授权你领取新令牌（{expires_iso} 前有效，"
-            f"单次领取，一次性领取码：{code}）。\n"
+            f"单次领取"
+            + (f"，一次性领取码：{code}" if code else "，无码领取")
+            + f"）。\n"
             f"请执行这一条命令完成切换（自动备份旧配置→改地址→"
             f"带领取码领取新令牌写本地 ~/.muse-hub/token（600）→"
             f"health/whoami 自测→领取唤醒任务→群聊报到；"

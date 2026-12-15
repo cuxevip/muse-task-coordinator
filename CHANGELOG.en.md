@@ -1,4 +1,9 @@
 # Changelog
+
+## v0.7.57
+
+- Preauthorized claim is code-free by default: after the owner opens a window, a new Muse joins with one `--claim --worker muse-N` command (single-use, short TTL, rate-limit lockout unchanged); `require_code:true` restores claim-code mode. Scripts send a browser UA to avoid Cloudflare 1010.
+
 ## v0.7.56
 - **GitHub illustrated tutorial refreshed (zh/en in sync)**: `docs/TUTORIAL.md` / `docs/TUTORIAL.en.md` gain a detailed domain-vs-IP and certificate chapter (grey/orange cloud DNS, opening 80/443, Let's Encrypt DNS-01/webroot, auto-renewal, failure checklist, IP self-signed fallback, re-issue on domain change), step-by-step add-a-Muse walkthrough (simulation allowed: entry, fields, claim command, three-way online verification, failure handling, later management), and a feature tour (dependency graph, activity stream, scheduled dispatch, resource locks, settings, chat upload/inline video, wake merge). English section 3 moves from manual token binding to one-step preauthorized claim, plus quick-add and domain-change sections matching the Chinese edition.
 - **License & copyright notice completed**: `LICENSE` expanded from a one-line title to the full MIT text (`Copyright (c) 2026 jimu2000`); README (zh/en) gained a License & Copyright section: cloning, deploying, modifying and redistributing are welcome, with the copyright and permission notices retained.

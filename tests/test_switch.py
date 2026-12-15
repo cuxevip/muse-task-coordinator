@@ -445,7 +445,7 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
         finally:
             stub.close(); proxy.close()
 
-    def test_claim_without_claim_code_refuses(self):
+    def test_claim_without_claim_code_proceeds(self):
         with tempfile.TemporaryDirectory() as td:
             config, creds, token_file = self._local_files(td)
             r = subprocess.run(
@@ -456,7 +456,7 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
                  "--token-file", token_file],
                 capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 1, r.stdout)
-            self.assertIn("领取码", r.stdout)
+            self.assertNotIn("缺少领取码", r.stdout)
             with open(config) as f:
                 self.assertEqual(json.load(f)["hub_url"],
                                  "https://old.example.com")
