@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.32
+- Fix mobile task-table CSS squeeze: narrow screens render task rows as cards (check/title/status/worker/result areas), header hidden, title one-line truncated, row actions wrap horizontally; toolbar search and reassign select go full width, batch buttons in three columns, cleanup button full width.
 ## v0.7.31
 - Board task management: search filter, checkbox batch (cancel/approve/retry/reassign/delete), per-row actions, cleanup done/canceled; backend retry/reassign/delete/batch owner-only with events.
 ## v0.7.30
