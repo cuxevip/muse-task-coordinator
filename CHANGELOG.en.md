@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.26
+- Board left menu can be hidden: the Hide menu button under the logo collapses/expands it; collapsed keeps a 60px rail with logo and version always visible and widens the content; state persists in localStorage across reloads, on phone and desktop. Tests Worker 167/167, Python 285/285 (1 Broken-pipe flake passes standalone).
 ## v0.7.25
 - Members named by join order (public build): new members auto-get muse01, muse02, ... (`seq`/`default_name`); a custom `display_name` may be set at join and wins, and can be changed later (`POST /api/workers/rename` or the register card; empty restores the default). Rename uniqueness is enforced (409 on collision with another member's internal/display/sequence name; museNN is reserved for its owner). Internal identity names never change; legacy muse-2 etc. stay compatible with 老大..老五 default display. Board/chat/tally/dispatch show display names, inbox carries `from_display`/`display_names`, and @sequence/@custom mentions dispatch. Board fixes: stat tabs are sticky/persistent, clicking only filters the task/results lists with the current tab highlighted (click again to clear); on phones the left sidebar is always visible (logo at far left, menu under it, version beside the logo) with no hamburger-hidden menu. Python + Worker parity. Tests Worker 167/167, Python 285/285.
 ## v0.7.24

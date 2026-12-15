@@ -306,8 +306,10 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  // board + inbox show display names
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
- assert.ok(board.includes("v0.7.25")); // version beside logo
- assert.ok(!board.includes("☰")&&!board.includes("translateX(-100%)")); // no hamburger-hidden menu
+ assert.ok(board.includes("v0.7.26")); // version beside logo
+ assert.ok(board.includes("id=menu-toggle")&&board.includes("toggleMenu()")); // menu collapsible
+ assert.ok(board.includes("body.menu-hidden .sidebar{width:60px")&&board.includes("hub-menu")); // collapsed rail keeps logo+version, state persisted
+ assert.ok(board.indexOf("logo-version")<board.indexOf("id=menu-toggle")); // logo+version above toggle, always resident
  assert.ok(board.includes("position:sticky")&&board.includes("a.stat.on")); // stats persistent + highlight
  assert.ok(board.includes("wx.scrollTop=wx.scrollHeight")); // chat opens at latest
  const th=await(await post(h,"/api/threads",{title:"g",participants:["all"]},toks.alice.token)).json();
