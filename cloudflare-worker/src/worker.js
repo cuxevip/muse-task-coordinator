@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.59";
+const VERSION = "0.7.60";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -7868,9 +7868,9 @@ export class CoordinatorHub {
             /\.(mp4|webm|mov|m4v|ogv)$/i.test(f.name || "");
           return (isImg
             ? `<a href="/api/files/${esc(f.id)}" target=_blank rel=noopener>` +
-              `<img class=wx-img src="/api/files/${esc(f.id)}" alt="${esc(f.name)}"></a>`
+              `<img class=wx-img loading=lazy decoding=async src="/api/files/${esc(f.id)}" alt="${esc(f.name)}"></a>`
             : isVid
-            ? `<video class=wx-video controls preload=metadata playsinline ` +
+            ? `<video class=wx-video controls preload=none playsinline ` +
               `src="/api/files/${esc(f.id)}?inline=1"></video>`
             : "") +
             `<div class=file><a href="/api/files/${esc(f.id)}">${esc(f.name)}</a>` +
@@ -8049,9 +8049,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `<div class=muted id=paste-list>粘贴图片即上传中枢附件</div></div>` +
         `<div class=row><button class="btn btn-primary" onclick="dispatchTask()">派活</button>` +
         `<span class=status id=task-status></span></div></div></section></div>` +
-        `<script>async function postJson(path,body){const r=await fetch(path,{method:"POST",` +
-        `headers:{"content-type":"application/json"},body:JSON.stringify(body)});` +
-        `const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||r.status);return d;}` +
+        `<script>async function postJson(path,body){const tries=path.endsWith("/api/chat")?3:1;let lastErr;for(let i=0;i<tries;i++){try{const r=await fetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||r.status);return d;}catch(e){lastErr=e;if(i+1<tries)await new Promise(res=>setTimeout(res,600*(i+1)));}}throw lastErr;}` +
         `async function sendMsg(){const to=document.getElementById("msg-to").value;` +
         `const text=document.getElementById("msg-text").value.trim();if(!text)return;` +
         `const body=to.startsWith("thread:")?{thread_id:to.slice(7),text}:{to,text};` +
@@ -8209,7 +8207,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `function chatNearBottom(wx){return wx.scrollHeight-wx.scrollTop-wx.clientHeight<120;}` +
         `function chatScrollBottom(){const wx=document.getElementById("chat-wx");if(wx)wx.scrollTop=wx.scrollHeight;const tip=document.getElementById("chat-new-tip");if(tip)tip.style.display="none";}` +
         `function chatAvatarClass(n){let h=0;const s=String(n||"?");for(let i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))>>>0;return "av"+(h%6);}` +
-        `function chatBubble(m){const me=m.from==="owner";const from=m.from_display||m.from||"?";const dest=String(m.to||"").startsWith("thread:")?"群聊":(m.to_display||((m.recipients||[]).filter(r=>r!=="all").join("、"))||m.to||"");const files=(m.files||[]).map(f=>{const img=/^image\\//.test(f.content_type||"")||/\\.(png|jpe?g|gif|webp)$/i.test(f.name||"");const vid=/^video\\//.test(f.content_type||"")||/\\.(mp4|webm|mov|m4v|ogv)$/i.test(f.name||"");return (img?'<a href="/api/files/'+escHtml(f.id)+'" target=_blank rel=noopener><img class=wx-img src="/api/files/'+escHtml(f.id)+'" alt="'+escHtml(f.name)+'"></a>':vid?'<video class=wx-video controls preload=metadata playsinline src="/api/files/'+escHtml(f.id)+'?inline=1"></video>':"")+'<div class=file><a href="/api/files/'+escHtml(f.id)+'">'+escHtml(f.name)+'</a> ('+escHtml(f.size)+'B, sha256:'+escHtml(String(f.sha256||"").slice(0,12))+'…)</div>';}).join("");const mention=escHtml(m.text||"").replace(/@(老大|老二|老三|老四|老五|muse-main|muse-[2-5])/g,"<b>@$1</b>");const av=escHtml(String(from).slice(-1).toUpperCase());return '<div class="wx-row'+(me?" me":"")+'" data-mid="'+escHtml(m.id)+'"><div class="wx-av '+chatAvatarClass(m.from)+'">'+av+'</div><div class=wx-main><div class=wx-name>'+escHtml(from)+' <span class=muted>→ '+escHtml(dest)+'</span></div><div class=wx-bubble>'+mention+files+'</div></div></div>';}` +
+        `function chatBubble(m){const me=m.from==="owner";const from=m.from_display||m.from||"?";const dest=String(m.to||"").startsWith("thread:")?"群聊":(m.to_display||((m.recipients||[]).filter(r=>r!=="all").join("、"))||m.to||"");const files=(m.files||[]).map(f=>{const img=/^image\\//.test(f.content_type||"")||/\\.(png|jpe?g|gif|webp)$/i.test(f.name||"");const vid=/^video\\//.test(f.content_type||"")||/\\.(mp4|webm|mov|m4v|ogv)$/i.test(f.name||"");return (img?'<a href="/api/files/'+escHtml(f.id)+'" target=_blank rel=noopener><img class=wx-img loading=lazy decoding=async src="/api/files/'+escHtml(f.id)+'" alt="'+escHtml(f.name)+'"></a>':vid?'<video class=wx-video controls preload=none playsinline src="/api/files/'+escHtml(f.id)+'?inline=1"></video>':"")+'<div class=file><a href="/api/files/'+escHtml(f.id)+'">'+escHtml(f.name)+'</a> ('+escHtml(f.size)+'B, sha256:'+escHtml(String(f.sha256||"").slice(0,12))+'…)</div>';}).join("");const mention=escHtml(m.text||"").replace(/@(老大|老二|老三|老四|老五|muse-main|muse-[2-5])/g,"<b>@$1</b>");const av=escHtml(String(from).slice(-1).toUpperCase());return '<div class="wx-row'+(me?" me":"")+'" data-mid="'+escHtml(m.id)+'"><div class="wx-av '+chatAvatarClass(m.from)+'">'+av+'</div><div class=wx-main><div class=wx-name>'+escHtml(from)+' <span class=muted>→ '+escHtml(dest)+'</span></div><div class=wx-bubble>'+mention+files+'</div></div></div>';}` +
         `async function pollChat(){const wx=document.getElementById("chat-wx");if(!wx||chatPolling||document.hidden)return;chatPolling=true;try{const r=await fetch("/api/chat/messages?since="+encodeURIComponent(Math.max(0,chatLastTs-2)));if(!r.ok)return;const d=await r.json();const fresh=(d.messages||[]).filter(m=>m.id&&!chatSeen.has(m.id));if(fresh.length){const near=chatNearBottom(wx);const empty=document.getElementById("chat-empty");if(empty)empty.remove();fresh.forEach(m=>{chatSeen.add(m.id);if(m.from==="system"){const s=document.createElement("div");s.className="wx-sys";s.dataset.mid=m.id;s.textContent=m.text||"";wx.appendChild(s);}else{wx.insertAdjacentHTML("beforeend",chatBubble(m));}if((m.ts||0)>chatLastTs)chatLastTs=m.ts;});if(near)chatScrollBottom();else{const tip=document.getElementById("chat-new-tip");if(tip)tip.style.display="";}}}catch(e){}finally{chatPolling=false;}}` +
         `chatInit();setInterval(pollChat,5000);document.addEventListener("visibilitychange",()=>{if(!document.hidden)pollChat();});` +
         `</script></body>`, forwardedPrefix(req)),

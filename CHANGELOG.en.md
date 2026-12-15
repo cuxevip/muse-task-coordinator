@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.60
+
+- **Web group-chat send fix**: the Python server's per-IP concurrency cap (32) counted every request as 127.0.0.1 behind the nginx reverse proxy, i.e. a 32-connection cap for the whole hub -- once the board loaded dozens of chat images/videos, the owner's send POST was connection-reset (reproduced 2026-12-16). Loopback proxy peers are now exempt from the per-IP cap (global cap stays; real per-client limiting belongs in nginx); chat images lazy-load and videos use preload=none; group-chat send POSTs retry network errors 3 times with backoff (both boards).
+
 ## v0.7.59
 
 - **Deploy-502 + claim-rollback fix**: `switch-hub.py` now generates its token locally and persists it (600, pending marker) BEFORE claiming, sending only the token's SHA-256; the claim/redeem endpoints (Python + Worker) are idempotent for the same `token_hash` -- if a deploy restart's 502/503 swallows the claim response, retrying or re-running the same command resumes successfully instead of consuming the window, holding the token only in memory, and rolling it back on whoami failure. Health/whoami/claim/report retry transient 502/503/504 and network drops with backoff; after a successful claim nothing rolls back local config or token. A different hash after the window is consumed is still refused.

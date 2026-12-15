@@ -3250,11 +3250,20 @@ def serve(queue, host="127.0.0.1", port=9529, store=None, token="", notifier=Non
             ip = client_address[0] if client_address else ""
             if not self._global_sem.acquire(blocking=False):
                 request.close(); return
-            with self._per_ip_lock:
-                n = self._per_ip.get(ip, 0)
-                if n >= 32:
-                    self._global_sem.release(); request.close(); return
-                self._per_ip[ip] = n + 1
+            # Behind the bundled nginx reverse proxy every request
+            # arrives from 127.0.0.1, so a per-IP cap there is really
+            # a whole-hub cap: the board loading dozens of chat
+            # images/videos filled all 32 slots and the owner's
+            # send POST was connection-reset (2026-12-16). Loopback
+            # peers are the trusted local proxy -- exempt them from
+            # the per-IP cap (the global cap still bounds threads);
+            # real per-client limiting belongs in nginx.
+            if ip not in ("127.0.0.1", "::1"):
+                with self._per_ip_lock:
+                    n = self._per_ip.get(ip, 0)
+                    if n >= 32:
+                        self._global_sem.release(); request.close(); return
+                    self._per_ip[ip] = n + 1
             try:
                 super().process_request(request, client_address)
             except Exception:
@@ -3266,6 +3275,8 @@ def serve(queue, host="127.0.0.1", port=9529, store=None, token="", notifier=Non
             finally:
                 self._release(ip)
         def _release(self, ip):
+            if ip in ("127.0.0.1", "::1"):
+                self._global_sem.release(); return
             with self._per_ip_lock:
                 n = self._per_ip.get(ip, 1) - 1
                 if n <= 0: self._per_ip.pop(ip, None)
