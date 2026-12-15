@@ -154,7 +154,7 @@ test("board sidebar menu, wechat bubbles, concurrency edit, @command",async()=>{
  const ok=await h.fetch(new Request("https://x/login",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded",origin:"https://x"},body:"token="+owner}));
  const session=ok.headers.get("set-cookie").split(";")[0];
  const html=await(await h.fetch(new Request("https://x/",{headers:{cookie:session}}))).text();
- assert.match(html,/class=sidebar/); assert.match(html,/任务列表/);
+ assert.match(html,/class=sidebar/); assert.match(html,/data-page=tasks/);
  assert.match(html,/lang-seg/); assert.match(html,/English/);
  assert.match(html,/wx-bubble/); assert.match(html,/wx-av/);
  assert.match(html,/打开网页指令/); assert.match(html,/已派任务给老二/);
@@ -168,4 +168,32 @@ test("board sidebar menu, wechat bubbles, concurrency edit, @command",async()=>{
  assert.equal(workers.workers.find(w=>w.name==="muse-2").max_concurrency,8);
  const html2=await(await h.fetch(new Request("https://x/",{headers:{cookie:session}}))).text();
  assert.ok(html2.includes('value=8'));
+});
+test("board results/artifacts visible + task detail",async()=>{
+ const h=new CoordinatorHub(makeState(new Map()),env);
+ const owner="owner-token-0123456789abcdef0123456789";
+ const w2="worker2-token-0123456789abcdef0123";
+ await post(h,"/api/workers",{worker:"muse-2"},w2);
+ const up=await h.fetch(new Request("https://x/api/files?name=out.zip&to=owner",{method:"POST",headers:{...H(w2),"content-type":"application/zip"},body:new Uint8Array([80,75,3,4])}));
+ const f=(await up.json()).file;
+ const created=await(await post(h,"/api/tasks",{title:"产出任务",prompt:"做事",assigned_worker:"muse-2"},owner)).json();
+ const claimed=await(await post(h,"/api/claim",{worker:"muse-2"},w2)).json();
+ const tid=created.task.id;
+ assert.equal(claimed.task.id,tid);
+ const long="结果全文".repeat(60);
+ const res=await post(h,"/api/message",{type:"result",task_id:tid,worker:"muse-2",claim_id:claimed.task.claim_id,ok:true,result:long,artifacts:[{name:"out.zip",url:f.id},{name:"PR",url:"https://github.com/x/y/pull/1"}]},w2);
+ assert.equal(res.status,200);
+ const html=await(await get(h,"/",owner)).text();
+ assert.match(html,/结果\/产物/); assert.match(html,/产出任务/);
+ assert.ok(html.includes(long)); assert.ok(html.includes("/api/files/"+f.id));
+ assert.ok(html.includes("/task/"+tid));
+ const detail=await get(h,"/task/"+tid,owner);
+ assert.equal(detail.status,200);
+ const dh=await detail.text();
+ assert.match(dh,/任务详情/); assert.ok(dh.includes(long));
+ assert.ok(dh.includes("/api/files/"+f.id)); assert.match(dh,/中枢文件，点击下载/);
+ assert.equal((await h.fetch(new Request("https://x/task/"+tid))).status,200); // login page
+ assert.equal((await get(h,"/task/"+tid,w2)).status,403);
+ for(const m of ["data-page=tasks","data-page=results","data-page=chat","data-page=dispatch","data-page=events","data-page=concurrency","data-page=tally","showPage","事件 Trace"]) assert.ok(html.includes(m),m);
+ assert.match(dh,/事件链 Trace/);
 });
