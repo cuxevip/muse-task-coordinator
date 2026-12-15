@@ -883,6 +883,30 @@ def _apply_message_locked(queue, msg, identity_limits=None,
             t.input_required_notify_at = time.time()
         t._suppress_input_notify = _repeat
         t.input_required_by = worker
+        # Misclaim auto-handling (v0.7.23, Worker parity): release
+        # straight back to pending hard-routed to the named worker;
+        # no owner push, no waiting for approval.
+        import re as _re
+        _text = str(req)
+        if _re.search(r"误领|misclaim|改派|reassign", _text, _re.I):
+            _names = _re.findall(r"(?:worker:)?(muse-[A-Za-z0-9_-]+)", _text)
+            _target = next((n for n in _names if n != worker), "")
+            if _target:
+                t.assigned_worker = _target
+                t.required_capabilities = list(dict.fromkeys(
+                    [c for c in (t.required_capabilities or [])
+                     if not str(c).startswith("worker:")]
+                    + [f"worker:{_target}"]))
+                t.status = TaskStatus.PENDING; t.input_request = None
+                t.approved_at = time.time()
+                t.claimed_by = ""; t.heartbeat_at = 0.0; t.claim_id = ""
+                t.quota_yield_since = 0.0; t.updated_at = time.time()
+                queue.record_event("input_required", t.id, worker=worker,
+                                   detail=dict(req))
+                queue.record_event("auto_reassigned", t.id, worker=worker,
+                                   detail={"to": _target,
+                                           "reason": "misclaim"})
+                return t, False, False
         t.status = TaskStatus.INPUT_REQUIRED; t.input_request = req
         t.quota_yield_since = 0.0
         t.claimed_by = ""; t.heartbeat_at = 0.0; t.claim_id = ""
