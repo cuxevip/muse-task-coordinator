@@ -1,4 +1,7 @@
 # 更新日志
+## v0.7.42
+- Python 版补齐群聊/线程/文件 API（Worker 同形）：`POST /api/chat`（含主人广播唤醒任务）、`GET /api/chat/inbox`、`POST /api/chat/read`、`GET/POST /api/threads`、`POST /api/threads/join`、`POST /api/files` 上传（10MiB）、`GET /api/files/<id>` 鉴权下载（公开链接仍禁用 403）、`DELETE /api/files/<id>`。存储用迁移侧表 `chat_threads/chat_messages/hub_files` + `data/files/` 文件本体，Worker 迁移导入的数据可直接读。五人切到 VPS 中枢只需换地址、令牌不变。
+- 新增迁移工具 `scripts/migrate_worker_to_vps.py`：Worker API 导出（任务/归档/worker/事件/线程/群聊/文件本体）导入 Python SQLite，`--dry-run/--skip-export/--verify-only/--from-dump`，幂等 upsert；API 导出不含 prompt 的非终态任务会警告并隔离，完整保真走原始 dump。
 ## v0.7.41
 - 修子路径登录跳转双前缀：Python 看板 Location 头改回根相对路径，由 nginx `proxy_redirect` 加 `/muse` 前缀（此前应用与 nginx 各加一次，跳到 `/muse/muse/login`）；会话 Cookie 路径仍按 `X-Forwarded-Prefix`。
 ## v0.7.40

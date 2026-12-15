@@ -91,7 +91,7 @@ class TestCollaboration(unittest.TestCase):
         with urllib.request.urlopen(base + "/") as r:
             board = r.read().decode()
         self.assertIn("任务看板", board)
-        # M_Bot shell (v0.7.41): topbar hamburger/logo/version,
+        # M_Bot shell (v0.7.42): topbar hamburger/logo/version,
         # drawer sidebar + mask, dark toggle, github/settings/logout
         for needle in ("id=menu-toggle", "logo-mark", "logo-version",
                        "class=sidebar", "menu-mask", "id=theme-toggle",
@@ -125,7 +125,7 @@ class TestHubDeployment(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         return q, srv, f"http://127.0.0.1:{srv.server_address[1]}"
     def test_token_auth(self):
-        import urllib.request, urllib.error
+        import urllib.request, urllib.error, json
         q, srv, base = self._srv(token="secret-token-0123456789abcdef0123")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(base + "/api/tasks")
@@ -176,6 +176,86 @@ class TestHubDeployment(unittest.TestCase):
                                      headers={"Cookie": cookie})
         with urllib.request.urlopen(req) as r:
             self.assertEqual(r.status, 200)
+        srv.shutdown()
+    def test_chat_threads_files_parity(self):
+        import urllib.request, urllib.error, json
+        from http.server import ThreadingHTTPServer
+        from coordinator.web import make_handler
+        q = TaskQueue()
+        owner = "o" * 40; w2 = "w" * 40; w3 = "x" * 40
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(
+            q, owner_token=owner,
+            worker_tokens={"muse-2": w2, "muse-3": w3}))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        def call(method, path, tok=None, obj=None, raw=None,
+                 ctype="application/json"):
+            data = raw if raw is not None else (
+                json.dumps(obj).encode() if obj is not None else None)
+            req = urllib.request.Request(base + path, data=data,
+                method=method, headers={"Content-Type": ctype,
+                    **({"Authorization": "Bearer " + tok} if tok else {})})
+            try:
+                with urllib.request.urlopen(req) as r:
+                    body = r.read()
+                    try:
+                        return r.status, json.loads(body or b"{}")
+                    except Exception:
+                        return r.status, body
+            except urllib.error.HTTPError as e:
+                return e.code, {}
+        # owner broadcast wakes both workers; inbox sees it
+        code, out = call("POST", "/api/chat", owner,
+                         {"from": "owner", "to": "all", "text": "集合"})
+        self.assertEqual(code, 201)
+        self.assertEqual(len(out["wake_tasks"]), 2)
+        code, inbox = call("GET", "/api/chat/inbox?worker=muse-2", w2)
+        self.assertEqual(code, 200)
+        self.assertEqual(inbox["messages"][-1]["text"], "集合")
+        # worker identity cannot impersonate another
+        code, _ = call("GET", "/api/chat/inbox?worker=muse-3", w2)
+        self.assertEqual(code, 403)
+        # direct message + read marking
+        code, out = call("POST", "/api/chat", w2,
+                         {"from": "muse-2", "to": "muse-3",
+                          "text": "私聊"})
+        self.assertEqual(code, 201)
+        mid = out["message"]["id"]
+        code, inbox = call("GET", "/api/chat/inbox?worker=muse-3", w3)
+        self.assertIn("私聊", [m["text"] for m in inbox["messages"]])
+        code, out = call("POST", "/api/chat/read", w3,
+                         {"worker": "muse-3", "ids": [mid]})
+        self.assertEqual(out["marked"], 1)
+        # thread create/list/join
+        code, out = call("POST", "/api/threads", owner,
+                         {"from": "owner", "title": "组",
+                          "participants": ["muse-2"]})
+        self.assertEqual(code, 201)
+        tid = out["thread"]["id"]
+        code, out = call("POST", "/api/threads/join", w3,
+                         {"from": "muse-3", "thread_id": tid})
+        self.assertIn("muse-3", out["thread"]["participants"])
+        code, out = call("GET", "/api/threads?worker=muse-3", w3)
+        self.assertEqual([t["id"] for t in out["threads"]], [tid])
+        # file upload -> chat attach -> download -> delete
+        code, out = call("POST",
+            "/api/files?from=muse-2&to=all&name=a.txt", w2,
+            raw=b"hello-file", ctype="text/plain")
+        self.assertEqual(code, 201)
+        fid = out["file"]["id"]
+        code, out = call("POST", "/api/chat", w2,
+                         {"from": "muse-2", "to": "all", "text": "附件",
+                          "file_ids": [fid]})
+        self.assertEqual(code, 201)
+        req = urllib.request.Request(
+            base + f"/api/files/{fid}?worker=muse-3",
+            headers={"Authorization": "Bearer " + w3})
+        with urllib.request.urlopen(req) as r:
+            self.assertEqual(r.read(), b"hello-file")
+        code, _ = call("GET", f"/api/files/{fid}/link?worker=muse-3", w3)
+        self.assertEqual(code, 403)
+        code, out = call("DELETE", f"/api/files/{fid}?worker=muse-2", w2)
+        self.assertEqual(code, 200)
         srv.shutdown()
     def test_worker_client_roundtrip(self):
         import sys
@@ -1463,7 +1543,7 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
 
 class TestNoAuthDeniedByDefault(unittest.TestCase):
     def test_no_token_denied_by_default(self):
-        import urllib.request, urllib.error
+        import urllib.request, urllib.error, json
         from http.server import ThreadingHTTPServer
         from coordinator.web import make_handler
         q=TaskQueue()
