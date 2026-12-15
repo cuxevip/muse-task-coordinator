@@ -307,7 +307,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
  assert.ok(/logo-version>v\d+\.\d+\.\d+</.test(board)); // version beside logo
- assert.ok(board.includes("logo-version>v0.7.54<")); // v0.7.53 topbar version
+ assert.ok(board.includes("logo-version>v0.7.55<")); // v0.7.53 topbar version
  assert.ok(!board.includes(".logo-version{display:none}")); // visible on mobile
  assert.ok(board.includes(".logo-version{display:inline-flex"));
  assert.ok(board.includes("maximum-scale=1,user-scalable=no")); // zoom locked
@@ -365,16 +365,51 @@ test("owner broadcast wakes every registered worker with directed task",async()=
    &&t.authorization.trusted_channel==="authenticated_inbox"
    &&t.authorization.verify.some(v=>v.includes("from=owner"))
    &&t.authorization.intercept_flow.length===3));
- // worker broadcast creates no wake tasks
- const before=tasks.length;
+ // worker broadcast creates no wake tasks; speaking dissolves the
+ // speaker's own pending wake (v0.7.55), muse-3's stays pending
  await post(h,"/api/chat",{to:"all",text:"hi"},"worker2-token-0123456789abcdef0123");
- assert.equal((await(await get(h,"/api/tasks",owner)).json()).tasks
-   .filter(t=>t.title.startsWith("主人群聊消息")).length,before);
+ const after=(await(await get(h,"/api/tasks",owner)).json()).tasks
+  .filter(t=>t.title.startsWith("主人群聊消息")&&t.status==="pending");
+ assert.deepEqual(after.map(t=>t.assigned_worker),["muse-3"]);
  // both workers see owner message in inbox
  for(const t of ["worker2-token-0123456789abcdef0123","worker3-token-0123456789abcdef0123"]){
   const inbox=await(await get(h,"/api/chat/inbox",t)).json();
   assert.ok(inbox.messages.some(m=>m.from==="owner"&&m.to==="all"));
  }
+});
+test("wake merge, dissolve on speak, no self wake",async()=>{
+ const h=new CoordinatorHub(makeState(new Map()),env);
+ const owner="owner-token-0123456789abcdef0123456789";
+ const w2="worker2-token-0123456789abcdef0123";
+ const w3="worker3-token-0123456789abcdef0123";
+ await post(h,"/api/workers",{worker:"muse-2"},w2);
+ await post(h,"/api/workers",{worker:"muse-3"},w3);
+ const pending=async worker=>(await(await get(h,"/api/tasks",owner)).json()).tasks
+  .filter(t=>t.status==="pending"&&t.assigned_worker===worker
+   &&t.title.startsWith("主人群聊消息"));
+ const first=await(await post(h,"/api/chat",{to:"all",text:"一"},owner)).json();
+ assert.equal(first.wake_tasks.length,2);
+ const second=await(await post(h,"/api/chat",{to:"all",text:"二"},owner)).json();
+ const third=await(await post(h,"/api/chat",{to:"all",text:"三"},owner)).json();
+ // merged: same wake ids, one pending per member, refreshed to latest
+ assert.deepEqual([...second.wake_tasks].sort(),[...first.wake_tasks].sort());
+ assert.deepEqual([...third.wake_tasks].sort(),[...first.wake_tasks].sort());
+ assert.equal((await pending("muse-2")).length,1);
+ assert.equal((await pending("muse-3")).length,1);
+ // member speaks -> own pending wake dissolves, other's stays
+ await post(h,"/api/chat",{to:"all",text:"老二收到"},w2);
+ assert.equal((await pending("muse-2")).length,0);
+ assert.equal((await pending("muse-3")).length,1);
+ // next owner message wakes muse-2 afresh, muse-3 merged
+ const fourth=await(await post(h,"/api/chat",{to:"all",text:"四"},owner)).json();
+ assert.equal(fourth.wake_tasks.length,2);
+ assert.equal((await pending("muse-2")).length,1);
+ assert.equal((await pending("muse-3")).length,1);
+ // sender never woken; worker broadcast creates no wakes
+ assert.equal((await pending("owner")).length,0);
+ const out=await(await post(h,"/api/chat",{to:"all",text:"老三报到"},w3)).json();
+ assert.deepEqual(out.wake_tasks,[]);
+ assert.equal((await pending("muse-3")).length,0);
 });
 test("whoami: tokens never expire; unregistered identity still wakes",async()=>{
  const h=new CoordinatorHub(makeState(new Map()),env);

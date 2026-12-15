@@ -303,6 +303,71 @@ class TestChatRecipients(unittest.TestCase):
         finally:
             srv.shutdown(); srv.server_close()
 
+    def test_wake_merge_dissolve_no_self_wake(self):
+        """Wake pile-up (owner report 2026-12-16): every owner
+        message created a new wake per member; busy members queued
+        several pending wakes. Merge to one pending per member,
+        dissolve it when the member speaks, never wake sender."""
+        q = TaskQueue()
+        w2 = "worker2-token-0123456789abcdef01234"
+        w3 = "worker3-token-0123456789abcdef01234"
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(
+                q, owner_token=OWNER,
+                worker_tokens={"muse-2": w2, "muse-3": w3}))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+            def call(path, obj, tok=OWNER):
+                req = urllib.request.Request(
+                    base + path, method="POST",
+                    data=json.dumps(obj).encode(),
+                    headers={"Authorization": "Bearer " + tok,
+                             "Content-Type": "application/json"})
+                with urllib.request.urlopen(req) as r:
+                    return json.loads(r.read() or b"{}")
+
+            def pending_wakes(worker):
+                return [t for t in q.all()
+                        if t.status.value == "pending"
+                        and t.assigned_worker == worker
+                        and str(t.context or "").startswith(
+                            "owner_chat_wake")]
+
+            first = call("/api/chat", {"to": "all", "text": "一"})
+            self.assertEqual(len(first["wake_tasks"]), 2)
+            second = call("/api/chat", {"to": "all", "text": "二"})
+            third = call("/api/chat", {"to": "all", "text": "三"})
+            # merged: same wake ids returned, one pending per member
+            self.assertEqual(sorted(second["wake_tasks"]),
+                             sorted(first["wake_tasks"]))
+            self.assertEqual(sorted(third["wake_tasks"]),
+                             sorted(first["wake_tasks"]))
+            self.assertEqual(len(pending_wakes("muse-2")), 1)
+            self.assertEqual(len(pending_wakes("muse-3")), 1)
+            # refreshed to latest message
+            self.assertIn(third["message"]["id"],
+                          pending_wakes("muse-2")[0].context)
+            # member speaks -> own pending wake dissolves, other's stays
+            call("/api/chat", {"to": "all", "text": "老二收到"}, tok=w2)
+            self.assertEqual(pending_wakes("muse-2"), [])
+            self.assertEqual(len(pending_wakes("muse-3")), 1)
+            # next owner message wakes muse-2 afresh, muse-3 merged
+            fourth = call("/api/chat", {"to": "all", "text": "四"})
+            self.assertEqual(len(fourth["wake_tasks"]), 2)
+            self.assertEqual(len(pending_wakes("muse-2")), 1)
+            self.assertEqual(len(pending_wakes("muse-3")), 1)
+            # sender never woken: owner is not a wake target, and a
+            # worker broadcast creates no wakes at all
+            self.assertEqual(pending_wakes("owner"), [])
+            out = call("/api/chat", {"to": "all", "text": "老三报到"},
+                       tok=w3)
+            self.assertEqual(out["wake_tasks"], [])
+            self.assertEqual(pending_wakes("muse-3"), [])
+        finally:
+            srv.shutdown(); srv.server_close()
+
 
 class TestSettingsOwnerToken(unittest.TestCase):
     """Top gear went to concurrency and mobile hid the language
