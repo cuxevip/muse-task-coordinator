@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.38";
+const VERSION = "0.7.39";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -421,7 +421,13 @@ const BOARD_CSS =
 `--on-accent:#fff;--success:#16a34a;--success-soft:#dcfce7;--warning:#d97706;` +
 `--warning-soft:#fef3c7;--danger:#dc2626;--danger-soft:#fee2e2;--topbar-bg:#fff;` +
 `--input-bg:#fff;--shadow:0 1px 3px rgba(15,23,42,.08),0 4px 12px rgba(15,23,42,.05);color-scheme:light}` +
-`@media(prefers-color-scheme:dark){:root{--bg:#0f172a;--surface:#1e293b;--surface-hover:#26334a;` +
+`:root[data-theme=dark]{--bg:#0f172a;--surface:#1e293b;--surface-hover:#26334a;` +
+`--surface-muted:#182234;--border:#334155;--border-strong:#475569;--text:#e2e8f0;--text-muted:#94a3b8;` +
+`--accent:#3b82f6;--accent-hover:#60a5fa;--accent-soft:#1e3a8a;--accent-soft-text:#bfdbfe;` +
+`--success:#22c55e;--success-soft:#14532d;--warning:#f59e0b;--warning-soft:#451a03;` +
+`--danger:#ef4444;--danger-soft:#450a0a;--topbar-bg:#1e293b;--input-bg:#0f172a;` +
+`--shadow:0 1px 3px rgba(0,0,0,.4),0 4px 12px rgba(0,0,0,.3);color-scheme:dark}` +
+`@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#0f172a;--surface:#1e293b;--surface-hover:#26334a;` +
 `--surface-muted:#182234;--border:#334155;--border-strong:#475569;--text:#e2e8f0;--text-muted:#94a3b8;` +
 `--accent:#3b82f6;--accent-hover:#60a5fa;--accent-soft:#1e3a8a;--accent-soft-text:#bfdbfe;` +
 `--success:#22c55e;--success-soft:#14532d;--warning:#f59e0b;--warning-soft:#451a03;` +
@@ -435,12 +441,13 @@ const BOARD_CSS =
 `background:var(--input-bg);border:1px solid var(--border-strong);border-radius:8px;padding:8px 10px}` +
 `input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent);` +
 `box-shadow:0 0 0 3px var(--accent-soft)}` +
-`.topbar{display:flex;align-items:center;gap:clamp(6px,1.5vw,12px);height:54px;` +
+`.topbar{display:flex;align-items:center;gap:8px;height:56px;` +
 `padding:0 clamp(10px,2vw,16px);background:var(--topbar-bg);border-bottom:1px solid var(--border);` +
-`position:fixed;top:0;left:0;right:0;z-index:50}` +
-`body.has-topbar{padding-top:54px}.logo{display:flex;align-items:center;gap:10px;user-select:none;min-width:0}` +
-`.logo-mark{width:30px;height:30px;flex-shrink:0;display:flex;align-items:center;justify-content:center;` +
-`border-radius:8px;background:linear-gradient(135deg,var(--accent),#7c3aed);color:#fff;font-weight:700;font-size:18px}` +
+`position:fixed;top:0;left:0;right:0;z-index:70}` +
+`.icon-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:38px;min-width:38px;padding:0 11px;border:1px solid var(--border-strong);border-radius:12px;background:var(--surface);color:var(--text);font-size:15px;cursor:pointer;flex-shrink:0;white-space:nowrap}.icon-btn:hover{background:var(--surface-hover);text-decoration:none}.icon-btn svg{width:19px;height:19px;fill:currentColor}` +
+`body.has-topbar{padding-top:56px}.logo{display:flex;align-items:center;gap:10px;user-select:none;min-width:0}` +
+`.logo-mark{width:34px;height:34px;flex-shrink:0;display:flex;align-items:center;justify-content:center;` +
+`border-radius:10px;background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;font-weight:700;font-size:19px}` +
 `.logo-text{font-size:clamp(15px,2.5vw,19px);font-weight:700;letter-spacing:.5px;white-space:nowrap;` +
 `overflow:hidden;text-overflow:ellipsis}` +
 `.logo-sub{font-size:11px;color:var(--text-muted);border:1px solid var(--border);border-radius:999px;` +
@@ -511,7 +518,7 @@ const BOARD_CSS =
 `.card-body{padding:0 12px 14px}.card-title{padding:12px 12px 8px}table.data th,table.data td{padding:8px}` +
 `.stat{min-width:calc(33% - 6px);flex:1}}` +
 `.wx{background:#ededed;border-radius:10px;padding:14px 12px;max-height:560px;overflow:auto}` +
-`@media(prefers-color-scheme:dark){.wx{background:#191919}}` +
+`@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .wx{background:#191919}}:root[data-theme=dark] .wx{background:#191919}` +
 `.chat-bar{position:sticky;bottom:0;background:var(--surface);border-top:1px solid var(--border);padding:8px 0 4px}.chip-row{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}.chip{border:1px solid var(--border);background:var(--surface-muted);color:var(--text);border-radius:999px;padding:4px 12px;cursor:pointer}.chip.on{background:#07c160;color:#fff;border-color:#07c160}.chat-input-row{display:flex;gap:8px}.chat-input-row input{flex:1}` +
 `.wx-time{text-align:center;color:#888;font-size:11.5px;margin:10px 0}` +
 `.wx-sys{text-align:center;color:#888;font-size:12px;margin:8px 0}` +
@@ -525,39 +532,35 @@ const BOARD_CSS =
 `.wx-row.me .wx-name{text-align:right}` +
 `.wx-bubble{background:#fff;color:#111;border-radius:6px;padding:8px 11px;` +
 `white-space:pre-wrap;overflow-wrap:anywhere;box-shadow:0 1px 2px rgba(0,0,0,.06)}` +
-`@media(prefers-color-scheme:dark){.wx-bubble{background:#2c2c2c;color:#eee}}` +
+`@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .wx-bubble{background:#2c2c2c;color:#eee}}:root[data-theme=dark] .wx-bubble{background:#2c2c2c;color:#eee}` +
 `.wx-row.me .wx-bubble{background:#95ec69;color:#111}` +
 `.cmd-card{margin-top:6px;background:var(--surface);border:1px solid var(--border);` +
 `border-radius:8px;padding:8px 10px;font-size:12.5px;color:var(--text)}` +
-`.sidebar{position:fixed;left:0;top:0;bottom:0;width:208px;z-index:60;` +
+`.sidebar{position:fixed;left:0;top:56px;bottom:0;width:208px;z-index:60;` +
 `background:var(--topbar-bg);border-right:1px solid var(--border);` +
-`padding:6px 10px 14px;display:flex;flex-direction:column;gap:4px}` +
-`.sidebar a{display:flex;justify-content:space-between;align-items:center;` +
-`padding:9px 12px;border-radius:8px;color:var(--text);font-size:14px}` +
+`padding:14px 10px;display:flex;flex-direction:column;gap:4px;overflow-y:auto}` +
+`.sidebar a{display:flex;align-items:center;gap:10px;` +
+`padding:11px 12px;border-radius:12px;color:var(--text-muted);font-size:15px}` +
+`.sidebar a .nav-ico{width:22px;text-align:center;flex-shrink:0;font-size:16px}` +
 `.sidebar a:hover{background:var(--surface-hover);text-decoration:none}` +
-`.sidebar a .cnt{color:var(--text-muted);font-size:12px}` +
+`.sidebar a .cnt{color:var(--text-muted);font-size:12px;margin-left:auto}` +
 `.sidebar .spacer{flex:1}` +
-`@media(min-width:861px){body.has-topbar{padding-left:208px}.topbar{left:208px}}` +
-`.sidebar .logo{padding:2px 8px 10px;border-bottom:1px solid var(--border);margin-bottom:10px;flex-wrap:wrap}` +
+`@media(min-width:861px){body.has-topbar{padding-left:208px}body.has-topbar.menu-hidden{padding-left:56px}body.menu-hidden .sidebar{width:56px;padding:14px 7px}body.menu-hidden .sidebar a{justify-content:center;padding:11px 0}body.menu-hidden .sidebar a .nav-label,body.menu-hidden .sidebar a .cnt,body.menu-hidden .sidebar .deploy-btn,body.menu-hidden .sidebar .side-export{display:none}}` +
+`.sidebar .deploy-btn{justify-content:center}.sidebar .side-export{justify-content:center}` +
 `a.stat{color:var(--text);cursor:pointer}a.stat:hover{border-color:var(--accent);text-decoration:none}` +
 `a.stat.on{border:2px solid var(--accent);background:var(--accent-soft);color:var(--accent-soft-text)}` +
-`@media(max-width:860px){.sidebar{width:148px;padding:6px 6px 10px}` +
-`body.has-topbar{padding-left:148px}.topbar{left:148px}` +
-`.sidebar .logo-text{font-size:14px}.sidebar a{padding:8px 6px;font-size:13px}` +
-`.logo-sub{display:none}}` +
+`.menu-mask{display:none;position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:75}` +
+`@media(max-width:860px){.sidebar{top:0;width:min(62vw,260px);padding:18px 12px;z-index:80;box-shadow:8px 0 24px rgba(15,23,42,.18)}` +
+`body.has-topbar{padding-left:48px}` +
+`body:not(.menu-hidden) .menu-mask{display:block}` +
+`.logo-sub{display:none}.topbar .logo-text{font-size:16px}.topbar{gap:6px;padding:0 8px}.icon-btn{min-width:36px;height:36px;padding:0 8px}}` +
 `.page{display:none}.page.on{display:block}` +
-`.sidebar a.on{background:var(--accent-soft);color:var(--accent-soft-text);font-weight:600}` +
-`.sidebar{transition:width .18s ease}.menu-toggle{display:flex;align-items:center;gap:6px;` +
-`padding:7px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface);` +
-`color:var(--text-muted);font-size:13px;cursor:pointer}.menu-toggle:hover{color:var(--text)}` +
-`@media(min-width:861px){.menu-toggle{display:none}}` +
-`@media(max-width:860px){body.menu-hidden .sidebar{width:48px;padding:6px 4px 14px;align-items:center}` +
-`body.menu-hidden .sidebar a,body.menu-hidden .logo-text,` +
-`body.menu-hidden .logo-sub,body.menu-hidden .menu-toggle .mt-label{display:none}` +
-`body.menu-hidden .sidebar .logo{justify-content:center;padding:2px 0 10px;gap:4px}` +
-`body.menu-hidden .logo-version{font-size:9px}` +
-`body.menu-hidden .menu-toggle{padding:7px 8px;margin-top:4px}` +
-`body.has-topbar.menu-hidden{padding-left:48px}body.menu-hidden .topbar{left:48px}}` +
+`.sidebar a.on{background:var(--accent-soft);color:var(--accent);font-weight:600}` +
+`.sidebar{transition:width .18s ease,transform .18s ease}` +
+`@media(max-width:860px){body.menu-hidden .sidebar{width:48px;padding:66px 4px 14px;align-items:center;box-shadow:none;z-index:60}` +
+`body.menu-hidden .sidebar a{justify-content:center;padding:10px 0}` +
+`body.menu-hidden .sidebar a .nav-label,body.menu-hidden .sidebar a .cnt,` +
+`body.menu-hidden .sidebar .deploy-btn,body.menu-hidden .sidebar .side-export{display:none}}` +
 `.result-item{border-bottom:1px solid var(--border);padding:8px 0}` +
 `.artifacts{margin:6px 0;padding-left:20px}` +
 `.menu{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px}` +
@@ -579,7 +582,8 @@ const BOARD_CSS =
 `.login-error{background:rgba(127,29,29,.55);border:1px solid rgba(252,165,165,.5);color:#fecaca;` +
 `border-radius:.375rem;padding:9px 12px;font-size:13px;margin:1.2rem 0 0}` +
 `.login-note{color:#e5e7eb;font-size:12.5px;line-height:1.7;margin:1.4rem 0 0;overflow-wrap:anywhere}` +
-`@media(max-width:480px){.login-card{padding:1.5rem}.login-title{font-size:1.35rem}}`;
+`@media(max-width:480px){.login-card{padding:1.5rem}.login-title{font-size:1.35rem}}` +
+`.topbar{height:54px;gap:clamp(6px,1.5vw,12px);padding:0 clamp(10px,2vw,16px);z-index:50}body.has-topbar{padding-top:54px}.logo-mark{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,var(--accent),#7c3aed);font-size:18px}.logo-text{font-size:clamp(16px,2.5vw,19px);letter-spacing:.5px}.logo-version{font-size:clamp(10px,1.5vw,11px)}.icon-btn{width:34px;height:34px;min-width:34px;padding:0;border:1px solid var(--border);border-radius:12px;color:var(--text-muted);font-size:14px}.icon-btn:hover{color:var(--text)}.icon-btn svg{width:17px;height:17px}#lang-toggle,#theme-toggle{width:auto;padding:0 10px}.topbar form .icon-btn{width:auto;padding:0 14px;color:var(--text)}#menu-toggle{display:none}.sidebar{top:54px;width:210px;padding:14px 10px;background:var(--topbar-bg)}.sidebar a{padding:9px 12px;margin-bottom:4px;border-radius:12px;min-height:42px;font-size:14px;gap:10px}.sidebar a .nav-ico{width:17px;font-size:15px}.sidebar a.on{background:var(--accent-soft);color:var(--accent-soft-text)}.card{border-radius:18px}.card-title{padding-top:17px}.btn{border-radius:12px;min-height:38px}@media(min-width:901px){body.has-topbar{padding-left:210px}}@media(max-width:1200px) and (min-width:901px){.sidebar{width:190px}body.has-topbar{padding-left:190px}}@media(max-width:900px){.topbar{gap:8px;padding:0 10px}.topbar .logo-text{font-size:17px}#menu-toggle{display:inline-flex}body.has-topbar{padding-left:0}.sidebar{top:0;width:240px;max-width:80vw;height:100dvh;z-index:150;transform:translateX(-105%);transition:transform .25s ease;box-shadow:4px 0 16px rgba(0,0,0,.25);padding:14px 10px}body.menu-open .sidebar{transform:translateX(0)}.menu-mask{z-index:140;background:rgba(0,0,0,.45)}body.menu-open .menu-mask{display:block}body:not(.menu-open) .menu-mask{display:none}.card{border-radius:16px}.card-body{padding-left:14px;padding-right:14px}}@media(max-width:640px){.topbar{height:52px}body.has-topbar{padding-top:52px}}.side-lang{display:none}@media(max-width:640px){#lang-toggle{display:none}.side-lang{display:inline-flex;justify-content:center}.topbar{gap:5px;padding:0 8px}.icon-btn{width:32px;height:32px;min-width:32px}#theme-toggle{width:32px;padding:0}.topbar form .icon-btn{padding:0 10px}.logo{gap:6px}.topbar .logo-text{font-size:15px}.logo-version{font-size:10px}}`;
 const statusBadge = (st) => st === "done" ? "badge-green"
   : ["failed", "canceled"].includes(st) ? "badge-red"
   : ["input_required", "pending"].includes(st) ? "badge-amber"
@@ -6327,23 +6331,31 @@ export class CoordinatorHub {
       return new Response(`<!doctype html><meta charset=utf-8>` +
         `<meta name=viewport content="width=device-width,initial-scale=1">` +
         `<title>Muse Task Coordinator</title><style>${BOARD_CSS}</style>` +
-        `<body class=has-topbar><header class=topbar>` + DEPLOY_BTN +
+        `<script>try{var t=localStorage.getItem("hub-theme");if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>` +
+        `<body class=has-topbar><header class=topbar>` +
+        `<button id=menu-toggle class=icon-btn onclick="toggleMenu()" aria-expanded=true title="菜单 / Menu">☰</button>` +
+        `<div class=logo><span class=logo-mark>M</span>` +
+        `<span class=logo-text data-zh="Muse 中枢" data-en="Muse Hub">Muse 中枢</span>` +
+        `<span class=logo-version>v${VERSION}</span></div>` +
         `<div class=topbar-spacer></div>` +
-        `<button id=lang-toggle class="btn btn-sm" onclick="toggleLang()" title="切换语言 / Switch language">English</button>` +
-        `<button class="btn btn-sm" onclick="exportMarkdown()">导出汇总报告</button>` +
-        `<form method=post action=/logout><button class="btn btn-sm">退出登录</button></form></header>` +
-        `<aside class=sidebar><div class=logo>` +
-        `<span class=logo-mark>M</span><span class=logo-text>Muse 中枢看板</span>` +
-        `<span class=logo-sub>多 Muse 协作</span><span class=logo-version>v${VERSION}</span></div>` +
-        `<button id=menu-toggle class=menu-toggle onclick="toggleMenu()" aria-expanded=true title="隐藏/显示菜单"><span id=menu-toggle-icon>☰</span><span class=mt-label data-zh="隐藏菜单" data-en="Hide menu">隐藏菜单</span></button>` +
-        `<a href="#tasks" data-page=tasks><span data-zh="任务" data-en="Tasks">任务</span><span class=cnt>${page.total}</span></a>` +
-        `<a href="#results" data-page=results><span data-zh="结果/产物" data-en="Results">结果/产物</span><span class=cnt>${terminal.length}</span></a>` +
-        `<a href="#chat" data-page=chat><span data-zh="群聊" data-en="Group chat">群聊</span><span class=cnt>${inbox?.count ?? 0}</span></a>` +
-        `<a href="#dispatch" data-page=dispatch><span data-zh="派活" data-en="Dispatch">派活</span></a>` +
-        `<a href="#events" data-page=events><span data-zh="事件 Trace" data-en="Event trace">事件 Trace</span></a>` +
-        `<a href="#concurrency" data-page=concurrency><span data-zh="并发设置" data-en="Concurrency">并发设置</span><span class=cnt>${workerNames.length}</span></a>` +
-        `<a href="#tally" data-page=tally><span data-zh="压测" data-en="Stress tally">压测</span></a>` +
-        `<div class=spacer></div></aside>` +
+        `<button id=lang-toggle class=icon-btn onclick="toggleLang()" title="切换语言 / Switch language">English</button>` +
+        `<button id=theme-toggle class=icon-btn onclick="toggleTheme()" title="深色模式 / Dark mode">🌙</button>` +
+        `<a class=icon-btn href="https://github.com/jimu2000/muse-task-coordinator" target=_blank rel=noopener title="GitHub"><svg viewBox="0 0 16 16" aria-hidden=true><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg></a>` +
+        `<a class=icon-btn href="#concurrency" title="设置 / Settings">⚙️</a>` +
+        `<form method=post action=/logout><button class=icon-btn><span data-zh="退出" data-en="Log out">退出</span></button></form></header>` +
+        `<div class=menu-mask onclick="closeMenu()"></div>` +
+        `<aside class=sidebar>` +
+        `<a href="#tasks" data-page=tasks><span class=nav-ico>📋</span><span class=nav-label data-zh="任务" data-en="Tasks">任务</span><span class=cnt>${page.total}</span></a>` +
+        `<a href="#results" data-page=results><span class=nav-ico>📦</span><span class=nav-label data-zh="结果/产物" data-en="Results">结果/产物</span><span class=cnt>${terminal.length}</span></a>` +
+        `<a href="#chat" data-page=chat><span class=nav-ico>💬</span><span class=nav-label data-zh="群聊" data-en="Group chat">群聊</span><span class=cnt>${inbox?.count ?? 0}</span></a>` +
+        `<a href="#dispatch" data-page=dispatch><span class=nav-ico>🚀</span><span class=nav-label data-zh="派活" data-en="Dispatch">派活</span></a>` +
+        `<a href="#events" data-page=events><span class=nav-ico>🧾</span><span class=nav-label data-zh="事件 Trace" data-en="Event trace">事件 Trace</span></a>` +
+        `<a href="#concurrency" data-page=concurrency><span class=nav-ico>⚙️</span><span class=nav-label data-zh="并发设置" data-en="Concurrency">并发设置</span><span class=cnt>${workerNames.length}</span></a>` +
+        `<a href="#tally" data-page=tally><span class=nav-ico>📊</span><span class=nav-label data-zh="压测" data-en="Stress tally">压测</span></a>` +
+        `<div class=spacer></div>` +
+        `<button id=lang-toggle-side class="btn side-lang" onclick="toggleLang()">English</button>` +
+        `<button class="btn side-export" onclick="exportMarkdown()"><span data-zh="导出汇总报告" data-en="Export report">导出汇总报告</span></button>` +
+        DEPLOY_BTN + `</aside>` +
         `<main class=wrap>` +
         `<div class=stats>${statChips}</div>` +
         `<section class="card page" id=tasks><h1 class=card-title><span data-zh="任务看板" data-en="Tasks">任务看板</span></h1><div class=card-body>${pageNote}` +
@@ -6370,17 +6382,21 @@ export class CoordinatorHub {
         `a.href=URL.createObjectURL(new Blob([md],{type:"text/markdown;charset=utf-8"}));` +
         `a.download="muse-summary-report.md";a.click();}` +
         `function applyLang(l){document.querySelectorAll("[data-zh]").forEach(e=>{e.textContent=l==="en"?e.dataset.en:e.dataset.zh;});` +
-        `const lt=document.getElementById("lang-toggle");if(lt)lt.textContent=l==="en"?"中文":"English";try{localStorage.setItem("hub-lang",l);}catch(e){}}` +
+        `document.querySelectorAll("#lang-toggle,#lang-toggle-side").forEach(b=>b.textContent=l==="en"?"中文":"English");try{localStorage.setItem("hub-lang",l);}catch(e){}}` +
         `function toggleLang(){let cur="zh";try{cur=localStorage.getItem("hub-lang")||"zh";}catch(e){}applyLang(cur==="en"?"zh":"en");}` +
         `try{applyLang(localStorage.getItem("hub-lang")||"zh");}catch(e){}` +
-        `function syncMenu(){const h=document.body.classList.contains("menu-hidden");` +
-        `const b=document.getElementById("menu-toggle");if(!b)return;b.setAttribute("aria-expanded",h?"false":"true");` +
-        `document.getElementById("menu-toggle-icon").textContent="☰";` +
-        `const lb=b.querySelector(".mt-label");lb.dataset.zh=h?"显示菜单":"隐藏菜单";lb.dataset.en=h?"Show menu":"Hide menu";` +
-        `let cur="zh";try{cur=localStorage.getItem("hub-lang")||"zh";}catch(e){}lb.textContent=cur==="en"?lb.dataset.en:lb.dataset.zh;}` +
-        `function toggleMenu(){const h=document.body.classList.toggle("menu-hidden");` +
-        `try{localStorage.setItem("hub-menu",h?"hidden":"shown");}catch(e){}syncMenu();}` +
-        `try{if(localStorage.getItem("hub-menu")==="hidden")document.body.classList.add("menu-hidden");}catch(e){}syncMenu();` +
+        `function syncMenu(){const h=document.body.classList.contains("menu-open");` +
+        `const b=document.getElementById("menu-toggle");if(b)b.setAttribute("aria-expanded",h?"true":"false");}` +
+        `function toggleMenu(){document.body.classList.toggle("menu-open");syncMenu();}` +
+        `function closeMenu(){document.body.classList.remove("menu-open");syncMenu();}` +
+        `syncMenu();` +
+        `function syncTheme(){const d=document.documentElement.dataset.theme;` +
+        `const dark=d?d==="dark":matchMedia("(prefers-color-scheme: dark)").matches;` +
+        `const b=document.getElementById("theme-toggle");if(b)b.textContent=dark?"☀️":"🌙";}` +
+        `function toggleTheme(){const d=document.documentElement.dataset.theme;` +
+        `const dark=d?d==="dark":matchMedia("(prefers-color-scheme: dark)").matches;` +
+        `const next=dark?"light":"dark";document.documentElement.dataset.theme=next;` +
+        `try{localStorage.setItem("hub-theme",next);}catch(e){}syncTheme();}syncTheme();` +
         `function showPage(){let id=(location.hash||"#tasks").slice(1);` +
         `const map={dispatch:"page-dispatch"};let el=document.getElementById(map[id]||id);` +
         `if(!el||!el.classList.contains("page")){id="tasks";el=document.getElementById("tasks");}` +
@@ -6394,8 +6410,7 @@ export class CoordinatorHub {
         `if(!was)a.classList.add("on");setTimeout(()=>{` +
         `document.querySelectorAll("#tasks [data-status],#results [data-status]").forEach(e=>{e.style.display=(!was&&e.dataset.status!==st)?"none":"";});` +
         `},50);}));` +
-        `document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.addEventListener("click",()=>{if(innerWidth>860)return;` +
-        `document.body.classList.add("menu-hidden");try{localStorage.setItem("hub-menu","hidden");}catch(e){}syncMenu();}));` +
+        `document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.addEventListener("click",()=>{if(innerWidth>900)return;closeMenu();}));` +
         `addEventListener("hashchange",showPage);showPage();</script></body>`,
         { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
           "content-security-policy": "default-src 'none'; img-src https://deploy.workers.cloudflare.com; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });

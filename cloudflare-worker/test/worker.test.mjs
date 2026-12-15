@@ -7976,8 +7976,8 @@ test("v0.7.23 board: no auto-refresh, sidebar logo, stat filter, dispatch upload
   const html = await r.text();
   assert.ok(!html.includes("http-equiv=refresh"));
   assert.ok(!html.includes("location.reload"));
-  assert.ok(html.lastIndexOf("logo-mark") > html.indexOf("<aside class=sidebar>"));
-  assert.ok(html.lastIndexOf("logo-mark") < html.indexOf('data-page=tasks'));
+  assert.ok(html.indexOf("class=logo-mark") < html.indexOf("<aside class=sidebar>")); // logo in M_Bot topbar
+  assert.ok(html.indexOf("id=menu-toggle") < html.indexOf("class=logo-mark"));
   assert.ok(html.includes('data-filter=pending'));
   assert.ok(html.includes('id=task-file'));
   assert.ok(html.includes("/api/files?name="));

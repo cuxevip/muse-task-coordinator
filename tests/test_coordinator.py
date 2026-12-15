@@ -88,7 +88,22 @@ class TestCollaboration(unittest.TestCase):
         self.assertEqual(code, 200); tid = env["task"]["id"]
         code, _ = post("/api/message", {"type": "result", "task_id": tid, "worker": "muse-2", "ok": True, "result": "ok", "claim_id": env["task"]["claim_id"]})
         self.assertEqual(q.get(tid).status, TaskStatus.DONE)
-        with urllib.request.urlopen(base + "/") as r: self.assertIn("任务看板", r.read().decode())
+        with urllib.request.urlopen(base + "/") as r:
+            board = r.read().decode()
+        self.assertIn("任务看板", board)
+        # M_Bot shell (v0.7.39): topbar hamburger/logo/version,
+        # drawer sidebar + mask, dark toggle, github/settings/logout
+        for needle in ("id=menu-toggle", "logo-mark", "logo-version",
+                       "class=sidebar", "menu-mask", "id=theme-toggle",
+                       "hub-theme", "action=/logout",
+                       "github.com/jimu2000/muse-task-coordinator"):
+            self.assertIn(needle, board)
+        self.assertLess(board.index("id=menu-toggle"),
+                        board.index("class=logo-mark"))
+        req = urllib.request.Request(base + "/logout", data=b"",
+                                     method="POST")
+        with urllib.request.urlopen(req) as r:
+            self.assertIn("已退出登录", r.read().decode())
         srv.shutdown()
 
 

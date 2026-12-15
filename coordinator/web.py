@@ -247,6 +247,106 @@ def _notify_event(notifier, event, task, body_text=""):
     except Exception:
         return False
 
+# Board shell mirrors the Worker board / M_Bot panel: white topbar
+# (hamburger, gradient logo, name, version, pill icon buttons) and
+# a left sidebar that becomes an overlay drawer with mask on phones.
+BOARD_CSS = (
+    ":root{--bg:#f3f5fa;--surface:#fff;--surface-hover:#f1f5f9;"
+    "--surface-muted:#f8fafc;--border:#e2e8f0;--border-strong:#cbd5e1;"
+    "--text:#1e293b;--text-muted:#64748b;--accent:#2563eb;"
+    "--accent-soft:#dbeafe;--topbar-bg:#fff;--input-bg:#fff;"
+    "--shadow:0 1px 3px rgba(15,23,42,.08);color-scheme:light}"
+    ":root[data-theme=dark]{--bg:#0f172a;--surface:#1e293b;"
+    "--surface-hover:#26334a;--surface-muted:#182234;--border:#334155;"
+    "--border-strong:#475569;--text:#e2e8f0;--text-muted:#94a3b8;"
+    "--accent:#3b82f6;--accent-soft:#1e3a8a;--topbar-bg:#1e293b;"
+    "--input-bg:#0f172a;color-scheme:dark}"
+    "@media(prefers-color-scheme:dark){"
+    ":root:not([data-theme=light]){--bg:#0f172a;--surface:#1e293b;"
+    "--surface-hover:#26334a;--surface-muted:#182234;--border:#334155;"
+    "--border-strong:#475569;--text:#e2e8f0;--text-muted:#94a3b8;"
+    "--accent:#3b82f6;--accent-soft:#1e3a8a;--topbar-bg:#1e293b;"
+    "--input-bg:#0f172a;color-scheme:dark}}"
+    "*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"
+    "BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',"
+    "sans-serif;font-size:14px;line-height:1.55;background:var(--bg);"
+    "color:var(--text)}a{color:var(--accent);text-decoration:none}"
+    "button{font:inherit;cursor:pointer}"
+    ".topbar{display:flex;align-items:center;gap:8px;height:56px;"
+    "padding:0 16px;background:var(--topbar-bg);"
+    "border-bottom:1px solid var(--border);position:fixed;top:0;left:0;"
+    "right:0;z-index:70}"
+    ".icon-btn{display:inline-flex;align-items:center;justify-content:center;"
+    "height:38px;min-width:38px;padding:0 11px;"
+    "border:1px solid var(--border-strong);border-radius:12px;"
+    "background:var(--surface);color:var(--text);font-size:15px;"
+    "flex-shrink:0;white-space:nowrap}"
+    ".icon-btn:hover{background:var(--surface-hover);text-decoration:none}"
+    ".icon-btn svg{width:19px;height:19px;fill:currentColor}"
+    "body.has-topbar{padding-top:56px}"
+    ".logo{display:flex;align-items:center;gap:10px;min-width:0}"
+    ".logo-mark{width:34px;height:34px;flex-shrink:0;display:flex;"
+    "align-items:center;justify-content:center;border-radius:10px;"
+    "background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;"
+    "font-weight:700;font-size:19px}"
+    ".logo-text{font-size:17px;font-weight:700;white-space:nowrap}"
+    ".logo-version{font-size:11px;color:var(--text-muted);white-space:nowrap}"
+    ".topbar-spacer{flex:1}"
+    ".sidebar{position:fixed;left:0;top:56px;bottom:0;width:208px;"
+    "z-index:60;background:var(--topbar-bg);"
+    "border-right:1px solid var(--border);padding:14px 10px;display:flex;"
+    "flex-direction:column;gap:4px;overflow-y:auto;"
+    "transition:width .18s ease}"
+    ".sidebar a{display:flex;align-items:center;gap:10px;padding:11px 12px;"
+    "border-radius:12px;color:var(--text-muted);font-size:15px}"
+    ".sidebar a:hover{background:var(--surface-hover);text-decoration:none}"
+    ".sidebar a.on{background:var(--accent-soft);color:var(--accent);"
+    "font-weight:600}"
+    ".sidebar a .nav-ico{width:22px;text-align:center;flex-shrink:0}"
+    ".sidebar .spacer{flex:1}"
+    ".btn{display:inline-flex;align-items:center;justify-content:center;"
+    "gap:6px;padding:7px 16px;border-radius:8px;"
+    "border:1px solid var(--border);background:var(--surface);"
+    "color:var(--text);white-space:nowrap}"
+    ".menu-mask{display:none;position:fixed;inset:0;"
+    "background:rgba(15,23,42,.45);z-index:75}"
+    "@media(min-width:861px){body.has-topbar{padding-left:208px}"
+    "body.has-topbar.menu-hidden{padding-left:56px}"
+    "body.menu-hidden .sidebar{width:56px;padding:14px 7px}"
+    "body.menu-hidden .sidebar a{justify-content:center;padding:11px 0}"
+    "body.menu-hidden .sidebar a .nav-label,"
+    "body.menu-hidden .sidebar .side-export{display:none}}"
+    "@media(max-width:860px){.sidebar{top:0;width:min(62vw,260px);"
+    "padding:18px 12px;z-index:80;"
+    "box-shadow:8px 0 24px rgba(15,23,42,.18)}"
+    "body.has-topbar{padding-left:48px}"
+    "body:not(.menu-hidden) .menu-mask{display:block}"
+    ".topbar{gap:6px;padding:0 8px}.topbar .logo-text{font-size:16px}"
+    ".icon-btn{min-width:36px;height:36px;padding:0 8px}"
+    "body.menu-hidden .sidebar{width:48px;padding:66px 4px 14px;"
+    "align-items:center;box-shadow:none;z-index:60}"
+    "body.menu-hidden .sidebar a{justify-content:center;padding:10px 0}"
+    "body.menu-hidden .sidebar a .nav-label,"
+    "body.menu-hidden .sidebar .side-export{display:none}}"
+    ".wrap{max-width:1200px;margin:0 auto;padding:16px 16px 40px}"
+    ".card{background:var(--surface);border:1px solid var(--border);"
+    "border-radius:12px;box-shadow:var(--shadow);margin-bottom:16px}"
+    ".card-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;"
+    "font-size:15px;font-weight:600;padding:14px 18px 10px;"
+    "border-bottom:1px solid var(--border);margin:0 0 14px}"
+    ".card-body{padding:0 18px 18px}.muted{color:var(--text-muted)}"
+    ".table-wrap{overflow-x:auto}"
+    "table.data{width:100%;border-collapse:collapse;font-size:13.5px}"
+    "table.data th,table.data td{padding:10px 12px;text-align:left;"
+    "border-bottom:1px solid var(--border);vertical-align:top}"
+    "table.data th{color:var(--text-muted);font-weight:600}"
+    "pre{background:var(--surface-muted);border:1px solid var(--border);"
+    "border-radius:8px;padding:12px;overflow:auto;font-size:12.5px;"
+    "white-space:pre-wrap;overflow-wrap:anywhere}"
+    ".topbar{height:54px;gap:clamp(6px,1.5vw,12px);padding:0 clamp(10px,2vw,16px);z-index:50}body.has-topbar{padding-top:54px}.logo-mark{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,var(--accent),#7c3aed);font-size:18px}.logo-text{font-size:clamp(16px,2.5vw,19px);letter-spacing:.5px}.logo-version{font-size:clamp(10px,1.5vw,11px)}.icon-btn{width:34px;height:34px;min-width:34px;padding:0;border:1px solid var(--border);border-radius:12px;color:var(--text-muted);font-size:14px}.icon-btn:hover{color:var(--text)}.icon-btn svg{width:17px;height:17px}#lang-toggle,#theme-toggle{width:auto;padding:0 10px}.topbar form .icon-btn{width:auto;padding:0 14px;color:var(--text)}#menu-toggle{display:none}.sidebar{top:54px;width:210px;padding:14px 10px;background:var(--topbar-bg)}.sidebar a{padding:9px 12px;margin-bottom:4px;border-radius:12px;min-height:42px;font-size:14px;gap:10px}.sidebar a .nav-ico{width:17px;font-size:15px}.sidebar a.on{background:var(--accent-soft);color:var(--accent-soft-text)}.card{border-radius:18px}.card-title{padding-top:17px}.btn{border-radius:12px;min-height:38px}@media(min-width:901px){body.has-topbar{padding-left:210px}}@media(max-width:1200px) and (min-width:901px){.sidebar{width:190px}body.has-topbar{padding-left:190px}}@media(max-width:900px){.topbar{gap:8px;padding:0 10px}.topbar .logo-text{font-size:17px}#menu-toggle{display:inline-flex}body.has-topbar{padding-left:0}.sidebar{top:0;width:240px;max-width:80vw;height:100dvh;z-index:150;transform:translateX(-105%);transition:transform .25s ease;box-shadow:4px 0 16px rgba(0,0,0,.25);padding:14px 10px}body.menu-open .sidebar{transform:translateX(0)}.menu-mask{z-index:140;background:rgba(0,0,0,.45)}body.menu-open .menu-mask{display:block}body:not(.menu-open) .menu-mask{display:none}.card{border-radius:16px}.card-body{padding-left:14px;padding-right:14px}}@media(max-width:640px){.topbar{height:52px}body.has-topbar{padding-top:52px}}"
+    ".side-lang{display:none}@media(max-width:640px){#lang-toggle{display:none}.side-lang{display:inline-flex;justify-content:center}.topbar{gap:5px;padding:0 8px}.icon-btn{width:32px;height:32px;min-width:32px}#theme-toggle{width:32px;padding:0}.topbar form .icon-btn{padding:0 10px}.logo{gap:6px}.topbar .logo-text{font-size:15px}.logo-version{font-size:10px}}"
+)
+
 def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=300, allow_no_auth=False,
                  owner_token="", worker_tokens=None):
     # "Configured" vs "never configured" must stay distinct: an
@@ -655,27 +755,83 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                                for t in queue.all() if t.status.value not in ("done","failed","canceled"))
                 evs = "\n".join(f"#{e['seq']} {e['type']} task={e['task_id']} worker={e['worker']}"
                                 for e in queue.events(limit=30))
+                workers_line = html.escape(", ".join(
+                    w.get("display_name", w["name"])
+                    + ("●" if w["online"] else "○")
+                    + "[" + ",".join(w.get("capabilities") or []) + "]"
+                    for w in queue.workers()) or "无")
                 self._send(200, normalize_lone_surrogates(
-                    f"""<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5>
-<title>Muse Task Coordinator</title><h1>任务看板 {queue.counts()}</h1>
-<p>协作者: {html.escape(", ".join(w.get("display_name", w["name"])+("●" if w["online"] else "○")+"["+",".join(w.get("capabilities") or [])+"]" for w in queue.workers()) or "无")}
-<button onclick="exportMarkdown()">导出汇总报告</button></p>
+                    f"""<!doctype html><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Muse Task Coordinator</title><style>{BOARD_CSS}</style>
+<script>try{{var t=localStorage.getItem("hub-theme");if(t)document.documentElement.dataset.theme=t;}}catch(e){{}}</script>
+<body class=has-topbar><header class=topbar>
+<button id=menu-toggle class=icon-btn onclick="toggleMenu()" aria-expanded=true title="菜单 / Menu">☰</button>
+<div class=logo><span class=logo-mark>M</span><span class=logo-text data-zh="Muse 中枢" data-en="Muse Hub">Muse 中枢</span><span class=logo-version>v{__version__}</span></div>
+<div class=topbar-spacer></div>
+<button id=lang-toggle class=icon-btn onclick="toggleLang()" title="切换语言 / Switch language">English</button>
+<button id=theme-toggle class=icon-btn onclick="toggleTheme()" title="深色模式 / Dark mode">🌙</button>
+<a class=icon-btn href="https://github.com/jimu2000/muse-task-coordinator" target=_blank rel=noopener title="GitHub"><svg viewBox="0 0 16 16" aria-hidden=true><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg></a>
+<a class=icon-btn href="#summary" title="设置 / Settings">⚙️</a>
+<form method=post action=/logout><button class=icon-btn><span data-zh="退出" data-en="Log out">退出</span></button></form></header>
+<div class=menu-mask onclick="closeMenu()"></div>
+<aside class=sidebar>
+<a href="#tasks" data-page=tasks><span class=nav-ico>📋</span><span class=nav-label data-zh="任务" data-en="Tasks">任务</span></a>
+<a href="#events" data-page=events><span class=nav-ico>🧾</span><span class=nav-label data-zh="事件 Trace" data-en="Event trace">事件 Trace</span></a>
+<a href="#summary" data-page=summary><span class=nav-ico>⚙️</span><span class=nav-label data-zh="汇总/设置" data-en="Summary">汇总/设置</span></a>
+<div class=spacer></div>
+<button id=lang-toggle-side class="btn side-lang" onclick="toggleLang()">English</button>
+<button class="btn side-export" onclick="exportMarkdown()"><span data-zh="导出汇总报告" data-en="Export report">导出汇总报告</span></button>
+</aside>
+<main class=wrap>
+<section class=card id=tasks><h1 class=card-title><span data-zh="任务看板" data-en="Tasks">任务看板</span> {queue.counts()}</h1>
+<div class=card-body><p class=muted><span data-zh="协作者" data-en="Workers">协作者</span>: {workers_line}</p>
+<div class=table-wrap><table class=data><thead><tr><th>任务<th>状态<th>执行者<th>结果/产物</thead><tbody>{rows}</tbody></table></div></div></section>
+<section class=card id=events><h2 class=card-title><span data-zh="事件 Trace" data-en="Event trace">事件 Trace</span></h2>
+<div class=card-body><pre>{html.escape(evs)}</pre></div></section>
+<section class=card><h2 class=card-title><span data-zh="汇总报告" data-en="Summary">汇总报告</span></h2>
+<div class=card-body><pre id="summary">{html.escape(summarize(queue))}</pre></div></section>
+</main>
 <script>
 async function exportMarkdown() {{
-  // Export from the already-rendered summary: the bearer token is
-  // never stored in localStorage, where any XSS could steal it.
   let md = document.getElementById("summary").textContent;
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([md], {{type: "text/markdown;charset=utf-8"}}));
   a.download = "muse-summary-report.md"; a.click();
 }}
-</script><table border=1 cellspacing=0 cellpadding=6><tr><th>任务<th>状态<th>执行者<th>结果/产物{rows}</table>
-<h2>事件 Trace</h2><pre>{html.escape(evs)}</pre>
-<pre id="summary">{html.escape(summarize(queue))}</pre>"""),
+function applyLang(l){{document.querySelectorAll("[data-zh]").forEach(e=>{{e.textContent=l==="en"?e.dataset.en:e.dataset.zh;}});
+document.querySelectorAll("#lang-toggle,#lang-toggle-side").forEach(b=>b.textContent=l==="en"?"中文":"English");try{{localStorage.setItem("hub-lang",l);}}catch(e){{}}}}
+function toggleLang(){{let cur="zh";try{{cur=localStorage.getItem("hub-lang")||"zh";}}catch(e){{}}applyLang(cur==="en"?"zh":"en");}}
+try{{applyLang(localStorage.getItem("hub-lang")||"zh");}}catch(e){{}}
+function syncMenu(){{const h=document.body.classList.contains("menu-open");
+const b=document.getElementById("menu-toggle");if(b)b.setAttribute("aria-expanded",h?"true":"false");}}
+function toggleMenu(){{document.body.classList.toggle("menu-open");syncMenu();}}
+function closeMenu(){{document.body.classList.remove("menu-open");syncMenu();}}
+syncMenu();
+function syncTheme(){{const d=document.documentElement.dataset.theme;
+const dark=d?d==="dark":matchMedia("(prefers-color-scheme: dark)").matches;
+const b=document.getElementById("theme-toggle");if(b)b.textContent=dark?"☀️":"🌙";}}
+function toggleTheme(){{const d=document.documentElement.dataset.theme;
+const dark=d?d==="dark":matchMedia("(prefers-color-scheme: dark)").matches;
+const next=dark?"light":"dark";document.documentElement.dataset.theme=next;
+try{{localStorage.setItem("hub-theme",next);}}catch(e){{}}syncTheme();}}syncTheme();
+function markPage(){{let id=(location.hash||"#tasks").slice(1);
+document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.classList.toggle("on",a.dataset.page===id));}}
+document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.addEventListener("click",()=>{{if(innerWidth>900)return;closeMenu();}}));
+addEventListener("hashchange",markPage);markPage();
+</script></body>"""),
                     "text/html; charset=utf-8")
             else: self._send(404, "{}")
         def do_POST(self):
             path = urlparse(self.path).path
+            if path == "/logout":
+                # Python board has no session cookie (bearer/anon
+                # only); logout just lands on a signed-out page.
+                return self._send(200, normalize_lone_surrogates(
+                    "<!doctype html><meta charset=utf-8>"
+                    "<title>Muse Task Coordinator</title>"
+                    "<p>已退出登录。 <a href=\"/\">重新进入看板</a></p>"),
+                    "text/html; charset=utf-8")
             principal = self._principal()
             if principal is None:
                 if self._unauth_rate_limited():
