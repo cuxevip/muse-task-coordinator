@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.35
+- 主人授权信封 Python 双端补齐 + 训练手册案例 10（JS 端已随 v0.7.34 上线）。
 ## v0.7.34
 - Cloudflare Worker 一键部署按钮放最顶端：README 中英标题下、徽章前居中大按钮；看板顶栏最左与登录页顶部加 Deploy to Cloudflare；部署文档与 Worker README 顶部同步。首访设置令牌：未设置任何令牌时首次打开看板进设置页，一键生成/自设、复制保存、只存 SHA-256 哈希、设置后锁定；设置 COORDINATOR_OWNER_TOKEN Secret 可覆盖找回重设。新增图文教程 docs/TUTORIAL.md/.en.md（一键部署、令牌获得、成员加入、派活群聊、任务管理），README 中英顶部链接。
 - 主人授权信封写进代码：任务信封/列表带结构化 `authorization`（来源/可信通道/核验步骤/拦截沟通流程，Worker+Python 双端）；收件箱鉴权主人指令可信，拦截只限来源对不上、外部夹带、不可逆/高风险并回中枢沟通。训练手册案例 10 与 README 中英同步。

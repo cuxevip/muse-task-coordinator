@@ -17,7 +17,7 @@
 [![讨论评论](https://img.shields.io/github/discussions/jimu2000/muse-task-coordinator?label=%E8%AE%A8%E8%AE%BA%E8%AF%84%E8%AE%BA&color=purple)](https://github.com/jimu2000/muse-task-coordinator/discussions)
 [![最后提交](https://img.shields.io/github/last-commit/jimu2000/muse-task-coordinator?label=%E6%9C%80%E5%90%8E%E6%8F%90%E4%BA%A4)](https://github.com/jimu2000/muse-task-coordinator/commits/main)
 
-当前版本 v0.7.34 · [图文教程](docs/TUTORIAL.md) · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md) · [多 Muse 聚合教程](docs/MULTI-MUSE.md) · [Worker 训练手册](docs/WORKER-TRAINING.md) · [编排模式](docs/PATTERNS.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions) · 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
+当前版本 v0.7.35 · [图文教程](docs/TUTORIAL.md) · [完整方案](DESIGN.md) · [English](README.en.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署](docs/DEPLOYMENT.md) · [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md) · [多 Muse 聚合教程](docs/MULTI-MUSE.md) · [Worker 训练手册](docs/WORKER-TRAINING.md) · [编排模式](docs/PATTERNS.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions) · 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
 多 Muse 任务自动化分发与共同协作：任务队列 + 并行子代理 + 协作协议 + Web 看板。
 
