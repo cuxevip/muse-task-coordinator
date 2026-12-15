@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.37
+- Emergency fix for the live Worker 500 (Cloudflare 1101): the Workers Free Durable Objects budget of 5M rows read/day (whole account) was exhausted -- every request listed all event records and every inbox poll listed all chat records, so five workers polling each minute burned the day's quota by mid-afternoon, after which every storage read hard-fails. Events/chat/threads/notification records are now cached in the DO instance (single writer; cold load reads only the event tail; writes update the cache; event seqs come from an instance counter so concurrent copies never collide), so warm summary/inbox polls no longer list whole prefixes and rows read drop to single digits per request. A genuinely exhausted quota now answers a structured 503 (`do_rows_quota_exceeded`, naming the 00:00 UTC reset / Workers Paid recovery) instead of a bare 1101; no data is lost. Rows-read budget and 503 regression tests added. Worker tests 174/174.
 ## v0.7.36
 - drain bounded oversize body before 413, fixing client BrokenPipe (full-function round 8).
 - Owner-authorization envelope Python parity + training case 10 (JS side shipped in v0.7.34).

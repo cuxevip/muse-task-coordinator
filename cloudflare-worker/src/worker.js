@@ -329,7 +329,7 @@ const floorConcurrency = (n) =>
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.36";
+const VERSION = "0.7.37";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -2018,6 +2018,22 @@ export class CoordinatorHub {
     // the inline empties. Keyed by object identity, so
     // concurrent requests never share hydration state.
     this._hydratedPayloads = new WeakSet();
+    // Rows-read budget (v0.7.37): the Workers Free plan allows
+    // 5M Durable Object rows read/day for the WHOLE account and
+    // hard-fails every storage read past it (1101, 2026-12-15:
+    // loadEvents() listed every event:<seq> record on every
+    // request and chatInboxData() listed every chat: record on
+    // every poll, so five workers polling each minute burned
+    // the day's quota by mid-afternoon). This DO instance is
+    // the only writer, so events/chat/threads/notification
+    // records are cached in memory after one cold load and
+    // updated on every write through this instance; eviction
+    // just means the next request cold-loads once more.
+    this._eventsCache = null;   // sorted event array (tail)
+    this._nextEventSeq = 0;     // 0 = not yet cold-loaded
+    this._chatCache = null;     // Map id -> message
+    this._threadCache = null;   // Map id -> thread
+    this._notifCache = null;    // {notified:Map, recovery:Set}
   }
   setTasksBaseline(tasks) {
     const bytes = storageTasksBytes(tasks);
@@ -2422,6 +2438,49 @@ export class CoordinatorHub {
     }
     return w;
   }
+  cacheNotifEntries(entries = {}, deletes = []) {
+    if (!this._notifCache) return;
+    for (const [k, v] of Object.entries(entries)) {
+      if (k.startsWith("notified:"))
+        this._notifCache.notified.set(k, v);
+      else if (k.startsWith("notification-recovery:"))
+        this._notifCache.recovery.add(k);
+    }
+    for (const k of deletes) {
+      this._notifCache.notified.delete(k);
+      this._notifCache.recovery.delete(k);
+    }
+  }
+  async loadNotifCache() {
+    if (this._notifCache) return this._notifCache;
+    const notified = await this.state.storage.list(
+      { prefix: "notified:" });
+    const recovery = await this.state.storage.list(
+      { prefix: "notification-recovery:" });
+    this._notifCache = { notified: new Map(notified),
+      recovery: new Set(recovery.keys()) };
+    return this._notifCache;
+  }
+  async loadChatCache() {
+    if (!this._chatCache) {
+      const listed = await this.state.storage.list({ prefix: "chat:" });
+      this._chatCache = new Map(
+        [...listed.values()].filter(m => m && m.id)
+          .map(m => [m.id, m]));
+    }
+    if (!this._threadCache) {
+      const listed = await this.state.storage.list(
+        { prefix: "thread:" });
+      this._threadCache = new Map(
+        [...listed.values()].filter(t => t && t.id)
+          .map(t => [t.id, t]));
+    }
+    return { chat: this._chatCache, threads: this._threadCache };
+  }
+  cacheChat(msg) { if (this._chatCache && msg?.id)
+    this._chatCache.set(msg.id, msg); }
+  cacheThread(thread) { if (this._threadCache && thread?.id)
+    this._threadCache.set(thread.id, thread); }
   // Events are individual records (event:<seq>), never one growing array
   // value: a single Durable Object value has a byte limit, and repeated
   // large ledger bodies would push an array value past it. The legacy
@@ -2429,6 +2488,7 @@ export class CoordinatorHub {
   // to per-event records by persist(), then deleted.
   eventKey(seq) { return "event:" + String(seq).padStart(12, "0"); }
   async loadEvents() {
+    if (this._eventsCache) return this._eventsCache.slice();
     const legacy = await this.state.storage.get("events");
     const bySeq = new Map();
     this._legacyEventSeqs = new Set();
@@ -2440,7 +2500,11 @@ export class CoordinatorHub {
         }
     this._persistedEventSeqs = new Set();
     if (typeof this.state.storage.list === "function") {
-      const listed = await this.state.storage.list({ prefix: "event:" });
+      // Tail only: keys are zero-padded seqs, so reverse+limit
+      // reads at most EVENT_LIMIT rows on a cold load instead
+      // of every event ever recorded.
+      const listed = await this.state.storage.list(
+        { prefix: "event:", reverse: true, limit: EVENT_LIMIT });
       for (const ev of listed.values())
         if (ev && Number.isFinite(ev.seq)) {
           bySeq.set(ev.seq, ev); this._persistedEventSeqs.add(ev.seq);
@@ -2448,7 +2512,10 @@ export class CoordinatorHub {
     }
     const events = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
     for (const ev of events) ev.detail = capEventDetail(ev.detail ?? {});
-    return events.slice(-EVENT_LIMIT);
+    this._eventsCache = events.slice(-EVENT_LIMIT);
+    this._nextEventSeq = (events.length
+      ? events[events.length - 1].seq : 0) + 1;
+    return this._eventsCache.slice();
   }
   // Commit new event records together with any other entries (tasks,
   // workers, a processed idempotency key) in ONE storage.put, so a ledger
@@ -2495,6 +2562,15 @@ export class CoordinatorHub {
   // a successful claim commits card and lease atomically.
   async persist(events, entries = {}, deletes = [], verify = null,
                 capacityMode = "budget") {
+    // Merge the caller's copy with the instance cache: a
+    // concurrent request may have committed newer events after
+    // this caller loaded its copy, and its commit must not
+    // roll the cache (or the stored tail) back.
+    if (this._eventsCache) {
+      const bySeq = new Map(this._eventsCache.map(ev => [ev.seq, ev]));
+      for (const ev of events) bySeq.set(ev.seq, ev);
+      events = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    }
     const kept = events.slice(-EVENT_LIMIT);
     const out = { ...entries };
     let tasksArray = null, tasksBytes = null, effectiveBytes = null;
@@ -2593,6 +2669,11 @@ export class CoordinatorHub {
     for (const ev of kept)
       if (!this._legacyEventSeqs.has(ev.seq))
         this._persistedEventSeqs.add(ev.seq);
+    this._eventsCache = kept.slice();
+    if (kept.length)
+      this._nextEventSeq = Math.max(this._nextEventSeq,
+        kept[kept.length - 1].seq + 1);
+    this.cacheNotifEntries(entries, deletes);
     if (tasksArray)
       this._tasksBaselines.set(tasksArray,
         { bytes: tasksBytes, effective: effectiveBytes });
@@ -3936,7 +4017,9 @@ export class CoordinatorHub {
         }
       }
     }
-    const seq = (events.length ? events[events.length - 1].seq : 0) + 1;
+    const seq = this._nextEventSeq > 0
+      ? this._nextEventSeq++
+      : (events.length ? events[events.length - 1].seq : 0) + 1;
     events.push({ seq, ts: now(), type, task_id: taskId || "", worker: worker || "",
                   detail: capEventDetail(detail) });
     return events;
@@ -4239,10 +4322,12 @@ export class CoordinatorHub {
         task.notification_settled_no_channel = false;
         return "settled";
       } else {
-        if (!isSettledNoChannelNotif(existing))
-          await this.state.storage.put(key,
-            { task_id: task.id, ts: now(), confirmed: false,
-              settled_no_channel: true });
+        if (!isSettledNoChannelNotif(existing)) {
+          const rec = { task_id: task.id, ts: now(), confirmed: false,
+            settled_no_channel: true };
+          await this.state.storage.put(key, rec);
+          this.cacheNotifEntries({ [key]: rec });
+        }
         task.notified = true;
         task.notification_settled_no_channel = true;
       }
@@ -4250,6 +4335,7 @@ export class CoordinatorHub {
       if (typeof this.state.storage.delete === "function")
         await this.state.storage.delete(
           "notification-recovery:" + task.id);
+      this.cacheNotifEntries({}, ["notification-recovery:" + task.id]);
       return already ? "already_notified" : "settled";
     }
     const existing = await this.state.storage.get(key);
@@ -4311,10 +4397,12 @@ export class CoordinatorHub {
         task.notified = false;
         task.notification_settled_no_channel = false;
         task.notification_recovery_pending = true;
+        const rec = { task_id: task.id, ts: now(),
+          attempts: priorAttempts + 1 };
         await this.state.storage.put(
-          "notification-recovery:" + task.id,
-          { task_id: task.id, ts: now(),
-            attempts: priorAttempts + 1 });
+          "notification-recovery:" + task.id, rec);
+        this.cacheNotifEntries(
+          { ["notification-recovery:" + task.id]: rec });
         return "failed";
       }
     }
@@ -4354,16 +4442,21 @@ export class CoordinatorHub {
           await this.state.storage.put(
             "notification-recovery:" + task.id, recovery);
         }
+        this.cacheNotifEntries(
+          { ["notification-recovery:" + task.id]: recovery },
+          [key]);
         return "failed";
       }
       task.notified = true;
       task.notification_settled_no_channel = false;
       task.notification_recovery_pending = false;
-      await this.state.storage.put(key,
-        { task_id: task.id, ts: now(), confirmed: true });
+      const rec = { task_id: task.id, ts: now(), confirmed: true };
+      await this.state.storage.put(key, rec);
       if (typeof this.state.storage.delete === "function")
         await this.state.storage.delete(
           "notification-recovery:" + task.id);
+      this.cacheNotifEntries({ [key]: rec },
+        ["notification-recovery:" + task.id]);
       return "delivered";
     } finally {
       this._notifyClaims.delete(task.id);
@@ -5009,6 +5102,7 @@ export class CoordinatorHub {
         ? String(body.reply_to) : "",
       ts: now(), read_by: {} };
     await this.state.storage.put("chat:" + msg.id, msg);
+    this.cacheChat(msg);
     // 主人 @指挥：群聊发 "@老二 打开网页 https://…" 自动建定向任务
     // + 系统回执；worker 发的 @ 只显示不派任务。
     let command = null;
@@ -5051,11 +5145,13 @@ export class CoordinatorHub {
         command = { ...cmd, task_id: (existing || task).id };
         msg.command = command;
         await this.state.storage.put("chat:" + msg.id, msg);
+        this.cacheChat(msg);
         const sys = { id: uid(), thread_id: threadId, from: "system",
           to, file_ids: [], links: [], reply_to: msg.id, ts: now(),
           read_by: {}, text: "已派任务给" + displayName(cmd.worker) +
             "：打开网页 " + cmd.url + "（任务 " + command.task_id + "）" };
         await this.state.storage.put("chat:" + sys.id, sys);
+        this.cacheChat(sys);
       }
     }
     // Owner chat wake (v0.7.29): a plain owner broadcast/direct/thread
@@ -5141,14 +5237,14 @@ export class CoordinatorHub {
     const me = await this.chatIdentity(principal,
       url.searchParams.get("worker") || "");
     if (!me) return null;
-    const threadListed = await this.state.storage.list({ prefix: "thread:" });
+    const { chat: chatCache, threads: threadCache } =
+      await this.loadChatCache();
     const myThreads = new Map();
-    for (const t of threadListed.values())
+    for (const t of threadCache.values())
       if (t && (me === "owner" || t.participants.includes(me) ||
           t.participants.includes("all"))) myThreads.set(t.id, t);
-    const listed = await this.state.storage.list({ prefix: "chat:" });
     const out = [];
-    for (const msg of listed.values()) {
+    for (const msg of chatCache.values()) {
       if (!msg || msg.ts <= since) continue;
       if (threadFilter && msg.thread_id !== threadFilter) continue;
       if (me === "owner" || msg.from === me || msg.to === me ||
@@ -5205,6 +5301,7 @@ export class CoordinatorHub {
       msg.read_by = isObj(msg.read_by) ? msg.read_by : {};
       msg.read_by[me] = now();
       await this.state.storage.put("chat:" + id, msg);
+      this.cacheChat(msg);
       marked++;
     }
     return json({ ok: true, marked });
@@ -5329,14 +5426,15 @@ export class CoordinatorHub {
       title: String(body.title || "").slice(0, 200),
       participants, created_by: from, ts: now() };
     await this.state.storage.put("thread:" + thread.id, thread);
+    this.cacheThread(thread);
     return json({ ok: true, thread }, 201);
   }
   async handleThreadList(principal, url) {
     const me = await this.chatIdentity(principal,
       url.searchParams.get("worker") || "");
     if (!me) return json({ error: "unknown or mismatched worker" }, 403);
-    const listed = await this.state.storage.list({ prefix: "thread:" });
-    const out = [...listed.values()].filter(t => t &&
+    const { threads: threadCache } = await this.loadChatCache();
+    const out = [...threadCache.values()].filter(t => t &&
       (me === "owner" || t.participants.includes(me) ||
        t.participants.includes("all")));
     out.sort((a, b) => a.ts - b.ts);
@@ -5371,6 +5469,7 @@ export class CoordinatorHub {
     if (!thread.participants.includes(me) && me !== "owner")
       thread.participants.push(me);
     await this.state.storage.put("thread:" + tid, thread);
+    this.cacheThread(thread);
     return json({ ok: true, thread });
   }
   async handleSkillPublish(principal, body) {
@@ -5422,6 +5521,18 @@ export class CoordinatorHub {
       // normalizeCaps call has no local try): answer the
       // controlled JSON error, never an unhandled throw.
       if (e?.status) return json({ error: e.message }, e.status);
+      // Workers Free daily Durable Object rows-read/write quota
+      // exhausted (account-wide, resets 00:00 UTC): every
+      // storage read throws until the reset or a Workers Paid
+      // upgrade. Answer a structured 503 with the recovery
+      // instead of an unhandled 1101; no data is lost.
+      if (/Exceeded allowed rows (read|written)/.test(
+            String(e?.message || "")))
+        return json({ error: "Durable Object free-tier daily " +
+            "rows quota exceeded; storage is intact and reads " +
+            "resume at 00:00 UTC (08:00 Asia/Shanghai) or " +
+            "immediately on Workers Paid",
+          code: "do_rows_quota_exceeded" }, 503);
       throw e;
     }
   }
@@ -5672,17 +5783,11 @@ export class CoordinatorHub {
         typeof this.state.storage.list === "function") {
       // notified:<id> records are the delivery authority (written after
       // notify, outside the tasks snapshot); reflect them in outputs.
-      // Batched get for the loaded tasks only (<=128 keys/call):
-      // list-all grew unbounded with history on every GET.
-      const notified = new Map(), recovery = new Map();
-      for (let i = 0; i < tasks.length; i += 64) {
-        const batch = tasks.slice(i, i + 64);
-        const keys = batch.flatMap(t =>
-          ["notified:" + t.id, "notification-recovery:" + t.id]);
-        const got = await this.state.storage.get(keys);
-        for (const [k, v] of got)
-          (k.startsWith("notified:") ? notified : recovery).set(k, v);
-      }
+      // Instance cache (v0.7.37): the old batched get still cost
+      // 2 rows read per task on every GET, and list-all before
+      // that grew unbounded with history. Cold load lists both
+      // prefixes once; writes through this instance update it.
+      const { notified, recovery } = await this.loadNotifCache();
       for (const t of tasks) {
         const rec = notified.get("notified:" + t.id);
         if (isConfirmedNotif(rec)) {
