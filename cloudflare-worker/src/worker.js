@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.55";
+const VERSION = "0.7.56";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -6110,7 +6110,7 @@ export class CoordinatorHub {
         ? String(body.reply_to) : "",
       ts: now(), read_by: {} };
     await this.storeChat(msg);
-    // Wake dissolve (v0.7.55): a member who just spoke in chat has
+    // Wake dissolve (v0.7.56): a member who just spoke in chat has
     // clearly seen the hub; cancel their pending owner wakes
     // (a running wake they claimed stays) so busy members do not
     // pile up unclaimed wakes and escalation spam.
@@ -6202,7 +6202,7 @@ export class CoordinatorHub {
       // Test identities (verify-*) never execute owner commands;
       // waking them only pollutes pending counts (v0.7.33).
       recipients = recipients.filter(x => !/^verify-/.test(x));
-      // Never wake the sender (v0.7.55): the poster already knows;
+      // Never wake the sender (v0.7.56): the poster already knows;
       // self-wakes only pile up.
       recipients = [...new Set(recipients)].filter(x => x !== from);
       if (recipients.length) {
@@ -6220,7 +6220,7 @@ export class CoordinatorHub {
         for (const worker of recipients) {
           const key = "chatwake:" + msg.id + ":" + worker;
           if (tasks.some(t => t.idempotency_key === key)) continue;
-          // Wake merge (v0.7.55): one pending wake per member. A
+          // Wake merge (v0.7.56): one pending wake per member. A
           // busy member with a queued wake gets it refreshed to
           // the latest msg (inbox holds every message) instead of
           // a new task per owner message; pre-existing duplicates

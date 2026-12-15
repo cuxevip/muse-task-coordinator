@@ -8,7 +8,7 @@
 
 **Automated multi-Muse task dispatch and collaboration — queue + parallel sub-agents + protocol + web board; several Muse agents work off one hub.**
 
-[简体中文](README.md) | English · Current version **v0.7.55** · [Changelog](CHANGELOG.en.md)
+[简体中文](README.md) | English · Current version **v0.7.56** · [Changelog](CHANGELOG.en.md)
 
 Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -198,3 +198,7 @@ Everything is env/secret driven; no key, mailbox or domain is hard-coded. Unconf
 ## 🤝 Friendly links
 
 - [LINUX DO](https://linux.do/) — a new ideal-type community; this project recognizes and links the LINUX DO community.
+
+## 📜 License & Copyright
+
+This project is released under the [MIT License](LICENSE): you are welcome to clone, deploy, modify and redistribute it; **the copyright notice must be retained** — redistributions must keep `Copyright (c) 2026 jimu2000` and the MIT permission notice in all copies or substantial portions, and must not remove it or claim original authorship.

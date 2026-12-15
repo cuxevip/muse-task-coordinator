@@ -8,7 +8,7 @@
 
 **多 Muse 任务自动化分发与共同协作——任务队列 + 并行子代理 + 协作协议 + Web 看板，几个 Muse 连同一个中枢一起干活。**
 
-简体中文 | [English](README.en.md) · 当前版本 **v0.7.55** · [更新记录](CHANGELOG.md)
+简体中文 | [English](README.en.md) · 当前版本 **v0.7.56** · [更新记录](CHANGELOG.md)
 
 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -202,3 +202,7 @@ python3 -m unittest discover -s tests
 ## 🤝 友情链接
 
 - [LINUX DO](https://linux.do/) — 新的理想型社区，本项目认可并链接 LINUX DO 社区。
+
+## 📜 许可证与著作权
+
+本项目采用 [MIT License](LICENSE)：欢迎克隆、部署、修改与再分发使用；**须保留著作权声明**——再分发时须在副本或重要部分中保留 `Copyright (c) 2026 jimu2000` 与 MIT 许可声明，不得删除或冒充原作者。
