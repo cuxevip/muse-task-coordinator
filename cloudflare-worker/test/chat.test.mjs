@@ -309,6 +309,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  assert.ok(board.includes("v0.7.25")); // version beside logo
  assert.ok(!board.includes("☰")&&!board.includes("translateX(-100%)")); // no hamburger-hidden menu
  assert.ok(board.includes("position:sticky")&&board.includes("a.stat.on")); // stats persistent + highlight
+ assert.ok(board.includes("wx.scrollTop=wx.scrollHeight")); // chat opens at latest
  const th=await(await post(h,"/api/threads",{title:"g",participants:["all"]},toks.alice.token)).json();
  await post(h,"/api/chat",{thread_id:th.thread.id,text:"hi"},toks.alice.token);
  const inbox=await(await get(h,"/api/chat/inbox",toks.bob.token)).json();

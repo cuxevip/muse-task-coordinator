@@ -5957,6 +5957,7 @@ export class CoordinatorHub {
         `if(!el||!el.classList.contains("page")){id="tasks";el=document.getElementById("tasks");}` +
         `document.querySelectorAll(".page").forEach(e=>e.classList.toggle("on",e===el));` +
         `document.querySelectorAll(".sidebar a[data-page]").forEach(a=>a.classList.toggle("on",a.dataset.page===id));` +
+        `if(id==="chat"){const wx=document.querySelector(".wx");if(wx)requestAnimationFrame(()=>{wx.scrollTop=wx.scrollHeight;});}` +
         `}` +
         `document.querySelectorAll("a.stat[data-filter]").forEach(a=>a.addEventListener("click",()=>{` +
         `const st=a.dataset.filter;const was=a.classList.contains("on");` +
