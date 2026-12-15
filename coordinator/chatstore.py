@@ -124,20 +124,36 @@ class ChatStore:
                 (mid,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def list_messages(self, since=0, thread_id="", limit=1000):
+    def list_messages(self, since=0, thread_id="", limit=1000,
+                      before=None, after=None):
+        """Messages ascending by (ts, id). Cursor pagination
+        (v0.7.58): before=(ts,id) returns the newest `limit`
+        strictly older than the cursor, after=(ts,id) the oldest
+        `limit` strictly newer; no cursor keeps the legacy
+        newest-`limit` behaviour. (ts,id) ordering means messages
+        sharing a timestamp are never skipped or repeated across
+        pages, unlike a bare `since` filter."""
+        where = ["ts>?"]
+        args = [since]
+        if thread_id:
+            where.append("thread_id=?")
+            args.append(thread_id)
+        if before is not None:
+            where.append("(ts<? OR (ts=? AND id<?))")
+            args += [before[0], before[0], before[1]]
+        if after is not None:
+            where.append("(ts>? OR (ts=? AND id>?))")
+            args += [after[0], after[0], after[1]]
+        order = "ASC" if after is not None else "DESC"
         with self._lock:
-            if thread_id:
-                rows = self._db.execute(
-                    "SELECT data FROM chat_messages WHERE ts>? "
-                    "AND thread_id=? ORDER BY ts DESC LIMIT ?",
-                    (since, thread_id, limit)).fetchall()
-            else:
-                rows = self._db.execute(
-                    "SELECT data FROM chat_messages WHERE ts>? "
-                    "ORDER BY ts DESC LIMIT ?",
-                    (since, limit)).fetchall()
+            rows = self._db.execute(
+                "SELECT data FROM chat_messages WHERE "
+                + " AND ".join(where)
+                + f" ORDER BY ts {order}, id {order} LIMIT ?",
+                (*args, limit)).fetchall()
         msgs = [json.loads(r[0]) for r in rows]
-        msgs.reverse()
+        if after is None:
+            msgs.reverse()
         return msgs
 
     # -- files -------------------------------------------------------

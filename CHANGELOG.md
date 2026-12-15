@@ -1,5 +1,10 @@
 # 更新日志
 
+## v0.7.58
+
+- **收件箱游标分页（双端）**：`GET /api/chat/inbox` 新增 `?before=<ts>:<id>`（更旧一页）与 `?after=<ts>:<id>`（增量新消息），响应带 `count/has_more/next_before/next_after`，(ts,id) 排序同时间戳不漏不重，坏游标 400；无游标保持旧形状。Python 侧不再只取最新 1000 条封顶。
+- **领取/执行拆分（poll-hub.py）**：单轮有界（默认 25 秒、单请求超时、收件箱最多 4 页），轮询永不执行任务——新消息落 `~/.muse-hub/inbox.jsonl`、领取任务落 `claimed.jsonl`（600），执行器另行 drain，长任务不再堵领取。收件箱改游标增量（游标存 poll-state.json，首轮只建基线不重放），不再每轮全量拉最新 200 条（大收件箱 IncompleteRead 根因）；GET 截断自动重试一次。新增 `--claim-only/--inbox-only/--round-timeout/--state-file/--spool-dir`。
+
 ## v0.7.57
 
 - 预授权领取默认无码：主人开窗后新 Muse 一条 `--claim --worker muse-N` 命令即可领取（单次、短时、限速锁定不变）；`require_code:true` 可恢复领取码模式。脚本带浏览器 UA 避开 Cloudflare 1010。

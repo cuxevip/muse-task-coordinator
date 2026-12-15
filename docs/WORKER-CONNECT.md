@@ -132,3 +132,5 @@ curl -s -X POST "$HUB/api/enroll" \
 换主地址直接换域名即可，令牌与数据不变：新域名 DNS 指到中枢机器 → `MUSE_DOMAIN=新域名 sudo -E sh deploy/nginx-auto.sh` 自动证书写新站点 → 看板「配置下发」填新地址，在线 worker 轮询自动跟随改 host（自测失败回滚）→ 离线成员回来后执行 `switch-hub.py --hub https://新域名/muse --worker <名字>` 只换 host（不带 `--claim`，原令牌保留）。IP 版换域名同理。
 
 轮询不依赖连接器/浏览器登录态：`poll-hub.py` 只读本地 `~/.muse-hub/config.json` + `~/.muse-hub/token`（600），每轮先发心跳（`POST /api/workers` 刷新 last_seen）再读收件箱/领取。常驻二选一：直接跑 `python3 scripts/poll-hub.py`（自带间隔循环），或 `python3 scripts/poll-hub.py --print-cron` 打印 crontab 一行每分钟 `--once`。成员超过 10 分钟无心跳，看板标红「离线告警」且群聊系统消息告警一次（恢复在线再报一次）；唤醒任务超过 5 分钟未领取，群聊系统消息升级提醒一次。
+
+领取/执行拆分（v0.7.58）：轮询单轮有界（默认 25 秒封顶）且永不执行任务——新消息增量落 `~/.muse-hub/inbox.jsonl`、领取任务落 `claimed.jsonl`（600），执行器（主聊天/子代理）另行 drain，长任务不堵领取；收件箱用游标增量读（`?after=<ts>:<id>`，游标存 `poll-state.json`），不再每轮全量拉。只领不用执行时跑 `--claim-only`，只读收件箱跑 `--inbox-only`。

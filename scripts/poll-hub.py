@@ -1,5 +1,19 @@
 #!/usr/bin/env python3
-"""Resident hub poller with self-update (v0.7.48, stdlib only).
+"""Resident hub poller with self-update (v0.7.58, stdlib only).
+
+Claim/execution split (v0.7.58): a poll round is bounded
+(--round-timeout, default 25s; per-request timeouts; at most 4
+inbox pages) and NEVER executes work. New inbox messages are
+appended to ~/.muse-hub/inbox.jsonl and a claimed task to
+~/.muse-hub/claimed.jsonl (both 600); the executor (main chat /
+subagent loop) drains those spools separately, so a long task can
+no longer block claiming (muse-2's ten-minute round) and a busy
+executor no longer starves heartbeat/claim. Inbox reads are
+incremental via the hub cursor (?after=<ts>:<id>, persisted in
+poll-state.json) instead of re-downloading the newest 200 every
+round (the IncompleteRead failure on big inboxes); the first run
+only baselines the cursor. --claim-only / --inbox-only run one
+half; GETs retry once on a truncated read.
 
 Reads ~/.muse-hub/config.json + ~/.muse-hub/token (600, local
 file, no credential vault). Every round: GET /api/client-config;
@@ -28,6 +42,7 @@ never hub-pushed). Same-origin path changes still auto-apply.
                       [--allow-migration]
 """
 import argparse
+import http.client
 import ipaddress
 import json
 import os
@@ -126,7 +141,8 @@ _OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}), _NoRedirect())
 
 
-def http(hub, method, path, token=None, body=None, timeout=15):
+def http(hub, method, path, token=None, body=None, timeout=15,
+         _retry=True):
     """-> (status_or_None, parsed_json_or_text). The hub URL is
     validated before anything is sent; redirects are refused and
     reported as their 3xx status, never followed."""
@@ -151,6 +167,14 @@ def http(hub, method, path, token=None, body=None, timeout=15):
         return e.code, "重定向被拒绝（不跟随，避免令牌外送第二跳）"
     except urllib.error.HTTPError as e:
         raw, status = e.read(), e.code
+    except (http.client.IncompleteRead, ConnectionError,
+            TimeoutError) as e:
+        # Truncated read (big inbox through a proxy): one retry
+        # for idempotent GETs only -- never replay a claim POST.
+        if _retry and method == "GET":
+            return http(hub, method, path, token=token, body=body,
+                        timeout=timeout, _retry=False)
+        return None, f"{type(e).__name__}: {e}"
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
     try:
@@ -273,12 +297,47 @@ def self_update(config, config_path, token, allow_migration=False):
     return config, f"自更新完成：{hub} -> {new_hub}（配置 v{version}）"
 
 
-def poll_once(config, config_path, token, allow_migration=False):
+def _append_spool(path, obj):
+    """Append one JSON line to a 600 spool file (executor drains
+    it separately; the poller itself never executes)."""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, (json.dumps(obj, ensure_ascii=False)
+                      + "\n").encode())
+    finally:
+        os.close(fd)
+    os.chmod(path, 0o600)
+
+
+def poll_once(config, config_path, token, allow_migration=False,
+              mode="all", state_path=None, spool_dir=None,
+              round_timeout=25):
+    """One bounded round: heartbeat -> incremental inbox -> claim.
+
+    Claim/execution split: claimed tasks and new messages go to
+    spool files for a separate executor; nothing runs here, and
+    the whole round is capped by round_timeout so claiming can
+    never be starved by execution (or vice versa)."""
+    started = time.monotonic()
+    deadline = started + max(5, round_timeout)
+    def left(cap):
+        return max(1, min(cap, deadline - time.monotonic()))
     config, note = self_update(config, config_path, token,
                                allow_migration)
     print(note, flush=True)
     hub = (config.get("hub_url") or "").rstrip("/")
     worker = config.get("worker") or ""
+    base_dir = spool_dir or os.path.dirname(
+        os.path.abspath(config_path))
+    state_path = state_path or os.path.join(base_dir,
+                                            "poll-state.json")
+    state = read_json(state_path)
     # Heartbeat first (v0.7.52): presence must not depend on a
     # connector/browser login session -- the local token file is
     # the only credential, and this refreshes last_seen even when
@@ -286,18 +345,63 @@ def poll_once(config, config_path, token, allow_migration=False):
     # (>10 min, red alert) measures the poller, not the login.
     if worker:
         hs, _hb = http(hub, "POST", "/api/workers", token=token,
-                       body={"worker": worker})
+                       body={"worker": worker}, timeout=left(5))
         print(f"heartbeat HTTP {hs}", flush=True)
-    status, inbox = http(hub, "GET", "/api/chat/inbox", token=token)
-    msgs = inbox.get("messages") if isinstance(inbox, dict) else None
-    print(f"inbox HTTP {status} messages={len(msgs or [])}",
-          flush=True)
-    status, claim = http(hub, "POST", "/api/claim", token=token,
-                         body={"worker": worker, "capabilities": []})
-    task = claim.get("task") if isinstance(claim, dict) else None
-    print(f"claim HTTP {status} "
-          f"task={(task or {}).get('id', '')[:8] or 'none'}",
-          flush=True)
+    if mode in ("all", "inbox"):
+        cursor = state.get("inbox_cursor") or ""
+        new_count = 0
+        for _page in range(4):  # bounded pages per round
+            if time.monotonic() >= deadline:
+                print("inbox round deadline hit, rest next round",
+                      flush=True)
+                break
+            path = "/api/chat/inbox?limit=50"
+            if cursor:
+                path += "&after=" + cursor
+            status, inbox = http(hub, "GET", path, token=token,
+                                 timeout=left(10))
+            if status != 200 or not isinstance(inbox, dict):
+                print(f"inbox HTTP {status}", flush=True)
+                break
+            msgs = inbox.get("messages") or []
+            if cursor:
+                for m in msgs:
+                    _append_spool(
+                        os.path.join(base_dir, "inbox.jsonl"), m)
+                new_count += len(msgs)
+            # first run (no cursor) only baselines: no replay of
+            # the newest page into the executor spool
+            nxt = inbox.get("next_after")
+            if nxt:
+                cursor = nxt
+                state["inbox_cursor"] = cursor
+                write_json600(state_path, state)
+            if not inbox.get("has_more") or not msgs:
+                break
+        print(f"inbox new={new_count} cursor={'set' if cursor else 'none'}",
+              flush=True)
+    if mode in ("all", "claim"):
+        if time.monotonic() >= deadline:
+            print("claim skipped: round deadline hit", flush=True)
+        else:
+            status, claim = http(
+                hub, "POST", "/api/claim", token=token,
+                body={"worker": worker, "capabilities": []},
+                timeout=left(10))
+            task = claim.get("task") if isinstance(claim, dict) \
+                else None
+            if task:
+                _append_spool(
+                    os.path.join(base_dir, "claimed.jsonl"),
+                    {"claimed_at": int(time.time()), "task": task})
+                state["last_claim_id"] = task.get("id", "")
+                write_json600(state_path, state)
+            print(f"claim HTTP {status} "
+                  f"task={(task or {}).get('id', '')[:8] or 'none'}"
+                  + (" spooled for executor" if task else ""),
+                  flush=True)
+    print(f"round {time.monotonic() - started:.1f}s "
+          f"(cap {round_timeout}s)", flush=True)
     return config
 
 
@@ -312,6 +416,17 @@ def main(argv=None):
     ap.add_argument("--print-cron", action="store_true",
                     help="只打印 crontab 一行（每分钟 --once，"
                          "不依赖连接器/浏览器登录态）后退出")
+    ap.add_argument("--claim-only", action="store_true",
+                    help="只心跳+领取（任务落 claimed.jsonl，"
+                         "执行由执行器另行 drain）")
+    ap.add_argument("--inbox-only", action="store_true",
+                    help="只心跳+增量收件箱（落 inbox.jsonl）")
+    ap.add_argument("--round-timeout", type=int, default=25,
+                    help="单轮总时限秒（默认 25，领取不被执行堵）")
+    ap.add_argument("--state-file", default="",
+                    help="游标状态文件（默认配置目录 poll-state.json）")
+    ap.add_argument("--spool-dir", default="",
+                    help="inbox/claimed spool 目录（默认配置目录）")
     ap.add_argument("--allow-migration", action="store_true",
                     help="本地确认：允许下发配置把 poller 迁到"
                          "跨 origin 新地址（令牌会发往新地址）")
@@ -336,8 +451,15 @@ def main(argv=None):
         return 1
     config = read_json(config_path)
     while True:
-        config = poll_once(config, config_path, token,
-                           args.allow_migration)
+        config = poll_once(
+            config, config_path, token, args.allow_migration,
+            mode=("claim" if args.claim_only else
+                  "inbox" if args.inbox_only else "all"),
+            state_path=os.path.expanduser(args.state_file)
+            if args.state_file else None,
+            spool_dir=os.path.expanduser(args.spool_dir)
+            if args.spool_dir else None,
+            round_timeout=args.round_timeout)
         if args.once:
             return 0
         time.sleep(max(10, _clean_poll_seconds(
