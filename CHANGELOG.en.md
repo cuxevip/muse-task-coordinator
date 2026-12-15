@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.43
+- Python chat wake tasks no longer carry an acceptance gate: worker results are not refused 422 for a missing `acceptance_passed=true`; replying in chat completes the wake.
 ## v0.7.42
 - Python hub gains chat/thread/file APIs in Worker shape: `POST /api/chat` (with owner-broadcast wake tasks), `GET /api/chat/inbox`, `POST /api/chat/read`, `GET/POST /api/threads`, `POST /api/threads/join`, `POST /api/files` upload (10 MiB), authenticated `GET /api/files/<id>` download (public links still refused 403), `DELETE /api/files/<id>`. Storage uses the migration side tables `chat_threads/chat_messages/hub_files` plus `data/files/` bodies, so Worker data imported by the migration tool reads back directly. Switching the team to the VPS hub is an address change only; tokens stay the same.
 - New migration tool `scripts/migrate_worker_to_vps.py`: exports from the Worker API (tasks/archived/workers/events/threads/chat/file bodies) into the Python SQLite store, with `--dry-run/--skip-export/--verify-only/--from-dump` and idempotent upserts; non-terminal tasks whose prompt the API omits are warned about and quarantined, full fidelity via a raw dump.

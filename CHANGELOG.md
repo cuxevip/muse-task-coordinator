@@ -1,4 +1,6 @@
 # 更新日志
+## v0.7.43
+- Python 群聊唤醒任务不再带 acceptance 验收门：worker 回传结果不再因缺 `acceptance_passed=true` 被 422 拒绝，群聊回复即完成。
 ## v0.7.42
 - Python 版补齐群聊/线程/文件 API（Worker 同形）：`POST /api/chat`（含主人广播唤醒任务）、`GET /api/chat/inbox`、`POST /api/chat/read`、`GET/POST /api/threads`、`POST /api/threads/join`、`POST /api/files` 上传（10MiB）、`GET /api/files/<id>` 鉴权下载（公开链接仍禁用 403）、`DELETE /api/files/<id>`。存储用迁移侧表 `chat_threads/chat_messages/hub_files` + `data/files/` 文件本体，Worker 迁移导入的数据可直接读。五人切到 VPS 中枢只需换地址、令牌不变。
 - 新增迁移工具 `scripts/migrate_worker_to_vps.py`：Worker API 导出（任务/归档/worker/事件/线程/群聊/文件本体）导入 Python SQLite，`--dry-run/--skip-export/--verify-only/--from-dump`，幂等 upsert；API 导出不含 prompt 的非终态任务会警告并隔离，完整保真走原始 dump。
