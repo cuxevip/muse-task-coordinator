@@ -531,9 +531,11 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 body.pop("caps", None)
             cap_mc = spec.get("max_concurrency", 5)
             if cap_mc is not None:
+                cap_mc = max(5, min(32, cap_mc)) \
+                    if type(cap_mc) is int else 5
                 mc = body.get("max_concurrency")
                 body["max_concurrency"] = cap_mc if type(mc) is not int \
-                    else min(mc, cap_mc)
+                    else min(max(5, mc), cap_mc)
             return None
         def do_GET(self):
             parsed = urlparse(self.path); path = parsed.path
@@ -755,7 +757,9 @@ async function exportMarkdown() {{
                         capabilities_trusted=(
                             principal[0] == "worker" and
                             identities[principal[1]].get(
-                                "capabilities") is not None))
+                                "capabilities") is not None),
+                        owner_set_concurrency=
+                            principal[0] == "owner")
                 except (ValueError, TypeError) as e:
                     return self._send(400, dumps_js_json({"error": str(e)}))
                 persist(); self._send(201, dumps_js_json(w, ensure_ascii=False))
@@ -880,7 +884,9 @@ async function exportMarkdown() {{
                         capabilities_trusted=(
                             principal[0] == "worker" and
                             identities[principal[1]].get(
-                                "capabilities") is not None))
+                                "capabilities") is not None),
+                        owner_set_concurrency=
+                            principal[0] == "owner")
                 except (ValueError, TypeError) as e:
                     return self._send(400, dumps_js_json({"error": str(e)}))
                 # Capacity check + selection + claim are one atomic

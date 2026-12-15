@@ -45,10 +45,11 @@ test("chat thread files identity-bound",async()=>{
  const dl=await get(h,"/api/files/"+f.id,"owner-token-0123456789abcdef0123456789");
  assert.equal(dl.status,200);assert.equal((await dl.arrayBuffer()).byteLength,300000);
  assert.equal(dl.headers.get("x-sha256"),f.sha256);
- // signed link works without auth, tampered fails
- const link=await(await get(h,"/api/files/"+f.id+"/link","owner-token-0123456789abcdef0123456789")).json();
- assert.equal((await h.fetch(new Request("https://x"+link.url))).status,200);
- assert.equal((await h.fetch(new Request("https://x"+link.url+"00"))).status,401);
+ // owner rule: no public/signed links, files only via hub auth
+ const linkRes=await get(h,"/api/files/"+f.id+"/link","owner-token-0123456789abcdef0123456789");
+ assert.equal(linkRes.status,403);
+ assert.match((await linkRes.json()).error,/public links disabled/);
+ assert.equal((await h.fetch(new Request("https://x/api/files/"+f.id+"?exp=9999999999&sig=abc"))).status,401);
  // path traversal id 404
  assert.equal((await get(h,"/api/files/..%2f..%2fetc","owner-token-0123456789abcdef0123456789")).status,404);
  // oversize declared 413
@@ -132,4 +133,39 @@ test("board login box + cookie session + chat view",async()=>{
  // logout clears cookie
  const out=await h.fetch(new Request("https://x/logout",{method:"POST",headers:{cookie:session,origin:"https://x"}}));
  assert.equal(out.status,303); assert.match(out.headers.get("set-cookie"),/Max-Age=0/);
+});
+test("board sidebar menu, wechat bubbles, concurrency edit, @command",async()=>{
+ const h=new CoordinatorHub(makeState(new Map()),env);
+ const owner="owner-token-0123456789abcdef0123456789";
+ const w2="worker2-token-0123456789abcdef0123";
+ await post(h,"/api/workers",{worker:"muse-2",max_concurrency:1},w2);
+ // owner @command creates designated task + system receipt
+ const cmd=await(await post(h,"/api/chat",{to:"all",text:"@老二 打开网页 https://example.com/"},owner)).json();
+ assert.equal(cmd.command.worker,"muse-2"); assert.ok(cmd.command.task_id);
+ const tasks=await(await get(h,"/api/tasks",owner)).json();
+ const t=tasks.tasks.find(x=>x.id===cmd.command.task_id);
+ assert.equal(t.assigned_worker,"muse-2"); assert.equal(t.status,"pending");
+ // worker @mention does not dispatch
+ const before=tasks.tasks.length;
+ const wk=await(await post(h,"/api/chat",{to:"all",text:"@老三 打开网页 https://example.org/"},w2)).json();
+ assert.equal(wk.command,null);
+ assert.equal((await(await get(h,"/api/tasks",owner)).json()).tasks.length,before);
+ // board: sidebar menu, lang seg, bubbles, concurrency editor (floor 5)
+ const ok=await h.fetch(new Request("https://x/login",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded",origin:"https://x"},body:"token="+owner}));
+ const session=ok.headers.get("set-cookie").split(";")[0];
+ const html=await(await h.fetch(new Request("https://x/",{headers:{cookie:session}}))).text();
+ assert.match(html,/class=sidebar/); assert.match(html,/任务列表/);
+ assert.match(html,/lang-seg/); assert.match(html,/English/);
+ assert.match(html,/wx-bubble/); assert.match(html,/wx-av/);
+ assert.match(html,/打开网页指令/); assert.match(html,/已派任务给老二/);
+ assert.match(html,/待领取/); assert.match(html,/data-en="Pending"/);
+ assert.match(html,/并发设置/); assert.match(html,/id="conc-muse-2"/);
+ assert.ok(html.includes('value=5')); assert.match(html,/saveConcurrency/);
+ // save concurrency 8 via cookie (board path), read back effective 8
+ const save=await h.fetch(new Request("https://x/api/workers",{method:"POST",headers:{"content-type":"application/json",cookie:session,origin:"https://x"},body:JSON.stringify({worker:"muse-2",max_concurrency:8})}));
+ assert.equal(save.status,201); assert.equal((await save.json()).max_concurrency,8);
+ const workers=await(await get(h,"/api/workers",owner)).json();
+ assert.equal(workers.workers.find(w=>w.name==="muse-2").max_concurrency,8);
+ const html2=await(await h.fetch(new Request("https://x/",{headers:{cookie:session}}))).text();
+ assert.ok(html2.includes('value=8'));
 });

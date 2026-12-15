@@ -221,6 +221,11 @@ def validate_result(task, msg):
     if msg.get("ok") and str(getattr(task, "acceptance", "") or "").strip() \
             and msg.get("acceptance_passed") is not True:
         return "acceptance criteria require acceptance_passed=true"
+    if not msg.get("ok") and all(
+            v is None or (isinstance(v, str) and not v.strip())
+            for v in (msg.get("error"), msg.get("result"))):
+        return ("failed result must report a reason (four elements: "
+                "what failed, root cause, evidence, next step)")
     payload = {"result": msg.get("result"), "error": msg.get("error"),
                "artifacts": msg.get("artifacts") or []}
     # Size FIRST, scan second: this runs under the queue lock, so a

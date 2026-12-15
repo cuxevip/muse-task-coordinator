@@ -1325,7 +1325,12 @@ class SQLiteStore:
                     else:
                         w[_f] = normalize_js_number(_v)
                 mc=w.get("max_concurrency",5)
-                w["max_concurrency"]=mc if type(mc) is int and 1<=mc<=32 else 5
+                w["max_concurrency"]=max(5,mc) if type(mc) is int and 1<=mc<=32 else 5
+                mo=w.get("max_concurrency_owner")
+                if type(mo) is int and 1<=mo<=32:
+                    w["max_concurrency_owner"]=max(5,mo)
+                else:
+                    w.pop("max_concurrency_owner",None)
                 # A recovered card's capabilities are the other side
                 # of the claim gate: preserve them exactly too, so a
                 # legacy worker holding all 65 labels can still claim

@@ -356,17 +356,20 @@ class TestCapsStateExportDemo(unittest.TestCase):
         # no caps: high-priority research task is skipped, any-task claimed
         code,env=post("/api/claim",{"worker":"plain"})
         self.assertEqual(env["task"]["title"],"any-task")
-        # caps via claim body; the claim's max_concurrency=1 is a
-        # per-request ceiling only and must not lower the registered
-        # card (default 5), so a second claim at ceiling 1 is 204
+        # caps via claim body; max_concurrency=1 is raised to the
+        # owner floor 5 and must not lower the registered card
         code,env=post("/api/claim",{"worker":"scholar","caps":"research","max_concurrency":1})
         self.assertEqual(env["task"]["title"],"research-task")
         self.assertEqual(env["task"]["required_capabilities"],["research"])
         self.assertEqual(q.get_worker("scholar")["max_concurrency"],5)
+        for i in range(4):
+            q.add(f"research-x{i}","p",required_capabilities=["research"])
+            code,env=post("/api/claim",{"worker":"scholar","max_concurrency":1})
+            self.assertEqual(code,200)
         q.add("research-2","p",required_capabilities=["research"])
         code,env=post("/api/claim",{"worker":"scholar","max_concurrency":1})
-        self.assertEqual(code,204); self.assertIsNone(env)
-        code,_=post("/api/workers",{"worker":"scholar","max_concurrency":2})
+        self.assertEqual(code,204); self.assertIsNone(env)  # floor 5 full
+        code,_=post("/api/workers",{"worker":"scholar","max_concurrency":6})
         self.assertEqual(code,201)
         # registered caps survive a later claim without caps field, and
         # omitting max_concurrency uses the registered card limit
@@ -488,14 +491,14 @@ class TestFullMerge(unittest.TestCase):
         w=q.register_worker("muse-2",["code"],tools="git, web",
                             model_tier="high",cost_level="free",max_concurrency=2)
         self.assertEqual(w["tools"],["git","web"]); self.assertEqual(w["model_tier"],"high")
-        self.assertEqual(w["cost_level"],"free"); self.assertEqual(w["max_concurrency"],2)
+        self.assertEqual(w["cost_level"],"free"); self.assertEqual(w["max_concurrency"],5)  # 2 raised to floor
         self.assertEqual(w["active_count"],0)
         a=q.add("A","p"); apply_message(q,claim_msg(a.id,"muse-2"))
         self.assertEqual(q.workers()[0]["active_count"],1)
         self.assertEqual(q.get_worker("muse-2")["active_count"],1)
         # re-register without card fields keeps the card
         q.register_worker("muse-2")
-        self.assertEqual(q.get_worker("muse-2")["max_concurrency"],2)
+        self.assertEqual(q.get_worker("muse-2")["max_concurrency"],5)
         self.assertEqual(q.get_worker("muse-2")["tools"],["git","web"])
         for bad in (0,33,-1):
             with self.assertRaises(ValueError):
@@ -683,7 +686,8 @@ class TestFullMerge(unittest.TestCase):
         srv.shutdown()
 
     def test_web_claim_max_concurrency(self):
-        q=TaskQueue(); q.add("A","p"); q.add("B","p")
+        q=TaskQueue()
+        for i in range(7): q.add(f"T{i}","p")
         srv,base=self._srv(q)
         code,w=self._post(base,"/api/workers",{"worker":"w","capabilities":["code"],
             "tools":["git"],"model_tier":"high","cost_level":"free","max_concurrency":1})
@@ -694,11 +698,14 @@ class TestFullMerge(unittest.TestCase):
             self.assertEqual(code,400)
         code,env=self._post(base,"/api/claim",{"worker":"w"})
         self.assertEqual(code,200); first=env["task"]["id"]; first_claim=env["task"]["claim_id"]
+        for _ in range(4):  # card 1 raised to floor 5
+            code,env=self._post(base,"/api/claim",{"worker":"w"})
+            self.assertEqual(code,200)
         code,env=self._post(base,"/api/claim",{"worker":"w"})
-        self.assertEqual(code,204); self.assertIsNone(env)  # at max_concurrency
+        self.assertEqual(code,204); self.assertIsNone(env)  # at floor 5
         code,workers=self._get(base,"/api/workers")
         card=[x for x in workers["workers"] if x["name"]=="w"][0]
-        self.assertEqual(card["active_count"],1); self.assertEqual(card["max_concurrency"],1)
+        self.assertEqual(card["active_count"],5); self.assertEqual(card["max_concurrency"],5)
         self._post(base,"/api/message",{"type":"result","task_id":first,
                                         "worker":"w","ok":True,"result":"ok","claim_id":first_claim})
         code,env=self._post(base,"/api/claim",{"worker":"w"})
@@ -730,7 +737,7 @@ class TestFullMerge(unittest.TestCase):
         self.assertGreater(t.updated_at,0)
         card=q2.get_worker("w")
         self.assertEqual((card["tools"],card["model_tier"],card["max_concurrency"],
-                          card["active_count"]),(["git"],"high",3,0))
+                          card["active_count"]),(["git"],"high",5,0))  # 3 raised to floor
         os.unlink(path)
 
     def test_store_migrates_old_db(self):
@@ -771,7 +778,7 @@ class TestFullMerge(unittest.TestCase):
         self.assertEqual(code,201)
         card=q.get_worker("muse-2")
         self.assertEqual((card["tools"],card["model_tier"],card["max_concurrency"]),
-                         (["git","web"],"high",2))
+                         (["git","web"],"high",5))  # 2 raised to floor
         # exit 0 alone does not attest acceptance; the operator flag does
         self.assertTrue(run_once(base,"","muse-2","echo done-ok",
                                  attest_acceptance=True))
@@ -923,15 +930,30 @@ class TestCodeRabbitPR1(unittest.TestCase):
         self.assertEqual(code,201); self.assertFalse(env["deduplicated"])
         srv.shutdown()
 
+    def test_concurrency_floor_and_owner_override(self):
+        # owner rule: stored/requested/identity 1-4 raise to 5;
+        # owner board edit wins over identity ceiling, read back
+        q=TaskQueue()
+        w=q.register_worker("muse-2",max_concurrency=1)
+        self.assertEqual(w["max_concurrency"],5)
+        w=q.register_worker("muse-2",max_concurrency=8,
+                            owner_set_concurrency=True)
+        self.assertEqual(w["max_concurrency"],8)
+        self.assertEqual(q.get_worker("muse-2")["max_concurrency"],8)
+        for i in range(9): q.add(f"T{i}","p")
+        for _ in range(8):
+            self.assertIsNotNone(q.claim_next("muse-2",max_concurrency=1))
+        self.assertIsNone(q.claim_next("muse-2",max_concurrency=32))
     def test_max_concurrency_strict_int(self):
         q=TaskQueue(); q.register_worker("w",max_concurrency=2)
+        self.assertEqual(q.get_worker("w")["max_concurrency"],5)  # floor
         for bad in (1.5,True,False,"2",0,33,-1,2.0):
             with self.assertRaises(ValueError,msg=repr(bad)):
                 q.register_worker("w",max_concurrency=bad)
-            self.assertEqual(q.get_worker("w")["max_concurrency"],2)  # unchanged
-        for good in (1,32):
+            self.assertEqual(q.get_worker("w")["max_concurrency"],5)  # unchanged
+        for good,want in ((1,5),(4,5),(32,32)):
             self.assertEqual(q.register_worker("w",max_concurrency=good)
-                             ["max_concurrency"],good)
+                             ["max_concurrency"],want)
         srv,base=self._srv(q)
         for bad in (1.5,True,"2"):
             code,_=self._post(base,"/api/workers",
@@ -992,27 +1014,30 @@ class TestCodeRabbitPR1(unittest.TestCase):
         os.unlink(path)
 
     def test_concurrent_claim_never_exceeds_max_concurrency(self):
-        q=TaskQueue(); q.add("A","p"); q.add("B","p")
+        q=TaskQueue()
+        for i in range(8): q.add(f"T{i}","p")
         srv,base=self._srv(q)
         self._post(base,"/api/workers",{"worker":"w","max_concurrency":1})
-        barrier=threading.Barrier(6); codes=[]
+        barrier=threading.Barrier(8); codes=[]
         def claim():
             barrier.wait()
             codes.append(self._post(base,"/api/claim",{"worker":"w"})[0])
-        threads=[threading.Thread(target=claim) for _ in range(6)]
+        threads=[threading.Thread(target=claim) for _ in range(8)]
         for t in threads: t.start()
         for t in threads: t.join()
-        self.assertEqual(codes.count(200),1)
-        self.assertEqual(codes.count(204),5)
-        self.assertEqual(q.get_worker("w")["active_count"],1)
+        self.assertEqual(codes.count(200),5)  # floor 5, never 1
+        self.assertEqual(codes.count(204),3)
+        self.assertEqual(q.get_worker("w")["active_count"],5)
         srv.shutdown()
 
     def test_direct_claim_message_respects_max_concurrency(self):
         from coordinator import claim_msg, result_msg, apply_message
         q=TaskQueue(); q.register_worker("w",max_concurrency=1)
         a=q.add("A","p"); b=q.add("B","p")
-        apply_message(q,claim_msg(a.id,"w"))
-        apply_message(q,claim_msg(b.id,"w"))  # /api/message path
+        for i in range(4):
+            apply_message(q,claim_msg(q.add(f"X{i}","p").id,"w"))
+        apply_message(q,claim_msg(a.id,"w"))  # 5th = floor
+        apply_message(q,claim_msg(b.id,"w"))  # /api/message path, full
         self.assertEqual(b.status,TaskStatus.PENDING)
         rejected=[e for e in q.events(task_id=b.id)
                   if e["type"]=="task_claim_rejected"]
@@ -1800,11 +1825,13 @@ class TestCodeRabbitPR4(unittest.TestCase):
 
     def test_direct_claim_message_enforces_identity_concurrency(self):
         from coordinator import claim_msg, apply_message
-        # identity ceiling 1 vs registered card 32: direct claim
-        # messages through /api/message obey min(card, identity),
-        # even when the caller asks for 32
+        # identity ceiling 1 raised to floor 5 vs card 32: direct
+        # claims obey min(card, identity), even asking for 32
         q = TaskQueue()
         q.register_worker("muse-2", ["research"], max_concurrency=32)
+        for i in range(4):
+            t = q.add(f"X{i}", "p", required_capabilities=["research"])
+            t.status = TaskStatus.RUNNING; t.claimed_by = "muse-2"
         a = q.add("A", "p", required_capabilities=["research"])
         b = q.add("B", "p", required_capabilities=["research"])
         srv, base = self._srv(
@@ -1825,12 +1852,15 @@ class TestCodeRabbitPR4(unittest.TestCase):
             self.assertEqual(b.status, TaskStatus.PENDING)
         finally:
             srv.shutdown(); srv.server_close()
-        # protocol level: a lower caller value is kept, a higher one
-        # cannot raise the registered card
+        # protocol level: caller 1 raised to floor 5; card 1 raised
+        # to 5 and caller 32 cannot raise it past 5
         for card, caller in ((32, 1), (1, 32)):
             with self.subTest(card=card, caller=caller):
                 q = TaskQueue()
                 q.register_worker("w", max_concurrency=card)
+                for i in range(4):
+                    t = q.add(f"X{i}", "p")
+                    t.status = TaskStatus.RUNNING; t.claimed_by = "w"
                 x = q.add("X", "p"); y = q.add("Y", "p")
                 apply_message(q, claim_msg(x.id, "w",
                                            max_concurrency=caller))
@@ -1845,8 +1875,8 @@ class TestCodeRabbitPR4(unittest.TestCase):
 
     def test_claim_next_request_ceiling_never_raises_card(self):
         import threading
-        # queue level, concurrent: card 1 + request 32 claims exactly
-        # one task, and the card is never rewritten by claiming
+        # queue level, concurrent: card 1 raised to floor 5 +
+        # request 32 claims exactly five, card never rewritten
         q = TaskQueue(); q.register_worker("w", max_concurrency=1)
         for i in range(8):
             q.add(f"T{i}", "p")
@@ -1858,21 +1888,21 @@ class TestCodeRabbitPR4(unittest.TestCase):
         threads = [threading.Thread(target=claim) for _ in range(8)]
         for th in threads: th.start()
         for th in threads: th.join()
-        self.assertEqual(len(claimed), 1)
-        self.assertEqual(q.get_worker("w")["max_concurrency"], 1)
-        # a lower request ceiling tightens this claim only; omitting
-        # it falls back to the registered card limit
-        q = TaskQueue(); q.register_worker("w", max_concurrency=4)
-        for i in range(3):
+        self.assertEqual(len(claimed), 5)
+        self.assertEqual(q.get_worker("w")["max_concurrency"], 5)
+        # request 1 raised to 5; card 7 binds after the request cap
+        q = TaskQueue(); q.register_worker("w", max_concurrency=7)
+        for i in range(8):
             q.add(f"T{i}", "p")
-        self.assertIsNotNone(q.claim_next("w", max_concurrency=1))
+        for _ in range(5):
+            self.assertIsNotNone(q.claim_next("w", max_concurrency=1))
         self.assertIsNone(q.claim_next("w", max_concurrency=1))
         self.assertIsNotNone(q.claim_next("w"))
-        self.assertEqual(q.get_worker("w")["max_concurrency"], 4)
+        self.assertEqual(q.get_worker("w")["max_concurrency"], 7)
         for bad in (0, 33, 1.5, True, "2"):
             with self.assertRaises(ValueError):
                 q.claim_next("w", max_concurrency=bad)
-        # web /api/claim, concurrent: request 32 cannot raise card 1
+        # web /api/claim, concurrent: request 32 cannot raise card 1->5
         q = TaskQueue(); q.register_worker("w", max_concurrency=1)
         for i in range(8):
             q.add(f"T{i}", "p")
@@ -1889,36 +1919,39 @@ class TestCodeRabbitPR4(unittest.TestCase):
                        for _ in range(8)]
             for th in threads: th.start()
             for th in threads: th.join()
-            self.assertEqual(sorted(codes), [200] + [204] * 7)
-            self.assertEqual(q.get_worker("w")["max_concurrency"], 1)
+            self.assertEqual(sorted(codes), [200] * 5 + [204] * 3)
+            self.assertEqual(q.get_worker("w")["max_concurrency"], 5)
             # invalid request ceiling: 400, card untouched
             self.assertEqual(self._req(
                 base, "/api/claim",
                 {"worker": "w", "max_concurrency": "32"},
                 self.SHARED)[0], 400)
-            self.assertEqual(q.get_worker("w")["max_concurrency"], 1)
+            self.assertEqual(q.get_worker("w")["max_concurrency"], 5)
         finally:
             srv.shutdown(); srv.server_close()
-        # identity ceiling and card both bind /api/claim: min wins
+        # identity ceiling and card both bind /api/claim, floored at 5
         for card, identity_cap in ((32, 1), (1, 4)):
             with self.subTest(card=card, identity_cap=identity_cap):
                 q = TaskQueue()
                 q.register_worker("muse-2", max_concurrency=card)
-                q.add("A", "p"); q.add("B", "p")
+                for i in range(6):
+                    q.add(f"T{i}", "p")
                 srv, base = self._srv(
                     q, token=self.SHARED, owner_token=self.OWNER,
                     worker_tokens={"muse-2": {
                         "token": self.W2,
                         "max_concurrency": identity_cap}})
                 try:
-                    self.assertEqual(self._req(
-                        base, "/api/claim", {"max_concurrency": 32},
-                        self.W2)[0], 200)
+                    for _ in range(5):
+                        self.assertEqual(self._req(
+                            base, "/api/claim", {"max_concurrency": 32},
+                            self.W2)[0], 200)
                     self.assertEqual(self._req(
                         base, "/api/claim", {"max_concurrency": 32},
                         self.W2)[0], 204)
                     self.assertEqual(
-                        q.get_worker("muse-2")["max_concurrency"], card)
+                        q.get_worker("muse-2")["max_concurrency"],
+                        max(5, card))
                 finally:
                     srv.shutdown(); srv.server_close()
 
@@ -4705,11 +4738,11 @@ class TestCodeRabbitPR4(unittest.TestCase):
                             "max_concurrency": 32}}
         claimed, task_id = scenario(clamped)
         self.assertEqual(claimed, task_id)
-        # identity concurrency cap 1 with one running, card says 32
+        # identity cap 1 raised to floor 5, all 5 running, card 32
         capped = {"low": both["low"],
                   "high": {"capabilities": ["coding"],
                            "max_concurrency": 1}}
-        claimed, task_id = scenario(capped, high_running=1)
+        claimed, task_id = scenario(capped, high_running=5)
         self.assertEqual(claimed, task_id)
         # no identity configuration: registered card still attracts
         self.assertEqual(scenario(None)[0], None)
@@ -8490,8 +8523,19 @@ class TestCodeRabbitPR4Round19(unittest.TestCase):
                              (result, error))
 
     def test_empty_error_defaults_to_worker_failed(self):
-        from coordinator.protocol import apply_message, claim_msg, result_msg
-        for error in (None, "", 0, False):
+        from coordinator.protocol import (apply_message, claim_msg,
+                                          result_msg, ResultRejected)
+        # owner rule: failure must report a reason (four elements);
+        # missing/empty-string reason is refused, task stays running
+        for error in (None, ""):
+            q = TaskQueue(); task = q.add("A", "p")
+            apply_message(q, claim_msg(task.id, "w"))
+            with self.assertRaises(ResultRejected):
+                apply_message(q, result_msg(
+                    task.id, "w", False, error=error,
+                    claim_id=task.claim_id))
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+        for error in (0, False):
             q = TaskQueue(); task = q.add("A", "p")
             apply_message(q, claim_msg(task.id, "w"))
             apply_message(q, result_msg(

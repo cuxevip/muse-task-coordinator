@@ -9,7 +9,7 @@
 [![Discussions](https://img.shields.io/github/discussions/jimu2000/muse-task-coordinator?label=discussions&color=purple)](https://github.com/jimu2000/muse-task-coordinator/discussions)
 [![Last commit](https://img.shields.io/github/last-commit/jimu2000/muse-task-coordinator?label=last%20commit)](https://github.com/jimu2000/muse-task-coordinator/commits/main)
 
-Current version v0.7.20 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Deploy prompts for Muse](docs/DEPLOY-PROMPT.en.md) · [Multi-Muse guide](docs/MULTI-CLAUDE.en.md) · [Worker training](docs/WORKER-TRAINING.md) · [Patterns](docs/PATTERNS.en.md) · [Examples](docs/EXAMPLES.md) · [Discussions](https://github.com/jimu2000/muse-task-coordinator/discussions) · Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
+Current version v0.7.21 · [Design](DESIGN.en.md) · [中文](README.md) · [API](docs/API.md) · [Architecture](docs/ARCHITECTURE.md) · [Deployment](docs/DEPLOYMENT.md) · [Worker guide](docs/WORKER.en.md) · [VPS guide](docs/VPS.en.md) · [Deploy prompts for Muse](docs/DEPLOY-PROMPT.en.md) · [Multi-Muse guide](docs/MULTI-CLAUDE.en.md) · [Worker training](docs/WORKER-TRAINING.md) · [Patterns](docs/PATTERNS.en.md) · [Examples](docs/EXAMPLES.md) · [Discussions](https://github.com/jimu2000/muse-task-coordinator/discussions) · Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
 Automated multi-Muse task dispatch and collaboration: queue + parallel sub-agents + protocol + web board.
 
@@ -20,7 +20,7 @@ Automated multi-Muse task dispatch and collaboration: queue + parallel sub-agent
 - Worker adapters: Subagent (spawn+poll) / Command (subprocess) / Http (remote collaborator) / Echo
 - SQLite persistence with crash resume (running -> pending)
 - Web board + collaboration API (claim/message), stdlib only
-- Worker board login (v0.7.20, M_Bot panel styling: classic theme variables/topbar/cards/badges/gradient login card, OS dark mode, phone-responsive): open the hub URL in a browser and sign in with the owner token (HttpOnly session cookie; the token is never stored in browser storage) to view tasks, group-chat messages/files and stress-test tallies (image/txt/zip, each /20), send messages and dispatch tasks to workers (dispatch is authorization)
+- Worker board (v0.7.21): owner-token login, M_Bot left sidebar categories (tasks/chat/concurrency/tally/events) with single-language 中文/English toggle and Chinese status labels; WeChat-style chat bubbles with avatars, owner `@muse-2 open <url>` auto-dispatches a designated task; concurrency floor 5 is hard-coded (stored/registration/claim/identity values 1-4 raised to 5, ceiling 32) and the board Concurrency section edits each worker's task count (5-32) with save-and-readback; files/images only via the hub, no public links
 
 ### How to get the sign-in token
 

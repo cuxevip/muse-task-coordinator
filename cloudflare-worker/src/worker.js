@@ -319,10 +319,17 @@ const QUOTA_REPORT_MAX_AGE_SEC = 7 * 86400;  // older/reset-passed = unknown, as
 const QUOTA_URGENT_PRIORITY = 900;  // owner-marked urgent bypasses quota yielding
 const QUOTA_RESETS_AT_MAX = 253402300799;  // 9999-12-31 epoch seconds (Python parity)
 const RATE_LIMIT_PER_MIN = 1200, RATE_LIMIT_CREATE_PER_MIN = 600;
+// Owner rule (2026-12-15): every worker may hold at least 5 tasks at
+// once. Stored/requested/identity values of 1-4 are raised to 5, never
+// honoured below it; the ceiling stays 32. An owner board edit
+// (max_concurrency_owner) wins over card/identity/request values.
+const MIN_MAX_CONCURRENCY = 5, MAX_MAX_CONCURRENCY = 32;
+const floorConcurrency = (n) =>
+  Math.max(MIN_MAX_CONCURRENCY, Math.min(MAX_MAX_CONCURRENCY, n));
 const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const validWorkerName = (n) => typeof n === "string" && WORKER_NAME_RE.test(n);
 // ===== 配置区结束 =====
-const VERSION = "0.7.20";
+const VERSION = "0.7.21";
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
@@ -468,6 +475,42 @@ const BOARD_CSS =
 `@media(max-width:720px){.grid{grid-template-columns:1fr}.logo-sub{display:none}` +
 `.card-body{padding:0 12px 14px}.card-title{padding:12px 12px 8px}table.data th,table.data td{padding:8px}` +
 `.stat{min-width:calc(33% - 6px);flex:1}}` +
+`.wx{background:#ededed;border-radius:10px;padding:14px 12px;max-height:560px;overflow:auto}` +
+`@media(prefers-color-scheme:dark){.wx{background:#191919}}` +
+`.wx-time{text-align:center;color:#888;font-size:11.5px;margin:10px 0}` +
+`.wx-sys{text-align:center;color:#888;font-size:12px;margin:8px 0}` +
+`.wx-row{display:flex;gap:8px;margin:10px 0;align-items:flex-start}` +
+`.wx-row.me{flex-direction:row-reverse}` +
+`.wx-av{width:36px;height:36px;flex:0 0 36px;border-radius:6px;color:#fff;` +
+`display:flex;align-items:center;justify-content:center;font-weight:700}` +
+`.av0{background:#07c160}.av1{background:#576b95}.av2{background:#fa9d3b}` +
+`.av3{background:#d46a6a}.av4{background:#7c3aed}.av5{background:#2563eb}` +
+`.wx-main{max-width:78%}.wx-name{font-size:11.5px;color:#888;margin:0 2px 2px}` +
+`.wx-row.me .wx-name{text-align:right}` +
+`.wx-bubble{background:#fff;color:#111;border-radius:6px;padding:8px 11px;` +
+`white-space:pre-wrap;overflow-wrap:anywhere;box-shadow:0 1px 2px rgba(0,0,0,.06)}` +
+`@media(prefers-color-scheme:dark){.wx-bubble{background:#2c2c2c;color:#eee}}` +
+`.wx-row.me .wx-bubble{background:#95ec69;color:#111}` +
+`.cmd-card{margin-top:6px;background:var(--surface);border:1px solid var(--border);` +
+`border-radius:8px;padding:8px 10px;font-size:12.5px;color:var(--text)}` +
+`.sidebar{position:fixed;left:0;top:54px;bottom:0;width:208px;z-index:40;` +
+`background:var(--topbar-bg);border-right:1px solid var(--border);` +
+`padding:14px 10px;display:flex;flex-direction:column;gap:4px}` +
+`.sidebar a{display:flex;justify-content:space-between;align-items:center;` +
+`padding:9px 12px;border-radius:8px;color:var(--text);font-size:14px}` +
+`.sidebar a:hover{background:var(--surface-hover);text-decoration:none}` +
+`.sidebar a .cnt{color:var(--text-muted);font-size:12px}` +
+`.sidebar .spacer{flex:1}.lang-seg{display:flex;border:1px solid var(--border);` +
+`border-radius:8px;overflow:hidden}.lang-seg button{flex:1;padding:7px 0;` +
+`border:none;background:var(--surface);color:var(--text-muted)}` +
+`.lang-seg button.on{background:var(--accent);color:var(--on-accent)}` +
+`@media(min-width:861px){body.has-topbar{padding-left:208px}}` +
+`@media(max-width:860px){.sidebar{transform:translateX(-100%);transition:transform .2s}` +
+`.sidebar.open{transform:none;box-shadow:var(--shadow)}}` +
+`.menu{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px}` +
+`.menu a{padding:6px 14px;border-radius:999px;background:var(--surface);` +
+`border:1px solid var(--border);color:var(--text);font-size:13.5px}` +
+`.menu a:hover{background:var(--accent-soft);text-decoration:none}` +
 `.login-page{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:#212121;color:#fff}` +
 `.login-card{width:100%;max-width:28rem;background:linear-gradient(to right,#1e40af,#9333ea);` +
 `border-radius:.75rem;padding:2rem;box-shadow:0 25px 50px -12px rgb(0 0 0/.25);box-sizing:border-box}` +
@@ -488,6 +531,48 @@ const statusBadge = (st) => st === "done" ? "badge-green"
   : ["failed", "canceled"].includes(st) ? "badge-red"
   : ["input_required", "pending"].includes(st) ? "badge-amber"
   : st === "running" ? "badge-blue" : "badge-gray";
+// 中文状态主显 + 英文小字（主人令：中文的状态用中文）。
+const STATUS_ZH = { running: "执行中", pending: "待领取",
+  input_required: "待确认", done: "已完成", failed: "失败",
+  canceled: "已取消" };
+const STATUS_EN = { running: "Running", pending: "Pending",
+  input_required: "Input needed", done: "Done", failed: "Failed",
+  canceled: "Canceled" };
+const statusLabel = (st) =>
+  `<span data-zh="${esc(STATUS_ZH[st] || st)}" ` +
+  `data-en="${esc(STATUS_EN[st] || st)}">${esc(STATUS_ZH[st] || st)}</span>`;
+// 微信群聊式（移植 muse-2 hub-wechat-patch-0.7.3 功能到现版，
+// 原补丁基于古版整体文件，不盲替换）：头像/昵称/@别名/指令解析。
+const DISPLAY_NAMES = { owner: "主人", "muse-main": "老大",
+  "muse-2": "老二", "muse-3": "老三", "muse-4": "老四",
+  "muse-5": "老五", system: "系统" };
+const displayName = (n) => DISPLAY_NAMES[n] || String(n || "?");
+const AVATAR_CHARS = { owner: "主", "muse-main": "大", "muse-2": "二",
+  "muse-3": "三", "muse-4": "四", "muse-5": "五", system: "系" };
+const avatarChar = (n) => AVATAR_CHARS[n] ||
+  displayName(n).slice(-1).toUpperCase();
+const avatarClass = (n) => { let h = 0; const t = String(n || "?");
+  for (let i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) >>> 0;
+  return "av" + (h % 6); };
+const MENTION_ALIASES = { "老大": "muse-main", "muse-main": "muse-main",
+  "老二": "muse-2", "muse-2": "muse-2", "老三": "muse-3",
+  "muse-3": "muse-3", "老四": "muse-4", "muse-4": "muse-4",
+  "老五": "muse-5", "muse-5": "muse-5" };
+// "@老二 打开网页 https://..." -> open_url command (owner only,
+// enforced by caller; worker @-mentions never dispatch).
+function parseChatCommand(text, links) {
+  const t = String(text || "");
+  let worker = "";
+  for (const m of t.matchAll(/@([\w\-\u4e00-\u9fff]+)/g))
+    if (MENTION_ALIASES[m[1]]) { worker = MENTION_ALIASES[m[1]]; break; }
+  if (!worker) return null;
+  if (!/(打开网页|打开|open)/i.test(t)) return null;
+  const urlMatch = t.match(/https?:\/\/[^\s<>"']+/);
+  const url = urlMatch ? urlMatch[0]
+    : (links && links[0] ? links[0].url : "");
+  if (!url) return null;
+  return { action: "open_url", worker, url };
+}
 const loginPage = (err = "") => new Response(
   `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">` +
   `<title>登录 · Muse Task Coordinator</title><style>${BOARD_CSS}</style>` +
@@ -999,10 +1084,12 @@ function quotaYieldReason(worker, task, workers, counts, identities) {
     if (identities && !Object.hasOwn(identities, name)) continue;
     if (now() - (other.last_seen || 0) > QUOTA_YIELD_FRESH_SEC) continue;
     const spec = identities ? identities[name] : null;
-    const cap = Math.min(
-      Math.max(1, Math.min(32,
-        Math.floor(Number(other.max_concurrency)) || 5)),
-      spec?.max_concurrency ?? Infinity);
+    const cap = Number.isInteger(other.max_concurrency_owner)
+      ? floorConcurrency(other.max_concurrency_owner)
+      : Math.min(floorConcurrency(
+          Math.floor(Number(other.max_concurrency)) || 5),
+        spec?.max_concurrency != null
+          ? floorConcurrency(spec.max_concurrency) : Infinity);
     if ((counts.get(name) || 0) >= cap) continue;
     // The registered card is stored state: exact labels
     // (recoverCaps), so a legacy lone-surrogate card label never
@@ -1057,9 +1144,14 @@ function normalizeWorker(w) {
     validQuotaValue(w.weekly_free_quota_resets_at, null);
   w.quota_reported_at = validQuotaValue(w.quota_reported_at, null);
   delete w.quota_tier; delete w.dispatch_rank;  // derived, never stored
-  // Legacy stored values: floor so a stored 1.5 can never admit a 2nd lease.
-  w.max_concurrency = Math.max(1, Math.min(32,
-    Math.floor(Number(w.max_concurrency)) || 5));
+  // Legacy stored values: floor so a stored 1.5 can never admit a 2nd
+  // lease; owner floor raises any stored 1-4 card to 5 on load.
+  w.max_concurrency = floorConcurrency(
+    Math.floor(Number(w.max_concurrency)) || 5);
+  if (Number.isInteger(w.max_concurrency_owner) &&
+      w.max_concurrency_owner >= 1 && w.max_concurrency_owner <= 32)
+    w.max_concurrency_owner = floorConcurrency(w.max_concurrency_owner);
+  else delete w.max_concurrency_owner;
   w.tasks_done = w.tasks_done || 0;
   w.tasks_failed = w.tasks_failed || 0;
   return w;
@@ -1070,13 +1162,17 @@ const activeCount = (tasks, name) =>
   tasks.filter(t => t.status === "running" && t.claimed_by === name).length;
 function workerDict(w, tasks) {
   normalizeWorker(w);
-  return { ...w, quota_tier: quotaTier(w),
+  return { ...w,
+    max_concurrency: Number.isInteger(w.max_concurrency_owner)
+      ? floorConcurrency(w.max_concurrency_owner) : w.max_concurrency,
+    quota_tier: quotaTier(w),
     active_count: activeCount(tasks, w.name),
     completed_count: w.tasks_done, failed_count: w.tasks_failed,
     online: now() - w.last_seen <= 120 };
 }
 
-// max_concurrency is a lease count: only integers in [1, 32] are accepted.
+// max_concurrency is a lease count: integers in [1, 32] are accepted,
+// values below the owner floor of 5 are raised to 5 (never honoured).
 // A fractional cap (1.5) would admit an extra claim (1 < 1.5); out-of-range
 // values are rejected, not clamped, matching the Python hub's 400.
 // Python normalize_email parity: empty opts out of mail wake-up;
@@ -1182,7 +1278,7 @@ function parseMaxConcurrency(v) {
     e.status = 400;
     throw e;
   }
-  return n;
+  return floorConcurrency(n);
 }
 
 // Event detail is a trace summary, never a payload store: oversized details
@@ -1419,6 +1515,10 @@ function validateResult(t, body) {
     return "artifacts capped at 100 references";
   if (body.ok && t.acceptance && body.acceptance_passed !== true)
     return "acceptance criteria require acceptance_passed=true";
+  if (!body.ok && [body.error, body.result].every(
+        v => v == null || (typeof v === "string" && !v.trim())))
+    return "failed result must report a reason (four elements: " +
+      "what failed, root cause, evidence, next step)";
   // body arrived through sanitizeInboundValue: lone surrogates
   // in result/error/artifacts are already U+FFFD, so this
   // metering, the credential scan below and the stored values
@@ -1650,7 +1750,8 @@ function parseWorkerTokens(raw) {
     const mc = spec.max_concurrency ?? 5;
     if (!Number.isInteger(mc) || mc < 1 || mc > 32)
       return { identities: {}, configured: true, error: `worker ${name}: max_concurrency must be 1-32` };
-    identities[name] = { token: spec.token, capabilities: caps, max_concurrency: mc };
+    identities[name] = { token: spec.token, capabilities: caps,
+      max_concurrency: floorConcurrency(mc) };
   }
   return { identities, error: null, configured: true };
 }
@@ -3647,7 +3748,7 @@ export class CoordinatorHub {
   // Capability card: only fields actually provided overwrite the stored card,
   // so a bare claim never resets a registered max_concurrency / tools / tier.
   async register(name, card, events, updateCard = true,
-                 trustedCaps = false) {
+                 trustedCaps = false, ownerSetConcurrency = false) {
     if (!validWorkerName(name)) {
       const e = new Error("worker name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}");
       e.status = 400; throw e;
@@ -3689,7 +3790,14 @@ export class CoordinatorHub {
           }
           w[f] = text;
         }
-      if (maxConcurrency !== undefined) w.max_concurrency = maxConcurrency;
+      if (maxConcurrency !== undefined) {
+        w.max_concurrency = maxConcurrency;
+        // Owner board edit: wins over identity ceiling / request
+        // values at claim time, so saving on the board takes effect
+        // even when the identity config still says 5.
+        if (ownerSetConcurrency)
+          w.max_concurrency_owner = maxConcurrency;
+      }
       if (cleanEmail !== undefined) w.email = cleanEmail;
       if (card.meta != null) w.meta = validateCardMeta(card.meta);
       if (card.metadata != null) w.metadata = validateCardMeta(card.metadata);
@@ -4501,10 +4609,10 @@ export class CoordinatorHub {
         body.capabilities = [...new Set([...ceiling, ownLabel])];
     }
     {
-      const cap = spec.max_concurrency ?? 5;
+      const cap = floorConcurrency(spec.max_concurrency ?? 5);
       const mc = body.max_concurrency;
       body.max_concurrency = Number.isInteger(mc)
-        ? Math.min(mc, cap) : cap;
+        ? Math.min(floorConcurrency(mc), cap) : cap;
     }
     return null;
   }
@@ -4594,13 +4702,62 @@ export class CoordinatorHub {
         ? String(body.reply_to) : "",
       ts: now(), read_by: {} };
     await this.state.storage.put("chat:" + msg.id, msg);
+    // 主人 @指挥：群聊发 "@老二 打开网页 https://…" 自动建定向任务
+    // + 系统回执；worker 发的 @ 只显示不派任务。
+    let command = null;
+    if (from === "owner") {
+      const cmd = parseChatCommand(text, links);
+      if (cmd) {
+        const tasks = await this.load();
+        const events = await this.loadEvents();
+        const ts = now();
+        let host = cmd.url; try { host = new URL(cmd.url).host; } catch {}
+        const task = { id: uid(), title: "打开网页：" + host,
+          prompt: "主人经群聊 @ 指令：用浏览器打开 " + cmd.url +
+            "，回传页面标题与内容要点（必要时附截图/文件）。",
+          created_by: "owner", status: "pending", result: "", error: "",
+          retries: 0, created_at: ts, updated_at: ts, finished_at: 0,
+          depends_on: [], claim_id: "", quota_yield_since: 0,
+          notified: false, cascade_failed: false,
+          context: "群聊@指令 msg=" + msg.id,
+          claimed_by: "", heartbeat_at: 0, priority: 900,
+          role: "general", expected_output: "页面标题与要点",
+          acceptance: "已打开并回传页面标题与要点", budget: {},
+          task_ledger: mergeLedger(defaultTaskLedger(), null),
+          progress_ledger: mergeLedger(defaultProgressLedger(), null),
+          stall_count: 0, input_request: null, approved_at: ts,
+          idempotency_key: "chatcmd:" + msg.id, artifacts: [],
+          required_capabilities: [], assigned_worker: cmd.worker,
+          attachments: [], deadline_at: 0, deadline_action: "",
+          stale_notified: false };
+        const existing = tasks.find(t =>
+          t.idempotency_key === task.idempotency_key);
+        if (!existing) {
+          tasks.push(task);
+          this.record(events, "task_created", task.id, "",
+            { title: task.title, via: "chat_command", msg_id: msg.id });
+          await this.saveTasksAndEvents(tasks, events, {}, [], null,
+                                        "reserve");
+          await this.notifyEvent("task_assigned", task,
+            `directed task for ${cmd.worker}`);
+        }
+        command = { ...cmd, task_id: (existing || task).id };
+        msg.command = command;
+        await this.state.storage.put("chat:" + msg.id, msg);
+        const sys = { id: uid(), thread_id: threadId, from: "system",
+          to, file_ids: [], links: [], reply_to: msg.id, ts: now(),
+          read_by: {}, text: "已派任务给" + displayName(cmd.worker) +
+            "：打开网页 " + cmd.url + "（任务 " + command.task_id + "）" };
+        await this.state.storage.put("chat:" + sys.id, sys);
+      }
+    }
     const hook = this.env.NOTIFY_WEBHOOK_URL;
     if (hook) { try { await fetch(hook, { method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ event: "chat_message", from, to,
         msg_id: msg.id, body: text.slice(0, 500),
         files: fileIds.length }) }); } catch {} }
-    return json({ ok: true, message: msg }, 201);
+    return json({ ok: true, message: msg, command }, 201);
   }
   async chatInboxData(principal, url) {
     const since = Number(url.searchParams.get("since") || 0) || 0;
@@ -4710,28 +4867,11 @@ export class CoordinatorHub {
     await this.state.storage.put(entries);
     return json({ ok: true, file: meta }, 201);
   }
-  fileSecret() {
-    return this.env.COORDINATOR_OWNER_TOKEN || this.env.COORDINATOR_TOKEN || "";
-  }
-  async signedFileUrl(id, ttlSec = 3600) {
-    const exp = Math.floor(now()) + Math.min(Math.max(ttlSec, 60), 86400);
-    const sig = await fileSig(this.fileSecret(), id, exp);
-    return "/api/files/" + id + "?exp=" + exp + "&sig=" + sig;
-  }
   async handleFileLink(principal, url) {
-    const id = url.pathname.slice("/api/files/".length, -"/link".length);
-    if (!/^[a-f0-9]{32}$/.test(id))
-      return json({ error: "file not found" }, 404);
-    const meta = await this.state.storage.get("file:" + id);
-    if (!meta) return json({ error: "file not found" }, 404);
-    const me = await this.chatIdentity(principal,
-      url.searchParams.get("worker") || "");
-    if (!me) return json({ error: "unknown or mismatched worker" }, 403);
-    if (!(await this.fileAccessible(meta, me)))
-      return json({ error: "not the recipient" }, 403);
-    if (!this.fileSecret())
-      return json({ error: "signed links need a hub token configured" }, 500);
-    return json({ ok: true, url: await this.signedFileUrl(id), file: meta });
+    // Owner rule (2026-12-15): files/images only ever travel through
+    // the hub; never generate a public/signed link for them.
+    return json({ error: "public links disabled: files and images " +
+      "only via the hub (authenticated download)" }, 403);
   }
   async handleFileDownload(principal, url) {
     const id = url.pathname.slice("/api/files/".length);
@@ -4739,17 +4879,9 @@ export class CoordinatorHub {
       return json({ error: "file not found" }, 404);
     const meta = await this.state.storage.get("file:" + id);
     if (!meta) return json({ error: "file not found" }, 404);
-    const exp = Number(url.searchParams.get("exp") || 0);
-    const sig = url.searchParams.get("sig") || "";
-    let signedOk = false;
-    if (sig && this.fileSecret() && exp > now() && exp <= now() + 86400) {
-      const expect = await fileSig(this.fileSecret(), id, exp);
-      let diff = sig.length ^ expect.length;
-      for (let i = 0; i < Math.max(sig.length, expect.length); i++)
-        diff |= (sig.charCodeAt(i) || 0) ^ (expect.charCodeAt(i) || 0);
-      signedOk = diff === 0;
-    }
-    if (!signedOk) {
+    // No public/signed links (owner rule): download always needs
+    // an authenticated hub principal with file access.
+    {
       if (!principal) return json({ error: "unauthorized" }, 401);
       const me = await this.chatIdentity(principal,
         url.searchParams.get("worker") || "");
@@ -4877,9 +5009,6 @@ export class CoordinatorHub {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/health")  // no auth, no task data
       return json({ ok: true, status: "ok", ts: now() });
-    if (req.method === "GET" && url.pathname.startsWith("/api/files/") &&
-        url.searchParams.has("sig") && url.searchParams.has("exp"))
-      return this.handleFileDownload(null, url);
     const cfg = this.config();
     if (cfg.error)  // weak/duplicate/malformed tokens: fail closed
       return json({ error: "hub auth misconfigured: " + cfg.error }, 500);
@@ -5269,8 +5398,11 @@ export class CoordinatorHub {
       const workers = Object.values(await this.loadWorkers());
       const workersJson = JSON.stringify({ total: workers.length,
         online: workers.filter(w => now() - w.last_seen <= 120).length,
-        with_capacity: workers.filter(
-          w => activeCount(tasks, w.name) < w.max_concurrency).length,
+        with_capacity: workers.filter(w =>
+          activeCount(tasks, w.name) <
+            (Number.isInteger(w.max_concurrency_owner)
+              ? floorConcurrency(w.max_concurrency_owner)
+              : w.max_concurrency)).length,
         dispatch_order: dispatchOrder(
           Object.fromEntries(workers.map(w => [w.name, w])), tasks)
           .map(w => ({ name: w.name, quota_tier: w.quota_tier,
@@ -5321,7 +5453,7 @@ export class CoordinatorHub {
       const page = await this.renderBudgetedPage(
         tasks.filter(x => !["done","failed","canceled"].includes(x.status)),
         readPage,
-        t => ({ row: `<tr><td>${esc(t.title)}</td><td><span class="badge ${statusBadge(t.status)}">${esc(t.status)}</span></td>` +
+        t => ({ row: `<tr><td>${esc(t.title)}</td><td><span class="badge ${statusBadge(t.status)}">${statusLabel(t.status)}</span></td>` +
                 `<td>${t.claimed_by ? `<span class="badge badge-gray">${esc(t.claimed_by)}</span>` : '<span class=muted>—</span>'}</td><td>${esc(displayText(t.result || effectiveError(t) || "").slice(0, 120))} ${art(t)}</td></tr>`,
                 md: markdownTaskLines(t).join("\n") }));
       const rows = page.rendered.map(r => r.row).join("");
@@ -5361,22 +5493,85 @@ export class CoordinatorHub {
       const tallyRows = Object.entries(tally).sort()
         .map(([who, c]) => `<tr><td><span class="badge badge-blue">${esc(who)}</span></td>` +
           tallyCell(c["图片"]) + tallyCell(c.txt) + tallyCell(c.zip) + `</tr>`).join("");
-      const chatRows = (inbox?.messages || []).slice().reverse().map(m => {
-        const when = new Date(m.ts * 1000).toLocaleString("zh-CN",
-          { timeZone: "Asia/Shanghai", hour12: false });
+      // 微信群聊式：灰底、别人白气泡左、主人绿气泡右、头像昵称、
+      // 超过5分钟时间条、系统消息居中、@指令卡带实时中文状态。
+      const taskById = new Map(tasks.map(t => [t.id, t]));
+      let lastTs = 0;
+      const chatRows = (inbox?.messages || []).map(m => {
+        let html = "";
+        if (m.ts - lastTs > 300) {
+          const when = new Date(m.ts * 1000).toLocaleString("zh-CN",
+            { timeZone: "Asia/Shanghai", hour12: false });
+          html += `<div class=wx-time>${esc(when)}</div>`;
+        }
+        lastTs = m.ts;
+        if (m.from === "system")
+          return html + `<div class=wx-sys>${esc(m.text || "")}</div>`;
+        const me = m.from === "owner";
         const dest = m.to.startsWith("thread:")
-          ? "群聊「" + (threadTitle[m.thread_id] || m.thread_id.slice(0, 8)) + "」"
-          : m.to;
+          ? "群聊「" + (threadTitle[m.thread_id] ||
+              m.thread_id.slice(0, 8)) + "」" : displayName(m.to);
         const files = (m.files || []).map(f =>
           `<div class=file><a href="/api/files/${esc(f.id)}">${esc(f.name)}</a>` +
           ` (${f.size}B, sha256:${esc(String(f.sha256 || "").slice(0, 12))}…)</div>`).join("");
-        return `<tr><td class=msg-time>${esc(when)}</td>` +
-          `<td><span class="badge badge-blue">${esc(m.from)}</span> <span class=muted>→ ${esc(dest)}</span></td>` +
-          `<td><div class=msg-text>${esc(m.text || "")}</div>${files}</td></tr>`;
+        let cmdCard = "";
+        if (m.command && m.command.action === "open_url") {
+          const ct = taskById.get(m.command.task_id);
+          cmdCard = `<div class=cmd-card>打开网页指令 · 执行者 ` +
+            `${esc(displayName(m.command.worker))} · 状态 ` +
+            `${ct ? statusLabel(ct.status) : "未知"}<br>` +
+            `<a href="${esc(m.command.url)}">${esc(m.command.url)}</a></div>`;
+        }
+        const mention = esc(m.text || "").replace(
+          /@(老大|老二|老三|老四|老五|muse-main|muse-[2-5])/g,
+          '<b>@$1</b>');
+        return html + `<div class="wx-row${me ? " me" : ""}">` +
+          `<div class="wx-av ${avatarClass(m.from)}">${esc(avatarChar(m.from))}</div>` +
+          `<div class=wx-main><div class=wx-name>${esc(displayName(m.from))}` +
+          ` <span class=muted>→ ${esc(dest)}</span></div>` +
+          `<div class=wx-bubble>${mention}${files}</div>${cmdCard}</div></div>`;
       }).join("");
+      const boardWorkers = await this.loadWorkers();
       const workerNames = [...new Set([
-        ...Object.keys(await this.loadWorkers()),
+        ...Object.keys(boardWorkers),
         ...Object.keys(this.config().identities)])].sort();
+      // 并发设置（主人令）：每人任务数量可改，默认5、下限5上限32，
+      // 保存走 owner /api/workers 写 max_concurrency_owner，保存后
+      // 读回 /api/workers 验证生效值。
+      const concRows = workerNames.map(name => {
+        const w = boardWorkers[name];
+        const ident = this.config().identities[name];
+        const eff = Number.isInteger(w?.max_concurrency_owner)
+          ? floorConcurrency(w.max_concurrency_owner)
+          : Math.min(w ? w.max_concurrency : 5,
+              ident ? floorConcurrency(ident.max_concurrency ?? 5)
+                : Infinity);
+        const active = activeCount(tasks, name);
+        return `<tr><td><span class="badge badge-blue">${esc(name)}</span></td>` +
+          `<td>${active} 在跑</td>` +
+          `<td><input type=number min=5 max=32 step=1 value=${eff} ` +
+          `id="conc-${esc(name)}" style="width:5em"> 个任务</td>` +
+          `<td><button class="btn btn-sm btn-primary" ` +
+          `onclick="saveConcurrency('${esc(name)}')">保存</button> ` +
+          `<span class=status id="conc-status-${esc(name)}"></span></td></tr>`;
+      }).join("");
+      const concHtml =
+        `<section class=card id=concurrency><h2 class=card-title><span data-zh="并发设置" data-en="Concurrency">并发设置</span>（每人同时任务数量，默认5，下限5，上限32）</h2>` +
+        `<div class=card-body><div class=table-wrap><table class=data>` +
+        `<thead><tr><th>小弟<th>当前<th>任务数量<th>操作</thead>` +
+        `<tbody>${concRows}</tbody></table></div>` +
+        `<p class=muted>保存后立即生效：存量低于5自动按5，改大改小以保存值为准。</p></div></section>` +
+        `<script>async function saveConcurrency(name){` +
+        `const inp=document.getElementById("conc-"+name);` +
+        `const st=document.getElementById("conc-status-"+name);` +
+        `let v=Number(inp.value);` +
+        `if(!Number.isInteger(v)||v<5||v>32){st.textContent="填5到32的整数";return;}` +
+        `try{const d=await postJson("/api/workers",{worker:name,max_concurrency:v});` +
+        `const r=await fetch("/api/workers");const j=await r.json();` +
+        `const back=(j.workers||[]).find(w=>w.name===name);` +
+        `const eff=back?back.max_concurrency:d.max_concurrency;` +
+        `inp.value=eff;st.textContent="已保存，读回 "+eff+" 个任务";}` +
+        `catch(e){st.textContent="保存失败："+e.message;}}</script>`;
       const recipOpts = `<option value="all">全体（all）</option>` +
         workerNames.map(w => `<option value="${esc(w)}">${esc(w)}</option>`).join("") +
         (inbox?.threads || []).map(t =>
@@ -5422,14 +5617,14 @@ export class CoordinatorHub {
         `setTimeout(()=>location.reload(),800);}` +
         `catch(e){document.getElementById("task-status").textContent="派活失败："+e.message;}}</script>`;
       const chatHtml = composeHtml +
-        `<section class=card><h2 class=card-title>压测统计（图片/txt/zip，各 /20）</h2>` +
+        `<section class=card id=tally><h2 class=card-title><span data-zh="压测统计" data-en="Stress tally">压测统计</span>（图片/txt/zip，各 /20）</h2>` +
         `<div class=card-body><div class=table-wrap><table class=data>` +
         `<thead><tr><th>发送者<th>图片<th>txt<th>zip</thead><tbody>${tallyRows}</tbody></table></div></div></section>` +
-        `<section class=card><h2 class=card-title>群聊（最近 ${inbox?.count ?? 0} 条）</h2>` +
-        `<div class=card-body><div class=table-wrap><table class=data>` +
-        `<thead><tr><th>时间<th>谁 → 哪<th>内容/文件</thead><tbody>${chatRows}</tbody></table></div></div></section>`;
+        `<section class=card id=chat><h2 class=card-title><span data-zh="群聊" data-en="Group chat">群聊</span>（最近 ${inbox?.count ?? 0} 条）</h2>` +
+        `<div class=card-body><div class=wx>${chatRows || '<div class=wx-sys>暂无消息</div>'}</div>` +
+        `<p class=muted>试试在上方发消息里选「全体」发：@老二 打开网页 https://example.com —— 自动派任务给老二打开并回传要点</p></div></section>`;
       const statChips = Object.entries(counts(tasks))
-        .map(([k, v]) => `<div class=stat><b>${v}</b><span>${esc(k)}</span></div>`).join("");
+        .map(([k, v]) => `<div class=stat><b>${v}</b><span>${statusLabel(k)}</span></div>`).join("");
       return new Response(`<!doctype html><meta charset=utf-8>` +
         `<meta name=viewport content="width=device-width,initial-scale=1">` +
         `<meta http-equiv=refresh content=30>` +
@@ -5438,14 +5633,25 @@ export class CoordinatorHub {
         `<span class=logo-mark>M</span><span class=logo-text>Muse 中枢看板</span>` +
         `<span class=logo-sub>多 Muse 协作</span><span class=logo-version>v${VERSION}</span></div>` +
         `<div class=topbar-spacer></div>` +
+        `<button class="btn btn-sm" onclick="document.querySelector('.sidebar').classList.toggle('open')">☰</button>` +
         `<button class="btn btn-sm" onclick="exportMarkdown()">导出汇总报告</button>` +
         `<form method=post action=/logout><button class="btn btn-sm">退出登录</button></form></header>` +
-        `<main class=wrap><div class=stats>${statChips}</div>` +
-        `<section class=card><h1 class=card-title>任务看板</h1><div class=card-body>${pageNote}` +
+        `<aside class=sidebar>` +
+        `<a href="#tasks"><span data-zh="任务列表" data-en="Tasks">任务列表</span><span class=cnt>${page.total}</span></a>` +
+        `<a href="#chat"><span data-zh="群聊" data-en="Group chat">群聊</span><span class=cnt>${inbox?.count ?? 0}</span></a>` +
+        `<a href="#concurrency"><span data-zh="并发设置" data-en="Concurrency">并发设置</span><span class=cnt>${workerNames.length}</span></a>` +
+        `<a href="#tally"><span data-zh="压测统计" data-en="Stress tally">压测统计</span></a>` +
+        `<a href="#events"><span data-zh="事件" data-en="Events">事件</span></a>` +
+        `<div class=spacer></div><div class=lang-seg>` +
+        `<button id=lang-zh onclick="applyLang('zh')">中文</button>` +
+        `<button id=lang-en onclick="applyLang('en')">English</button></div></aside>` +
+        `<main class=wrap>` +
+        `<div class=stats>${statChips}</div>` + concHtml +
+        `<section class=card id=tasks><h1 class=card-title><span data-zh="任务看板" data-en="Tasks">任务看板</span></h1><div class=card-body>${pageNote}` +
         `<div class=table-wrap><table class=data><thead><tr><th>任务<th>状态<th>执行者<th>结果/产物</thead>` +
         `<tbody>${rows}</tbody></table></div></div></section>` +
         chatHtml +
-        `<section class=card><h2 class=card-title>事件 Trace</h2><div class=card-body>` +
+        `<section class=card id=events><h2 class=card-title><span data-zh="事件" data-en="Events">事件</span> Trace</h2><div class=card-body>` +
         `<pre>${esc(evs)}</pre><details><summary>汇总报告（Markdown）</summary>` +
         `<pre id="summary">${esc(md)}</pre></details></div></section></main>` +
         // Export from the rendered summary; never store the bearer
@@ -5453,7 +5659,11 @@ export class CoordinatorHub {
         `<script>async function exportMarkdown(){let md=document.getElementById("summary").textContent;` +
         `const a=document.createElement("a");` +
         `a.href=URL.createObjectURL(new Blob([md],{type:"text/markdown;charset=utf-8"}));` +
-        `a.download="muse-summary-report.md";a.click();}</script></body>`,
+        `a.download="muse-summary-report.md";a.click();}` +
+        `function applyLang(l){document.querySelectorAll("[data-zh]").forEach(e=>{e.textContent=l==="en"?e.dataset.en:e.dataset.zh;});` +
+        `document.getElementById("lang-zh").className=l==="en"?"":"on";document.getElementById("lang-en").className=l==="en"?"on":"";try{localStorage.setItem("hub-lang",l);}catch(e){}}` +
+        `function toggleLang(){let cur="zh";try{cur=localStorage.getItem("hub-lang")||"zh";}catch(e){}applyLang(cur==="en"?"zh":"en");}` +
+        `try{applyLang(localStorage.getItem("hub-lang")||"zh");}catch(e){}</script></body>`,
         { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
           "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
     }
@@ -5468,7 +5678,8 @@ export class CoordinatorHub {
       let registered;
       try {
         registered = await this.register(body.worker || "anon", body,
-          events, true, this.trustedCaps(principal, cfg));
+          events, true, this.trustedCaps(principal, cfg),
+          principal.role === "owner" || principal.via === "cookie");
       } catch (e) {
         if (e.status) return json({ error: e.message }, e.status);
         throw e;
@@ -5848,8 +6059,12 @@ export class CoordinatorHub {
         : normalizeCaps(caps, this.trustedCaps(principal, cfg)));
       capsSet.add(`worker:${worker}`);  // own routing label
       const identityCap = cfg.identities[w.name]?.max_concurrency;
-      const effectiveMaxConcurrency = Math.min(w.max_concurrency,
-        requestedCap, identityCap ?? Infinity);
+      const effectiveMaxConcurrency =
+        Number.isInteger(w.max_concurrency_owner)
+          ? floorConcurrency(w.max_concurrency_owner)
+          : Math.min(w.max_concurrency, requestedCap,
+              identityCap != null ? floorConcurrency(identityCap)
+                : Infinity);
       if (activeCount(tasks, worker) >= effectiveMaxConcurrency) {
         await this.saveEvents(events, { workers });
         return new Response(null, { status: 204, headers: { "Retry-After": "5", "X-Blocked-Input-Required": String(tasks.filter(x=>x.status==="input_required").length) } });  // concurrency full
@@ -6445,8 +6660,12 @@ export class CoordinatorHub {
           const identityCap = cfg.identities[w.name]?.max_concurrency;
           const requestedCap = body.max_concurrency != null
             ? parseMaxConcurrency(body.max_concurrency) : Infinity;
-          const effectiveMaxConcurrency = Math.min(w.max_concurrency,
-            identityCap ?? Infinity, requestedCap);
+          const effectiveMaxConcurrency =
+            Number.isInteger(w.max_concurrency_owner)
+              ? floorConcurrency(w.max_concurrency_owner)
+              : Math.min(w.max_concurrency,
+                  identityCap != null ? floorConcurrency(identityCap)
+                    : Infinity, requestedCap);
           const byId = new Map(tasks.map(x => [x.id, x]));
           const depsDone = repairDependsOn(t.depends_on)
             .every(d => byId.get(d)?.status === "done");

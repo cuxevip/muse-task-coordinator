@@ -6,7 +6,7 @@ max_concurrency:
 
   {"muse-2": {"token": "<>=32 random chars>",
               "capabilities": ["research", "coding"],
-              "max_concurrency": 2},
+              "max_concurrency": 8},
    "muse-3": "<>=32 random chars>"}
 
 When configured, each token is bound to exactly that worker name: the
@@ -23,6 +23,13 @@ PLACEHOLDERS = {"change-me", "changeme", "replace-me", "your-token",
                 "your_token", "example-token", "placeholder"}
 MIN_TOKEN_LEN = 32
 DEFAULT_MAX_CONCURRENCY = 5  # owner-set: five task lines per worker
+MIN_MAX_CONCURRENCY = 5  # owner floor: values 1-4 are raised to 5
+MAX_MAX_CONCURRENCY = 32
+
+
+def floor_concurrency(value):
+    """Owner rule (2026-12-15): effective concurrency is at least 5."""
+    return max(MIN_MAX_CONCURRENCY, min(MAX_MAX_CONCURRENCY, value))
 
 
 def valid_worker_name(name):
@@ -95,5 +102,5 @@ def parse_worker_tokens(raw):
         if type(mc) is not int or not 1 <= mc <= 32:
             raise ValueError(f"worker {name}: max_concurrency must be 1-32")
         out[name] = {"token": token, "capabilities": caps,
-                     "max_concurrency": mc}
+                     "max_concurrency": floor_concurrency(mc)}
     return out
