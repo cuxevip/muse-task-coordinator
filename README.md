@@ -8,13 +8,13 @@
 
 **多 Muse 任务自动化分发与共同协作——任务队列 + 并行子代理 + 协作协议 + Web 看板，几个 Muse 连同一个中枢一起干活。**
 
-简体中文 | [English](README.en.md) · 当前版本 **v0.7.44** · [更新记录](CHANGELOG.md)
+简体中文 | [English](README.en.md) · 当前版本 **v0.7.45** · [更新记录](CHANGELOG.md)
 
 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
 [完整方案](DESIGN.md) · [API](docs/API.md) · [架构](docs/ARCHITECTURE.md) · [部署总览](docs/DEPLOYMENT.md)
 [Worker 教程](docs/WORKER.md) · [VPS 教程](docs/VPS.md) · [发给 Muse 一键部署提示词](docs/DEPLOY-PROMPT.md)
-[多 Muse 聚合教程](docs/MULTI-MUSE.md) · [Worker 训练手册](docs/WORKER-TRAINING.md) · [编排模式](docs/PATTERNS.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions)
+[多 Muse 聚合教程](docs/MULTI-MUSE.md) · [小弟连接教材](docs/WORKER-CONNECT.md) · [Worker 训练手册](docs/WORKER-TRAINING.md) · [编排模式](docs/PATTERNS.md) · [示例](docs/EXAMPLES.md) · [讨论评论](https://github.com/jimu2000/muse-task-coordinator/discussions)
 
 </div>
 

@@ -1,4 +1,7 @@
 # 更新日志
+## v0.7.45
+- 新增小弟连接教材 `docs/WORKER-CONNECT.md` / `docs/WORKER-CONNECT.en.md`（README 中英顶部链接）：worker 接入全流程七步——拿中枢地址+自己的令牌（不进群聊/不贴聊天）、令牌按 host 在安全页绑定（换新域名后原令牌须按新 host 重填一次，令牌本身不变）、每 1 分钟轮询 inbox+claim（Origin 头+浏览器 UA 示例）、health+whoami 自测、只领定向给自己的唤醒任务、群聊发「已切换到新中枢」报到带连续失败次数、失败排查表（空响应/RemoteDisconnected=服务端未装或反代未配、等管理员装好保持轮询计数不要退回旧地址不要误判 IP 被拦；401=本地令牌未按 host 绑定/旧值/缺 Bearer 头，先 whoami 自测不要找管理员换令牌；403/Origin=缺 Origin 头；404=路径少了 /muse 前缀；TLS 证书与域名不匹配握手被掐=默认证书或 SAN 不覆盖，certbot 签发部署后 openssl s_client 核对 SAN+有效期再验 health 200）。全文占位符脱敏。
+- 修 `deploy/nginx-auto.sh` 单文件 nginx.conf 自适应 bug：nginx.conf 不 include sites-enabled 时新建站点文件不生效、certbot 也找不到 server 块。现检测 include 缺失就在 http 块结束前插入（改前时间戳备份、`nginx -t` 失败回滚、幂等不重复插入；已有 include 不动；conf.d 布局同理）；目标域名 server 块直接写在 nginx.conf 里时片段插入那个块、不再新建重复站点。新增隔离模式（`MUSE_NGINX_ROOT`）回归测试 `tests/test_nginx_auto.py` 5 项。
 ## v0.7.44
 - VPS Python 版看板与 Worker 版完全对齐：同一套样式表（字节一致，测试守卫）、顶栏+240px 左抽屉、菜单七项（任务/结果/产物/群聊/派活/事件 Trace/并发设置/压测）、中文统计胶囊（不再露原始字典）、任务表管理（搜索/批量/取消/重试/改派/放行）、结果展开、群聊微信气泡+全体/多选/单选发送栏、派活发消息、并发改名设置、压测统计、事件 Trace 表、任务详情页 `/task/<id>`。手机 390 宽浅色/深色/抽屉与 Worker 版同形。双端同步科技感视觉：渐变底、毛玻璃顶栏/抽屉、霓虹光晕卡片与统计胶囊、渐变主按钮，深色改深空蓝。
 ## v0.7.43
