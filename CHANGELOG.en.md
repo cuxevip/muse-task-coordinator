@@ -1,4 +1,6 @@
 # Changelog
+## v0.7.33
+- Fix owner broadcast executed by only one worker: wake envelope no longer embeds owner text (quoted external instructions tripped worker safety checks and were returned unexecuted); it points at the authenticated inbox. Test identities verify-* no longer receive wakes. Wake tasks unexecuted for 180s auto re-dispatch (input_required cleared, up to 3 retries, then explicit failure with event) so every recipient must execute and reply.
 ## v0.7.32
 - Fix mobile task-table CSS squeeze: narrow screens render task rows as cards (check/title/status/worker/result areas), header hidden, title one-line truncated, row actions wrap horizontally; toolbar search and reassign select go full width, batch buttons in three columns, cleanup button full width.
 ## v0.7.31
