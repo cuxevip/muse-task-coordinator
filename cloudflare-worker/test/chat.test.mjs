@@ -307,7 +307,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
  assert.ok(/logo-version>v\d+\.\d+\.\d+</.test(board)); // version beside logo
- assert.ok(board.includes("logo-version>v0.7.61<")); // v0.7.53 topbar version
+ assert.ok(board.includes("logo-version>v0.7.62<")); // v0.7.53 topbar version
  assert.ok(!board.includes(".logo-version{display:none}")); // visible on mobile
  assert.ok(board.includes(".logo-version{display:inline-flex"));
  assert.ok(board.includes("maximum-scale=1,user-scalable=no")); // zoom locked
@@ -411,7 +411,7 @@ test("wake merge, dissolve on speak, no self wake",async()=>{
  assert.deepEqual(out.wake_tasks,[]);
  assert.equal((await pending("muse-3")).length,0);
 });
-test("whoami: tokens never expire; unregistered identity still wakes",async()=>{
+test("whoami: legacy token no expiry; unregistered identity still wakes",async()=>{
  const h=new CoordinatorHub(makeState(new Map()),env);
  const owner="owner-token-0123456789abcdef0123456789";
  // muse-3 configured but never registered: broadcast must wake it too
@@ -421,7 +421,7 @@ test("whoami: tokens never expire; unregistered identity still wakes",async()=>{
  assert.equal(me.name,"muse-3");assert.equal(me.token_expires,null);
  const bad=await get(h,"/api/whoami","wrong-token-0123456789abcdef012345");
  assert.equal(bad.status,401);
- assert.match((await bad.json()).hint,/do not expire/);
+ assert.match((await bad.json()).hint,/expired or revoked/);
 });
 test("owner multi-select chat wakes only selected; board bottom bar",async()=>{
  const h=new CoordinatorHub(makeState(new Map()),env);

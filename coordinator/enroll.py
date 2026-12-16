@@ -39,6 +39,30 @@ CODE_LEN = 8
 CLAIM_CODE_LEN = 16
 DEFAULT_TTL_MINUTES = 30
 MAX_TTL_MINUTES = 1440
+# Enrolled-token lifetime (v0.7.62 audit H1): tokens minted from
+# now on carry an expiry (default 180 days; env
+# COORDINATOR_TOKEN_TTL_DAYS overrides, 0 = never for new tokens,
+# clamped 0-3650). Tokens enrolled before this column existed have
+# token_expires_at NULL and keep working (no sudden lockout of
+# existing members); whoami reports the expiry / legacy state so
+# rotation happens before a hard 401. Owner/env tokens stay
+# operator-managed (rotate in secrets / board settings).
+DEFAULT_TOKEN_TTL_DAYS = 180
+
+
+def token_ttl_days():
+    raw = os.environ.get("COORDINATOR_TOKEN_TTL_DAYS", "")
+    if raw == "":
+        return DEFAULT_TOKEN_TTL_DAYS
+    try:
+        return max(0, min(3650, int(raw)))
+    except ValueError:
+        return DEFAULT_TOKEN_TTL_DAYS
+
+
+def _token_expiry(now):
+    days = token_ttl_days()
+    return now + days * 86400 if days else None
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS enroll_codes(
@@ -53,7 +77,7 @@ CREATE TABLE IF NOT EXISTS client_config(
 CREATE TABLE IF NOT EXISTS enroll_workers(
  worker TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
  capabilities TEXT, max_concurrency INTEGER NOT NULL,
- enrolled_at REAL NOT NULL);
+ enrolled_at REAL NOT NULL, token_expires_at REAL);
 CREATE TABLE IF NOT EXISTS enroll_preauth(
  worker TEXT PRIMARY KEY, capabilities TEXT,
  max_concurrency INTEGER NOT NULL, created_at REAL NOT NULL,
@@ -193,6 +217,13 @@ class EnrollStore:
                 self._db.execute(
                     "ALTER TABLE enroll_preauth "
                     "ADD COLUMN claim_code_hash TEXT")
+            ew_cols = {r[1] for r in self._db.execute(
+                "PRAGMA table_info(enroll_workers)")}
+            if "token_expires_at" not in ew_cols:
+                # Legacy rows keep NULL = no expiry (grace).
+                self._db.execute(
+                    "ALTER TABLE enroll_workers "
+                    "ADD COLUMN token_expires_at REAL")
             self._db.commit()
 
     def client_config(self):
@@ -310,16 +341,19 @@ class EnrollStore:
                 # Replace the worker's enrolled token: the old
                 # hash row is overwritten, so the old token dies
                 # in the same commit. Env tokens are not here.
+                token_expires_at = _token_expiry(now)
                 self._db.execute(
                     "INSERT INTO enroll_workers(worker, token_hash, "
-                    "capabilities, max_concurrency, enrolled_at) "
-                    "VALUES(?,?,?,?,?) ON CONFLICT(worker) DO UPDATE "
+                    "capabilities, max_concurrency, enrolled_at, "
+                    "token_expires_at) "
+                    "VALUES(?,?,?,?,?,?) ON CONFLICT(worker) DO UPDATE "
                     "SET token_hash=excluded.token_hash, "
                     "capabilities=excluded.capabilities, "
                     "max_concurrency=excluded.max_concurrency, "
-                    "enrolled_at=excluded.enrolled_at",
+                    "enrolled_at=excluded.enrolled_at, "
+                    "token_expires_at=excluded.token_expires_at",
                     (worker, token_hash or sha256_hex(token),
-                     caps_json, mc, now))
+                     caps_json, mc, now, token_expires_at))
                 self._db.commit()
             except Exception:
                 self._db.rollback()
@@ -327,7 +361,8 @@ class EnrollStore:
         return token, {"worker": worker,
                        "capabilities": _caps_out(caps_json),
                        "max_concurrency": floor_concurrency(mc),
-                       "enrolled_at": now}
+                       "enrolled_at": now,
+                       "token_expires_at": _token_expiry(now)}
 
     def preauthorize(self, worker, ttl_minutes, capabilities,
                      max_concurrency, now=None, no_code=False):
@@ -479,16 +514,19 @@ class EnrollStore:
                 self._db.execute(
                     "UPDATE enroll_preauth SET claimed_at=? "
                     "WHERE worker=?", (now, worker))
+                token_expires_at = _token_expiry(now)
                 self._db.execute(
                     "INSERT INTO enroll_workers(worker, token_hash, "
-                    "capabilities, max_concurrency, enrolled_at) "
-                    "VALUES(?,?,?,?,?) ON CONFLICT(worker) DO UPDATE "
+                    "capabilities, max_concurrency, enrolled_at, "
+                    "token_expires_at) "
+                    "VALUES(?,?,?,?,?,?) ON CONFLICT(worker) DO UPDATE "
                     "SET token_hash=excluded.token_hash, "
                     "capabilities=excluded.capabilities, "
                     "max_concurrency=excluded.max_concurrency, "
-                    "enrolled_at=excluded.enrolled_at",
+                    "enrolled_at=excluded.enrolled_at, "
+                    "token_expires_at=excluded.token_expires_at",
                     (worker, token_hash or sha256_hex(token),
-                     caps_json, mc, now))
+                     caps_json, mc, now, token_expires_at))
                 self._db.commit()
             except Exception:
                 self._db.rollback()
@@ -496,34 +534,44 @@ class EnrollStore:
         return token, {"worker": worker,
                        "capabilities": _caps_out(caps_json),
                        "max_concurrency": floor_concurrency(mc),
-                       "enrolled_at": now}
+                       "enrolled_at": now,
+                       "token_expires_at": _token_expiry(now)}
 
-    def principal_for_token(self, token):
-        """-> (worker, spec) for an enrolled bearer token, else None."""
+    def principal_for_token(self, token, now=None):
+        """-> (worker, spec) for an enrolled bearer token, else None.
+        An expired enrolled token (token_expires_at in the past) is
+        refused exactly like a revoked one; legacy NULL never
+        expires (grace for pre-v0.7.62 members)."""
         if not token:
             return None
+        now = time.time() if now is None else now
         with self._lock:
             row = self._db.execute(
                 "SELECT worker, capabilities, max_concurrency, "
-                "enrolled_at FROM enroll_workers WHERE token_hash=?",
+                "enrolled_at, token_expires_at FROM enroll_workers "
+                "WHERE token_hash=?",
                 (sha256_hex(token),)).fetchone()
         if row is None:
             return None
+        if row[4] is not None and now >= row[4]:
+            return None
         return row[0], {"capabilities": _caps_out(row[1]),
                         "max_concurrency": floor_concurrency(row[2]),
-                        "enrolled_at": row[3]}
+                        "enrolled_at": row[3],
+                        "token_expires_at": row[4]}
 
     def spec_for_worker(self, worker):
         with self._lock:
             row = self._db.execute(
-                "SELECT capabilities, max_concurrency, enrolled_at "
-                "FROM enroll_workers WHERE worker=?",
+                "SELECT capabilities, max_concurrency, enrolled_at, "
+                "token_expires_at FROM enroll_workers WHERE worker=?",
                 (worker,)).fetchone()
         if row is None:
             return None
         return {"capabilities": _caps_out(row[0]),
                 "max_concurrency": floor_concurrency(row[1]),
-                "enrolled_at": row[2]}
+                "enrolled_at": row[2],
+                "token_expires_at": row[3]}
 
     def enrolled_names(self):
         with self._lock:
@@ -542,7 +590,7 @@ class EnrollStore:
                 "LIMIT 200").fetchall()
             worker_rows = self._db.execute(
                 "SELECT worker, capabilities, max_concurrency, "
-                "enrolled_at FROM enroll_workers "
+                "enrolled_at, token_expires_at FROM enroll_workers "
                 "ORDER BY worker").fetchall()
             preauth_rows = self._db.execute(
                 "SELECT worker, capabilities, max_concurrency, "
@@ -568,9 +616,11 @@ class EnrollStore:
                 "max_concurrency": floor_concurrency(mc)})
         enrolled = [{
             "worker": worker, "enrolled_at": enrolled_at,
+            "token_expires_at": token_expires_at,
             "capabilities": _caps_out(caps_json),
             "max_concurrency": floor_concurrency(mc)}
-            for (worker, caps_json, mc, enrolled_at) in worker_rows]
+            for (worker, caps_json, mc, enrolled_at,
+                 token_expires_at) in worker_rows]
         preauth = []
         for (worker, caps_json, mc, created_at, expires_at,
              claimed_at, revoked_at) in preauth_rows:

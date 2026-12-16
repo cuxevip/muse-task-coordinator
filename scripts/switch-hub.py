@@ -45,8 +45,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+UA = ("muse-task-coordinator/0.7.62 "
+      "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
                        r"[A-Za-z0-9])?$")
@@ -193,7 +193,7 @@ def http(hub, method, path, token=None, body=None, timeout=15):
     try:
         return status, json.loads(raw or b"{}")
     except Exception:
-        return status, raw.decode("utf-8", "replace")[:300]
+        return status, re.sub(r"(?i)bearer\s+[A-Za-z0-9._~-]+", "Bearer <redacted>", raw.decode("utf-8", "replace"))[:300]
 
 
 TRANSIENT = {502, 503, 504}
@@ -511,8 +511,16 @@ def main(argv=None):
                 "不要自己生成令牌")
         # Probe passed: only now point local files at the new hub.
         new_config = dict(old_config)
+        _origin = f"{parsed.scheme}://{parsed.netloc}".lower()
+        _allowed = [x for x in
+                    (old_config.get("allowed_hub_origins") or [])
+                    if isinstance(x, str)]
+        if _origin not in _allowed:
+            _allowed.append(_origin)
         new_config.update({
             "hub_url": hub, "worker": args.worker,
+            "pinned_hub_origin": _origin,
+            "allowed_hub_origins": _allowed,
             "poll_seconds": args.poll_seconds,
             "token_file": token_path,
             "switched_at": datetime.datetime.now(
@@ -540,7 +548,9 @@ def main(argv=None):
         wake_task = None
         status, body = http_retry(
             hub, "POST", "/api/claim", token=token,
-            body={"worker": args.worker, "capabilities": []},
+            body={"worker": args.worker, "capabilities": [],
+                  "claim_idempotency_key":
+                      "switch-" + secrets.token_hex(16)},
             timeout=args.timeout, retry_base=args.retry_base)
         if status == 200 and isinstance(body, dict) \
                 and isinstance(body.get("task"), dict):

@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS schedules(
  id TEXT PRIMARY KEY, data TEXT);
 CREATE TABLE IF NOT EXISTS hub_settings(
  key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS claim_idempotency(
+ key TEXT PRIMARY KEY, worker TEXT NOT NULL,
+ task_id TEXT DEFAULT '', created_at REAL NOT NULL);
 """
 LOCK_TTL_MIN, LOCK_TTL_MAX, LOCK_TTL_DEFAULT = 10, 86400, 300
 SCHEDULE_INTERVAL_MIN, SCHEDULE_INTERVAL_MAX = 1, 10080  # minutes
@@ -243,3 +246,31 @@ class ExtrasStore:
                 due.append((rec, slot))
             self._db.commit()
         return due
+
+
+    # ---- claim idempotency (v0.7.62 audit) -------------------------
+    def claim_replay(self, key, worker, now=None):
+        """Recorded outcome for (worker, key) within 24h, else None.
+        A claim POST retried after a gateway timeout replays the
+        SAME outcome instead of claiming a second task."""
+        now = time.time() if now is None else now
+        with self._lock:
+            self._db.execute(
+                "DELETE FROM claim_idempotency WHERE created_at<?",
+                (now - 86400,))
+            row = self._db.execute(
+                "SELECT worker, task_id FROM claim_idempotency "
+                "WHERE key=?", (key,)).fetchone()
+            self._db.commit()
+        if row is None or row[0] != worker:
+            return None
+        return {"task_id": row[1] or ""}
+
+    def claim_record(self, key, worker, task_id, now=None):
+        now = time.time() if now is None else now
+        with self._lock:
+            self._db.execute(
+                "INSERT OR IGNORE INTO claim_idempotency"
+                "(key, worker, task_id, created_at) VALUES(?,?,?,?)",
+                (key, worker, task_id or "", now))
+            self._db.commit()

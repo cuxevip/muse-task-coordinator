@@ -305,6 +305,31 @@ def _raw_strings(value):
             for item in v:
                 stack.append((item, depth + 1))
 
+def task_hash(task):
+    """SHA-256 binding the authorization envelope to the exact
+    task content (v0.7.62 audit): a claimer can recompute it over
+    the envelope fields and detect a swapped prompt/acceptance/
+    assignee between dispatch and claim. Canonical JSON, sorted
+    keys, the same fields the envelope ships."""
+    import hashlib as _hl
+    canon = {
+        "id": getattr(task, "id", ""),
+        "title": getattr(task, "title", "") or "",
+        "prompt": getattr(task, "prompt", "") or "",
+        "context": getattr(task, "context", "") or "",
+        "assigned_worker": getattr(task, "assigned_worker", "") or "",
+        "acceptance": getattr(task, "acceptance", "") or "",
+        "created_by": getattr(task, "created_by", "") or "",
+        "approved_at_ms": (int(round(getattr(task, "approved_at") * 1000))
+                              if getattr(task, "approved_at", None) is not None else None),
+    }
+    import json as _json
+    raw = _json.dumps(sanitize_text_value(canon),
+                      ensure_ascii=False, separators=(",", ":"),
+                      sort_keys=True)
+    return _hl.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def authorization_info(task):
     """Owner-authorization envelope (rule, not chat memory).
 
@@ -323,6 +348,9 @@ def authorization_info(task):
                   or created_by in ("owner", "shared", "anon"))
     return {
         "authorized": authorized,
+        "task_hash": task_hash(task),
+        "acceptance_present": bool(
+            str(getattr(task, "acceptance", "") or "").strip()),
         "source": ("owner_chat" if wake else
                    "owner" if created_by == "owner" else
                    "operator" if authorized else "none"),
@@ -357,7 +385,8 @@ def task_envelope(task, queue=None):
         "authorized": getattr(task, "approved_at", None) is not None
             or not getattr(task, "created_by", "")
             or getattr(task, "created_by", "") in ("owner", "shared", "anon"),
-        "approved_at": getattr(task, "approved_at", None),
+        "approved_at_ms": (int(round(getattr(task, "approved_at") * 1000))
+                              if getattr(task, "approved_at", None) is not None else None),
         "authorization": authorization_info(task),
         "attachments": list(getattr(task, "attachments", []) or []),
         "artifacts": list(getattr(task, "artifacts", []) or []),

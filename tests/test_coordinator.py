@@ -101,7 +101,7 @@ class TestCollaboration(unittest.TestCase):
         self.assertLess(board.index("id=menu-toggle"),
                         board.index("class=logo-mark"))
         # v0.7.53: topbar version stays visible on mobile too
-        self.assertIn("logo-version>v0.7.61<", board)
+        self.assertIn("logo-version>v0.7.62<", board)
         self.assertNotIn(".logo-version{display:none}", board)
         self.assertIn(".logo-version{display:inline-flex", board)
         # v0.7.53: zoom locked, layout still adaptive, no x-overflow
@@ -1619,7 +1619,7 @@ class TestSecurityAudit(unittest.TestCase):
             code, me, _ = self._req(base, "/api/whoami", None, shared)
             self.assertEqual(code, 200)
             self.assertEqual(me["role"], "shared")
-            self.assertIsNone(me["token_expires"])  # tokens never expire
+            self.assertIsNone(me["token_expires"])  # legacy/shared: no expiry (v0.7.62)
             # owner can create/read; list never exposes claim/idempotency
             code, env, _ = self._req(base, "/api/tasks",
                 {"title": "B", "prompt": "p", "idempotency_key": "k-secret"}, owner)
@@ -6520,7 +6520,7 @@ class TestCodeRabbitPR4(unittest.TestCase):
             shutil.copytree(root / "coordinator", src / "coordinator",
                             ignore=shutil.ignore_patterns("__pycache__"))
             for name in ("worker_client.py", "app.py",
-                         "orchestrator_demo.py"):
+                         "orchestrator_demo.py", "VERSION"):
                 shutil.copy(root / name, src / name)
             for name in ("install.sh", "muse-coordinator.service",
                          "muse-coordinator.env.example"):
@@ -6558,6 +6558,8 @@ class TestCodeRabbitPR4(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertFalse(sentinel.exists())
             self.assertTrue((dst / "coordinator" / "notify.py").exists())
+            self.assertEqual((dst / "VERSION").read_text().strip(),
+                             (root / "VERSION").read_text().strip())
 
     def test_archive_long_chain_limit_not_quadratic(self):
         # Round 9 #10: 10000-task terminal chain, limit 5000.

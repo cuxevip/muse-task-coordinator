@@ -227,7 +227,7 @@ OLD="$DST/.old.$$"
 rm -rf "$STAGE" "$OLD"
 mkdir -p "$STAGE" "$OLD"
 cp -r coordinator "$STAGE"/
-cp worker_client.py app.py orchestrator_demo.py "$STAGE"/
+cp worker_client.py app.py orchestrator_demo.py VERSION "$STAGE"/
 find "$STAGE/coordinator" -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
 # umask 077 / tar modes made copies 700/600/2770: the service
 # user could not read its own code (502). Code is public:
@@ -250,7 +250,7 @@ if ! PYTHONPATH="$STAGE" "$PYTHON_BIN" -c \
 fi
 # Atomic swap: rename old aside, rename staged in. Each mv is
 # a same-filesystem rename; there is no window with code absent.
-for _f in coordinator worker_client.py app.py orchestrator_demo.py; do
+for _f in coordinator worker_client.py app.py orchestrator_demo.py VERSION; do
   [ -e "$DST/$_f" ] && mv "$DST/$_f" "$OLD/$_f"
   mv "$STAGE/$_f" "$DST/$_f"
 done
@@ -343,7 +343,7 @@ refuse_symlink "$DST"; refuse_symlink "$DST/data"
 refuse_symlink "$DST/data/coordinator.db"; refuse_symlink "$ENV_FILE"
 chown root:root "$DST"; chmod 755 "$DST"
 find "$DST/coordinator" \( -type d -o -type f \) -exec chown root:root {} +
-chown root:root "$DST/worker_client.py" "$DST/app.py" "$DST/orchestrator_demo.py"
+chown root:root "$DST/worker_client.py" "$DST/app.py" "$DST/orchestrator_demo.py" "$DST/VERSION"
 chown coordinator:coordinator "$DST/data"
 chmod 700 "$DST/data"
 if [ -f "$DST/data/coordinator.db" ] && [ ! -L "$DST/data/coordinator.db" ]; then
@@ -382,7 +382,7 @@ while [ "$i" -lt 15 ]; do
   i=$((i + 1)); sleep 1
 done
 echo "新版健康检查未通过，自动切回旧版重启" >&2
-for _f in coordinator worker_client.py app.py orchestrator_demo.py; do
+for _f in coordinator worker_client.py app.py orchestrator_demo.py VERSION; do
   if [ -e "$OLD/$_f" ]; then
     rm -rf "$DST/$_f"
     mv "$OLD/$_f" "$DST/$_f"
