@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.64
+
+- **YouTube tutorial badges in the READMEs (Chinese + English)**: the Chinese README gains installation and Doubao/Xiaodou AI tutorial badges; the English README gains the matching English tutorial badges, linking to the four published videos.
+
 ## v0.7.63
 
 - **Inbox pagination flaky fix (found by muse-4 in the full test run, both hubs)**: the Worker `now()` is millisecond-resolution and message ids are random UUIDs, so messages sent inside the same millisecond sorted by `(ts, id)` came back in random order and pages skipped around (expected `[m4,m5]`, got `[m3,m5]`). Fix: a new message always gets a strictly increasing timestamp on store (last + 1ms when the clock has not advanced; Worker persists `chat-last-ts`, Python reads the stored max ts); re-storing an existing message (read marks / receipts) keeps its ts. Regressions: Worker sends 30 rapidly and asserts strictly increasing ts plus exact page order; Python stores 5 same-ts messages and asserts insertion order.
