@@ -1,6 +1,8 @@
 # Changelog
 
-## v0.7.64
+## v0.7.65
+
+- **"Delete member" in the member table (both hubs)**: revoke-token alone killed the token but left the worker card, so the member never left the table. New owner-only `POST /api/workers/delete` does everything revoke does (enrolled token, pending preauth/pairing codes, locks) plus deleting the worker card (display name/priority/quota/counters); tasks and history stay, and the Python store drops the row so a restart cannot resurrect it. An env-token member reappears on its next heartbeat -- the API and board say so. The board gains a Delete member button (confirm first); the activity feed records `worker_deleted`.
 
 - **YouTube tutorial badges in the READMEs (Chinese + English)**: the Chinese README gains installation and Doubao/Xiaodou AI tutorial badges; the English README gains the matching English tutorial badges, linking to the four published videos.
 

@@ -94,6 +94,42 @@ class TestRevokeEnrolled(unittest.TestCase):
         self.assertEqual(len(ev), 1)
         self.assertNotIn(token, json.dumps(ev))
 
+    def test_delete_member_removes_card_and_token(self):
+        hub = self.hub
+        token = self._enroll()
+        # member card exists (register/heartbeat creates it)
+        hub.call("POST", "/api/workers",
+                 {"worker": "muse-6", "capabilities": ["coding"]},
+                 token)
+        _, wk = hub.call("GET", "/api/workers", tok=OWNER)
+        self.assertIn("muse-6", [w["name"] for w in wk["workers"]])
+        # non-owner cannot delete
+        self.assertEqual(hub.call(
+            "POST", "/api/workers/delete", {"worker": "muse-6"},
+            token)[0], 403)
+        status, body = hub.call(
+            "POST", "/api/workers/delete", {"worker": "muse-6"},
+            OWNER)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["deleted"])
+        self.assertTrue(body["revoked"])
+        # gone from member table sources, token dead
+        _, wk = hub.call("GET", "/api/workers", tok=OWNER)
+        self.assertNotIn("muse-6", [w["name"] for w in wk["workers"]])
+        _, st = hub.call("GET", "/api/enroll/status", tok=OWNER)
+        self.assertEqual(st["enrolled"], [])
+        self.assertEqual(hub.call("GET", "/api/whoami", tok=token)[0],
+                         401)
+        # idempotent
+        _, body = hub.call(
+            "POST", "/api/workers/delete", {"worker": "muse-6"},
+            OWNER)
+        self.assertFalse(body["deleted"])
+        self.assertFalse(body["revoked"])
+        ev = hub.queue.events(type="worker_deleted")
+        self.assertEqual(len(ev), 1)
+        self.assertNotIn(token, json.dumps(ev))
+
     def test_revoke_validates_worker(self):
         self.assertEqual(self.hub.call(
             "POST", "/api/enroll/revoke", {"worker": "bad name!"},
@@ -112,7 +148,8 @@ class TestBoardMenus(unittest.TestCase):
                        '添加新 Muse', '管理 Muse', 'id=add-member',
                        'id=members', 'enroll-claim checked',
                        '生成添加命令', 'loadMembers', 'revokeMember',
-                       'rePreauthMember', '/api/enroll/revoke',
+                       'rePreauthMember', '/api/enroll/revoke', 'deleteMember',
+                       '删除成员', '/api/workers/delete',
                        'batchAddMembers', '批量生成添加命令'):
             self.assertIn(needle, html)
 
@@ -124,7 +161,8 @@ class TestBoardMenus(unittest.TestCase):
                        '添加新 Muse', '管理 Muse', 'id=add-member',
                        'id=members', 'enroll-claim checked',
                        '生成添加命令', 'loadMembers', 'revokeMember',
-                       'rePreauthMember', '/api/enroll/revoke',
+                       'rePreauthMember', '/api/enroll/revoke', 'deleteMember',
+                       '删除成员', '/api/workers/delete',
                        'handleEnrollRevoke', 'batchAddMembers',
                        '批量生成添加命令'):
             self.assertIn(needle, src)

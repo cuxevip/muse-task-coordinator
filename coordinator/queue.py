@@ -4037,6 +4037,20 @@ class TaskQueue:
         with self._lock:
             w=self._workers.get(name)
             return self._worker_dict_locked(w) if w else None
+    def delete_worker(self, name):
+        """Owner deletes a member card entirely (display name,
+        priority, quota, counters go with it). Revoking the
+        enrolled token alone leaves the card in the member
+        table; this is the removal half. Tasks/history stay.
+        Returns True when a card existed."""
+        if not valid_worker_name(name):
+            raise ValueError("invalid worker name")
+        with self._lock:
+            if name not in self._workers:
+                return False
+            del self._workers[name]
+            self._workers_revision+=1
+            return True
     def set_worker_priority(self, name, priority):
         """Owner-only member priority (bigger claims first,
         0 = unspecified/random). Presetting a not-yet-joined

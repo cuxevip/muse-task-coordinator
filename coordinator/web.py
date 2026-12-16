@@ -70,6 +70,13 @@ POST /api/enroll/revoke owner-only: {worker} revoke enrolled
                     codes + release the worker's locks
                     -> {revoked, preauth_revoked, codes_revoked,
                     env_token_still_valid, locks_released}
+POST /api/workers/delete owner-only: {worker} delete the member
+                    entirely -- everything revoke does PLUS the
+                    worker card (name/priority/quota/counters),
+                    so it leaves the member table; tasks and
+                    history stay. An env-token member reappears
+                    on its next register/heartbeat.
+                    -> {deleted, revoked, ..., env_token_still_valid}
 GET  /api/enroll/status owner-only: code states + enrolled workers
                     + preauth windows (no hashes, no tokens)
 GET  /api/client-config any authenticated principal: hub-pushed
@@ -1703,7 +1710,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 persist()
             return self._send(200, dumps_js_json(
                 {"ok": True, "worker": worker, "revoked": revoked}))
-        def _enroll_revoke(self, principal, body):
+        def _enroll_revoke(self, principal, body, delete_member=False):
             """POST /api/enroll/revoke: owner revokes a worker
             thoroughly -- enrolled token deleted, pending
             preauthorization and unused pairing codes voided (no
@@ -1717,17 +1724,22 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._send(400, '{"error":"worker required"}')
             result = enroll.revoke_enrolled(worker)
             locks_released = extras.release_all(worker)
+            deleted = queue.delete_worker(worker) \
+                if delete_member else False
             env_still = worker in identities
             if result["revoked"] or result["preauth_revoked"] \
-                    or result["codes_revoked"] or locks_released:
+                    or result["codes_revoked"] or locks_released \
+                    or deleted:
                 queue.record_event(
-                    "enroll_revoked", worker=worker,
-                    detail={**result,
+                    "worker_deleted" if delete_member
+                    else "enroll_revoked", worker=worker,
+                    detail={**result, "deleted": deleted,
                             "locks_released": locks_released,
                             "env_token_still_valid": env_still})
                 persist()
             return self._send(200, dumps_js_json(
                 {"ok": True, "worker": worker, **result,
+                 "deleted": deleted,
                  "env_token_still_valid": env_still,
                  "locks_released": locks_released}))
         def _enroll_create_code(self, principal, body):
@@ -2305,6 +2317,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._enroll_preauth_revoke(principal, body)
             elif path == "/api/enroll/revoke":
                 return self._enroll_revoke(principal, body)
+            elif path == "/api/workers/delete":
+                return self._enroll_revoke(principal, body,
+                                            delete_member=True)
             elif path == "/api/enroll/switch-package":
                 return self._enroll_switch_package(principal, body)
             elif path == "/api/client-config":

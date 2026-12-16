@@ -319,6 +319,36 @@ test("revoke enrolled token: owner-only, token dies, board menus", async () => {
   for (const needle of ["data-page=add-member", "data-page=members",
       "添加新 Muse", "管理 Muse", "id=add-member", "id=members",
       "enroll-claim checked", "生成添加命令", "loadMembers",
-      "revokeMember", "/api/enroll/revoke"])
+      "revokeMember", "/api/enroll/revoke", "deleteMember",
+      "删除成员", "/api/workers/delete"])
     assert.ok(board.includes(needle), needle);
+});
+
+test("delete member: card + token gone, owner-only, idempotent", async () => {
+  const h = hub();
+  const pre = await (await post(h, "/api/enroll/preauthorize",
+    { worker: "muse-7" }, OWNER)).json();
+  const r = await post(h, "/api/enroll/claim",
+    { worker: "muse-7", code: pre.claim_code });
+  assert.equal(r.status, 200);
+  const { token } = await r.json();
+  await post(h, "/api/workers",
+    { worker: "muse-7", capabilities: ["coding"] }, token);
+  let wk = await (await get(h, "/api/workers", OWNER)).json();
+  assert.ok(wk.workers.some(w => w.name === "muse-7"));
+  assert.equal((await post(h, "/api/workers/delete",
+    { worker: "muse-7" }, token)).status, 403);
+  const del = await (await post(h, "/api/workers/delete",
+    { worker: "muse-7" }, OWNER)).json();
+  assert.equal(del.deleted, true);
+  assert.equal(del.revoked, true);
+  wk = await (await get(h, "/api/workers", OWNER)).json();
+  assert.ok(!wk.workers.some(w => w.name === "muse-7"));
+  const st = await (await get(h, "/api/enroll/status", OWNER)).json();
+  assert.deepEqual(st.enrolled, []);
+  assert.equal((await get(h, "/api/whoami", token)).status, 401);
+  const del2 = await (await post(h, "/api/workers/delete",
+    { worker: "muse-7" }, OWNER)).json();
+  assert.equal(del2.deleted, false);
+  assert.equal(del2.revoked, false);
 });
