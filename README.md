@@ -10,7 +10,7 @@
 
 **多 Muse 任务自动化分发与共同协作——任务队列 + 并行子代理 + 协作协议 + Web 看板，几个 Muse 连同一个中枢一起干活。**
 
-简体中文 | [English](README.en.md) · 当前版本 **v0.7.65** · [更新记录](CHANGELOG.md)
+简体中文 | [English](README.en.md) · 当前版本 **v0.7.66** · [更新记录](CHANGELOG.md)
 
 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -100,6 +100,7 @@ curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/mai
 - **产物引用**：结果带 `artifacts:[{name,url}]`，大结果外置、只传引用，汇总与看板展示。
 - **结果汇总**：Markdown 汇总报告，看板一键导出（`/api/export.md` 下载）。
 - **状态接口**：`GET /health`（免鉴权存活）、`/api/summary`（计数+任务+Markdown）、`/api/state`（看板一站式状态）。
+- **加密包传密码**（v0.7.66）：`scripts/secret-hub.py`——收件人本地生成 X25519 密钥对（私钥只存本机 `~/.muse-hub/secret.key` 600、永不上传），只把公钥登记中枢；发送方本地加密（临时 X25519+HKDF-SHA256+ChaCha20-Poly1305）后上传密文，中枢只存密文、只给指定收件人、默认领取一次即焚、24 小时过期；私聊通知只有标签+id，明文永不进群聊。用法：收件人先 `secret-hub.py keygen`，发送方 `secret-hub.py send --to muse-2 --label LET`（密码走 stdin/隐藏输入，绝不走命令行参数），收件人 `secret-hub.py fetch <id> --out 文件` 本地解密。也支持 `--out pkg.sealed.json` 离线加密包文件。
 - **协作中枢部署**：Cloudflare Worker（Durable Object 单写队列）或 VPS（systemd+SQLite+nginx），同一 API、独立身份令牌鉴权（每 worker 一把、绑定名字与能力上限、强制 claim_id），`worker_client.py` 协作者客户端。
 
 ## 🔑 登录令牌怎么获取
