@@ -714,6 +714,17 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
+            # HSTS (v0.7.62 audit): only on requests that arrived
+            # over https (reverse proxy sets X-Forwarded-Proto) or
+            # when the operator forces it -- sending it over plain
+            # http is ignored by browsers but pins nothing useful
+            # for loopback dev. Worker parity: always https there.
+            import os as _os
+            if (self.headers.get("X-Forwarded-Proto") or ""
+                    ).split(",")[0].strip().lower() == "https" \
+                    or _os.environ.get("COORDINATOR_HSTS") == "1":
+                self.send_header("Strict-Transport-Security",
+                                 "max-age=31536000; includeSubDomains")
             if ctype.startswith("text/html") and not (
                     headers and "Content-Security-Policy" in headers):
                 self.send_header("Content-Security-Policy",
@@ -890,6 +901,14 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             # Worker identity: body may omit worker (filled from token)
             # but never name someone else; declared caps/concurrency are
             # clamped to the server-assigned ceiling. Returns error str.
+            if principal[0] in ("shared", "anon"):
+                named = body.get("worker")
+                if named and (named in identities or
+                              named in enroll.enrolled_names()):
+                    return ("shared token cannot act as bound "
+                            f"worker {named}; use that worker's "
+                            "own token")
+                return None
             if principal[0] != "worker":
                 return None
             name = principal[1]
@@ -958,10 +977,15 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if not claimed or claimed in ("owner", "all") or \
                     not valid_worker_name(claimed):
                 return ""
+            # Shared/anon (legacy trusted mode) must never speak
+            # as a bound identity (v0.7.62 audit H3): an env or
+            # enrolled worker name is proven only by its own
+            # token. Legacy unbound cards keep working.
+            if claimed in identities or \
+                    claimed in enroll.enrolled_names():
+                return ""
             names = {w["name"] for w in queue.workers()}
-            return claimed if claimed in names or \
-                claimed in identities or \
-                claimed in enroll.enrolled_names() else ""
+            return claimed if claimed in names else ""
         def _known_recipient(self, to):
             if to in ("owner", "all") or to.startswith("thread:"):
                 return True
@@ -1124,7 +1148,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 {"ok": True, "threads": out}, ensure_ascii=False))
         def _file_accessible(self, meta, me):
             if me == "owner" or meta.get("from") == me or \
-                    meta.get("to") == me or meta.get("to") == "all":
+                    meta.get("to") == me or meta.get("to") == "all" \
+                    or me in (meta.get("recipients") or []) \
+                    or "all" in (meta.get("recipients") or []):
                 return True
             to = str(meta.get("to", ""))
             if to.startswith("thread:"):
@@ -1282,6 +1308,11 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                    "ts": time.time(), "read_by": {}}
             if msg["recipients"] is None:
                 del msg["recipients"]
+            for fid in file_ids:
+                chat.update_file_audience(
+                    fid, to, recipients or
+                    ([] if to in ("all",) or
+                     str(to).startswith("thread:") else [to]))
             chat.put_message(msg)
             wake = []
             if sender not in ("owner", "system"):
@@ -1563,6 +1594,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             persist()
             return self._send(200, dumps_js_json(
                 {"ok": True, "worker": worker, "token": token,
+                 "token_expires": result.get("token_expires_at"),
                  "idempotent": bool(result.get("idempotent")),
                  "hint": "store this token in your credential vault "
                          "bound to this hub host; it is shown only "
@@ -1624,6 +1656,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             persist()
             return self._send(200, dumps_js_json(
                 {"ok": True, "worker": worker, "token": token,
+                 "token_expires": result.get("token_expires_at"),
                  "idempotent": bool(result.get("idempotent")),
                  "hint": "write this token to local "
                          "~/.muse-hub/token (600); shown only once "
@@ -1844,6 +1877,17 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             except ValueError as e:
                 return self._send(400, dumps_js_json({"error": str(e)}))
 
+        def do_HEAD(self):
+            # Consistent unauthenticated behaviour (v0.7.62 audit):
+            # HEAD used to fall through to BaseHTTPRequestHandler's
+            # 501/disconnect while GET answered 401/login.
+            path = urlparse(self.path).path
+            if path == "/health":
+                return self._send(200, b"")
+            if self._principal() is None:
+                return self._send(401, b"", headers={
+                    "WWW-Authenticate": "Bearer"})
+            return self._send(200, b"")
         def do_GET(self):
             parsed = urlparse(self.path); path = parsed.path
             qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
@@ -1860,10 +1904,11 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 if self._unauth_rate_limited():
                     return self._send(429, '{"error":"rate limited"}',
                                       headers={"Retry-After": "60"})
-                if path == "/":
+                if path == "/" and "application/json" not in (
+                        self.headers.get("Accept") or ""):
                     return self._send(302, "", headers={
                         "Location": "/login"})
-                return self._send(401, '{"error":"unauthorized","hint":"hub tokens do not expire; check the token value / identity binding, or rotate it in hub secrets"}')
+                return self._send(401, '{"error":"unauthorized","hint":"token invalid, expired or revoked; check the token value / identity binding, or ask the owner to re-authorize (rotate) it"}')
             if not self._anon_host_ok(principal):
                 return self._send(403, '{"error":"anon mode is loopback-only (Host check)"}')
             if self._rate_limited(principal):
@@ -1938,11 +1983,25 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                          "archived": queue.get_archived(_t.id) is not None},
                         ensure_ascii=False))
             elif path == "/api/whoami":
+                # Enrolled tokens minted since v0.7.62 expire
+                # (default 180d, COORDINATOR_TOKEN_TTL_DAYS);
+                # legacy enrolled + owner/env tokens report null
+                # (operator-managed, rotate in secrets/board).
+                _exp = None
+                if principal[0] == "worker":
+                    _spec = self._worker_spec(principal)
+                    _exp = _spec.get("token_expires_at")
                 self._send(200, dumps_js_json(
                     {"ok": True, "role": principal[0],
                      "name": principal[1] or None,
                      "via": "token",
-                     "token_expires": None,
+                     "token_expires": _exp,
+                     "token_rotation": (
+                         "enrolled token expires at token_expires; "
+                         "ask the owner to re-authorize before then"
+                         if _exp else
+                         "legacy/operator-managed token (no expiry); "
+                         "rotate via owner re-authorization or secrets"),
                      "board_session_ttl_days": 7}))
             elif path == "/api/client-config":
                 self._send(200, dumps_js_json(
@@ -2115,7 +2174,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 if self._unauth_rate_limited():
                     return self._send(429, '{"error":"rate limited"}',
                                       headers={"Retry-After": "60"})
-                return self._send(401, '{"error":"unauthorized","hint":"hub tokens do not expire; check the token value / identity binding, or rotate it in hub secrets"}')
+                return self._send(401, '{"error":"unauthorized","hint":"token invalid, expired or revoked; check the token value / identity binding, or ask the owner to re-authorize (rotate) it"}')
             if not self._anon_host_ok(principal):
                 return self._send(403, '{"error":"anon mode is loopback-only (Host check)"}')
             if path == "/api/files":
@@ -2432,6 +2491,34 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 self._send(200 if dedup else 201, dumps_js_json(env, ensure_ascii=False))
             elif path == "/api/claim":
                 worker = body.get("worker", "anon")
+                # Claim idempotency (v0.7.62 audit): a poller that
+                # retries this POST after a 502/503/timeout sends
+                # the same claim_idempotency_key; the recorded
+                # outcome replays instead of claiming a 2nd task.
+                _ckey = body.get("claim_idempotency_key") or \
+                    body.get("idempotency_key")
+                if _ckey is not None and not (
+                        isinstance(_ckey, str)
+                        and 8 <= len(_ckey) <= 128
+                        and re.fullmatch(r"[A-Za-z0-9._:-]+", _ckey)):
+                    return self._send(400, dumps_js_json(
+                        {"error": "claim_idempotency_key must be "
+                                  "8-128 chars [A-Za-z0-9._:-]"}))
+                if _ckey:
+                    _replay = extras.claim_replay(_ckey, worker)
+                    if _replay is not None:
+                        _t = queue.get(_replay["task_id"]) \
+                            if _replay["task_id"] else None
+                        if _t is not None and \
+                                _t.status.value == "running" and \
+                                _t.claimed_by == worker:
+                            return self._send(200, dumps_js_json(
+                                task_envelope(_t, queue),
+                                ensure_ascii=False,
+                                separators=(",", ":")))
+                        return self._send(204, b"", headers={
+                            "Retry-After": "5",
+                            "X-Claim-Replay": "1"})
                 # capabilities/caps unified, same precedence as the
                 # protocol claim and the identity gate: non-null
                 # capabilities wins, caps is its alias, an explicit
@@ -2514,6 +2601,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     persist()  # rejection event / card, never a lease
                     return self._send(413, upstream_too_large_body(e))
                 if t is None:
+                    if _ckey:
+                        extras.claim_record(_ckey, worker, "")
                     persist()
                     _blocked=sum(1 for x in queue.all() if x.status.value=="input_required")
                     return self._send(204, b"", headers={"Retry-After": "5", "X-Blocked-Input-Required": str(_blocked)})
@@ -2534,6 +2623,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     queue.rollback_claim(t.id, worker, t.claim_id)
                     persist()
                     return self._send(413, upstream_too_large_body(e))
+                if _ckey:
+                    extras.claim_record(_ckey, worker, t.id)
                 persist()
                 self._send(200, payload)
             elif path == "/api/message":

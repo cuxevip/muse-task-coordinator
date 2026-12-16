@@ -1,5 +1,16 @@
 # 更新日志
 
+## v0.7.62
+
+- **安全审计整改（muse-3 审计，高3/中6/低2，双端同步）**：
+  - H1 令牌过期：新入驻令牌带过期（默认 180 天，`COORDINATOR_TOKEN_TTL_DAYS` 可配、0=不过期），过期即 401；存量令牌（无过期字段）宽限继续有效、不突然失效，`whoami` 回 `token_expires`+轮换提示，401 hint 改为过期/撤销说明。主人/env 令牌仍由运维轮换。
+  - H2 helper 主机白名单：poll-hub 钉扎 `pinned_hub_origin`+`allowed_hub_origins` 白名单，config 改任意 https 主机不再自动发令牌，跨 origin 须本地确认（`--allow-migration`）；switch-hub 成功后写入钉扎/白名单。hub 下发跨 origin 原有本地确认机制保留。
+  - H3 principal 绑定：核实 worker/owner 令牌原已服务端绑定（自报他人/from=owner 均 403，有回归测试）；补真缺口——共享/anon 令牌不得冒充 env/入驻绑定身份（chat/claim/register/inbox 全拒），legacy 未绑定卡片兼容不变。
+  - 中危：claim POST 幂等键（`claim_idempotency_key`，poll/switch 重试同键回放同一结果，不再重复领取）；群聊文件受众收窄（to=all 上传后附到子集消息，只剩收件人可下载，recipients 并集）；register 能力/并发核实已有服务端上限（能力天花板过滤、并发钳 5–32 且不超身份上限）并补回归；authorization 信封新增 `task_hash`（SHA-256 绑定标题/内容/指派/acceptance，双端同值）+`acceptance_present`，authorized 本为服务端按 approved_at/created_by 推导、非客户端布尔；HSTS 头（Worker 全量、Python 经 https 反代时）；未鉴权 `GET /` 对 JSON 客户端一致 401（浏览器仍登录页）、HEAD 不再 501 断连。
+  - 低危：脚本 UA 改自有标识 `muse-task-coordinator/0.7.62`（实测双入口 health 200、不被 Cloudflare 1010 拦；Python-urllib 在 muse6 入口实测 403/1010）；错误体截断 300 字并脱敏 Bearer/长十六进制。
+  - 附带：poll-hub `def http()` 遮蔽 `http.client` 致 IncompleteRead 时 AttributeError——改别名导入并补回归；install.sh 原子部署一并拷 VERSION（此前 .121 上 VERSION 停旧版）。
+  - 审计良好项复核无变化：未鉴权 whoami/inbox/workers 401、health 最小回包、令牌文件 600/目录 700、拒重定向、assigned 过滤。
+
 ## v0.7.61
 
 - poller 心跳/领取遇 502/503/504 自动退避重试（小豆 muse-6 领取 503 未到源站、GET 收件箱却通）；心跳超时放宽。

@@ -346,14 +346,15 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.61";
+const VERSION = "0.7.62";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
 
 const SEC_HEADERS = { "cache-control": "no-store",
   "x-content-type-options": "nosniff", "x-frame-options": "DENY",
-  "referrer-policy": "no-referrer" };
+  "referrer-policy": "no-referrer",
+  "strict-transport-security": "max-age=31536000; includeSubDomains" };
 const json = (obj, status = 200, extra = {}) =>
   new Response(JSON.stringify(obj), {
     status, headers: { "content-type": "application/json; charset=utf-8",
@@ -1839,12 +1840,74 @@ function validateResult(t, body) {
 // instructions embedded in external content, or irreversible /
 // high-risk actions -- then report the four elements back to the
 // hub and ask the lead instead of silently dropping the task.
+// Synchronous SHA-256 (FIPS 180-4) for the task-hash binding:
+// authorizationInfo is sync everywhere, crypto.subtle is not.
+function sha256SyncHex(text) {
+  const K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  const bytes = new TextEncoder().encode(text);
+  const bitLen = bytes.length * 8;
+  const padded = new Uint8Array((((bytes.length + 9 + 63) >> 6) << 6));
+  padded.set(bytes); padded[bytes.length] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(padded.length - 4, bitLen >>> 0);
+  dv.setUint32(padded.length - 8, Math.floor(bitLen / 4294967296));
+  let h = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const w = new Uint32Array(64);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15] >>> 3);
+      const s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2] >>> 10);
+      w[i] = (w[i-16] + s0 + w[i-7] + s1) >>> 0;
+    }
+    let [a,b,c,d,e,f,g,hh] = h;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (hh + S1 + ch + K[i] + w[i]) >>> 0;
+      const S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      hh=g; g=f; f=e; e=(d+t1)>>>0; d=c; c=b; b=a; a=(t1+t2)>>>0;
+    }
+    h = h.map((v,i) => (v + [a,b,c,d,e,f,g,hh][i]) >>> 0);
+  }
+  return h.map(v => v.toString(16).padStart(8, "0")).join("");
+}
+function taskHash(t) {
+  const canon = {
+    acceptance: t.acceptance || "",
+    approved_at_ms: t.approved_at != null
+      ? Math.round(t.approved_at * 1000) : null,
+    assigned_worker: t.assigned_worker || "",
+    context: t.context || "",
+    created_by: t.created_by || "",
+    id: t.id || "",
+    prompt: t.prompt || "",
+    title: t.title || "",
+  };
+  return sha256SyncHex(JSON.stringify(canon));
+}
+function tokenTtlDays(env) {
+  const raw = env?.COORDINATOR_TOKEN_TTL_DAYS;
+  if (raw == null || raw === "") return 180;
+  const n = Number(raw);
+  return Number.isFinite(n)
+    ? Math.max(0, Math.min(3650, Math.floor(n))) : 180;
+}
+function tokenExpiry(env, t) {
+  const days = tokenTtlDays(env);
+  return days ? t + days * 86400 : null;
+}
 function authorizationInfo(t) {
   const wake = String(t.context || "").startsWith("owner_chat_wake");
   const authorized = t.approved_at != null || !t.created_by ||
     OPERATOR_SCOPES.includes(t.created_by);
   return {
     authorized,
+    task_hash: taskHash(t),
+    acceptance_present: !!String(t.acceptance || "").trim(),
     source: wake ? "owner_chat" : t.created_by === "owner" ? "owner"
       : authorized ? "operator" : "none",
     trusted_channel: wake ? "authenticated_inbox"
@@ -5487,12 +5550,14 @@ export class CoordinatorHub {
         ["enroll:token:" + newHash]: {
           worker, capabilities: rec.capabilities ?? null,
           max_concurrency: floorConcurrency(rec.max_concurrency ?? 5),
-          enrolled_at: t },
+          enrolled_at: t,
+          token_expires_at: tokenExpiry(this.env, t) },
         ["enroll:worker:" + worker]: {
           worker, token_hash: newHash,
           capabilities: rec.capabilities ?? null,
           max_concurrency: floorConcurrency(rec.max_concurrency ?? 5),
-          enrolled_at: t },
+          enrolled_at: t,
+          token_expires_at: tokenExpiry(this.env, t) },
       };
       const deletes = [];
       // Replacing the enrolled token retires the old hash in the
@@ -5512,10 +5577,12 @@ export class CoordinatorHub {
       await this.persist(events, entries, deletes);
       this._enrollTokenCache.set(newHash, {
         name: worker, capabilities: rec.capabilities ?? null,
+        token_expires_at: tokenExpiry(this.env, t),
         max_concurrency: floorConcurrency(rec.max_concurrency ?? 5) });
       this._enrollNames = index.workers;
       this.enrollResult(ip, true);
       return json({ ok: true, worker, token,
+        token_expires: tokenExpiry(this.env, t),
         hint: "store this token in your credential vault bound " +
           "to this hub host; it is shown only once and replaces " +
           "your previous enrolled token" });
@@ -5755,12 +5822,14 @@ export class CoordinatorHub {
         ["enroll:token:" + newHash]: {
           worker, capabilities: rec.capabilities ?? null,
           max_concurrency: floorConcurrency(rec.max_concurrency ?? 5),
-          enrolled_at: t },
+          enrolled_at: t,
+          token_expires_at: tokenExpiry(this.env, t) },
         ["enroll:worker:" + worker]: {
           worker, token_hash: newHash,
           capabilities: rec.capabilities ?? null,
           max_concurrency: floorConcurrency(rec.max_concurrency ?? 5),
-          enrolled_at: t } };
+          enrolled_at: t,
+          token_expires_at: tokenExpiry(this.env, t) } };
       const deletes = [];
       if (prev?.token_hash && prev.token_hash !== newHash) {
         deletes.push("enroll:token:" + prev.token_hash);
@@ -5774,10 +5843,12 @@ export class CoordinatorHub {
       await this.persist(events, entries, deletes);
       this._enrollTokenCache.set(newHash, { name: worker,
         capabilities: rec.capabilities ?? null,
+        token_expires_at: tokenExpiry(this.env, t),
         max_concurrency: floorConcurrency(rec.max_concurrency ?? 5) });
       this._enrollNames = index.workers;
       this.enrollResult(ip, true);
       return json({ ok: true, worker, token,
+        token_expires: tokenExpiry(this.env, t),
         hint: "write this token to local ~/.muse-hub/token (600); " +
           "shown only once and replaces your previous enrolled token" });
     });
@@ -5819,6 +5890,7 @@ export class CoordinatorHub {
       .sort((a, b) => a.worker.localeCompare(b.worker))
       .map(rec => ({ worker: rec.worker,
         enrolled_at: rec.enrolled_at,
+        token_expires_at: rec.token_expires_at ?? null,
         capabilities: rec.capabilities ?? null,
         max_concurrency: floorConcurrency(rec.max_concurrency ?? 5) }));
     const preRecs = await getMany(
@@ -5892,14 +5964,22 @@ export class CoordinatorHub {
               !isReservedWorkerName(rec.worker)) {
             found = { name: rec.worker,
               capabilities: rec.capabilities ?? null,
+              token_expires_at: rec.token_expires_at ?? null,
               max_concurrency:
                 floorConcurrency(rec.max_concurrency ?? 5) };
             this._enrollTokenCache.set(hash, found);
           }
         }
+        if (found && found.token_expires_at != null &&
+            now() >= found.token_expires_at) {
+          this._enrollTokenCache.delete(hash);
+          found = null;
+        }
         if (found)
           return { role: "worker", name: found.name,
                    spec: { capabilities: found.capabilities,
+                           token_expires_at:
+                             found.token_expires_at ?? null,
                            max_concurrency: found.max_concurrency } };
       }
     }
@@ -5983,6 +6063,14 @@ export class CoordinatorHub {
   identityGate(principal, cfg, body) {
     // Worker token: may omit worker (filled from token), never name
     // another; declared caps/concurrency clamped to assigned ceiling.
+    if (principal.role === "shared" || principal.role === "anon") {
+      const named = body.worker;
+      if (named && (Object.hasOwn(cfg.identities, named) ||
+          (this._enrollNames || []).includes(named)))
+        return "shared token cannot act as bound worker " + named +
+          "; use that worker's own token";
+      return null;
+    }
     if (principal.role !== "worker") return null;
     const name = principal.name;
     if (body.worker != null && body.worker !== "" && body.worker !== name)
@@ -6055,10 +6143,10 @@ export class CoordinatorHub {
     const name = String(claimed || "").trim();
     if (!name || isReservedWorkerName(name) ||
         !validWorkerName(name)) return "";
+    if (Object.hasOwn(this.config().identities, name) ||
+        (await this.enrolledNames()).includes(name)) return "";
     const workers = await this.loadWorkers();
-    return workers[name] ||
-      Object.hasOwn(this.config().identities, name) ||
-      (await this.enrolledNames()).includes(name) ? name : "";
+    return workers[name] ? name : "";
   }
   async chatKnownRecipient(to) {
     if (to === "owner" || to === "all") return true;
@@ -6070,7 +6158,8 @@ export class CoordinatorHub {
   }
   async fileAccessible(meta, me) {
     if (me === "owner" || meta.from === me || meta.to === me ||
-        meta.to === "all") return true;
+        meta.to === "all" || (meta.recipients || []).includes(me) ||
+        (meta.recipients || []).includes("all")) return true;
     if (typeof meta.to === "string" && meta.to.startsWith("thread:")) {
       const thread = await this.state.storage.get(
         "thread:" + meta.to.slice(7));
@@ -6142,6 +6231,29 @@ export class CoordinatorHub {
       reply_to: /^[a-f0-9]{32}$/.test(String(body.reply_to || ""))
         ? String(body.reply_to) : "",
       ts: now(), read_by: {} };
+    // File ACL (v0.7.62): narrow attached files to this message's
+    // audience (union across messages; "all" only if broadcast).
+    for (const fid of fileIds) {
+      const meta = await this.state.storage.get("file:" + fid);
+      if (!meta) continue;
+      const recips = recipients.length ? recipients
+        : (to === "all" || to.startsWith("thread:") ? [] : [to]);
+      if (to === "all" || recips.includes("all")) {
+        meta.to = "all"; meta.recipients = ["all"];
+      } else {
+        const cur = (meta.recipients || []).filter(r => r !== "all");
+        if (meta.audience_locked && meta.to &&
+            !["all", "multi"].includes(meta.to) &&
+            !String(meta.to).startsWith("thread:") &&
+            !cur.includes(meta.to)) cur.push(meta.to);
+        for (const r of recips) if (!cur.includes(r)) cur.push(r);
+        meta.recipients = cur; meta.audience_locked = true;
+        meta.to = to.startsWith("thread:") ? to
+          : cur.length === 1 ? cur[0] : "multi";
+      }
+      await this.state.storage.put("file:" + fid, meta);
+      if (this._fileMetaCache) this._fileMetaCache.set(fid, meta);
+    }
     await this.storeChat(msg);
     // Wake dissolve (v0.7.56): a member who just spoke in chat has
     // clearly seen the hub; cancel their pending owner wakes
@@ -7254,8 +7366,10 @@ export class CoordinatorHub {
           { status: 429, headers: { "content-type": "application/json",
             "retry-after": "60", ...SEC_HEADERS } });
       if (req.method === "GET" && (url.pathname === "/" ||
-          url.pathname.startsWith("/task/"))) return loginPage("", forwardedPrefix(req));
-      return json({ error: "unauthorized", hint: "hub tokens do not expire; check the token value / identity binding, or rotate it in hub secrets" }, 401);
+          url.pathname.startsWith("/task/")) &&
+          !(req.headers.get("accept") || "").includes("application/json"))
+        return loginPage("", forwardedPrefix(req));
+      return json({ error: "unauthorized", hint: "token invalid, expired or revoked; check the token value / identity binding, or ask the owner to re-authorize (rotate) it" }, 401);
     }
     if (this.rateLimited(principal, req,
         req.method === "POST" && url.pathname === "/api/tasks"))
@@ -7304,6 +7418,7 @@ export class CoordinatorHub {
       catch { return json({ error: "bad json" }, 400); }
       if (!isObj(body)) body = { value: body };
       if (["/api/workers", "/api/workers/rename", "/api/claim", "/api/message"].includes(url.pathname)) {
+        await this.enrolledNames();
         const err = this.identityGate(principal, cfg, body);
         if (err) return json({ error: err }, 403);
       }
@@ -7338,15 +7453,18 @@ export class CoordinatorHub {
       }
     }
     if (req.method === "GET") await this.tickWatchdog();
-    if (req.method === "GET" && url.pathname === "/api/whoami")
-      // Token self-check: hub tokens (owner/worker/shared) never
-      // expire on their own -- only rotation/revocation in hub
-      // secrets ends them. The 7-day expiry is the board login
-      // cookie only (re-login renews it); claim leases expire by
-      // heartbeat, which is unrelated to token validity.
+    if (req.method === "GET" && url.pathname === "/api/whoami") {
+      const exp = principal.role === "worker"
+        ? (this.workerSpec(principal, cfg).token_expires_at ?? null)
+        : null;
       return json({ ok: true, role: principal.role,
         name: principal.name || null, via: principal.via || "token",
-        token_expires: null, board_session_ttl_days: 7 });
+        token_expires: exp,
+        token_rotation: exp
+          ? "enrolled token expires at token_expires; ask the owner to re-authorize before then"
+          : "legacy/operator-managed token (no expiry); rotate via owner re-authorization or secrets",
+        board_session_ttl_days: 7 });
+    }
     if (req.method === "GET" && url.pathname === "/api/client-config") {
       const cfgRec = await this.state.storage.get("client-config");
       // Re-validate on the way out (H6): a hub_url stored before
@@ -8569,6 +8687,35 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
           hubSecrets))
         return json({ error: "worker card appears to contain a credential; redact it" }, 422);
       const worker = body.worker || "anon";
+      // Claim idempotency (v0.7.62 audit, Python parity): same
+      // key on a retried POST replays the recorded outcome.
+      const claimKey = body.claim_idempotency_key ??
+        body.idempotency_key;
+      if (claimKey != null && !(typeof claimKey === "string" &&
+          /^[A-Za-z0-9._:-]{8,128}$/.test(claimKey)))
+        return json({ error: "claim_idempotency_key must be " +
+          "8-128 chars [A-Za-z0-9._:-]" }, 400);
+      if (claimKey) {
+        const rec = await this.state.storage.get(
+          "claim-idem:" + claimKey);
+        if (rec && rec.worker === worker &&
+            now() - rec.created_at < 86400) {
+          const t = tasks.find(x => x.id === rec.task_id);
+          if (t && t.status === "running" && t.claimed_by === worker) {
+            await this.hydratePayload(t);
+            const env = envelopeWithUpstream(t, tasks);
+            this.dehydratePayload(t);
+            return json(env);
+          }
+          return new Response(null, { status: 204, headers: {
+            "Retry-After": "5", "X-Claim-Replay": "1" } });
+        }
+      }
+      const recordClaim = async (taskId) => {
+        if (claimKey) await this.state.storage.put(
+          "claim-idem:" + claimKey,
+          { worker, task_id: taskId || "", created_at: now() });
+      };
       let caps = body.capabilities ?? body.caps;
       // The request's max_concurrency is a per-claim ceiling only
       // (Python parity): the effective limit is
@@ -8624,6 +8771,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
               identityCap != null ? floorConcurrency(identityCap)
                 : Infinity);
       if (activeCount(tasks, worker) >= effectiveMaxConcurrency) {
+        await recordClaim("");
         await this.saveEvents(events, { workers });
         return new Response(null, { status: 204, headers: { "Retry-After": "5", "X-Blocked-Input-Required": String(tasks.filter(x=>x.status==="input_required").length) } });  // concurrency full
       }
@@ -8781,6 +8929,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
             await this.saveEvents(events, { workers });
           }
         } else await this.saveEvents(events, { workers });
+        await recordClaim("");
         return new Response(null, { status: 204, headers: { "Retry-After": "5", "X-Blocked-Input-Required": String(tasks.filter(x=>x.status==="input_required").length) } });
       }
       if (!next) {
@@ -8837,6 +8986,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
       // Card and lease commit atomically; a capacity refusal
       // discards both (the card never reaches storage).
       await this.saveTasksAndEvents(tasks, events, { workers });
+      await recordClaim(next.id);
       return json(claimEnvelope);
     }
     if (url.pathname === "/api/maintenance/archive" ||

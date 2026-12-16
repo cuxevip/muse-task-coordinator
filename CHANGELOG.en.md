@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.7.62
+
+- **Security-audit remediation (muse-3 audit: 3 high / 6 medium / 2 low, both hubs)**:
+  - H1 token expiry: newly enrolled tokens expire (default 180 days, `COORDINATOR_TOKEN_TTL_DAYS` overrides, 0 = never); expired tokens get 401. Legacy tokens (no expiry field) keep working -- no sudden lockout; `whoami` reports `token_expires` plus a rotation hint, and the 401 hint now names expiry/revocation. Owner/env tokens stay operator-rotated.
+  - H2 helper host allowlist: poll-hub pins `pinned_hub_origin` plus an `allowed_hub_origins` allowlist -- editing config to an arbitrary https host no longer harvests the token; cross-origin moves need local confirmation (`--allow-migration`). switch-hub writes the pin/allowlist on success. The existing hub-pushed cross-origin confirmation stays.
+  - H3 principal binding: verified worker/owner tokens were already server-bound (claiming another worker or from=owner is 403, now regression-tested); closed the real gap -- shared/anon tokens can no longer impersonate env/enrolled bound identities (chat/claim/register/inbox), legacy unbound cards unchanged.
+  - Medium: claim POST idempotency key (`claim_idempotency_key`; poll/switch retries replay the same outcome instead of claiming twice); chat file audience narrowing (a to=all upload attached to a subset message is downloadable only by its recipients, union across messages); register capability/concurrency verified already server-capped (ceiling filter, concurrency clamped 5-32 and to the identity cap) with regressions; authorization envelope gains `task_hash` (SHA-256 over title/prompt/assignee/acceptance, identical on both hubs) plus `acceptance_present` -- `authorized` was already server-derived from approved_at/created_by, never a client boolean; HSTS (Worker always, Python behind an https proxy); unauthenticated `GET /` is a consistent 401 for JSON clients (browsers still get the login page) and HEAD no longer 501-disconnects.
+  - Low: scripts send their own UA `muse-task-coordinator/0.7.62` (verified health 200 on both entries, not Cloudflare-1010-blocked; Python-urllib measured 403/1010 on the muse6 entry); error bodies capped at 300 chars with Bearer/long-hex redaction.
+  - Also: poll-hub `def http()` shadowed `http.client` (AttributeError on IncompleteRead) -- aliased import plus regression; install.sh atomic deploy now copies VERSION (the .121 VERSION file lagged).
+  - Audit positives re-verified unchanged: unauthenticated whoami/inbox/workers 401, minimal health body, token file 600/dir 700, redirect refusal, assigned filtering.
+
 ## v0.7.61
 
 - Poller heartbeat/claim retry with backoff on 502/503/504 (xiaodou/muse-6 claim 503 never reached origin while GET inbox worked); wider heartbeat timeout.

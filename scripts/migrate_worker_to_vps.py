@@ -40,8 +40,8 @@ import sys
 import urllib.error
 import urllib.request
 
-UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+UA = ("muse-task-coordinator/0.7.62 "
+      "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 TASK_COLS = (
     "id,title,prompt,status,result,error,retries,created_at,finished_at,"

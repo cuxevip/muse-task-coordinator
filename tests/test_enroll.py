@@ -357,7 +357,7 @@ class TestIdempotentClaim(unittest.TestCase):
                                 token_hash=th)
         self.assertEqual(got, "")  # client already holds token
         self.assertEqual(
-            store.principal_for_token(token)[0], "muse-6")
+            store.principal_for_token(token, now=1002.0)[0], "muse-6")
         # retry after lost response, even past window expiry
         got, spec = store.claim("muse-6", now=99999.0,
                                 token_hash=th)

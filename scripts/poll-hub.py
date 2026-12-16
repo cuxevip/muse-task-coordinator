@@ -42,19 +42,20 @@ never hub-pushed). Same-origin path changes still auto-apply.
                       [--allow-migration]
 """
 import argparse
-import http.client
+import http.client as http_client
 import ipaddress
 import json
 import os
 import re
+import secrets
 import sys
 import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+UA = ("muse-task-coordinator/0.7.62 "
+      "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
                        r"[A-Za-z0-9])?$")
@@ -141,6 +142,15 @@ _OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}), _NoRedirect())
 
 
+def _redact(text, cap=300):
+    """Error bodies are evidence, not a dump (v0.7.62 audit):
+    cap length and strip anything token-shaped before printing."""
+    out = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~-]+", "Bearer <redacted>",
+                 str(text))
+    out = re.sub(r"\b[0-9a-f]{40,}\b", "<redacted>", out)
+    return out[:cap]
+
+
 def http(hub, method, path, token=None, body=None, timeout=15,
          _retry=True):
     """-> (status_or_None, parsed_json_or_text). The hub URL is
@@ -167,7 +177,7 @@ def http(hub, method, path, token=None, body=None, timeout=15,
         return e.code, "重定向被拒绝（不跟随，避免令牌外送第二跳）"
     except urllib.error.HTTPError as e:
         raw, status = e.read(), e.code
-    except (http.client.IncompleteRead, ConnectionError,
+    except (http_client.IncompleteRead, ConnectionError,
             TimeoutError) as e:
         # Truncated read (big inbox through a proxy): one retry
         # for idempotent GETs only -- never replay a claim POST.
@@ -180,7 +190,7 @@ def http(hub, method, path, token=None, body=None, timeout=15,
     try:
         return status, json.loads(raw or b"{}")
     except Exception:
-        return status, raw.decode("utf-8", "replace")[:300]
+        return status, _redact(raw.decode("utf-8", "replace"))
 
 
 def read_json(path):
@@ -227,6 +237,28 @@ def _migration_allowed(config, allow_migration=False):
     return config.get("allow_hub_migration") is True
 
 
+def _allowed_origins(config):
+    raw = config.get("allowed_hub_origins") or []
+    return {str(x).rstrip("/").lower() for x in raw
+            if isinstance(x, str) and x}
+
+
+def origin_pinned_ok(config, hub, allow_migration=False):
+    """Host allowlist (v0.7.62 audit H2): the token only goes to
+    the pinned origin (set by switch-hub / first poll) or an
+    origin the owner listed in allowed_hub_origins. Editing
+    hub_url in config to an arbitrary https host no longer
+    harvests the token on the next poll; cross-origin moves need
+    the same local confirmation as hub-pushed migration."""
+    origin = _origin(hub)
+    pinned = str(config.get("pinned_hub_origin") or "").rstrip("/").lower()
+    if not pinned:
+        return True  # first run pins below (compat)
+    if origin == pinned or origin in _allowed_origins(config):
+        return True
+    return _migration_allowed(config, allow_migration)
+
+
 def self_update(config, config_path, token, allow_migration=False):
     """Apply hub-pushed config; return (config, note)."""
     raw_hub = config.get("hub_url") or ""
@@ -238,6 +270,19 @@ def self_update(config, config_path, token, allow_migration=False):
                         "拒绝带令牌请求，保持旧配置")
     if not token:
         return config, "本地配置/令牌缺失，跳过自更新"
+    if not origin_pinned_ok(config, hub, allow_migration):
+        return config, (
+            f"hub origin {_origin(hub)} 与本地钉扎 "
+            f"{config.get('pinned_hub_origin')} 不符且不在 "
+            "allowed_hub_origins 白名单，拒绝发送令牌；确认迁移请"
+            "加 --allow-migration 或把新 origin 加入本地 config 的 "
+            "allowed_hub_origins 后重启 poller")
+    if not config.get("pinned_hub_origin"):
+        config = dict(config, pinned_hub_origin=_origin(hub))
+        try:
+            write_json600(config_path, config)
+        except OSError:
+            pass
     status, pushed = http(hub, "GET", "/api/client-config",
                           token=token)
     if status != 200 or not isinstance(pushed, dict):
@@ -304,7 +349,8 @@ def self_update(config, config_path, token, allow_migration=False):
                         f"（health {hs}/whoami {ws}），回滚保持 {hub}")
     old = dict(config)
     config = dict(config, hub_url=new_hub, config_version=version,
-                  poll_seconds=poll_seconds)
+                  poll_seconds=poll_seconds,
+                  pinned_hub_origin=_origin(new_hub))
     try:
         write_json600(config_path, config)
     except OSError as e:
@@ -420,7 +466,9 @@ def poll_once(config, config_path, token, allow_migration=False,
         else:
             status, claim = _post_retry(
                 hub, "/api/claim", token,
-                {"worker": worker, "capabilities": []}, left)
+                {"worker": worker, "capabilities": [],
+                 "claim_idempotency_key":
+                     "poll-" + secrets.token_hex(16)}, left)
             task = claim.get("task") if isinstance(claim, dict) \
                 else None
             if task:

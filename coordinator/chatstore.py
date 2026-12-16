@@ -222,6 +222,49 @@ class ChatStore:
                 (fid,)).fetchone()
         return json.loads(row[0]) if row else None
 
+    def update_file_audience(self, fid, to, recipients):
+        """Narrow/extend a file's audience to a chat message's
+        recipients (v0.7.62 file ACL): a file uploaded with
+        to=all then attached to a subset message must not stay
+        downloadable by everyone who learns its id. Audiences
+        union across messages; "all" only sticks when a message
+        really is broadcast."""
+        with self._lock:
+            meta = self.get_file_meta(fid)
+            if not meta:
+                return None
+            recips = [r for r in (recipients or [])
+                      if isinstance(r, str) and r]
+            if to == "all" or "all" in recips:
+                meta["to"] = "all"
+                meta["recipients"] = ["all"]
+            else:
+                cur = [r for r in (meta.get("recipients") or [])
+                       if r != "all"]
+                if meta.get("to") not in (None, "", "all", "multi") \
+                        and not str(meta.get("to")).startswith("thread:") \
+                        and meta.get("to") not in cur and meta.get("audience_locked"):
+                    cur.append(meta["to"])
+                for r in recips:
+                    if r not in cur:
+                        cur.append(r)
+                if to and to not in ("multi",) and \
+                        not str(to).startswith("thread:") and to not in cur:
+                    cur.append(to)
+                meta["recipients"] = cur
+                meta["audience_locked"] = True
+                if str(to).startswith("thread:"):
+                    meta["to"] = to
+                elif len(cur) == 1:
+                    meta["to"] = cur[0]
+                elif cur:
+                    meta["to"] = "multi"
+            self._db.execute(
+                "UPDATE hub_files SET data=? WHERE id=?",
+                (json.dumps(meta, ensure_ascii=False), fid))
+            self._db.commit()
+            return meta
+
     def get_file_body(self, fid):
         with self._lock:
             if self.files_dir:
