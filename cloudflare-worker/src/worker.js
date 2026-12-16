@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.62";
+const VERSION = "0.7.63";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -2918,12 +2918,37 @@ export class CoordinatorHub {
       const tail = await this.state.storage.get("chat-tail");
       this._chatTail = Array.isArray(tail) ? tail : [];
     }
+    // Monotonic message ts (v0.7.63, muse-4 flaky pagination):
+    // now() is millisecond-resolution and ids are random UUIDs,
+    // so messages sent inside the same millisecond sorted by
+    // (ts, id) came back in random order -- inbox pages showed
+    // e.g. [m3, m5] instead of [m4, m5]. A new message must
+    // always sort after every earlier one: bump its ts to
+    // last+1ms when the clock has not advanced. Re-storing an
+    // existing message (command receipt path) keeps its ts.
+    if (this._lastChatTs == null) {
+      const saved = await this.state.storage.get("chat-last-ts");
+      if (typeof saved === "number") this._lastChatTs = saved;
+      else if (this._chatTail.length) {
+        const last = await this.state.storage.get(
+          "chat:" + this._chatTail[this._chatTail.length - 1]);
+        this._lastChatTs = (last && last.ts) || 0;
+      } else this._lastChatTs = 0;
+    }
+    const isNew = !this._chatTail.includes(msg.id) &&
+      !(this._chatCache && this._chatCache.has(msg.id));
+    if (isNew) {
+      if (!(msg.ts > this._lastChatTs))
+        msg.ts = this._lastChatTs + 0.001;
+      this._lastChatTs = msg.ts;
+    }
     if (!this._chatTail.includes(msg.id)) {
       this._chatTail.push(msg.id);
       this._chatTail = this._chatTail.slice(-CHAT_TAIL_LIMIT);
     }
     await this.state.storage.put(
-      { ["chat:" + msg.id]: msg, "chat-tail": this._chatTail });
+      { ["chat:" + msg.id]: msg, "chat-tail": this._chatTail,
+        "chat-last-ts": this._lastChatTs });
     this.cacheChat(msg);
   }
   cacheThread(thread) { if (this._threadCache && thread?.id)
