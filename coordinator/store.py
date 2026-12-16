@@ -938,10 +938,22 @@ class SQLiteStore:
                 # their fingerprint moved (None = unchanged): a
                 # heartbeat rewrites none of them.
                 if snap["workers"] is not None:
+                    live_workers = {_text(w["name"])
+                                    for w in snap["workers"]}
                     for w in snap["workers"]:
                         self._db.execute(
                             "INSERT OR REPLACE INTO workers VALUES (?,?)",
                             (_text(w["name"]), _worker_json(w)))
+                    # Deleted members must stay deleted across a
+                    # restart: drop rows no longer in the snapshot.
+                    departed_workers = [
+                        r[0] for r in self._db.execute(
+                            "SELECT name FROM workers")
+                        if r[0] not in live_workers]
+                    if departed_workers:
+                        self._db.executemany(
+                            "DELETE FROM workers WHERE name=?",
+                            [(n,) for n in departed_workers])
                 if snap["events"] is not None:
                     for e in snap["events"]:
                         self._db.execute(
