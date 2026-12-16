@@ -307,7 +307,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
  assert.ok(/logo-version>v\d+\.\d+\.\d+</.test(board)); // version beside logo
- assert.ok(board.includes("logo-version>v0.7.62<")); // v0.7.53 topbar version
+ assert.ok(board.includes("logo-version>v0.7.63<")); // v0.7.53 topbar version
  assert.ok(!board.includes(".logo-version{display:none}")); // visible on mobile
  assert.ok(board.includes(".logo-version{display:inline-flex"));
  assert.ok(board.includes("maximum-scale=1,user-scalable=no")); // zoom locked
@@ -562,4 +562,24 @@ test("inbox cursor pagination before/after (v0.7.58)",async()=>{
  // bad cursor / both cursors -> 400
  assert.equal((await get(h,"/api/chat/inbox?before=nope",owner)).status,400);
  assert.equal((await get(h,"/api/chat/inbox?before="+encodeURIComponent(p1.next_before)+"&after="+encodeURIComponent(p3.next_after),owner)).status,400);
+});
+test("rapid messages keep send order, ts strictly increases (v0.7.63)",async()=>{
+ // Regression: same-millisecond sends sorted by (ts, random id)
+ // returned pages out of order ([m3,m5] for [m4,m5], muse-4).
+ const h=new CoordinatorHub(makeState(new Map()),env);
+ const owner="owner-token-0123456789abcdef0123456789";
+ const sent=[];
+ for(let i=1;i<=30;i++){
+   const r=await post(h,"/api/chat",{to:"all",text:"r"+i},owner);
+   assert.equal(r.status,201);
+   sent.push((await r.json()).message);
+ }
+ for(let i=1;i<sent.length;i++)
+   assert.ok(sent[i].ts>sent[i-1].ts,
+     `ts not monotonic at ${i}: ${sent[i-1].ts} -> ${sent[i].ts}`);
+ const page=await(await get(h,"/api/chat/inbox?limit=30",owner)).json();
+ assert.deepEqual(page.messages.map(m=>m.text),
+   Array.from({length:30},(_,i)=>"r"+(i+1)));
+ const tail=await(await get(h,"/api/chat/inbox?limit=2",owner)).json();
+ assert.deepEqual(tail.messages.map(m=>m.text),["r29","r30"]);
 });

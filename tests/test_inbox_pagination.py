@@ -154,5 +154,40 @@ class TestPollHubSplit(unittest.TestCase):
             hub.close()
 
 
+
+class TestMonotonicMessageTs(unittest.TestCase):
+    """v0.7.63 regression (muse-4 flaky pagination): messages
+    sharing a timestamp sorted by (ts, random id) came back in
+    random order. New messages get a strictly increasing ts;
+    re-putting an existing message keeps its ts."""
+
+    def test_same_ts_messages_keep_insertion_order(self):
+        from coordinator.chatstore import ChatStore, uid
+        store = ChatStore()
+        ids = []
+        for i in range(1, 6):
+            mid = uid()
+            ids.append(mid)
+            store.put_message({
+                "id": mid, "thread_id": "all", "from": "owner",
+                "to": "all", "text": f"m{i}", "file_ids": [],
+                "links": [], "reply_to": "", "ts": 1000.0,
+                "read_by": {}})
+        msgs = store.list_messages(limit=5)
+        self.assertEqual([m["text"] for m in msgs],
+                         ["m1", "m2", "m3", "m4", "m5"])
+        tss = [m["ts"] for m in msgs]
+        self.assertEqual(tss, sorted(tss))
+        self.assertEqual(len(set(tss)), 5)
+        # re-put (read_by mark) must not move the message
+        again = dict(msgs[0])
+        again["read_by"] = {"muse-2": 2000.0}
+        store.put_message(again)
+        msgs2 = store.list_messages(limit=5)
+        self.assertEqual([m["text"] for m in msgs2],
+                         ["m1", "m2", "m3", "m4", "m5"])
+        self.assertEqual(msgs2[0]["ts"], tss[0])
+
+
 if __name__ == "__main__":
     unittest.main()

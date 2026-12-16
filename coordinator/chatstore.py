@@ -109,6 +109,22 @@ class ChatStore:
     # -- messages ----------------------------------------------------
     def put_message(self, msg):
         with self._lock:
+            # Monotonic message ts (v0.7.63, muse-4 flaky
+            # pagination, Worker parity): ids are random, so
+            # messages sharing a timestamp sorted by (ts, id)
+            # came back in random order and inbox pages skipped
+            # around (e.g. [m3, m5] for [m4, m5]). A new message
+            # always sorts after every earlier one; re-putting
+            # an existing message (read_by marks) keeps its ts.
+            exists = self._db.execute(
+                "SELECT 1 FROM chat_messages WHERE id=?",
+                (msg["id"],)).fetchone()
+            if not exists:
+                row = self._db.execute(
+                    "SELECT MAX(ts) FROM chat_messages").fetchone()
+                last = float(row[0] or 0) if row else 0
+                if not float(msg.get("ts") or 0) > last:
+                    msg["ts"] = last + 0.001
             self._db.execute(
                 "INSERT OR REPLACE INTO chat_messages"
                 "(id,thread_id,ts,sender,data) VALUES(?,?,?,?,?)",
