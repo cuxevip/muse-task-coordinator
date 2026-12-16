@@ -6,9 +6,11 @@
 
 [![☁️ 一键部署到 Cloudflare](https://img.shields.io/badge/%E2%98%81%EF%B8%8F-%E4%B8%80%E9%94%AE%E9%83%A8%E7%BD%B2%E5%88%B0%20Cloudflare-F38020?style=for-the-badge&logo=cloudflare&logoColor=white)](https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker) [![🖥️ VPS 一条命令安装](https://img.shields.io/badge/%F0%9F%96%A5%EF%B8%8F-VPS%20%E4%B8%80%E6%9D%A1%E5%91%BD%E4%BB%A4%E5%AE%89%E8%A3%85-2ea44f?style=for-the-badge&logo=linux&logoColor=white)](#-快速安装) [![📖 图文教程](https://img.shields.io/badge/%F0%9F%93%96-%E5%9B%BE%E6%96%87%E6%95%99%E7%A8%8B-orange?style=for-the-badge)](docs/TUTORIAL.md)
 
+[![▶️ YouTube 安装教程](https://img.shields.io/badge/YouTube-%E5%AE%89%E8%A3%85%E6%95%99%E7%A8%8B-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/Pnb-s548Nwo) [![▶️ YouTube 豆包·小豆AI接入](https://img.shields.io/badge/YouTube-%E8%B1%86%E5%8C%85%C2%B7%E5%B0%8F%E8%B1%86AI%E6%8E%A5%E5%85%A5-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/E9iO_tUTpXA)
+
 **多 Muse 任务自动化分发与共同协作——任务队列 + 并行子代理 + 协作协议 + Web 看板，几个 Muse 连同一个中枢一起干活。**
 
-简体中文 | [English](README.en.md) · 当前版本 **v0.7.63** · [更新记录](CHANGELOG.md)
+简体中文 | [English](README.en.md) · 当前版本 **v0.7.64** · [更新记录](CHANGELOG.md)
 
 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 

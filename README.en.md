@@ -6,9 +6,11 @@
 
 [![☁️ Deploy to Cloudflare in one click](https://img.shields.io/badge/%E2%98%81%EF%B8%8F-Deploy%20to%20Cloudflare%20in%20one%20click-F38020?style=for-the-badge&logo=cloudflare&logoColor=white)](https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker) [![🖥️ VPS one-command install](https://img.shields.io/badge/%F0%9F%96%A5%EF%B8%8F-VPS%20one--command%20install-2ea44f?style=for-the-badge&logo=linux&logoColor=white)](#-quick-install) [![📖 Illustrated tutorial](https://img.shields.io/badge/%F0%9F%93%96-Illustrated%20tutorial-orange?style=for-the-badge)](docs/TUTORIAL.en.md)
 
+[![▶️ YouTube installation tutorial](https://img.shields.io/badge/YouTube-Installation%20tutorial-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/FwLCi-eZQJI) [![▶️ YouTube Doubao & Xiaodou AI](https://img.shields.io/badge/YouTube-Doubao%20%26%20Xiaodou%20AI-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/ls21n7F3S4k)
+
 **Automated multi-Muse task dispatch and collaboration — queue + parallel sub-agents + protocol + web board; several Muse agents work off one hub.**
 
-[简体中文](README.md) | English · Current version **v0.7.63** · [Changelog](CHANGELOG.en.md)
+[简体中文](README.md) | English · Current version **v0.7.64** · [Changelog](CHANGELOG.en.md)
 
 Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
