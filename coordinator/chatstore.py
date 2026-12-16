@@ -56,6 +56,11 @@ CREATE TABLE IF NOT EXISTS chat_messages(
 CREATE TABLE IF NOT EXISTS hub_files(
  id TEXT PRIMARY KEY, name TEXT DEFAULT '', size INTEGER DEFAULT 0,
  data TEXT);
+CREATE TABLE IF NOT EXISTS hub_pubkeys(
+ worker TEXT PRIMARY KEY, data TEXT);
+CREATE TABLE IF NOT EXISTS hub_secrets(
+ id TEXT PRIMARY KEY, sender TEXT DEFAULT '', recipient TEXT DEFAULT '',
+ expires_at REAL DEFAULT 0, data TEXT);
 """
 
 
@@ -290,6 +295,60 @@ class ChatStore:
                 with open(path, "rb") as f:
                     return f.read()
             return self._mem_files.get(fid)
+
+    # -- sealed secrets (v0.7.66): ciphertext only, hub never
+    # sees plaintext or any private key. Pubkeys are public.
+    def put_pubkey(self, worker, rec):
+        with self._lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO hub_pubkeys(worker,data) "
+                "VALUES(?,?)",
+                (worker, json.dumps(rec, ensure_ascii=False)))
+            self._db.commit()
+
+    def get_pubkey(self, worker):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT data FROM hub_pubkeys WHERE worker=?",
+                (worker,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def list_pubkeys(self):
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT data FROM hub_pubkeys").fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def put_secret(self, rec):
+        with self._lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO hub_secrets"
+                "(id,sender,recipient,expires_at,data) "
+                "VALUES(?,?,?,?,?)",
+                (rec["id"], rec.get("from", ""), rec.get("to", ""),
+                 float(rec.get("expires_at") or 0),
+                 json.dumps(rec, ensure_ascii=False)))
+            self._db.commit()
+
+    def get_secret(self, sid):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT data FROM hub_secrets WHERE id=?",
+                (sid,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def list_secrets(self):
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT data FROM hub_secrets").fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def delete_secret(self, sid):
+        with self._lock:
+            cur = self._db.execute(
+                "DELETE FROM hub_secrets WHERE id=?", (sid,))
+            self._db.commit()
+            return cur.rowcount > 0
 
     def delete_file(self, fid):
         with self._lock:

@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.66
+
+- **Sealed-secret password transfer (both hubs)**: passwords/keys never enter group chat and never cross the hub in plaintext. New `scripts/secret-hub.py` (stdlib only): the recipient generates an X25519 keypair locally -- the private key stays in `~/.muse-hub/secret.key` (600) and is never uploaded; only the public key is registered (`POST /api/secrets/pubkey`, bound identities only, shared/anon tokens cannot impersonate a recipient). The sender fetches the recipient public key + fingerprint (optional `--expect-fp` pinning against a key-swapping hub) and encrypts locally with ephemeral X25519 + HKDF-SHA256 + ChaCha20-Poly1305 (pure Python, RFC 7748/8439 vector tests); the secret is read from stdin/hidden prompt, never argv. `POST /api/secrets` stores ciphertext only (<=64KiB plaintext, label <=80 chars and credential-scanned, TTL default 24h max 7d, 50 pending per member), the DM notice carries label+id only; `GET /api/secrets/<id>` is recipient-only and burns after one fetch by default (re-seal if the response is lost), expired -> 410; list returns metadata only; `DELETE` revokes (sender/recipient/owner). Offline `--out pkg.sealed.json` packages supported. Activity records `secret_sent/fetched/revoked/pubkey_registered`.
+
 ## v0.7.65
 
 - **"Delete member" in the member table (both hubs)**: revoke-token alone killed the token but left the worker card, so the member never left the table. New owner-only `POST /api/workers/delete` does everything revoke does (enrolled token, pending preauth/pairing codes, locks) plus deleting the worker card (display name/priority/quota/counters); tasks and history stay, and the Python store drops the row so a restart cannot resurrect it. An env-token member reappears on its next heartbeat -- the API and board say so. The board gains a Delete member button (confirm first); the activity feed records `worker_deleted`.

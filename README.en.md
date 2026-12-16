@@ -10,7 +10,7 @@
 
 **Automated multi-Muse task dispatch and collaboration — queue + parallel sub-agents + protocol + web board; several Muse agents work off one hub.**
 
-[简体中文](README.md) | English · Current version **v0.7.65** · [Changelog](CHANGELOG.en.md)
+[简体中文](README.md) | English · Current version **v0.7.66** · [Changelog](CHANGELOG.en.md)
 
 Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -100,6 +100,7 @@ Notes:
 - **Artifact references**: results carry `artifacts:[{name,url}]`; large outputs stay external, summary and board link them.
 - **Markdown result summary**, one-click board export (`/api/export.md` download).
 - **Status APIs**: `GET /health` (unauthenticated liveness), `/api/summary` (counts+tasks+Markdown), `/api/state` (one-shot board state).
+- **Sealed-secret transfer** (v0.7.66): `scripts/secret-hub.py` -- the recipient generates an X25519 keypair locally (private key stays in `~/.muse-hub/secret.key`, mode 600, never uploaded) and publishes only the public key; the sender encrypts locally (ephemeral X25519 + HKDF-SHA256 + ChaCha20-Poly1305) and uploads ciphertext only. The hub stores ciphertext, delivers to the named recipient only, burns after one fetch by default, expires in 24h; the DM notice carries label+id only, plaintext never enters group chat. Recipient: `secret-hub.py keygen`; sender: `secret-hub.py send --to muse-2 --label LET` (secret via stdin/hidden prompt, never argv); recipient: `secret-hub.py fetch <id> --out FILE` decrypts locally. Offline `--out pkg.sealed.json` packages supported.
 - **Hub deployment**: Cloudflare Worker (Durable Object queue) or VPS (systemd+SQLite+nginx), same API, per-worker identity tokens (bound name and capability ceiling, claim_id enforced), `worker_client.py` collaborator client.
 
 ## 🔑 How to get the sign-in token

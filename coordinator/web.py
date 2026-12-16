@@ -27,6 +27,18 @@ POST /api/tasks/{id}/approve  input_required -> pending, owner response
 POST /api/tasks/{id}/cancel   non-terminal -> canceled, dependents fail
 POST /api/tasks/{id}/ledger   merge task_ledger / progress_ledger
 GET  /api/templates role templates + SOPs
+POST /api/secrets/pubkey bound identity: publish own X25519 public
+                    key (private key never uploaded, v0.7.66)
+GET  /api/secrets/pubkey?worker=  recipient public key+fingerprint
+                    (no worker: fingerprint list only)
+POST /api/secrets   sealed package {to,label,alg,epk,nonce,
+                    ciphertext,recipient_fp,ttl_seconds?,
+                    burn_after_fetch?}: ciphertext only, hub never
+                    sees plaintext; DM notice carries label+id only
+GET  /api/secrets   my received/sent package metadata (no ciphertext)
+GET  /api/secrets/{id} recipient-only fetch; burns after one fetch
+                    by default; expired -> 410
+DELETE /api/secrets/{id} sender/recipient/owner revoke
 POST /api/maintenance/stalls  mark running tasks past the stall timeout
 POST /api/maintenance/archive   owner-only: archive terminal tasks out of
                     the active MAX_TASKS quota ({"limit":n} oldest first,
@@ -112,7 +124,7 @@ POST requires application/json and a same-host Origin when present
 (CSRF/DNS-rebinding guard for no-auth/reverse-proxy deployments);
 per-principal rate limits return 429. Bodies over 1 MiB get 413.
 """
-import contextlib, hashlib, hmac, html, json, math, re, threading, time
+import base64, binascii, contextlib, hashlib, hmac, html, json, math, re, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, parse_qsl, quote as url_quote
 from . import __version__
@@ -1447,6 +1459,227 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 marked += 1
             return self._send(200, dumps_js_json(
                 {"ok": True, "marked": marked}))
+        # -- sealed secrets (v0.7.66): ciphertext only. The hub
+        # stores recipient public keys + sealed packages; private
+        # keys and plaintext never reach it. Bound identities
+        # only (owner/worker token): shared/anon cannot register
+        # a key or send/receive, so a leaked shared token cannot
+        # impersonate a recipient.
+        def _secret_identity(self, principal):
+            if principal[0] == "owner":
+                return "owner"
+            if principal[0] == "worker":
+                return principal[1]
+            return ""
+        def _secret_meta(self, rec):
+            return {k: rec.get(k) for k in
+                    ("id", "from", "to", "label", "alg",
+                     "recipient_fp", "created_at", "expires_at",
+                     "burn_after_fetch", "fetched_at")}
+        def _secret_purge_expired(self):
+            now = time.time()
+            for rec in chat.list_secrets():
+                if float(rec.get("expires_at") or 0) <= now:
+                    chat.delete_secret(rec["id"])
+        def _secret_pubkey_post(self, principal, body):
+            me = self._secret_identity(principal)
+            if not me:
+                return self._send(403, dumps_js_json(
+                    {"error": "bound worker/owner identity required"}))
+            try:
+                pub = base64.b64decode(
+                    str(body.get("public_key") or ""), validate=True)
+            except (binascii.Error, ValueError):
+                pub = b""
+            if len(pub) != 32 or not any(pub):
+                return self._send(400, dumps_js_json(
+                    {"error": "public_key must be base64 32 bytes"}))
+            rec = {"worker": me,
+                   "public_key": base64.b64encode(pub).decode(),
+                   "fingerprint": hashlib.sha256(pub).hexdigest(),
+                   "updated_at": time.time()}
+            chat.put_pubkey(me, rec)
+            queue.record_event("secret_pubkey_registered",
+                               worker=me, detail={})
+            persist()
+            return self._send(201, dumps_js_json(
+                {"ok": True, **rec}, ensure_ascii=False))
+        def _secret_pubkey_get(self, principal, qs):
+            if not self._secret_identity(principal):
+                return self._send(403, dumps_js_json(
+                    {"error": "bound worker/owner identity required"}))
+            worker = str(qs.get("worker") or "").strip()
+            if not worker:
+                return self._send(200, dumps_js_json(
+                    {"ok": True, "pubkeys": [
+                        {k: r.get(k) for k in
+                         ("worker", "fingerprint", "updated_at")}
+                        for r in chat.list_pubkeys()]},
+                    ensure_ascii=False))
+            rec = chat.get_pubkey(worker)
+            if not rec:
+                return self._send(404, dumps_js_json(
+                    {"error": "no public key for " + worker +
+                     "; recipient must run secret-hub.py keygen"}))
+            return self._send(200, dumps_js_json(
+                {"ok": True, **rec}, ensure_ascii=False))
+        def _secret_send(self, principal, body):
+            me = self._secret_identity(principal)
+            if not me:
+                return self._send(403, dumps_js_json(
+                    {"error": "bound worker/owner identity required"}))
+            to = str(body.get("to") or "").strip()
+            label = str(body.get("label") or "").strip()
+            if not to or to == "all" or to.startswith("thread:") \
+                    or not self._known_recipient(to):
+                return self._send(400, dumps_js_json(
+                    {"error": "unknown recipient"}))
+            if to == me:
+                return self._send(400, dumps_js_json(
+                    {"error": "cannot seal a secret to yourself"}))
+            if not label or len(label) > 80 or \
+                    contains_secret({"label": label}, hub_secrets,
+                                    False):
+                return self._send(400, dumps_js_json(
+                    {"error": "label required, <=80 chars, "
+                              "no credentials in label"}))
+            if body.get("alg") != \
+                    "x25519-hkdf-sha256-chacha20poly1305":
+                return self._send(400, dumps_js_json(
+                    {"error": "unsupported alg"}))
+            if str(body.get("from") or me) != me:
+                return self._send(403, dumps_js_json(
+                    {"error": "from must match your identity"}))
+            pub_rec = chat.get_pubkey(to)
+            if not pub_rec:
+                return self._send(404, dumps_js_json(
+                    {"error": "no public key for " + to +
+                     "; recipient must run secret-hub.py keygen"}))
+            if body.get("recipient_fp") != pub_rec["fingerprint"]:
+                return self._send(409, dumps_js_json(
+                    {"error": "recipient_fp does not match the "
+                              "registered public key; re-fetch it"}))
+            try:
+                epk = base64.b64decode(
+                    str(body.get("epk") or ""), validate=True)
+                nonce = base64.b64decode(
+                    str(body.get("nonce") or ""), validate=True)
+                ct = base64.b64decode(
+                    str(body.get("ciphertext") or ""), validate=True)
+            except (binascii.Error, ValueError):
+                return self._send(400, dumps_js_json(
+                    {"error": "epk/nonce/ciphertext must be base64"}))
+            if len(epk) != 32 or not any(epk) or len(nonce) != 12 \
+                    or not 16 < len(ct) <= 64 * 1024 + 16:
+                return self._send(400, dumps_js_json(
+                    {"error": "bad sealed package fields/size"}))
+            ttl = body.get("ttl_seconds", 86400)
+            if type(ttl) is not int or not 60 <= ttl <= 7 * 86400:
+                return self._send(400, dumps_js_json(
+                    {"error": "ttl_seconds must be int 60..604800"}))
+            burn = body.get("burn_after_fetch", True)
+            if not isinstance(burn, bool):
+                return self._send(400, dumps_js_json(
+                    {"error": "burn_after_fetch must be boolean"}))
+            self._secret_purge_expired()
+            pending = chat.list_secrets()
+            if sum(1 for r in pending if r.get("to") == to) >= 50 \
+                    or sum(1 for r in pending
+                           if r.get("from") == me) >= 50:
+                return self._send(429, dumps_js_json(
+                    {"error": "too many pending sealed packages"}))
+            now = time.time()
+            rec = {"id": chat_uid(), "from": me, "to": to,
+                   "label": label, "alg": body["alg"],
+                   "epk": base64.b64encode(epk).decode(),
+                   "nonce": base64.b64encode(nonce).decode(),
+                   "ciphertext": base64.b64encode(ct).decode(),
+                   "recipient_fp": pub_rec["fingerprint"],
+                   "created_at": now, "expires_at": now + ttl,
+                   "burn_after_fetch": burn, "fetched_at": None}
+            chat.put_secret(rec)
+            # Private DM notice only (label + id, never plaintext):
+            # the recipient's inbox poll surfaces it; group chat
+            # never sees the secret or the package.
+            chat.put_message({
+                "id": chat_uid(),
+                "thread_id": ":".join(sorted([me, to])),
+                "from": me, "to": to, "file_ids": [], "links": [],
+                "reply_to": "", "ts": now, "read_by": {},
+                "text": "🔐 加密包已送达（标签：" + label +
+                        "，id=" + rec["id"] + "）。用 scripts/"
+                        "secret-hub.py fetch 本地解密；明文不进群聊、"
+                        "中枢只有密文。"})
+            queue.record_event("secret_sent", worker=me,
+                               detail={"to": to, "secret_id": rec["id"]})
+            persist()
+            return self._send(201, dumps_js_json(
+                {"ok": True, "secret": self._secret_meta(rec)},
+                ensure_ascii=False))
+        def _secret_list(self, principal):
+            me = self._secret_identity(principal)
+            if not me:
+                return self._send(403, dumps_js_json(
+                    {"error": "bound worker/owner identity required"}))
+            self._secret_purge_expired()
+            recs = sorted(chat.list_secrets(),
+                          key=lambda r: r.get("created_at") or 0)
+            return self._send(200, dumps_js_json(
+                {"ok": True,
+                 "received": [self._secret_meta(r) for r in recs
+                              if r.get("to") == me],
+                 "sent": [self._secret_meta(r) for r in recs
+                          if r.get("from") == me]},
+                ensure_ascii=False))
+        def _secret_fetch(self, principal, sid):
+            me = self._secret_identity(principal)
+            if not me:
+                return self._send(403, dumps_js_json(
+                    {"error": "bound worker/owner identity required"}))
+            rec = chat.get_secret(sid) \
+                if _CHAT_ID_RE.match(sid) else None
+            if not rec:
+                return self._send(404, dumps_js_json(
+                    {"error": "sealed package not found "
+                              "(burned, expired or never existed)"}))
+            if rec.get("to") != me:
+                return self._send(403, dumps_js_json(
+                    {"error": "only the named recipient can fetch"}))
+            if float(rec.get("expires_at") or 0) <= time.time():
+                chat.delete_secret(sid)
+                return self._send(410, dumps_js_json(
+                    {"error": "sealed package expired"}))
+            if rec.get("burn_after_fetch"):
+                # Burn before responding: one fetch only, even if
+                # the response is lost (sender re-seals).
+                chat.delete_secret(sid)
+            else:
+                rec["fetched_at"] = time.time()
+                chat.put_secret(rec)
+            queue.record_event("secret_fetched", worker=me,
+                               detail={"from": rec.get("from"),
+                                       "secret_id": sid})
+            persist()
+            return self._send(200, dumps_js_json(
+                {"ok": True, "secret": rec}, ensure_ascii=False))
+        def _secret_delete(self, principal, sid):
+            me = self._secret_identity(principal)
+            rec = chat.get_secret(sid) \
+                if _CHAT_ID_RE.match(sid) else None
+            if not rec:
+                return self._send(404, dumps_js_json(
+                    {"error": "sealed package not found"}))
+            if me != "owner" and me not in (rec.get("from"),
+                                            rec.get("to")):
+                return self._send(403, dumps_js_json(
+                    {"error": "only sender, recipient or owner "
+                              "can revoke"}))
+            chat.delete_secret(sid)
+            queue.record_event("secret_revoked", worker=me,
+                               detail={"secret_id": sid})
+            persist()
+            return self._send(200, dumps_js_json(
+                {"ok": True, "deleted": sid}))
         def _thread_create(self, principal, body):
             sender = self._chat_identity(principal, body.get("from"))
             if not sender:
@@ -1928,8 +2161,10 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                                   headers={"Retry-After": "60"})
             if path not in ("/api/templates", "/api/whoami",
                             "/api/client-config", "/api/locks",
-                            "/api/chat/inbox", "/api/threads") \
+                            "/api/chat/inbox", "/api/threads",
+                            "/api/secrets", "/api/secrets/pubkey") \
                     and not path.startswith("/api/files/") \
+                    and not path.startswith("/api/secrets/") \
                     and not self._owner_authorized(principal):
                 return self._send(403, '{"error":"owner token required"}')
             queue.reap_stale(heartbeat_timeout)
@@ -1951,6 +2186,13 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._thread_list(principal, qs)
             elif path.startswith("/api/files/"):
                 return self._file_download(principal, path, qs)
+            elif path == "/api/secrets/pubkey":
+                return self._secret_pubkey_get(principal, qs)
+            elif path == "/api/secrets":
+                return self._secret_list(principal)
+            elif path.startswith("/api/secrets/"):
+                return self._secret_fetch(
+                    principal, path[len("/api/secrets/"):])
             elif path == "/api/workers":
                 self._send(200, dumps_js_json({"workers": queue.workers()}, ensure_ascii=False))
             elif path == "/api/tasks":
@@ -2120,6 +2362,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             principal = self._principal()
             if principal is None:
                 return self._send(401, '{"error":"unauthorized"}')
+            if path.startswith("/api/secrets/"):
+                return self._secret_delete(
+                    principal, path[len("/api/secrets/"):])
             if not path.startswith("/api/files/"):
                 return self._send(404, "{}")
             fid = path[len("/api/files/"):]
@@ -2375,6 +2620,10 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                             f"hub_session={self._session_cookie()}; "
                             f"Path={pfx or '/'}; Max-Age={7 * 86400}; "
                             "HttpOnly; SameSite=Lax"})
+            elif path == "/api/secrets/pubkey":
+                return self._secret_pubkey_post(principal, body)
+            elif path == "/api/secrets":
+                return self._secret_send(principal, body)
             elif path == "/api/chat":
                 return self._chat_send(principal, body)
             elif path == "/api/chat/read":

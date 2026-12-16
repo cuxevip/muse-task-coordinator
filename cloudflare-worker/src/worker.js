@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.65";
+const VERSION = "0.7.66";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -5737,7 +5737,7 @@ export class CoordinatorHub {
         }
       }
       if (index.pending[worker]) delete index.pending[worker];
-      // Delete-member (v0.7.65): also drop the worker card so
+      // Delete-member (v0.7.66): also drop the worker card so
       // the member leaves the table; revoke alone leaves it.
       let deleted = false;
       if (deleteMember) {
@@ -6205,6 +6205,217 @@ export class CoordinatorHub {
         thread.participants.includes("all"));
     }
     return false;
+  }
+  // -- sealed secrets (v0.7.66, Python parity): ciphertext only.
+  // Private keys/plaintext never reach the hub; bound identities
+  // only (owner/worker), shared/anon cannot register/send/receive.
+  secretIdentity(principal) {
+    if (principal.role === "owner") return "owner";
+    if (principal.role === "worker" &&
+        !isReservedWorkerName(principal.name)) return principal.name;
+    return "";
+  }
+  secretMeta(rec) {
+    const { id, from, to, label, alg, recipient_fp, created_at,
+      expires_at, burn_after_fetch, fetched_at } = rec;
+    return { id, from, to, label, alg, recipient_fp, created_at,
+      expires_at, burn_after_fetch, fetched_at };
+  }
+  b64Strict(s) {
+    if (typeof s !== "string" || !s ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(s) || s.length % 4) return null;
+    try { const u = b64decode(s);
+      return b64encode(u) === s ? u : null; } catch { return null; }
+  }
+  async sealedIndex() {
+    const idx = await this.state.storage.get("sealed-index");
+    return Array.isArray(idx) ? idx.filter(
+      x => typeof x === "string") : [];
+  }
+  async sealedList() {
+    const idx = await this.sealedIndex();
+    if (!idx.length) return { idx, recs: [] };
+    const got = await this.state.storage.get(
+      idx.map(id => "sealed:" + id));
+    const recs = [...got.values()].filter(r => r && r.id);
+    return { idx, recs };
+  }
+  async sealedPurge() {
+    const { idx, recs } = await this.sealedList();
+    const t = now();
+    const dead = recs.filter(r => (r.expires_at || 0) <= t)
+      .map(r => r.id);
+    const liveIds = new Set(recs.filter(
+      r => (r.expires_at || 0) > t).map(r => r.id));
+    const nextIdx = idx.filter(id => liveIds.has(id));
+    if (dead.length || nextIdx.length !== idx.length) {
+      await this.state.storage.put("sealed-index", nextIdx);
+      if (dead.length) await this.state.storage.delete(
+        dead.map(id => "sealed:" + id));
+    }
+    return recs.filter(r => liveIds.has(r.id));
+  }
+  async handleSecretPubkeyPost(principal, body) {
+    const me = this.secretIdentity(principal);
+    if (!me) return json({ error:
+      "bound worker/owner identity required" }, 403);
+    const pub = this.b64Strict(body.public_key);
+    if (!pub || pub.length !== 32 || !pub.some(x => x))
+      return json({ error:
+        "public_key must be base64 32 bytes" }, 400);
+    const rec = { worker: me, public_key: b64encode(pub),
+      fingerprint: await sha256Hex(pub), updated_at: now() };
+    const events = await this.loadEvents();
+    this.record(events, "secret_pubkey_registered", "", me, {});
+    await this.persist(events,
+      { ["sealed-pubkey:" + me]: rec });
+    return json({ ok: true, ...rec }, 201);
+  }
+  async handleSecretPubkeyGet(principal, url) {
+    if (!this.secretIdentity(principal)) return json({ error:
+      "bound worker/owner identity required" }, 403);
+    const worker = (url.searchParams.get("worker") || "").trim();
+    if (!worker) {
+      const listed = await this.state.storage.list(
+        { prefix: "sealed-pubkey:" });
+      return json({ ok: true, pubkeys: [...listed.values()]
+        .filter(r => r && r.worker)
+        .map(r => ({ worker: r.worker,
+          fingerprint: r.fingerprint, updated_at: r.updated_at })) });
+    }
+    const rec = await this.state.storage.get(
+      "sealed-pubkey:" + worker);
+    if (!rec) return json({ error: "no public key for " + worker +
+      "; recipient must run secret-hub.py keygen" }, 404);
+    return json({ ok: true, ...rec });
+  }
+  async handleSecretSend(principal, body) {
+    const me = this.secretIdentity(principal);
+    if (!me) return json({ error:
+      "bound worker/owner identity required" }, 403);
+    const to = String(body.to || "").trim();
+    const label = String(body.label || "").trim();
+    if (!to || to === "all" || to.startsWith("thread:") ||
+        !(await this.chatKnownRecipient(to)))
+      return json({ error: "unknown recipient" }, 400);
+    if (to === me) return json({ error:
+      "cannot seal a secret to yourself" }, 400);
+    if (!label || label.length > 80 || containsSecret(
+        { label }, [this.env.COORDINATOR_OWNER_TOKEN,
+          this.env.COORDINATOR_TOKEN].filter(Boolean), false))
+      return json({ error: "label required, <=80 chars, " +
+        "no credentials in label" }, 400);
+    if (body.alg !== "x25519-hkdf-sha256-chacha20poly1305")
+      return json({ error: "unsupported alg" }, 400);
+    if (body.from != null && String(body.from) !== me)
+      return json({ error: "from must match your identity" }, 403);
+    const pubRec = await this.state.storage.get(
+      "sealed-pubkey:" + to);
+    if (!pubRec) return json({ error: "no public key for " + to +
+      "; recipient must run secret-hub.py keygen" }, 404);
+    if (body.recipient_fp !== pubRec.fingerprint)
+      return json({ error: "recipient_fp does not match the " +
+        "registered public key; re-fetch it" }, 409);
+    const epk = this.b64Strict(body.epk);
+    const nonce = this.b64Strict(body.nonce);
+    const ct = this.b64Strict(body.ciphertext);
+    if (!epk || epk.length !== 32 || !epk.some(x => x) ||
+        !nonce || nonce.length !== 12 || !ct ||
+        ct.length <= 16 || ct.length > 64 * 1024 + 16)
+      return json({ error: "bad sealed package fields/size" }, 400);
+    const ttl = body.ttl_seconds ?? 86400;
+    if (!Number.isInteger(ttl) || ttl < 60 || ttl > 7 * 86400)
+      return json({ error:
+        "ttl_seconds must be int 60..604800" }, 400);
+    const burn = body.burn_after_fetch ?? true;
+    if (typeof burn !== "boolean")
+      return json({ error:
+        "burn_after_fetch must be boolean" }, 400);
+    const pending = await this.sealedPurge();
+    if (pending.filter(r => r.to === to).length >= 50 ||
+        pending.filter(r => r.from === me).length >= 50)
+      return json({ error:
+        "too many pending sealed packages" }, 429);
+    const t = now();
+    const rec = { id: uid(), from: me, to, label, alg: body.alg,
+      epk: b64encode(epk), nonce: b64encode(nonce),
+      ciphertext: b64encode(ct),
+      recipient_fp: pubRec.fingerprint, created_at: t,
+      expires_at: t + ttl, burn_after_fetch: burn,
+      fetched_at: null };
+    const idx = await this.sealedIndex();
+    idx.push(rec.id);
+    const events = await this.loadEvents();
+    this.record(events, "secret_sent", "", me,
+      { to, secret_id: rec.id });
+    await this.persist(events,
+      { ["sealed:" + rec.id]: rec, "sealed-index": idx });
+    // Private DM notice only (label + id, never plaintext).
+    await this.storeChat({ id: uid(),
+      thread_id: [me, to].sort().join(":"), from: me, to,
+      file_ids: [], links: [], reply_to: "", ts: now(),
+      read_by: {}, text: "🔐 加密包已送达（标签：" + label +
+        "，id=" + rec.id + "）。用 scripts/secret-hub.py fetch " +
+        "本地解密；明文不进群聊、中枢只有密文。" });
+    return json({ ok: true, secret: this.secretMeta(rec) }, 201);
+  }
+  async handleSecretList(principal) {
+    const me = this.secretIdentity(principal);
+    if (!me) return json({ error:
+      "bound worker/owner identity required" }, 403);
+    const recs = (await this.sealedPurge())
+      .sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
+    return json({ ok: true,
+      received: recs.filter(r => r.to === me)
+        .map(r => this.secretMeta(r)),
+      sent: recs.filter(r => r.from === me)
+        .map(r => this.secretMeta(r)) });
+  }
+  async handleSecretFetch(principal, id) {
+    const me = this.secretIdentity(principal);
+    if (!me) return json({ error:
+      "bound worker/owner identity required" }, 403);
+    const rec = /^[a-f0-9]{32}$/.test(id)
+      ? await this.state.storage.get("sealed:" + id) : null;
+    if (!rec) return json({ error: "sealed package not found " +
+      "(burned, expired or never existed)" }, 404);
+    if (rec.to !== me) return json({ error:
+      "only the named recipient can fetch" }, 403);
+    const idx = (await this.sealedIndex()).filter(x => x !== id);
+    if ((rec.expires_at || 0) <= now()) {
+      await this.state.storage.put("sealed-index", idx);
+      await this.state.storage.delete("sealed:" + id);
+      return json({ error: "sealed package expired" }, 410);
+    }
+    const events = await this.loadEvents();
+    this.record(events, "secret_fetched", "", me,
+      { from: rec.from, secret_id: id });
+    if (rec.burn_after_fetch) {
+      // Burn before responding: one fetch only.
+      await this.persist(events, { "sealed-index": idx },
+        ["sealed:" + id]);
+    } else {
+      rec.fetched_at = now();
+      await this.persist(events, { ["sealed:" + id]: rec });
+    }
+    return json({ ok: true, secret: rec });
+  }
+  async handleSecretDelete(principal, id) {
+    const me = this.secretIdentity(principal);
+    const rec = /^[a-f0-9]{32}$/.test(id)
+      ? await this.state.storage.get("sealed:" + id) : null;
+    if (!rec) return json({ error:
+      "sealed package not found" }, 404);
+    if (me !== "owner" && me !== rec.from && me !== rec.to)
+      return json({ error:
+        "only sender, recipient or owner can revoke" }, 403);
+    const idx = (await this.sealedIndex()).filter(x => x !== id);
+    const events = await this.loadEvents();
+    this.record(events, "secret_revoked", "", me,
+      { secret_id: id });
+    await this.persist(events, { "sealed-index": idx },
+      ["sealed:" + id]);
+    return json({ ok: true, deleted: id });
   }
   async handleChatSend(principal, body) {
     const from = await this.chatIdentity(principal, body.from);
@@ -7421,9 +7632,16 @@ export class CoordinatorHub {
         url.pathname !== "/api/threads" &&
         url.pathname !== "/api/locks" &&
         url.pathname !== "/api/skills" &&
+        url.pathname !== "/api/secrets" &&
+        url.pathname !== "/api/secrets/pubkey" &&
+        !url.pathname.startsWith("/api/secrets/") &&
         !url.pathname.startsWith("/api/files/") &&
         !this.ownerAuthorized(principal))
       return json({ error: "owner token required" }, 403);
+    if (req.method === "DELETE" &&
+        url.pathname.startsWith("/api/secrets/"))
+      return this.handleSecretDelete(principal,
+        url.pathname.slice("/api/secrets/".length));
     if (req.method === "DELETE" && url.pathname.startsWith("/api/files/"))
       return this.handleFileDelete(principal, url);
     if (req.method === "POST" && url.pathname === "/api/files") {
@@ -7625,6 +7843,20 @@ export class CoordinatorHub {
       return this.handleThreadList(principal, url);
     if (req.method === "GET" && url.pathname === "/api/skills")
       return this.handleSkillList(principal, url);
+    if (req.method === "GET" &&
+        url.pathname === "/api/secrets/pubkey")
+      return this.handleSecretPubkeyGet(principal, url);
+    if (req.method === "GET" && url.pathname === "/api/secrets")
+      return this.handleSecretList(principal);
+    if (req.method === "GET" &&
+        url.pathname.startsWith("/api/secrets/"))
+      return this.handleSecretFetch(principal,
+        url.pathname.slice("/api/secrets/".length));
+    if (req.method === "POST" &&
+        url.pathname === "/api/secrets/pubkey")
+      return this.handleSecretPubkeyPost(principal, body);
+    if (req.method === "POST" && url.pathname === "/api/secrets")
+      return this.handleSecretSend(principal, body);
     if (req.method === "POST" && url.pathname === "/api/chat")
       return this.handleChatSend(principal, body);
     if (req.method === "POST" && url.pathname === "/api/chat/read")
