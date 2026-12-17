@@ -87,6 +87,78 @@ class ExtrasStore:
                 "('owner_token_hash',?)", (value,))
             self._db.commit()
 
+    # ---- auth requests (v0.7.75 authorization queue) ----------
+    def _auth_state(self):
+        import json as _j
+        try: reqs=_j.loads(self.get_setting("auth_requests") or "[]")
+        except Exception: reqs=[]
+        try: approved=_j.loads(
+            self.get_setting("allow_sites_approved") or "[]")
+        except Exception: approved=[]
+        return reqs, approved
+    def _auth_save(self, reqs, approved):
+        import json as _j
+        self.set_setting("auth_requests", _j.dumps(reqs))
+        self.set_setting("allow_sites_approved", _j.dumps(approved))
+    @staticmethod
+    def _clean_site(site):
+        site=str(site or "").strip().lower()
+        for pre in ("https://","http://"):
+            if site.startswith(pre): site=site[len(pre):]
+        site=site.split("/")[0].split(":")[0].strip(".")
+        if not site or "." not in site or len(site)>253 or \
+                any(c not in "abcdefghijklmnopqrstuvwxyz0123456789.-"
+                    for c in site):
+            raise ValueError("bad site domain")
+        return site
+    def auth_request(self, site, worker, task_id="", now=None):
+        """Dedup by site: same site merges workers/task_ids."""
+        site=self._clean_site(site); now=time.time() if now is None else now
+        with self._lock:
+            reqs, approved=self._auth_state()
+            if site in approved:
+                return {"site":site,"status":"approved",
+                        "workers":[worker],"task_ids":[task_id] if task_id else []}, True
+            for r in reqs:
+                if r["site"]==site and r["status"]=="pending":
+                    if worker and worker not in r["workers"]:
+                        r["workers"].append(worker)
+                    if task_id and task_id not in r["task_ids"]:
+                        r["task_ids"].append(task_id)
+                    r["updated_at"]=now
+                    self._auth_save(reqs, approved)
+                    return r, False
+            r={"site":site,"status":"pending",
+               "workers":[worker] if worker else [],
+               "task_ids":[task_id] if task_id else [],
+               "created_at":now,"updated_at":now}
+            reqs.append(r); self._auth_save(reqs, approved)
+            return r, False
+    def auth_list(self):
+        with self._lock:
+            reqs, approved=self._auth_state()
+            return {"requests":reqs,"approved_sites":approved,
+                    "pending":[r for r in reqs
+                               if r["status"]=="pending"]}
+    def auth_approve(self, sites, now=None):
+        """Batch approve: sediment into allow-sites approved list.
+        Returns (approved_sites, task_ids_to_resume)."""
+        now=time.time() if now is None else now
+        with self._lock:
+            reqs, approved=self._auth_state()
+            done=[]; resume=[]
+            for raw in sites or []:
+                try: site=self._clean_site(raw)
+                except ValueError: continue
+                if site not in approved: approved.append(site)
+                done.append(site)
+                for r in reqs:
+                    if r["site"]==site and r["status"]=="pending":
+                        r["status"]="approved"; r["updated_at"]=now
+                        resume.extend(r["task_ids"])
+            self._auth_save(reqs, approved)
+            return done, resume
+
     # ---- resource locks -------------------------------------------
     def _purge(self, now):
         self._db.execute(

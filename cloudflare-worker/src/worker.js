@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.74";
+const VERSION = "0.7.75";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -4496,6 +4496,22 @@ export class CoordinatorHub {
   // instead of silently sitting in pending/input_required.
   requeueStaleWakes(tasks, events) {
     let dirty = false;
+    // v0.7.75 anti-stuck parity: park stale running tasks
+    // (suspected authorization card) to input_required.
+    for (const t of tasks) {
+      if (t.status !== "running") continue;
+      const last = Math.max(t.heartbeat_at || 0,
+        t.updated_at || 0) || (t.created_at || 0);
+      if (now() - last < 1800) continue;
+      dirty = true;
+      const worker = t.claimed_by || t.assigned_worker || "";
+      t.status = "input_required";
+      t.input_request = { reason: "任务长时间无进展自动停放，疑似卡在新链接授权/安全检查；请确认后放行，不要自旋重试。", parked_stale: true, worker };
+      t.claimed_by = ""; t.claim_id = ""; t.heartbeat_at = 0;
+      t.updated_at = now();
+      this.record(events, "task_parked_stale", t.id, worker,
+        { threshold: 1800 });
+    }
     for (const t of tasks) {
       if (!(t.context || "").startsWith("owner_chat_wake")) continue;
       if (!["pending", "input_required"].includes(t.status)) continue;
@@ -6114,7 +6130,7 @@ export class CoordinatorHub {
     // Ceiling spec: env identity first, else the enrolled record
     // the principal carried in.
     return cfg.identities[principal.name] || principal.spec ||
-      { capabilities: null, max_concurrency: 5 };
+      { capabilities: null, max_concurrency: 10 };
   }
   trustedCaps(principal, cfg) {
     return principal.role === "worker" &&
@@ -7798,6 +7814,7 @@ export class CoordinatorHub {
         url.pathname !== "/api/chat/inbox" &&
         url.pathname !== "/api/threads" &&
         url.pathname !== "/api/locks" &&
+        url.pathname !== "/api/auth-requests" &&
         url.pathname !== "/api/skills" &&
         url.pathname !== "/api/secrets" &&
         url.pathname !== "/api/secrets/pubkey" &&
@@ -7984,6 +8001,85 @@ export class CoordinatorHub {
       return this.handleChatInbox(principal, url);
     if (req.method === "GET" && url.pathname === "/api/chat/messages")
       return this.handleChatMessages(principal, url);
+    if (url.pathname === "/api/auth-requests" ||
+        url.pathname === "/api/auth-requests/approve") {
+      // v0.7.75 authorization queue parity.
+      const cleanSite = (raw) => {
+        let site = String(raw || "").trim().toLowerCase()
+          .replace(/^https?:\/\//, "").split("/")[0]
+          .split(":")[0].replace(/^\.+|\.+$/g, "");
+        return /^[a-z0-9.-]+\.[a-z]{2,}$/.test(site) ? site : "";
+      };
+      let reqs = await this.state.storage.get("auth-requests") || [];
+      let approved = await this.state.storage.get(
+        "allow-sites-approved") || [];
+      if (req.method === "GET")
+        return json({ ok: true, requests: reqs,
+          approved_sites: approved,
+          pending: reqs.filter(r => r.status === "pending") });
+      if (url.pathname.endsWith("/approve")) {
+        if (!this.ownerAuthorized(principal))
+          return json({ error: "owner token required" }, 403);
+        let sites = body.all_pending
+          ? reqs.filter(r => r.status === "pending").map(r => r.site)
+          : (body.sites || (body.site ? [body.site] : []));
+        const done = [], resume = [];
+        for (const raw of sites) {
+          const site = cleanSite(raw); if (!site) continue;
+          if (!approved.includes(site)) approved.push(site);
+          done.push(site);
+          for (const r of reqs)
+            if (r.site === site && r.status === "pending") {
+              r.status = "approved"; r.updated_at = now();
+              resume.push(...(r.task_ids || []));
+            }
+        }
+        await this.state.storage.put("auth-requests", reqs);
+        await this.state.storage.put("allow-sites-approved", approved);
+        const tasks = await this.load(); const events = await this.loadEvents();
+        const resumed = [];
+        for (const tid of resume) {
+          const t = tasks.find(x => x.id === tid);
+          if (t && t.status === "input_required") {
+            t.status = "pending"; t.input_request = null;
+            t.claimed_by = ""; t.claim_id = "";
+            t.heartbeat_at = 0; t.updated_at = now();
+            resumed.push(tid);
+          }
+        }
+        if (resumed.length)
+          await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
+        return json({ ok: true, approved_sites: done,
+          resumed_task_ids: resumed,
+          allow_sites_approved: approved });
+      }
+      const worker = body.worker ||
+        (principal[0] === "worker" ? principal[1] : "");
+      if (principal[0] === "worker" && worker !== principal[1])
+        return json({ error: "worker can only report its own" }, 403);
+      const site = cleanSite(body.site);
+      if (!site) return json({ error: "bad site domain" }, 400);
+      if (approved.includes(site))
+        return json({ ok: true, already_approved: true,
+          request: { site, status: "approved",
+            workers: [worker],
+            task_ids: body.task_id ? [String(body.task_id)] : [] } });
+      let rec = reqs.find(r => r.site === site &&
+        r.status === "pending");
+      if (!rec) {
+        rec = { site, status: "pending", workers: [],
+          task_ids: [], created_at: now(), updated_at: now() };
+        reqs.push(rec);
+      }
+      if (worker && !rec.workers.includes(worker))
+        rec.workers.push(worker);
+      if (body.task_id && !rec.task_ids.includes(String(body.task_id)))
+        rec.task_ids.push(String(body.task_id));
+      rec.updated_at = now();
+      await this.state.storage.put("auth-requests", reqs);
+      return json({ ok: true, request: rec,
+        already_approved: false });
+    }
     if (req.method === "GET" && url.pathname === "/api/locks")
       return this.handleLocksList();
     if (req.method === "GET" && url.pathname === "/api/schedules") {
@@ -8557,7 +8653,7 @@ export class CoordinatorHub {
         `async function loadMembers(){const box=document.getElementById("enroll-list");if(!box)return;try{const [r1,r2]=await Promise.all([fetch("/api/enroll/status"),fetch("/api/workers")]);const d=await r1.json();if(!r1.ok)throw new Error(d.error||r1.status);const wk=((await r2.json()).workers)||[];const byName={};wk.forEach(w=>byName[w.name]=w);const enr=d.enrolled||[];const seen=new Set(enr.map(w=>w.worker));const rows=enr.map(w=>{const live=byName[w.worker]||{};return {name:w.worker,enrolled:true,online:!!live.online,presence:live.presence,busy:!!live.busy,offline_seconds:live.offline_seconds,caps:(live.capabilities||w.capabilities||[]),mc:live.max_concurrency||w.max_concurrency,done:live.tasks_done??"-",prio:live.dispatch_priority||0,quota:live.weekly_free_quota_percent,tier:live.quota_tier,enrolled_at:w.enrolled_at,last_seen:live.last_seen,version:live.version,outdated:live.outdated};}).concat(wk.filter(w=>!seen.has(w.name)).map(w=>({name:w.name,enrolled:false,online:!!w.online,presence:w.presence,busy:!!w.busy,offline_seconds:w.offline_seconds,caps:w.capabilities||[],mc:w.max_concurrency,done:w.tasks_done??"-",prio:w.dispatch_priority||0,quota:w.weekly_free_quota_percent,tier:w.quota_tier,enrolled_at:null,last_seen:w.last_seen,version:w.version,outdated:w.outdated})));
 const fmt=t=>t?escHtml(new Date(t*1000).toLocaleString()):"-";
 const pend=(d.codes||[]).filter(c=>c.state==="pending");const pre=(d.preauth||[]).filter(c=>c.state==="pending");
-box.innerHTML=(rows.length?'<div class=table-wrap><table class=data><thead><tr><th>成员<th>状态<th>能力<th>并发<th><span data-zh="优先级" data-en="Priority">优先级</span><th><span data-zh="免费额度" data-en="Free quota">免费额度</span><th><span data-zh="已完成" data-en="Done">已完成</span><th>入驻 / 最后在线<th>操作</thead><tbody>'+rows.map(w=>'<tr><td><span class="badge badge-blue">'+escHtml(w.name)+'</span> <span class=muted>v'+escHtml(w.version||"?")+(w.outdated?" 落后":"")+'</span>'+(w.enrolled?"":' <span class=muted>环境令牌</span>')+'</td><td>'+(w.online?'<span class="badge badge-green">在线</span>':w.presence==="busy"?'<span class="badge badge-amber">🟡 忙碌无心跳 '+Math.floor((w.offline_seconds||0)/60)+'分钟</span>':w.presence==="alert"?'<span class="badge badge-red">🔴 离线告警 '+Math.floor((w.offline_seconds||0)/60)+'分钟</span>':'<span class="badge badge-gray">离线</span>')+'</td><td>'+escHtml((w.caps||[]).join(",")||"-")+'</td><td>'+escHtml(w.mc??"-")+'</td><td><input type=number min=-1000 max=1000 value='+escHtml(w.prio||0)+' id="prio-'+escHtml(w.name)+'" style="width:64px" title="越大越优先，0=未指定随机"> <button class="btn btn-sm" data-act="prio" data-name="'+escHtml(w.name)+'">保存</button></td><td>'+(w.quota==null?escHtml(w.tier||"unknown"):escHtml(w.quota)+"% ("+escHtml(w.tier||"")+")")+'</td><td>'+escHtml(w.done)+'</td><td class=muted>'+fmt(w.enrolled_at)+' / '+fmt(w.last_seen)+'</td><td><button class="btn btn-sm" data-act="repreauth" data-name="'+escHtml(w.name)+'">重新预授权</button> '+(w.enrolled?'<button class="btn btn-sm" data-act="revoke" data-name="'+escHtml(w.name)+'">撤销令牌</button> ':"")+'<button class="btn btn-sm" data-act="delete" data-name="\'+escHtml(w.name)+\'">删除成员</button> <a class="btn btn-sm" href="#concurrency">并发/改名</a></td></tr>').join("")+'</tbody></table></div>':'<p class=muted>暂无成员，去「添加新 Muse」生成第一条添加命令</p>')
+box.innerHTML=(rows.length?'<div class=table-wrap><table class=data><thead><tr><th>成员<th>状态<th>能力<th>并发<th><span data-zh="优先级" data-en="Priority">优先级</span><th><span data-zh="免费额度" data-en="Free quota">免费额度</span><th><span data-zh="已完成" data-en="Done">已完成</span><th>入驻 / 最后在线<th>操作</thead><tbody>'+rows.map(w=>'<tr><td><span class="badge badge-blue">'+escHtml(w.name)+'</span> <span class=muted>v'+escHtml(w.version||"?")+(w.outdated?" 落后":"")+'</span>'+(w.enrolled?"":' <span class=muted>环境令牌</span>')+'</td><td>'+(w.online?'<span class="badge badge-green">在线</span>':w.presence==="busy"?'<span class="badge badge-amber">🟡 忙碌无心跳 '+Math.floor((w.offline_seconds||0)/60)+'分钟</span>':w.presence==="alert"?'<span class="badge badge-red">🔴 离线告警 '+Math.floor((w.offline_seconds||0)/60)+'分钟</span>':'<span class="badge badge-gray">离线</span>')+'</td><td>'+escHtml((w.caps||[]).join(",")||"-")+'</td><td>'+escHtml(w.mc??"-")+'</td><td><input type=number min=-1000 max=1000 value='+escHtml(w.prio||0)+' id="prio-'+escHtml(w.name)+'" style="width:64px" title="越大越优先，0=未指定随机"> <button class="btn btn-sm" data-act="prio" data-name="'+escHtml(w.name)+'">保存</button></td><td>'+(w.quota==null?escHtml(w.tier||"unknown"):escHtml(w.quota)+"% ("+escHtml(w.tier||"")+")")+'</td><td>'+escHtml(w.done)+'</td><td class=muted>'+fmt(w.enrolled_at)+' / '+fmt(w.last_seen)+'</td><td><button class="btn btn-sm" data-act="repreauth" data-name="'+escHtml(w.name)+'">重新预授权</button> '+(w.enrolled?'<button class="btn btn-sm" data-act="revoke" data-name="'+escHtml(w.name)+'">撤销令牌</button> ':"")+'<button class="btn btn-sm" data-act="delete" data-name="'+escHtml(w.name)+'">删除成员</button> <a class="btn btn-sm" href="#concurrency">并发/改名</a></td></tr>').join("")+'</tbody></table></div>':'<p class=muted>暂无成员，去「添加新 Muse」生成第一条添加命令</p>')
 +(pre.length?pre.map(c=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%"><span class="badge badge-amber">'+escHtml(c.worker)+'</span><span class=muted>预授权待领取，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期</span><button class="btn btn-sm" data-act="revoke-preauth" data-name="'+escHtml(c.worker)+'">撤销窗口</button></div>').join(""):"")
 +(pend.length?pend.map(c=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%"><span class="badge badge-amber">'+escHtml(c.worker)+'</span><span class=muted>配对码待兑换，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期</span></div>').join(""):"");}catch(e){box.innerHTML='<p class=muted>成员列表读取失败：'+escHtml(e.message)+'</p>';}}
 async function loadEnrollStatus(){return loadMembers();}
@@ -9234,7 +9330,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
           x => { const d = designatedWorker(x);
                  return !d || d === worker; });
         while (!claimable() && Date.now() < deadline) {
-          await new Promise(r => setTimeout(r, 500));
+          await new Promise(r => setTimeout(r, 2000));  // v0.7.75: 2s throttle, DO row reads
           const fresh = await this.load();
           tasks.length = 0; tasks.push(...fresh);
         }
@@ -9553,7 +9649,9 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         ids = tasks.filter(t => ["done","canceled"].includes(t.status))
           .map(t => t.id);
       const done = [], skipped = [];
-      for (const id of ids.slice(0, 500)) {
+      const batchIds = action === "cleanup_terminal" ? ids : ids.slice(0, 500);
+      const remaining = ids.slice(batchIds.length);
+      for (const id of batchIds) {
         const i = tasks.findIndex(x => x.id === id);
         if (i < 0) { skipped.push(id); continue; }
         const t = tasks[i];
@@ -9594,7 +9692,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         done.push(id);
       }
       await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
-      return json({ ok: true, action, done, skipped });
+      return json({ ok: true, action, done, skipped, remaining, remaining_count: remaining.length });
     }
     const actionMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/(approve|cancel|ledger|retry|reassign|delete)$/);
     if (actionMatch) {

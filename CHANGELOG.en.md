@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.7.75
+
+- Gemini audit fixes: Worker board delete-member button data-name quoting fixed.
+- cleanup_terminal no longer truncates at 500; other batch actions return remaining/remaining_count.
+- Worker claim long-poll throttled 500ms to 2s to cut DO row reads.
+- SQLite save incremental: reuse committed ID set, processed_keys diff-only sync keeping seq.
+- worker_client resident claim uses 25s long poll, honours Retry-After on 204; error truncation keeps head+tail.
+- Anti-stuck: stale running tasks auto-park to input_required; wake re-dispatch notices aggregated; authorization-must-find-lead rule in prompts/docs/board.
+
 ## v0.7.74
 - **Claim idempotency race (both hubs)**: Python serializes replay-check/claim/record in-process; the Cloudflare Durable Object serializes claim requests before loading its task snapshot, so same-key concurrency cannot claim two tasks. Long-poll waiting never holds the claim lock, so one waiting worker cannot block other claims.
 - **Spool concurrency**: append/validate/repair share a thread lock + Linux flock; malformed lines are isolated per line with valid JSONL records atomically retained; stat cache avoids rescanning unchanged spools. Executor drain ships in-repo (`poll-hub.py --drain-spool`, same `.lock` protocol, see `docs/SPOOL-CONCURRENCY.md`) with concurrent append/drain no-loss tests.

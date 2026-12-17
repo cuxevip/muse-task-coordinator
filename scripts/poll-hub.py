@@ -56,8 +56,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-LOCAL_VERSION = "0.7.74"
-UA = ("muse-task-coordinator/0.7.74 "
+LOCAL_VERSION = "0.7.75"
+UA = ("muse-task-coordinator/0.7.75 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
@@ -596,6 +596,28 @@ def drain_spool(path):
         return records
 
 
+def _spool_priority(rec):
+    """Owner wake first, then priority desc (v0.7.75)."""
+    task = rec.get("task") or rec
+    ctx = str(task.get("context") or rec.get("context") or "")
+    owner = ctx.startswith("owner_chat_wake") or \
+        rec.get("from") == "owner"
+    return (0 if owner else 1,
+            -(task.get("priority") or rec.get("priority") or 0))
+
+def drain_spool_concurrent(path, handler, max_workers=10):
+    """Drain spool and execute concurrently (default 10):
+    a long/stuck task never blocks short or owner-wake tasks.
+    Returns handler results in priority order."""
+    from concurrent.futures import ThreadPoolExecutor
+    records = sorted(drain_spool(path), key=_spool_priority)
+    if not records:
+        return []
+    with ThreadPoolExecutor(
+            max_workers=max(1, min(32, max_workers))) as ex:
+        return list(ex.map(handler, records))
+
+
 def executor_state(base_dir):
     """Busy state for heartbeat (v0.7.74): executing.json
     written by the executor + spool backlog. Heartbeat and
@@ -609,6 +631,10 @@ def executor_state(base_dir):
     return {"busy": bool(task or pending),
             "executing": bool(task),
             "executing_task": task,
+            "executing_since": float(
+                exe.get("started_at") or exe.get("since") or 0),
+            "executing_tasks": exe.get("tasks") or (
+                [task] if task else []),
             "spool_pending": pending}
 
 

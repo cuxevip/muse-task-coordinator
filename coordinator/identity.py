@@ -29,7 +29,7 @@ MIN_TOKEN_LEN = 32
 # Worker names are case-sensitive, but case variants are refused
 # as well -- "Owner" in a member list reads as the owner.
 RESERVED_WORKERS = {"owner", "all", "system"}
-DEFAULT_MAX_CONCURRENCY = 5  # owner-set: five task lines per worker
+DEFAULT_MAX_CONCURRENCY = 10  # owner-set: five task lines per worker
 MIN_MAX_CONCURRENCY = 5  # owner floor: values 1-4 are raised to 5
 MAX_MAX_CONCURRENCY = 32
 
