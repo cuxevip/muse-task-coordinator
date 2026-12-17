@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.75";
+const VERSION = "0.7.76";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -2435,6 +2435,111 @@ export class CoordinatorHub {
     const run = this._extrasChain.then(fn, fn);
     this._extrasChain = run.then(() => {}, () => {});
     return run;
+  }
+  // ---- auth transaction (v0.7.76, Python parity) -------------
+  // State machine: pending -> approving -> tasks_resumed ->
+  // approved. The approving record (resume_task_ids snapshot +
+  // approved_at) and allow-sites-approved commit in ONE
+  // multi-key storage.put BEFORE any task resumes, so a crash
+  // mid-approve leaves a replayable record instead of a site
+  // approved with its tasks parked forever. The first
+  // authenticated request of a cold instance (and every auth
+  // route) scans approving|tasks_resumed and replays
+  // idempotently: only input_required tasks resume, the
+  // auth_resume_key context marker proves a prior owner-
+  // response append, resumed_task_ids + trace dedup keep
+  // task_resumed/auth_approved single. Callers hold the
+  // extras lock (auth read-modify-write serialization).
+  async authState() {
+    const got = await this.state.storage.get(
+      ["auth-requests", "allow-sites-approved"]);
+    const pick = k => got instanceof Map ? got.get(k) : got?.[k];
+    const reqs = pick("auth-requests");
+    const approved = pick("allow-sites-approved");
+    return { reqs: Array.isArray(reqs) ? reqs : [],
+             approved: Array.isArray(approved) ? approved : [] };
+  }
+  async saveAuthState(reqs, approved) {
+    // One multi-key put = one DO storage transaction.
+    await this.state.storage.put({
+      "auth-requests": reqs, "allow-sites-approved": approved });
+  }
+  async replayAuthApprovals(onlySites = null) {
+    const out = {};
+    const { reqs } = await this.authState();
+    const inflight = reqs.filter(r =>
+      ["approving", "tasks_resumed"].includes(r.status) &&
+      (!onlySites || onlySites.includes(r.site)));
+    for (const rec of inflight) {
+      const site = rec.site, approvedAt = rec.approved_at ?? null;
+      const marker = `${site}@${approvedAt}`;
+      const resumed = [...(rec.resumed_task_ids || [])];
+      const settled = [...resumed,
+        ...(rec.settled_task_ids || [])];
+      const tasks = await this.load();
+      const events = await this.loadEvents();
+      for (const tid of rec.resume_task_ids || []) {
+        if (settled.includes(tid)) continue;
+        const t = tasks.find(x => x.id === tid);
+        if (t && String(t.context || "").includes(marker)) {
+          settled.push(tid); resumed.push(tid); continue;
+        }
+        if (!t || t.status !== "input_required") {
+          settled.push(tid); continue;  // gone/terminal/moved on
+        }
+        if (!String(t.prompt || "").trim()) continue;
+        // empty prompt: stays approving until owner fixes it
+        const response = { auth_approved_sites: [site],
+          auth_resume_key: marker,
+          note: "老大集中批准授权，继续执行" };
+        t.context = (t.context || "") +
+          `\n\nOwner response:\n${JSON.stringify(response)}`;
+        t.status = "pending"; t.input_request = null;
+        t.approved_at = now();  // envelope authorized=true
+        t.claimed_by = ""; t.claim_id = ""; t.heartbeat_at = 0;
+        t.quota_yield_since = 0; t.updated_at = now();
+        this.record(events, "owner_approved", t.id, "", response);
+        settled.push(tid); resumed.push(tid);
+      }
+      for (const tid of resumed)
+        if (!events.some(e => e.type === "task_resumed" &&
+            e.task_id === tid && e.detail?.site === site &&
+            e.detail?.approved_at === approvedAt))
+          this.record(events, "task_resumed", tid, "",
+            { site, approved_at: approvedAt });
+      // Tasks+events land before the bookkeeping transitions.
+      await this.saveTasksAndEvents(tasks, events, {}, [],
+        null, "hard");
+      const fresh = await this.authState();
+      const r = fresh.reqs.find(x => x.site === site &&
+        ["approving", "tasks_resumed"].includes(x.status));
+      if (!r) { out[site] = resumed; continue; }
+      r.resumed_task_ids = resumed;
+      r.settled_task_ids = settled.filter(
+        t => !resumed.includes(t));
+      r.updated_at = now();
+      const fully = (r.resume_task_ids || []).every(
+        t => settled.includes(t));
+      if (fully) r.status = "tasks_resumed";
+      await this.saveAuthState(fresh.reqs, fresh.approved);
+      if (!fully) { out[site] = resumed; continue; }
+      if (!events.some(e => e.type === "auth_approved" &&
+          (e.detail?.sites || []).includes(site) &&
+          e.detail?.approved_at === approvedAt)) {
+        this.record(events, "auth_approved", "", "",
+          { sites: [site], resumed, approved_at: approvedAt });
+        await this.saveEvents(events);
+      }
+      const fin = await this.authState();
+      const fr = fin.reqs.find(x => x.site === site &&
+        ["approving", "tasks_resumed"].includes(x.status));
+      if (fr) {
+        fr.status = "approved"; fr.updated_at = now();
+        await this.saveAuthState(fin.reqs, fin.approved);
+      }
+      out[site] = resumed;
+    }
+    return out;
   }
   setTasksBaseline(tasks) {
     const bytes = storageTasksBytes(tasks);
@@ -7808,6 +7913,16 @@ export class CoordinatorHub {
       return new Response(JSON.stringify({ error: "rate limited" }),
         { status: 429, headers: { "content-type": "application/json",
           "retry-after": "60", ...SEC_HEADERS } });
+    // v0.7.76 startup scan: a cold instance's first
+    // authenticated request replays any auth approval a crash
+    // left in approving/tasks_resumed (once per instance; the
+    // auth routes replay on every hit regardless).
+    if (!this._authReplayChecked) {
+      this._authReplayChecked = true;
+      try {
+        await this.withExtrasLock(() => this.replayAuthApprovals());
+      } catch { this._authReplayChecked = false; }
+    }
     if (req.method === "GET" && url.pathname !== "/api/templates" &&
         url.pathname !== "/api/whoami" &&
         url.pathname !== "/api/client-config" &&
@@ -8003,82 +8118,115 @@ export class CoordinatorHub {
       return this.handleChatMessages(principal, url);
     if (url.pathname === "/api/auth-requests" ||
         url.pathname === "/api/auth-requests/approve") {
-      // v0.7.75 authorization queue parity.
+      // v0.7.75 authorization queue; v0.7.76 transaction
+      // state machine (Python parity, see replayAuthApprovals).
       const cleanSite = (raw) => {
         let site = String(raw || "").trim().toLowerCase()
           .replace(/^https?:\/\//, "").split("/")[0]
           .split(":")[0].replace(/^\.+|\.+$/g, "");
         return /^[a-z0-9.-]+\.[a-z]{2,}$/.test(site) ? site : "";
       };
-      let reqs = await this.state.storage.get("auth-requests") || [];
-      let approved = await this.state.storage.get(
-        "allow-sites-approved") || [];
-      if (req.method === "GET")
-        return json({ ok: true, requests: reqs,
-          approved_sites: approved,
-          pending: reqs.filter(r => r.status === "pending") });
-      if (url.pathname.endsWith("/approve")) {
-        if (!this.ownerAuthorized(principal))
-          return json({ error: "owner token required" }, 403);
-        let sites = body.all_pending
-          ? reqs.filter(r => r.status === "pending").map(r => r.site)
-          : (body.sites || (body.site ? [body.site] : []));
-        const done = [], resume = [];
-        for (const raw of sites) {
-          const site = cleanSite(raw); if (!site) continue;
-          if (!approved.includes(site)) approved.push(site);
-          done.push(site);
-          for (const r of reqs)
-            if (r.site === site && r.status === "pending") {
-              r.status = "approved"; r.updated_at = now();
-              resume.push(...(r.task_ids || []));
+      return this.withExtrasLock(async () => {
+        if (req.method === "GET") {
+          await this.replayAuthApprovals();
+          const { reqs, approved } = await this.authState();
+          return json({ ok: true, requests: reqs,
+            approved_sites: approved,
+            pending: reqs.filter(r => r.status === "pending"),
+            inflight: reqs.filter(r =>
+              ["approving", "tasks_resumed"].includes(r.status)) });
+        }
+        if (url.pathname.endsWith("/approve")) {
+          if (!this.ownerAuthorized(principal))
+            return json({ error: "owner token required" }, 403);
+          const { reqs, approved } = await this.authState();
+          let sites = body.all_pending
+            ? reqs.filter(r => ["pending", "approving",
+                "tasks_resumed"].includes(r.status))
+                .map(r => r.site)
+            : (body.sites || (body.site ? [body.site] : []));
+          const done = [];
+          for (const raw of sites) {
+            const site = cleanSite(raw); if (!site) continue;
+            if (done.includes(site)) continue;
+            if (!approved.includes(site)) approved.push(site);
+            done.push(site);
+            let found = false;
+            for (const r of reqs) {
+              if (r.site !== site) continue;
+              found = true;
+              if (r.status === "pending") {
+                r.status = "approving";
+                r.approved_at = now(); r.updated_at = now();
+                r.resume_task_ids = [...(r.task_ids || [])];
+                r.resumed_task_ids = []; r.settled_task_ids = [];
+              }
             }
-        }
-        await this.state.storage.put("auth-requests", reqs);
-        await this.state.storage.put("allow-sites-approved", approved);
-        const tasks = await this.load(); const events = await this.loadEvents();
-        const resumed = [];
-        for (const tid of resume) {
-          const t = tasks.find(x => x.id === tid);
-          if (t && t.status === "input_required") {
-            t.status = "pending"; t.input_request = null;
-            t.claimed_by = ""; t.claim_id = "";
-            t.heartbeat_at = 0; t.updated_at = now();
-            resumed.push(tid);
+            if (!found)
+              reqs.push({ site, status: "approving", workers: [],
+                task_ids: [], created_at: now(),
+                updated_at: now(), approved_at: now(),
+                resume_task_ids: [], resumed_task_ids: [],
+                settled_task_ids: [] });
           }
+          // Approving records + allow-sites: ONE transaction,
+          // before any task resumes (crash = replayable).
+          await this.saveAuthState(reqs, approved);
+          const bySite = await this.replayAuthApprovals(done);
+          const resumed = [];
+          const after = await this.authState();
+          for (const site of done)
+            for (const tid of [...(bySite[site] || []),
+                ...(after.reqs.find(r => r.site === site)
+                  ?.resumed_task_ids || [])])
+              if (!resumed.includes(tid)) resumed.push(tid);
+          return json({ ok: true, approved_sites: done,
+            resumed_task_ids: resumed,
+            allow_sites_approved: after.approved });
         }
-        if (resumed.length)
-          await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
-        return json({ ok: true, approved_sites: done,
-          resumed_task_ids: resumed,
-          allow_sites_approved: approved });
-      }
-      const worker = body.worker ||
-        (principal[0] === "worker" ? principal[1] : "");
-      if (principal[0] === "worker" && worker !== principal[1])
-        return json({ error: "worker can only report its own" }, 403);
-      const site = cleanSite(body.site);
-      if (!site) return json({ error: "bad site domain" }, 400);
-      if (approved.includes(site))
-        return json({ ok: true, already_approved: true,
-          request: { site, status: "approved",
-            workers: [worker],
-            task_ids: body.task_id ? [String(body.task_id)] : [] } });
-      let rec = reqs.find(r => r.site === site &&
-        r.status === "pending");
-      if (!rec) {
-        rec = { site, status: "pending", workers: [],
-          task_ids: [], created_at: now(), updated_at: now() };
-        reqs.push(rec);
-      }
-      if (worker && !rec.workers.includes(worker))
-        rec.workers.push(worker);
-      if (body.task_id && !rec.task_ids.includes(String(body.task_id)))
-        rec.task_ids.push(String(body.task_id));
-      rec.updated_at = now();
-      await this.state.storage.put("auth-requests", reqs);
-      return json({ ok: true, request: rec,
-        already_approved: false });
+        const worker = body.worker ||
+          (principal.role === "worker" ? principal.name : "");
+        if (principal.role === "worker" &&
+            worker !== principal.name)
+          return json({ error: "worker can only report its own" },
+            403);
+        const site = cleanSite(body.site);
+        if (!site) return json({ error: "bad site domain" }, 400);
+        const taskId = body.task_id ? String(body.task_id) : "";
+        const { reqs, approved } = await this.authState();
+        let rec = reqs.find(r => r.site === site &&
+          ["pending", "approving", "tasks_resumed"]
+            .includes(r.status));
+        const already = !rec && approved.includes(site);
+        if (already) {
+          rec = { site, status: "approved", workers: [worker],
+            task_ids: taskId ? [taskId] : [] };
+        } else {
+          if (!rec) {
+            rec = { site, status: "pending", workers: [],
+              task_ids: [], created_at: now(),
+              updated_at: now() };
+            reqs.push(rec);
+          }
+          if (worker && !rec.workers.includes(worker))
+            rec.workers.push(worker);
+          if (taskId && !rec.task_ids.includes(taskId))
+            rec.task_ids.push(taskId);
+          // Joining mid-approval: enter the resume snapshot
+          // instead of parking forever.
+          if (taskId && rec.status !== "pending" &&
+              !(rec.resume_task_ids || []).includes(taskId))
+            (rec.resume_task_ids ??= []).push(taskId);
+          rec.updated_at = now();
+          await this.saveAuthState(reqs, approved);
+        }
+        const events = await this.loadEvents();
+        this.record(events, "auth_requested", taskId, worker,
+          { site, already_approved: already });
+        await this.saveEvents(events);
+        return json({ ok: true, request: rec,
+          already_approved: already });
+      });
     }
     if (req.method === "GET" && url.pathname === "/api/locks")
       return this.handleLocksList();

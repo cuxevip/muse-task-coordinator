@@ -1,5 +1,11 @@
 # 更新日志
 
+## v0.7.76
+
+- GPT 第三轮 P1-01/P1-02/P2-03 授权事务：双端统一状态机 pending→approving→tasks_resumed→approved；批准与待恢复 task_id 快照同事务落盘（Python 单 sqlite 事务、Worker 单次多键 put），启动/首请求扫描未完成 approving 幂等重放，批准中强杀重启自动恢复不再永久停放。
+- 恢复任务统一设 approved_at=now 并追加 Owner response（Worker 此前漏设导致重领 authorized=false）；重复批准不重复追加上下文。
+- 审计事件双端一致：auth_requested / auth_approved / task_resumed 同详情形状，重复批准不重复记事件。
+
 ## v0.7.75
 
 - Gemini 审核修复：Worker 看板删除成员按钮 data-name 引号转义修正，点删除能拿到成员名。

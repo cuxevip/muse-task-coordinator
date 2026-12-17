@@ -94,6 +94,11 @@ class AuthQueueV075(unittest.TestCase):
         self.assertEqual(done, ["example.com"])
         self.assertEqual(sorted(resume), ["t1", "t2"])
         self.assertIn("example.com", ex.auth_list()["approved_sites"])
+        # v0.7.76: approve begins approving; walk the state
+        # machine to approved before re-requesting.
+        self.assertTrue(ex.auth_mark_resumed(
+            "example.com", ["t1", "t2"]))
+        ex.auth_mark_approved("example.com")
         _, already = ex.auth_request("example.com", "muse-4", "t3")
         self.assertTrue(already)
 

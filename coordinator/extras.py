@@ -87,19 +87,42 @@ class ExtrasStore:
                 "('owner_token_hash',?)", (value,))
             self._db.commit()
 
-    # ---- auth requests (v0.7.75 authorization queue) ----------
+    # ---- auth requests (v0.7.75 queue; v0.7.76 transaction) --
+    # State machine, identical on the Worker hub:
+    #   pending -> approving -> tasks_resumed -> approved
+    # "approving" (with the resume_task_ids snapshot and
+    # approved_at) and the allow-sites sediment commit in ONE
+    # sqlite transaction BEFORE any task is resumed, so a crash
+    # mid-approve leaves a replayable record instead of a site
+    # approved with its tasks parked forever. Startup / tick
+    # scans replay approving|tasks_resumed idempotently
+    # (web.replay_auth_approvals); resumed_task_ids records
+    # which tasks already got their owner-response append +
+    # task_resumed event, so repeats never duplicate either.
+    AUTH_INFLIGHT = ("approving", "tasks_resumed")
     def _auth_state(self):
-        import json as _j
-        try: reqs=_j.loads(self.get_setting("auth_requests") or "[]")
+        try: reqs=json.loads(self.get_setting("auth_requests") or "[]")
         except Exception: reqs=[]
-        try: approved=_j.loads(
+        try: approved=json.loads(
             self.get_setting("allow_sites_approved") or "[]")
         except Exception: approved=[]
+        if not isinstance(reqs, list): reqs=[]
+        if not isinstance(approved, list): approved=[]
         return reqs, approved
     def _auth_save(self, reqs, approved):
-        import json as _j
-        self.set_setting("auth_requests", _j.dumps(reqs))
-        self.set_setting("allow_sites_approved", _j.dumps(approved))
+        """Both settings in ONE transaction (one commit): the
+        approval record and the allow-sites list land together
+        or not at all."""
+        try:
+            self._db.execute(
+                "INSERT OR REPLACE INTO hub_settings VALUES(?,?)",
+                ("auth_requests", json.dumps(reqs)))
+            self._db.execute(
+                "INSERT OR REPLACE INTO hub_settings VALUES(?,?)",
+                ("allow_sites_approved", json.dumps(approved)))
+            self._db.commit()
+        except Exception:
+            self._db.rollback(); raise
     @staticmethod
     def _clean_site(site):
         site=str(site or "").strip().lower()
@@ -112,15 +135,15 @@ class ExtrasStore:
             raise ValueError("bad site domain")
         return site
     def auth_request(self, site, worker, task_id="", now=None):
-        """Dedup by site: same site merges workers/task_ids."""
+        """Dedup by site: same site merges workers/task_ids.
+        A request landing while the site is approving joins the
+        in-flight resume snapshot instead of parking forever."""
         site=self._clean_site(site); now=time.time() if now is None else now
         with self._lock:
             reqs, approved=self._auth_state()
-            if site in approved:
-                return {"site":site,"status":"approved",
-                        "workers":[worker],"task_ids":[task_id] if task_id else []}, True
             for r in reqs:
-                if r["site"]==site and r["status"]=="pending":
+                if r.get("site")!=site: continue
+                if r.get("status")=="pending":
                     if worker and worker not in r["workers"]:
                         r["workers"].append(worker)
                     if task_id and task_id not in r["task_ids"]:
@@ -128,6 +151,22 @@ class ExtrasStore:
                     r["updated_at"]=now
                     self._auth_save(reqs, approved)
                     return r, False
+                if r.get("status") in self.AUTH_INFLIGHT:
+                    if worker and worker not in r["workers"]:
+                        r["workers"].append(worker)
+                    if task_id:
+                        if task_id not in r["task_ids"]:
+                            r["task_ids"].append(task_id)
+                        if task_id not in r.get(
+                                "resume_task_ids", []):
+                            r.setdefault(
+                                "resume_task_ids", []).append(task_id)
+                    r["updated_at"]=now
+                    self._auth_save(reqs, approved)
+                    return r, False
+            if site in approved:
+                return {"site":site,"status":"approved",
+                        "workers":[worker],"task_ids":[task_id] if task_id else []}, True
             r={"site":site,"status":"pending",
                "workers":[worker] if worker else [],
                "task_ids":[task_id] if task_id else [],
@@ -139,10 +178,27 @@ class ExtrasStore:
             reqs, approved=self._auth_state()
             return {"requests":reqs,"approved_sites":approved,
                     "pending":[r for r in reqs
-                               if r["status"]=="pending"]}
+                               if r.get("status")=="pending"],
+                    "inflight":[r for r in reqs
+                                if r.get("status")
+                                in self.AUTH_INFLIGHT]}
+    def auth_inflight(self, sites=None):
+        """approving|tasks_resumed records (optionally only the
+        given sites): the startup-scan replay work list."""
+        with self._lock:
+            reqs, _=self._auth_state()
+            return [dict(r) for r in reqs
+                    if r.get("status") in self.AUTH_INFLIGHT
+                    and (sites is None or r.get("site") in sites)]
     def auth_approve(self, sites, now=None):
-        """Batch approve: sediment into allow-sites approved list.
-        Returns (approved_sites, task_ids_to_resume)."""
+        """Begin batch approval: pending -> approving with the
+        resume_task_ids snapshot, sedimented into allow-sites,
+        all in one transaction. Resuming the tasks (and the
+        tasks_resumed -> approved transitions) is the caller's
+        replay step; a crash before it is recovered by the
+        startup scan. Repeat approval of an in-flight site
+        returns its not-yet-resumed ids; of an approved site,
+        nothing to resume. Returns (approved_sites, resume)."""
         now=time.time() if now is None else now
         with self._lock:
             reqs, approved=self._auth_state()
@@ -150,14 +206,76 @@ class ExtrasStore:
             for raw in sites or []:
                 try: site=self._clean_site(raw)
                 except ValueError: continue
+                if site in done: continue
                 if site not in approved: approved.append(site)
                 done.append(site)
+                found=False
                 for r in reqs:
-                    if r["site"]==site and r["status"]=="pending":
-                        r["status"]="approved"; r["updated_at"]=now
-                        resume.extend(r["task_ids"])
+                    if r.get("site")!=site: continue
+                    found=True
+                    if r.get("status")=="pending":
+                        r["status"]="approving"
+                        r["approved_at"]=now; r["updated_at"]=now
+                        r["resume_task_ids"]=list(r.get("task_ids") or [])
+                        r["resumed_task_ids"]=[]
+                        resume.extend(r["resume_task_ids"])
+                    elif r.get("status") in self.AUTH_INFLIGHT:
+                        done_ids=set(r.get("resumed_task_ids") or []) \
+                            | set(r.get("settled_task_ids") or [])
+                        resume.extend(
+                            t for t in r.get("resume_task_ids") or []
+                            if t not in done_ids)
+                if not found:
+                    # Owner pre-approves a site nobody requested:
+                    # still walk the state machine so the audit
+                    # shape matches a requested approval.
+                    reqs.append({
+                        "site":site,"status":"approving",
+                        "workers":[],"task_ids":[],
+                        "created_at":now,"updated_at":now,
+                        "approved_at":now,"resume_task_ids":[],
+                        "resumed_task_ids":[]})
             self._auth_save(reqs, approved)
             return done, resume
+    def auth_mark_resumed(self, site, resumed_ids,
+                          settled_ids=None, now=None):
+        """Record resumed ids (owner response appended) and
+        settled-but-not-resumed ids (gone/terminal/moved on);
+        when every snapshot id is either, the record passes
+        approving -> tasks_resumed (persisted).
+        -> True when fully settled."""
+        now=time.time() if now is None else now
+        with self._lock:
+            reqs, approved=self._auth_state()
+            settled=True
+            for r in reqs:
+                if r.get("site")!=site or r.get("status") \
+                        not in self.AUTH_INFLIGHT:
+                    continue
+                done=list(r.get("resumed_task_ids") or [])
+                for tid in resumed_ids or []:
+                    if tid not in done: done.append(tid)
+                gone=list(r.get("settled_task_ids") or [])
+                for tid in settled_ids or []:
+                    if tid not in done and tid not in gone:
+                        gone.append(tid)
+                r["resumed_task_ids"]=done
+                r["settled_task_ids"]=gone; r["updated_at"]=now
+                settled=all(t in done or t in gone for t in
+                            r.get("resume_task_ids") or [])
+                if settled: r["status"]="tasks_resumed"
+            self._auth_save(reqs, approved)
+            return settled
+    def auth_mark_approved(self, site, now=None):
+        """tasks_resumed -> approved (final transition)."""
+        now=time.time() if now is None else now
+        with self._lock:
+            reqs, approved=self._auth_state()
+            for r in reqs:
+                if r.get("site")==site and r.get("status") \
+                        in self.AUTH_INFLIGHT:
+                    r["status"]="approved"; r["updated_at"]=now
+            self._auth_save(reqs, approved)
 
     # ---- resource locks -------------------------------------------
     def _purge(self, now):

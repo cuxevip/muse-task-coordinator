@@ -734,6 +734,104 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         store.save(queue)
         queue.mark_notifications_persisted(pending)
         queue.mark_notification_channels_persisted(channel_pending)
+    _auth_replay_lock = threading.Lock()
+    def replay_auth_approvals(sites=None):
+        """v0.7.76 auth transaction replay (Worker parity).
+
+        extras.auth_approve commits pending->approving (with the
+        resume_task_ids snapshot) + allow-sites in one sqlite
+        transaction; this step resumes those tasks and walks
+        approving -> tasks_resumed -> approved. It runs at
+        handler startup, on a throttled tick, and from the
+        approve route, so a crash anywhere after the approving
+        commit is recovered instead of parking tasks forever.
+        Idempotent: only input_required tasks resume (approve_task
+        appends the owner response + sets approved_at=now), the
+        auth_resume_key marker in context proves a prior append,
+        and task_resumed/auth_approved events are deduped
+        against the persisted trace. -> {site: [resumed ids]}"""
+        out = {}
+        with _auth_replay_lock:
+            for rec in extras.auth_inflight(sites):
+                site = rec["site"]
+                approved_at = rec.get("approved_at")
+                marker = f"{site}@{approved_at}"
+                already = list(rec.get("resumed_task_ids") or [])
+                settled = already + list(
+                    rec.get("settled_task_ids") or [])
+                resumed = [t for t in already]
+                for tid in rec.get("resume_task_ids") or []:
+                    if tid in settled:
+                        continue
+                    t = queue.get(tid)
+                    if t is not None and marker in str(
+                            getattr(t, "context", "") or ""):
+                        # Resumed + persisted before a crash that
+                        # ate the bookkeeping: count, never
+                        # re-append the owner response.
+                        settled.append(tid); resumed.append(tid)
+                        continue
+                    if t is None or t.status.value != "input_required":
+                        settled.append(tid)  # gone/terminal/moved on
+                        continue
+                    try:
+                        if queue.approve_task(tid, {
+                                "auth_approved_sites": [site],
+                                "auth_resume_key": marker,
+                                "note": "老大集中批准授权，继续执行"}):
+                            settled.append(tid); resumed.append(tid)
+                    except ValueError:
+                        pass  # e.g. empty prompt: stays approving
+                # task_resumed once per task (trace dedup covers
+                # a crash between event persist and bookkeeping).
+                seen = {(e.get("task_id"),
+                         (e.get("detail") or {}).get("site"),
+                         (e.get("detail") or {}).get("approved_at"))
+                        for e in queue.events(type="task_resumed",
+                                              limit=1000)}
+                for tid in resumed:
+                    if (tid, site, approved_at) not in seen:
+                        queue.record_event(
+                            "task_resumed", task_id=tid,
+                            detail={"site": site,
+                                    "approved_at": approved_at})
+                persist()  # tasks+events land before bookkeeping
+                if not extras.auth_mark_resumed(site, resumed, settled):
+                    out[site] = resumed
+                    continue  # partial: stays approving, retried
+                seen_approved = any(
+                    site in ((e.get("detail") or {}).get("sites")
+                             or [])
+                    and (e.get("detail") or {}).get(
+                        "approved_at") == approved_at
+                    for e in queue.events(type="auth_approved",
+                                          limit=1000))
+                if not seen_approved:
+                    queue.record_event("auth_approved", detail={
+                        "sites": [site], "resumed": resumed,
+                        "approved_at": approved_at})
+                    persist()
+                extras.auth_mark_approved(site)
+                out[site] = resumed
+        return out
+    _auth_tick = {"at": 0.0}
+    def tick_auth_replay():
+        now = time.time()
+        if now - _auth_tick["at"] < 20:
+            return
+        _auth_tick["at"] = now
+        try:
+            if extras.auth_inflight():
+                replay_auth_approvals()
+        except Exception:
+            pass
+    # Startup scan: recover approvals interrupted by a crash
+    # (approving/tasks_resumed) before serving traffic.
+    try:
+        if extras.auth_inflight():
+            replay_auth_approvals()
+    except Exception:
+        pass
     def flush_stale_notifications():
         """Deadline/stale sweep and wake-up delivery under one critical section.
 
@@ -2349,6 +2447,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             queue.reap_stale(heartbeat_timeout)
             tick_schedules()
             tick_watchdog()
+            tick_auth_replay()
             if path == "/api/locks":
                 return self._send(200, dumps_js_json(
                     {"ok": True, "locks": extras.list_locks()},
@@ -2747,22 +2846,30 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 sites = body.get("sites") or (
                     [body.get("site")] if body.get("site") else [])
                 if body.get("all_pending"):
+                    listing = extras.auth_list()
                     sites = [r["site"] for r in
-                             extras.auth_list()["pending"]]
-                done, resume = extras.auth_approve(sites)
+                             listing["pending"]
+                             + listing["inflight"]]
+                # v0.7.76: approving commit (one transaction,
+                # resume snapshot inside) first, then the
+                # idempotent replay resumes tasks and walks
+                # tasks_resumed -> approved, emitting
+                # task_resumed/auth_approved. Repeat approval
+                # replays nothing already resumed.
+                done, _resume = extras.auth_approve(sites)
+                by_site = replay_auth_approvals(done)
                 resumed = []
-                for tid in resume:
-                    try:
-                        if queue.approve_task(tid, {
-                                "auth_approved_sites": done,
-                                "note": "老大集中批准授权，继续执行"}):
+                for site in done:
+                    for tid in by_site.get(site, []):
+                        if tid not in resumed:
                             resumed.append(tid)
-                    except ValueError:
-                        pass
-                queue.record_event(
-                    "auth_approved", detail={
-                        "sites": done, "resumed": resumed})
-                persist()
+                # Repeat approval reports the ids resumed by
+                # the original approval too.
+                for r in extras.auth_list()["requests"]:
+                    if r.get("site") in done:
+                        for tid in r.get("resumed_task_ids") or []:
+                            if tid not in resumed:
+                                resumed.append(tid)
                 return self._send(200, dumps_js_json(
                     {"ok": True, "approved_sites": done,
                      "resumed_task_ids": resumed,
