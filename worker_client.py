@@ -548,6 +548,33 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
                        "with the bearer token")
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
+def call_with_headers(hub, token, path, obj, allow_http=False,
+                      timeout=30):
+    """call() plus response headers (Retry-After on 204)."""
+    check_hub_url(hub, allow_http)
+    req = urllib.request.Request(hub.rstrip("/") + path,
+        data=json.dumps(obj).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": "muse-task-coordinator/0.7",
+                 **({"Authorization": f"Bearer {token}"} if token else {})})
+    try:
+        with _OPENER.open(req, timeout=timeout) as r:
+            body = r.read()
+            return r.status, json.loads(body) if body else None, dict(r.headers)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read()
+            return e.code, json.loads(body) if body else None, dict(e.headers or {})
+        except Exception:
+            return e.code, None, dict(e.headers or {})
+
+def _truncate_reason(reason, limit=500):
+    """Head+tail truncation: keep the tail diagnostics."""
+    if len(reason) <= limit:
+        return reason
+    head = limit * 3 // 5
+    tail = limit - head - 5
+    return reason[:head] + " ... " + reason[-tail:]
+
 def call(hub, token, path, obj, allow_http=False):
     check_hub_url(hub, allow_http)
     req = urllib.request.Request(hub.rstrip("/") + path,
@@ -564,6 +591,8 @@ def call(hub, token, path, obj, allow_http=False):
             return e.code, json.loads(body) if body else None
         except Exception:
             return e.code, None
+
+_ORIG_CALL = call
 
 class HubError(RuntimeError):
     """Hub request failed; str() carries status + hub reason only."""
@@ -598,7 +627,7 @@ def _quota_fields(percent, resets_at):
     return fields
 
 def register_worker(hub, token, worker, capabilities=None, tools=None,
-                    model_tier="unknown", cost_level="unknown", max_concurrency=5,
+                    model_tier="unknown", cost_level="unknown", max_concurrency=10,
                     allow_http=False, weekly_free_quota_percent=None,
                     weekly_free_quota_resets_at=None):
     """Register the worker capability card; returns (status, body)."""
@@ -613,7 +642,7 @@ def register_worker(hub, token, worker, capabilities=None, tools=None,
 def run_once(hub, token, worker, command, capabilities=None,
              attest_acceptance=False, allow_http=False,
              weekly_free_quota_percent=None,
-             weekly_free_quota_resets_at=None):
+             weekly_free_quota_resets_at=None, wait_seconds=0):
     """Claim and run one task.
 
     True: result accepted by the hub. False: no task available.
@@ -623,12 +652,29 @@ def run_once(hub, token, worker, command, capabilities=None,
     this claim; main() deliberately passes none while polling so the
     startup observation ages out instead of being refreshed forever.
     """
-    code, env = call(hub, token, "/api/claim",
-                     {"worker": worker, "capabilities": list(capabilities or []),
-                      **_quota_fields(weekly_free_quota_percent,
-                                      weekly_free_quota_resets_at)},
-                     allow_http=allow_http)
+    claim_body = {"worker": worker,
+                  "capabilities": list(capabilities or []),
+                  **_quota_fields(weekly_free_quota_percent,
+                                  weekly_free_quota_resets_at)}
+    if wait_seconds:
+        claim_body["wait"] = wait_seconds
+    if wait_seconds and call is _ORIG_CALL:
+        code, env, headers = call_with_headers(
+            hub, token, "/api/claim", claim_body,
+            allow_http=allow_http,
+            timeout=max(30, wait_seconds + 10))
+    else:
+        code, env = call(hub, token, "/api/claim", claim_body,
+                         allow_http=allow_http)
+        headers = {}
     if code == 204:
+        # Honour Retry-After (capped) instead of busy polling.
+        try:
+            retry_after = float(headers.get("Retry-After") or 0)
+        except (TypeError, ValueError):
+            retry_after = 0
+        if retry_after > 0:
+            time.sleep(min(retry_after, 30))
         return False
     if code != 200 or not env or "task" not in env:
         raise HubError(_hub_reason(code, env).replace("result", "claim", 1))
@@ -686,7 +732,7 @@ def run_once(hub, token, worker, command, capabilities=None,
             code2, body2 = call(hub, token, "/api/message",
                 {"type": "result", "task_id": tid,
                  "worker": worker, "ok": False, "result": "",
-                 "error": reason[:500], "artifacts": [],
+                 "error": _truncate_reason(reason), "artifacts": [],
                  "acceptance_passed": False,
                  **({"claim_id": claim_id} if claim_id else {}),
                  "idempotency_key": uuid.uuid4().hex}, allow_http=allow_http)
@@ -758,7 +804,7 @@ def main():
                     help="capability card: model tier label, e.g. high/standard")
     ap.add_argument("--cost-level", default="unknown",
                     help="capability card: cost level label, e.g. free/low")
-    ap.add_argument("--max-concurrency", type=_concurrency, default=5,
+    ap.add_argument("--max-concurrency", type=_concurrency, default=10,
                     help="capability card: max simultaneous tasks, 1-32")
     ap.add_argument("--weekly-free-quota-percent", type=_quota_percent,
                     default=None,
@@ -811,7 +857,8 @@ def main():
             # unknown; updating means re-checking usage and
             # restarting (re-registering) with a fresh value.
             worked = run_once(a.hub, a.token, a.worker, a.command, caps,
-                              attest_acceptance=a.attest_acceptance, allow_http=a.allow_http)
+                              attest_acceptance=a.attest_acceptance, allow_http=a.allow_http,
+                              wait_seconds=0 if a.once else 25)
         except HubError as e:
             # Rejected result / failed claim: say why (hub reason only,
             # no raw output), exit non-zero for --once, keep polling

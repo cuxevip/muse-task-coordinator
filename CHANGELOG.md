@@ -1,5 +1,14 @@
 # 更新日志
 
+## v0.7.75
+
+- Gemini 审核修复：Worker 看板删除成员按钮 data-name 引号转义修正，点删除能拿到成员名。
+- cleanup_terminal 不再截断 500 条，服务端一次清完；其他批量动作超限返回 remaining/remaining_count。
+- Worker claim 长轮询节流 500ms→2s，减少 DO 行读取。
+- SQLite save 增量：同队列复用已提交 ID 集，processed_keys 只删 departed、只插新增、保留 seq。
+- worker_client 常驻 claim 用 25 秒长轮询，204 按 Retry-After 退避；补报 error 头尾截断保留尾部诊断。
+- 卡死防护（最高优先级）：running 超 30 分钟无进展自动停放 input_required 群报疑似卡授权，不堵队列；唤醒重派群报合并限流防刷屏；唤醒提示词/训练文档/看板编码铁律「授权必须找老大，不能卡在那里」——碰新链接立即群聊报老大站点+任务，停放继续领其他任务，心跳保持。
+
 ## v0.7.74
 
 - Claim 幂等：Python 中枢在单进程内串行化 replay-check/claim/record；Cloudflare Durable Object 在读取任务快照前串行化 claim 请求，避免同键并发领取两个任务。

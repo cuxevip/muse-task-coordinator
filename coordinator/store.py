@@ -821,8 +821,9 @@ class SQLiteStore:
                     # snapshot (moved to the other table, or left
                     # by an earlier writer) delete individually.
                     # Ids only -- no body is read for this.
-                    existing={r[0] for r in self._db.execute(
-                        f"SELECT id FROM {table}")}
+                    existing=(set(committed) if same_queue else
+                        {r[0] for r in self._db.execute(
+                            f"SELECT id FROM {table}")})
                     departed=sorted(
                         existing - {_text(tid) for tid in all_ids})
                     if departed:
@@ -983,19 +984,62 @@ class SQLiteStore:
                     # writes, order/attribution in the side
                     # table it ignores -- same transaction, so
                     # a rollback leaves both as they were.
-                    self._db.execute("DELETE FROM processed_keys")
-                    self._db.execute(
-                        "DELETE FROM processed_key_meta")
-                    self._db.executemany(
-                        "INSERT INTO processed_keys VALUES (?)",
-                        [(_text(k),) for k in retained])
-                    self._db.executemany(
-                        "INSERT INTO processed_key_meta"
-                        "(key, seq, task_id, worker) VALUES (?,?,?,?)",
-                        [(_text(k), i,
-                          _text(attribution.get(k, ("", ""))[0]),
-                          _text(attribution.get(k, ("", ""))[1]))
-                         for i, k in enumerate(retained)])
+                    # v0.7.75 incremental sync: only departed
+                    # keys delete, only new keys insert; existing
+                    # rows keep their seq (order preserved, new
+                    # keys append after max seq) instead of a
+                    # full DELETE+re-INSERT every save.
+                    existing_meta={r[0]:(r[1],r[2],r[3]) for r in
+                        self._db.execute(
+                            "SELECT key, seq, task_id, worker "
+                            "FROM processed_key_meta")}
+                    existing_keys={r[0] for r in self._db.execute(
+                        "SELECT key FROM processed_keys")}
+                    retained_text=[_text(k) for k in retained]
+                    retained_set=set(retained_text)
+                    departed=[k for k in existing_keys
+                              if k not in retained_set]
+                    if departed:
+                        self._db.executemany(
+                            "DELETE FROM processed_keys WHERE key=?",
+                            [(k,) for k in departed])
+                        self._db.executemany(
+                            "DELETE FROM processed_key_meta "
+                            "WHERE key=?",
+                            [(k,) for k in departed])
+                    next_seq=max(
+                        (v[0] for k,v in existing_meta.items()
+                         if k in retained_set), default=-1)+1
+                    for k in retained:
+                        tk=_text(k)
+                        attr=(_text(attribution.get(
+                                  k, ("", ""))[0]),
+                              _text(attribution.get(
+                                  k, ("", ""))[1]))
+                        if tk not in existing_keys:
+                            self._db.execute(
+                                "INSERT INTO processed_keys "
+                                "VALUES (?)", (tk,))
+                        cur=existing_meta.get(tk)
+                        if cur is None:
+                            self._db.execute(
+                                "INSERT OR REPLACE INTO "
+                                "processed_key_meta"
+                                "(key, seq, task_id, worker) "
+                                "VALUES (?,?,?,?)",
+                                (tk, retained_text.index(tk) if departed else next_seq, attr[0], attr[1]))
+                            next_seq+=1
+                        elif (cur[1],cur[2]) != attr or (
+                                departed and cur[0] !=
+                                retained_text.index(tk)):
+                            # Renumber only when keys departed
+                            # (eviction), keeping seq 0..n-1.
+                            self._db.execute(
+                                "UPDATE processed_key_meta SET "
+                                "seq=?, task_id=?, worker=? "
+                                "WHERE key=?",
+                                (retained_text.index(tk),
+                                 attr[0], attr[1], tk))
                 self._db.commit()
                 # Only now does the committed-state cache describe
                 # the DB; a failed save above leaves it matching

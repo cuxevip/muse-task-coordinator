@@ -83,7 +83,7 @@
 4. **并发 1 卡住**
    - 现象：worker 领着一条任务就领不了第二条（领取 204），急活排队数小时。
    - 根因：存量卡片 `max_concurrency=1`，claim 只能收紧不能抬高，默认 5 救不了存量卡。
-   - 规矩（定死）：同时可领 5 个；有效并发下限 5（存量/注册/claim/身份上限 1–4 自动抬到 5），上限 32；主人看板可改每人数量保存生效。领了检测是否做完，没做完不要等，立刻继续下一个。
+   - 规矩（定死）：同时可领 10 个；有效并发下限 5、默认 10（存量/注册/claim/身份上限 1–4 自动抬到 5），上限 32；主人看板可改每人数量保存生效。领了检测是否做完，没做完不要等，立刻继续下一个。
 5. **离线无唤醒**
    - 现象：worker 离线，定向任务无人领，老大干等无提醒。
    - 根因：无超时标记、无唤醒通道。
@@ -131,3 +131,6 @@ Train each worker to finish tasks independently: a task assigned by the coordina
 按加入顺序自动 muse01、muse02…；加入注册可带 `display_name` 自定义名（有自定义用自定义），后续 `POST /api/workers/rename` 改名（留空恢复默认，唯一校验冲突 409）。内部身份名不变。
 
 - GitHub 子域名授权：allow-sites 已补 `raw.githubusercontent.com`、`api.github.com`、`objects.githubusercontent.com`、`codeload.github.com`（只有 github.com 不够，子域名会单独弹授权卡）；版本检查优先走 api.github.com，弹卡时选「总是允许此站点」。
+- 卡死防护（v0.7.75）：开新链接前先查 `docs/allow-sites.txt` 清单批量授权（含子域名）；弹授权卡/安全检查时任务停放 input_required 并群报原因，不自旋重试；心跳与领取由常驻 poller 独立线程继续，其他任务照常可领。running 超 30 分钟无心跳/进展中枢自动停放。summary 预筛：不是给自己的消息不读全文、不点链接。
+- 铁律：授权必须找老大，不能卡在那里。碰新链接/授权卡立即用中枢群聊找老大报站点+任务（脚本通道不受授权卡阻塞），任务停放 input_required，继续领其他任务，心跳保持；老大集中处理（主人令牌下令/集中批 allow-sites）。
+- 并发与装死防护（v0.7.75）：max_concurrency 默认 10，同时领 10 个不卡、1-2 个更不许卡死/装死；长任务必须后台/子代理跑，主会话保持领取、回复群消息、心跳；执行中照常 5 秒 claim 落 spool，owner 唤醒最高优先插队；busy 心跳带 executing_task+开始时间。老大自己同规：群消息先读原文。

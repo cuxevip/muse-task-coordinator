@@ -17,7 +17,7 @@ QUOTA_YIELD_WINDOW_SEC = 60   # first yield starts this anti-starvation window
 QUOTA_REPORT_MAX_AGE_SEC = 7 * 86400  # older/reset-passed report = unknown, ask again
 QUOTA_URGENT_PRIORITY = 900   # owner-marked urgent tasks bypass quota yielding
 MAX_UPSTREAM_ENVELOPE_BYTES = 4 * 1024 * 1024  # upstream_results cap (Worker parity)
-DEFAULT_MAX_CONCURRENCY = 5  # undeclared registration / identity ceiling
+DEFAULT_MAX_CONCURRENCY = 10  # undeclared registration / identity ceiling
 MIN_MAX_CONCURRENCY = 5  # owner floor: stored/requested 1-4 raise to 5
 MAX_MAX_CONCURRENCY = 32
 
@@ -4798,6 +4798,37 @@ class TaskQueue:
                               worker=t.assigned_worker or "",
                               detail={"retries": t.retries})
             return t, action
+
+    def park_stale_running(self, now=None, threshold=1800):
+        """Park running tasks with no heartbeat/progress past
+        threshold (suspected stuck on a new-link authorization
+        card): -> input_required so the queue keeps moving and
+        other tasks stay claimable. Returns parked tasks."""
+        now = time.time() if now is None else now
+        parked = []
+        with self._lock:
+            for t in list(self._tasks.values()):
+                if t.status != TaskStatus.RUNNING:
+                    continue
+                last = max(getattr(t, "heartbeat_at", 0) or 0,
+                           getattr(t, "updated_at", 0) or 0) \
+                    or (t.created_at or 0)
+                if now - last < threshold:
+                    continue
+                worker = t.claimed_by or t.assigned_worker or ""
+                t.status = TaskStatus.INPUT_REQUIRED
+                t.input_request = {
+                    "reason": "任务长时间无进展自动停放，疑似卡在"
+                              "新链接授权/安全检查；请确认后放行，"
+                              "不要自旋重试。",
+                    "parked_stale": True, "worker": worker}
+                t.claimed_by = ""; t.claim_id = ""
+                t.heartbeat_at = 0.0; t.updated_at = now
+                self.record_event("task_parked_stale", t.id,
+                                  worker=worker,
+                                  detail={"threshold": threshold})
+                parked.append(t)
+        return parked
 
     def cancel_task(self, tid, reason=""):
         """Non-terminal -> canceled; dependents cascade to failed.

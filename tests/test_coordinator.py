@@ -101,7 +101,7 @@ class TestCollaboration(unittest.TestCase):
         self.assertLess(board.index("id=menu-toggle"),
                         board.index("class=logo-mark"))
         # v0.7.53: topbar version stays visible on mobile too
-        self.assertIn("logo-version>v0.7.74<", board)
+        self.assertIn("logo-version>v0.7.75<", board)
         self.assertNotIn(".logo-version{display:none}", board)
         self.assertIn(".logo-version{display:inline-flex", board)
         # v0.7.53: zoom locked, layout still adaptive, no x-overflow
@@ -530,7 +530,7 @@ class TestCapsStateExportDemo(unittest.TestCase):
         code,env=post("/api/claim",{"worker":"scholar","caps":"research","max_concurrency":1})
         self.assertEqual(env["task"]["title"],"research-task")
         self.assertEqual(env["task"]["required_capabilities"],["research"])
-        self.assertEqual(q.get_worker("scholar")["max_concurrency"],5)
+        self.assertEqual(q.get_worker("scholar")["max_concurrency"],10)
         for i in range(4):
             q.add(f"research-x{i}","p",required_capabilities=["research"])
             code,env=post("/api/claim",{"worker":"scholar","max_concurrency":1})
@@ -675,7 +675,7 @@ class TestFullMerge(unittest.TestCase):
         q.register_worker("plain")
         plain=q.get_worker("plain")
         self.assertEqual((plain["tools"],plain["model_tier"],plain["max_concurrency"]),
-                         ([],"unknown",5))
+                         ([],"unknown",10))
 
     def test_result_acceptance_guard(self):
         from coordinator import claim_msg, result_msg, apply_message
@@ -1722,7 +1722,7 @@ class TestV070Identity(unittest.TestCase):
             self.assertEqual(q.get_worker("muse-2")["capabilities"], ["research"])
             # card default is 5; identity ceiling 1 is enforced
             # per claim (folded into the request), not stored
-            self.assertEqual(q.get_worker("muse-2")["max_concurrency"], 5)
+            self.assertEqual(q.get_worker("muse-2")["max_concurrency"], 10)
             # forged result: muse-2 token naming muse-3 -> identity gate;
             # muse-3 token with stolen claim_id -> claim check
             code, _ = self._req(base, "/api/message",
@@ -3170,7 +3170,7 @@ class TestCodeRabbitPR4(unittest.TestCase):
               "COORDINATOR_WORKER_TOKENS":
                   json.dumps({"muse-2": self.W2})},
              {"muse-2": {"token": self.W2, "capabilities": None,
-                         "max_concurrency": 5}}, False),
+                         "max_concurrency": 10}}, False),
             ({}, None, True),
             ({"ALLOW_NO_AUTH": "1"}, None, False),
             ({"ALLOW_NO_AUTH": "1",
@@ -10034,15 +10034,15 @@ class V076Test(unittest.TestCase):
                 return r.status, json.loads(body) if body else None
         except Exception as e:
             body = e.read(); return e.code, json.loads(body) if body else None
-    def test_default_concurrency_five(self):
+    def test_default_concurrency_ten(self):
         q = TaskQueue()
-        self.assertEqual(q.register_worker("w")["max_concurrency"], 5)
+        self.assertEqual(q.register_worker("w")["max_concurrency"], 10)
         from coordinator.identity import parse_worker_tokens
         spec = parse_worker_tokens({"muse-2": "x" * 40})
-        self.assertEqual(spec["muse-2"]["max_concurrency"], 5)
+        self.assertEqual(spec["muse-2"]["max_concurrency"], 10)
         for i in range(6): q.add(f"T{i}", "p")
         got = [q.claim_next("w") for _ in range(6)]
-        self.assertEqual(sum(1 for g in got if g), 5)
+        self.assertEqual(sum(1 for g in got if g), 6)  # all 6 claimable under cap 10
     def test_terminal_leaves_list_history_kept(self):
         q = TaskQueue(); a = q.add("A", "p"); b = q.add("B", "p")
         c = q.claim_next("w")
