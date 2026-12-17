@@ -3143,7 +3143,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     # UpstreamTooLarge raise, with those tasks still
                     # pending and no claim_id minted (structured 413,
                     # never a saved lease the client cannot receive).
-                    # Long poll (v0.7.6): wait up to 55s for a task
+                    # Long poll (v0.7.6): wait up to 25s for a task
+                    # (cap unified with the Worker in v0.7.76)
                     # instead of forcing a 5-minute poll cycle.
                     _wait = body.get("wait")
                     _wait = min(25, max(0, _wait)) \

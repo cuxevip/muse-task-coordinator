@@ -42,6 +42,7 @@ never hub-pushed). Same-origin path changes still auto-apply.
                       [--allow-migration]
 """
 import argparse
+import hashlib
 import http.client as http_client
 import ipaddress
 import json
@@ -220,6 +221,147 @@ def write_json600(path, obj):
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
     os.chmod(path, 0o600)
+
+
+_SITE_RE = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}$")
+
+
+def _clean_site(raw):
+    """Normalize one approved site the same way the hub does
+    (extras.py / worker.js cleanSite); '' when not a domain."""
+    if not isinstance(raw, str):
+        return ""
+    site = raw.strip().lower()
+    site = re.sub(r"^https?://", "", site)
+    site = site.split("/")[0].split(":")[0].strip(".")
+    return site if _SITE_RE.match(site) else ""
+
+
+def _merge_allow_sites(existing_text, approved):
+    """Merge hub-approved sites into the local allow-sites list.
+
+    The manual list is authoritative locally: every existing
+    line (domains, comments, blanks) is preserved verbatim and
+    nothing is ever removed; only approved sites not already
+    listed (case-insensitive) are appended. Returns
+    (new_text, added_sites); with nothing to add new_text is
+    existing_text unchanged, so the caller's hash check skips
+    the write entirely."""
+    present = set()
+    for line in existing_text.splitlines():
+        entry = line.strip().lower()
+        if entry and not entry.startswith("#"):
+            present.add(entry)
+    added = []
+    for raw in approved or []:
+        site = _clean_site(raw)
+        if site and site not in present:
+            present.add(site)
+            added.append(site)
+    if not added:
+        return existing_text, []
+    text = existing_text
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text += "".join(site + "\n" for site in added)
+    return text, added
+
+
+def sync_approved_sites(config, hub, token, base_dir, state,
+                        state_path, left):
+    """Low-frequency incremental sync of hub approved_sites
+    into the local allow-sites.txt (v0.7.76).
+
+    The authorization queue sediments approved sites on the
+    hub (extras.py auth_approve / worker.js allow-sites-
+    approved), but pollers never pulled them down, so the
+    local manual list drifted. At most once per
+    allow_sites_sync_seconds (config, default 3600, 0=off,
+    clamped to >=300 so a typo cannot turn this into a hot
+    loop) GET /api/auth-requests and merge approved_sites
+    into allow_sites_file (config, default allow-sites.txt
+    beside the poller config; relative paths resolve against
+    base_dir). Manual entries are preserved, the file is
+    rewritten atomically (tmp + os.replace, mode preserved)
+    only when the merged content hash actually changes, and
+    any failure (network, non-200, malformed payload, unread-
+    able existing file) leaves the local list untouched --
+    never cleared -- with the next attempt in 5 minutes.
+    Returns the number of sites added (0 = no change / not
+    due / failed)."""
+    try:
+        interval = int(config.get("allow_sites_sync_seconds",
+                                  3600))
+    except (TypeError, ValueError):
+        interval = 3600
+    if interval == 0:
+        return 0
+    interval = max(300, min(86400, interval))
+    now = time.time()
+    try:
+        last = float(state.get("last_allow_sites_sync") or 0)
+    except (TypeError, ValueError):
+        last = 0
+    if now - last < interval:
+        return 0
+    # Stamp the attempt first (like the update check) so a
+    # failing hub is retried in 5 minutes, not every round.
+    state["last_allow_sites_sync"] = now - interval + 300
+    write_json600(state_path, state)
+    status, data = http(hub, "GET", "/api/auth-requests",
+                        token=token, timeout=left(10))
+    approved = data.get("approved_sites") \
+        if isinstance(data, dict) else None
+    if status != 200 or not isinstance(approved, list):
+        print(f"allow-sites sync failed HTTP {status}; "
+              "local list kept", flush=True)
+        return 0
+    raw_path = str(config.get("allow_sites_file")
+                   or "allow-sites.txt")
+    path = os.path.expanduser(raw_path)
+    if not os.path.isabs(path):
+        path = os.path.join(base_dir, path)
+    try:
+        with open(path, encoding="utf-8") as f:
+            existing = f.read()
+        mode = os.stat(path).st_mode & 0o777
+    except FileNotFoundError:
+        existing, mode = "", 0o600
+    except OSError as e:
+        print(f"allow-sites sync: cannot read {path}: {e}; "
+              "local list kept", flush=True)
+        return 0
+    merged, added = _merge_allow_sites(existing, approved)
+    digest = hashlib.sha256(merged.encode()).hexdigest()
+    state["last_allow_sites_sync"] = now
+    state["allow_sites_hash"] = digest
+    if digest == hashlib.sha256(existing.encode()).hexdigest():
+        write_json600(state_path, state)
+        print("allow-sites sync: no change "
+              f"({len(approved)} approved on hub)", flush=True)
+        return 0
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(merged)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        print(f"allow-sites sync: write failed: {e}; "
+              "local list kept", flush=True)
+        return 0
+    write_json600(state_path, state)
+    print(f"allow-sites sync: +{len(added)} site(s) -> {path}",
+          flush=True)
+    return len(added)
 
 
 def _clean_poll_seconds(value, default=5):
@@ -890,7 +1032,7 @@ _SITE_RE = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"[a-z]{2,63}$")
 
-def sync_approved_sites(config, state, state_path, script_path=None, now=None):
+def sync_approved_sites_from_client_config(config, state, state_path, script_path=None, now=None):
     """Atomically merge the hub-approved domains into a managed block.
 
     Human-maintained lines outside the block are never rewritten semantically.
@@ -1021,7 +1163,7 @@ def poll_once(config, config_path, token, allow_migration=False,
     state_path = state_path or os.path.join(base_dir,
                                             "poll-state.json")
     state = read_json(state_path)
-    if sync_approved_sites(config, state, state_path):
+    if sync_approved_sites_from_client_config(config, state, state_path):
         print("approved sites synchronized", flush=True)
     # Scheduled update check (v0.7.72): hourly by default
     # (config update_check_seconds, 0=off), zero LLM token.
@@ -1059,6 +1201,14 @@ def poll_once(config, config_path, token, allow_migration=False,
             config["_update_notice"] = target
             print(f"update available target={target} "
                   f"local={LOCAL_VERSION} spooled", flush=True)
+    # Approved-sites sync (v0.7.76): low-frequency, merge-only,
+    # failure keeps the local list; never blocks inbox/claim.
+    try:
+        sync_approved_sites(config, hub, token, base_dir, state,
+                            state_path, left)
+    except Exception as e:  # sync must never starve claiming
+        print(f"allow-sites sync error: {type(e).__name__}: {e}",
+              flush=True)
     # Presence already refreshed at round start (above).
     if mode in ("all", "inbox"):
         cursor = state.get("inbox_cursor") or ""

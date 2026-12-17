@@ -42,7 +42,7 @@ class ApprovedSiteSyncTests(unittest.TestCase):
     def test_incremental_sync_preserves_manual_lines_and_is_atomic(self):
         state = {}
         cfg = self.config(["z.example", "a.example"])
-        self.assertTrue(POLL.sync_approved_sites(
+        self.assertTrue(POLL.sync_approved_sites_from_client_config(
             cfg, state, str(self.state), now=1000))
         content = self.allow.read_text(encoding="utf-8")
         self.assertIn("# Human list; keep this comment", content)
@@ -52,17 +52,17 @@ class ApprovedSiteSyncTests(unittest.TestCase):
                          cfg["_approved_sites_version"])
         # Same hash does not rewrite the file (mtime remains unchanged).
         before = self.allow.stat().st_mtime_ns
-        self.assertFalse(POLL.sync_approved_sites(
+        self.assertFalse(POLL.sync_approved_sites_from_client_config(
             cfg, state, str(self.state), now=1100))
         self.assertEqual(self.allow.stat().st_mtime_ns, before)
 
     def test_changed_hash_replaces_only_managed_block(self):
         state = {}
         first = self.config(["one.example"])
-        self.assertTrue(POLL.sync_approved_sites(
+        self.assertTrue(POLL.sync_approved_sites_from_client_config(
             first, state, str(self.state), now=1000))
         second = self.config(["two.example"])
-        self.assertTrue(POLL.sync_approved_sites(
+        self.assertTrue(POLL.sync_approved_sites_from_client_config(
             second, state, str(self.state), now=1061))
         content = self.allow.read_text(encoding="utf-8")
         self.assertIn("manual.example", content)
@@ -73,26 +73,26 @@ class ApprovedSiteSyncTests(unittest.TestCase):
     def test_bad_or_missing_payload_never_clears_local_list(self):
         state = {}
         cfg = self.config(["safe.example"])
-        self.assertTrue(POLL.sync_approved_sites(
+        self.assertTrue(POLL.sync_approved_sites_from_client_config(
             cfg, state, str(self.state), now=1000))
         before = self.allow.read_bytes()
         bad = dict(cfg, _approved_sites=["not a domain"])
-        self.assertFalse(POLL.sync_approved_sites(
+        self.assertFalse(POLL.sync_approved_sites_from_client_config(
             bad, state, str(self.state), now=1100))
         missing = {"_approved_sites": None,
                    "_approved_sites_version": "bad"}
-        self.assertFalse(POLL.sync_approved_sites(
+        self.assertFalse(POLL.sync_approved_sites_from_client_config(
             missing, state, str(self.state), now=1200))
         self.assertEqual(self.allow.read_bytes(), before)
 
     def test_empty_snapshot_cannot_clear_previously_approved_sites(self):
         state = {}
         first = self.config(["keep.example"])
-        self.assertTrue(POLL.sync_approved_sites(
+        self.assertTrue(POLL.sync_approved_sites_from_client_config(
             first, state, str(self.state), now=1000))
         before = self.allow.read_bytes()
         empty = self.config([])
-        self.assertFalse(POLL.sync_approved_sites(
+        self.assertFalse(POLL.sync_approved_sites_from_client_config(
             empty, state, str(self.state), now=1061))
         self.assertEqual(self.allow.read_bytes(), before)
 
@@ -101,7 +101,7 @@ class ApprovedSiteSyncTests(unittest.TestCase):
         self.allow.write_text("manual.example\n" + POLL._APPROVED_BEGIN + "\n",
                               encoding="utf-8")
         cfg = self.config(["safe.example"])
-        self.assertFalse(POLL.sync_approved_sites(
+        self.assertFalse(POLL.sync_approved_sites_from_client_config(
             cfg, state, str(self.state), now=1000))
         self.assertIn("manual.example", self.allow.read_text())
 

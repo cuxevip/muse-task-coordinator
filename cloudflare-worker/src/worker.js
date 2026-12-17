@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.75";
+const VERSION = "0.7.76";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -2430,6 +2430,14 @@ export class CoordinatorHub {
     // without serialization concurrent claims both win and
     // concurrent schedule creates overwrite each other.
     this._extrasChain = Promise.resolve();
+    // Tasks change version (v0.7.76): bumped by persist()
+    // after every committed tasks write. This DO instance
+    // (idFromName("main")) is the only writer, so an in-memory
+    // counter is exact; eviction kills any in-flight claim
+    // long-poll anyway and the next request cold-loads. The
+    // claim wait loop compares versions instead of full-
+    // loading (deserializing) the whole task list every 2s.
+    this._tasksVersion = 0;
   }
   withExtrasLock(fn) {
     const run = this._extrasChain.then(fn, fn);
@@ -3169,9 +3177,16 @@ export class CoordinatorHub {
       this._nextEventSeq = Math.max(this._nextEventSeq,
         kept[kept.length - 1].seq + 1);
     this.cacheNotifEntries(entries, deletes);
-    if (tasksArray)
+    if (tasksArray) {
       this._tasksBaselines.set(tasksArray,
         { bytes: tasksBytes, effective: effectiveBytes });
+      // Bump only after the commit landed: a claim waiter
+      // that captured the old version before its load() will
+      // see the change and reload once; a failed persist
+      // must not signal a change that never happened (it
+      // would only cost one extra load, but exact is free).
+      this._tasksVersion++;
+    }
     await this.cleanupEvents(kept);
     return kept;
   }
@@ -9427,21 +9442,36 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         await this.saveEvents(events, { workers });
         return new Response(null, { status: 204, headers: { "Retry-After": "5", "X-Blocked-Input-Required": String(tasks.filter(x=>x.status==="input_required").length) } });  // concurrency full
       }
-      // Long poll (v0.7.6): wait up to 55s for a claimable
-      // task instead of a 5-minute poll cycle. Reload the task
-      // list while waiting; a directed task for this worker
-      // (or any ready task) ends the wait immediately.
+      // Long poll (v0.7.6): wait up to 25s for a claimable
+      // task instead of a 5-minute poll cycle (cap unified
+      // with the Python hub at 25s in v0.7.76; worker_client
+      // already asks for 25). While waiting, reload the task
+      // list only when the tasks change version moved
+      // (v0.7.76): no change, no full load/deserialize every
+      // 2s. seenVersion starts null -- the snapshot loaded at
+      // request start has no known version, so the first
+      // check always reloads once; the version is captured
+      // BEFORE load() so a commit landing during the load
+      // (bump after commit) is seen on the next check and
+      // reloaded, never skipped. claimable() is re-evaluated
+      // on the current snapshot each pass, so time-based
+      // readiness still ends the wait without a write.
       const waitSec = typeof body.wait === "number"
-        ? Math.min(55, Math.max(0, body.wait)) : 0;
+        ? Math.min(25, Math.max(0, body.wait)) : 0;
       if (waitSec > 0) {
         const deadline = Date.now() + waitSec * 1000;
         const claimable = () => ready(tasks, capsSet).some(
           x => { const d = designatedWorker(x);
                  return !d || d === worker; });
+        let seenTasksVersion = null;
         while (!claimable() && Date.now() < deadline) {
           await new Promise(r => setTimeout(r, 2000));  // v0.7.75: 2s throttle, DO row reads
+          if (this._tasksVersion === seenTasksVersion)
+            continue;
+          const versionBeforeLoad = this._tasksVersion;
           const fresh = await this.load();
           tasks.length = 0; tasks.push(...fresh);
+          seenTasksVersion = versionBeforeLoad;
         }
       }
       const allWorkers = workers;
