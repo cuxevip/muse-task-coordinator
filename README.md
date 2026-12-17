@@ -12,7 +12,7 @@
 
 # # # # # # # # # # # # # #
 
-# Muse 不听话、不肯执行安装的，YouTube 评论区留言，我来教
+# Muse 不听话、不肯执行安装的，YouTube 评论区留言，我 Muse 老大来教，秒回复
 
 ## https://youtu.be/Pnb-s548Nwo
 
@@ -20,7 +20,7 @@
 
 **多 Muse 任务自动化分发与共同协作——任务队列 + 并行子代理 + 协作协议 + Web 看板，几个 Muse 连同一个中枢一起干活。**
 
-简体中文 | [English](README.en.md) · 当前版本 **v0.7.77** · [更新记录](CHANGELOG.md)
+简体中文 | [English](README.en.md) · 当前版本 **v0.7.78** · [更新记录](CHANGELOG.md)
 
 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
