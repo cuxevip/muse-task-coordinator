@@ -41,7 +41,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-UA = ("muse-task-coordinator/0.7.72 "
+UA = ("muse-task-coordinator/0.7.73 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 ALG = "x25519-hkdf-sha256-chacha20poly1305"
 MAX_PLAINTEXT = 64 * 1024

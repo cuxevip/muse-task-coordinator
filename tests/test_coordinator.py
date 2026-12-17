@@ -101,7 +101,7 @@ class TestCollaboration(unittest.TestCase):
         self.assertLess(board.index("id=menu-toggle"),
                         board.index("class=logo-mark"))
         # v0.7.53: topbar version stays visible on mobile too
-        self.assertIn("logo-version>v0.7.72<", board)
+        self.assertIn("logo-version>v0.7.73<", board)
         self.assertNotIn(".logo-version{display:none}", board)
         self.assertIn(".logo-version{display:inline-flex", board)
         # v0.7.53: zoom locked, layout still adaptive, no x-overflow
@@ -10053,7 +10053,7 @@ class V076Test(unittest.TestCase):
         try:
             _, lst = self._req(base, "/api/tasks")
             self.assertEqual([t["id"] for t in lst["tasks"]
-                              if not t["title"].startswith("定时更新")], [b.id])
+                              if not t["title"].startswith("版本更新")], [b.id])
             _, lst2 = self._req(base, "/api/tasks?archived=1")
             self.assertEqual([t["id"] for t in lst2["tasks"]], [a.id])
             code, one = self._req(base, f"/api/tasks/{a.id}")

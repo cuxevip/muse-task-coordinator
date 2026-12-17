@@ -1,5 +1,11 @@
 # 更新日志
 
+## v0.7.73
+- **心跳与执行分离**：poll-hub 常驻独立心跳线程每 30 秒保活，单轮心跳前置于配置/版本检查/收件箱/领取之前；长任务、长轮次不再堵死心跳（老二曾断心跳约 82 分钟）。唤醒合并保持一人一待领唤醒。
+- **忙碌不误报离线（双端）**：心跳带 busy/executing_task/spool_pending，看板与离线告警区分「🟡 忙碌无心跳」与「⚠️ 离线告警」，成员卡 presence 新增 busy。
+- **spool 损坏隔离**：poll-hub 启动/每轮校验 inbox/claimed/update spool，损坏文件改名 `.corrupt-<ts>` 隔离保留数据、不阻塞心跳，旧 spool 待处理数随心跳上报。
+- **更新任务信封最小化（双端）**：定时更新只写目标版本与验收，不再堆叠下载/执行类措辞；同版只派一次、input_required 后不自动重派同一信封；任务新增 `safety_returned` 标注安全退回原因，不绕过系统安全检查。
+
 ## v0.7.72
 - **线程耗尽防护**：2026-12-18 中枢 129 线程、backlog 满、health 被拒；backlog 5→128、业务线程上限可配（`COORDINATOR_MAX_THREADS` 默认128）满时明确 503、/health 独立小信号量不被长轮询/慢客户端堵死、连接超时 30→15 秒、claim 长轮询上限 55→25 秒。
 - **5 秒省 token 轮询补齐（双端）**：服务端默认 poll_seconds 30→5、合法下限 10→5（enroll/client-config 校验/看板 cc-poll/switch-hub 默认），poll-hub 已是 5 秒脚本轮询零 LLM token。

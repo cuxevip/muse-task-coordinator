@@ -4029,7 +4029,22 @@ class TaskQueue:
         out["online"]=now-w.get("last_seen",0)<=WORKER_ONLINE_SEC
         out["offline_seconds"]=max(0,int(now-w.get("last_seen",0))) \
             if w.get("last_seen") else None
+        # Busy/executing (v0.7.73): heartbeat meta carries
+        # busy + executing_task + spool_pending; a member with
+        # running work is busy, not offline -- watchdog/board
+        # must not misreport a long task as a dead poller.
+        _meta=w.get("meta") if isinstance(w.get("meta"),dict) else {}
+        out["busy"]=bool(_meta.get("busy") or _meta.get("executing")
+                         or out["active_count"])
+        out["executing_task"]=str(_meta.get("executing_task")
+                                  or "")[:128]
+        try:
+            out["spool_pending"]=max(0,int(_meta.get(
+                "spool_pending") or 0))
+        except (TypeError,ValueError):
+            out["spool_pending"]=0
         out["presence"]=("online" if out["online"] else
+            "busy" if out["busy"] else
             "alert" if w.get("last_seen") and
             now-w["last_seen"]>OFFLINE_ALERT_SEC else "offline")
         return out

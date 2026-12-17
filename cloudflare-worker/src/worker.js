@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.72";
+const VERSION = "0.7.73";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -1459,7 +1459,17 @@ function workerDict(w, tasks) {
     online: now() - w.last_seen <= 120,
     offline_seconds: w.last_seen
       ? Math.max(0, Math.floor(now() - w.last_seen)) : null,
+    // Busy/executing (v0.7.73, Python parity): running work
+    // is busy, not offline.
+    busy: !!((w.meta || {}).busy || (w.meta || {}).executing ||
+      activeCount(tasks, w.name)),
+    executing_task: String((w.meta || {}).executing_task || "")
+      .slice(0, 128),
+    spool_pending: Math.max(0,
+      parseInt((w.meta || {}).spool_pending) || 0),
     presence: now() - w.last_seen <= 120 ? "online"
+      : ((w.meta || {}).busy || (w.meta || {}).executing ||
+         activeCount(tasks, w.name)) ? "busy"
       : w.last_seen && now() - w.last_seen > 600 ? "alert"
       : "offline" };
 }
@@ -2002,6 +2012,9 @@ function taskDict(t) {
       !["done", "failed", "canceled"].includes(t.status),
     input_required_count: t.input_required_count || 0,
     input_required_by: t.input_required_by || "",
+    safety_returned: t.status === "input_required" &&
+      /安全检查|安全拦截|safety check/
+        .test(JSON.stringify(t.input_request || "")),
     attachments: t.attachments || [],
     deadline_at: t.deadline_at || 0,
     overdue: !!t.deadline_at && now() > t.deadline_at &&
@@ -7105,16 +7118,10 @@ export class CoordinatorHub {
           uchanged = true; continue;
         }
         tasks.push({ id: uid(),
-          title: "定时更新：拉最新 main 并重启 poller",
-          prompt: "目标版本 v" + VERSION + "（以 GitHub 公开仓 main " +
-            "VERSION 为准，Release 应一致、不一致先报告不自动更）。请拉公开仓 " +
-            "main（git pull --ff-only，只拉公开仓、校验 " +
-            "VERSION 与中枢一致），重启 poll-hub.py 统一 " +
-            "5 秒轮询，群聊回报「已更新到 v" + VERSION + "」。不要未经验证自动" +
-            "执行任意远程代码；拉取/校验失败就回滚并写四要素" +
-            "报告，不要静默改生产配置。省 token 靠脚本轮询/" +
-            "预筛/不读全文；判断与回复不能压短到出错，正确" +
-            "优先于省；回复不能一两字敷衍。",
+          title: "版本更新 v" + VERSION,
+          prompt: "目标版本 v" + VERSION + "。验收：本地 " +
+            "VERSION 与目标一致，轮询间隔 5 秒，群报" +
+            "版本号。版本不一致先报告。",
           created_by: "schedule", status: "pending", result: "",
           error: "", retries: 0, created_at: now(),
           updated_at: now(), finished_at: 0, depends_on: [],
@@ -7123,7 +7130,7 @@ export class CoordinatorHub {
           context: "scheduled_update v" + VERSION,
           claimed_by: "", heartbeat_at: 0, priority: 500,
           role: "general", expected_output: "群聊回报版本",
-          acceptance: "已拉最新 main、重启 poller 并回报版本",
+          acceptance: "VERSION 与目标一致并回报版本号",
           budget: {},
           task_ledger: mergeLedger(defaultTaskLedger(), null),
           progress_ledger: mergeLedger(
@@ -7568,10 +7575,19 @@ export class CoordinatorHub {
           offlineAlerted[w.name] !== w.last_seen) {
         offlineAlerted[w.name] = w.last_seen;
         changed = true;
-        await sysMsg(`⚠️ 成员离线告警：${w.name} 已 ` +
-          `${Math.floor(age / 60)} 分钟无心跳，请检查其轮询` +
-          "（scripts/poll-hub.py 读本地 ~/.muse-hub/token，" +
-          "不依赖连接器/浏览器登录态）。");
+        if ((w.meta || {}).busy || (w.meta || {}).executing) {
+          await sysMsg(`🟡 成员忙碌无心跳：${w.name} 已 ` +
+            `${Math.floor(age / 60)} 分钟无心跳，但有执行中` +
+            `工作（${(w.meta || {}).executing_task || "任务"}` +
+            `，spool 待处理 ${(w.meta || {}).spool_pending || 0}` +
+            "），先按忙碌处理、不要误报离线；常驻 " +
+            "poll-hub 应独立保活。");
+        } else {
+          await sysMsg(`⚠️ 成员离线告警：${w.name} 已 ` +
+            `${Math.floor(age / 60)} 分钟无心跳，请检查其轮询` +
+            "（scripts/poll-hub.py 读本地 ~/.muse-hub/token，" +
+            "不依赖连接器/浏览器登录态）。");
+        }
       } else if (age <= 120 && w.name in offlineAlerted) {
         delete offlineAlerted[w.name];
         changed = true;
@@ -8506,10 +8522,10 @@ export class CoordinatorHub {
         `<script>let enrollExpiresAt=0,enrollTimer=null;` +
         `function escHtml(x){return String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}` +
         `function enrollCountdown(){const el=document.getElementById("enroll-countdown");if(!el)return;const left=Math.max(0,Math.round(enrollExpiresAt-Date.now()/1000));el.textContent=left>0?("剩余 "+Math.floor(left/60)+" 分 "+(left%60)+" 秒，过期作废"):"已过期，请重新生成";if(left<=0&&enrollTimer){clearInterval(enrollTimer);enrollTimer=null;}}` +
-        `async function loadMembers(){const box=document.getElementById("enroll-list");if(!box)return;try{const [r1,r2]=await Promise.all([fetch("/api/enroll/status"),fetch("/api/workers")]);const d=await r1.json();if(!r1.ok)throw new Error(d.error||r1.status);const wk=((await r2.json()).workers)||[];const byName={};wk.forEach(w=>byName[w.name]=w);const enr=d.enrolled||[];const seen=new Set(enr.map(w=>w.worker));const rows=enr.map(w=>{const live=byName[w.worker]||{};return {name:w.worker,enrolled:true,online:!!live.online,presence:live.presence,offline_seconds:live.offline_seconds,caps:(live.capabilities||w.capabilities||[]),mc:live.max_concurrency||w.max_concurrency,done:live.tasks_done??"-",prio:live.dispatch_priority||0,quota:live.weekly_free_quota_percent,tier:live.quota_tier,enrolled_at:w.enrolled_at,last_seen:live.last_seen,version:live.version,outdated:live.outdated};}).concat(wk.filter(w=>!seen.has(w.name)).map(w=>({name:w.name,enrolled:false,online:!!w.online,presence:w.presence,offline_seconds:w.offline_seconds,caps:w.capabilities||[],mc:w.max_concurrency,done:w.tasks_done??"-",prio:w.dispatch_priority||0,quota:w.weekly_free_quota_percent,tier:w.quota_tier,enrolled_at:null,last_seen:w.last_seen,version:w.version,outdated:w.outdated})));
+        `async function loadMembers(){const box=document.getElementById("enroll-list");if(!box)return;try{const [r1,r2]=await Promise.all([fetch("/api/enroll/status"),fetch("/api/workers")]);const d=await r1.json();if(!r1.ok)throw new Error(d.error||r1.status);const wk=((await r2.json()).workers)||[];const byName={};wk.forEach(w=>byName[w.name]=w);const enr=d.enrolled||[];const seen=new Set(enr.map(w=>w.worker));const rows=enr.map(w=>{const live=byName[w.worker]||{};return {name:w.worker,enrolled:true,online:!!live.online,presence:live.presence,busy:!!live.busy,offline_seconds:live.offline_seconds,caps:(live.capabilities||w.capabilities||[]),mc:live.max_concurrency||w.max_concurrency,done:live.tasks_done??"-",prio:live.dispatch_priority||0,quota:live.weekly_free_quota_percent,tier:live.quota_tier,enrolled_at:w.enrolled_at,last_seen:live.last_seen,version:live.version,outdated:live.outdated};}).concat(wk.filter(w=>!seen.has(w.name)).map(w=>({name:w.name,enrolled:false,online:!!w.online,presence:w.presence,busy:!!w.busy,offline_seconds:w.offline_seconds,caps:w.capabilities||[],mc:w.max_concurrency,done:w.tasks_done??"-",prio:w.dispatch_priority||0,quota:w.weekly_free_quota_percent,tier:w.quota_tier,enrolled_at:null,last_seen:w.last_seen,version:w.version,outdated:w.outdated})));
 const fmt=t=>t?escHtml(new Date(t*1000).toLocaleString()):"-";
 const pend=(d.codes||[]).filter(c=>c.state==="pending");const pre=(d.preauth||[]).filter(c=>c.state==="pending");
-box.innerHTML=(rows.length?'<div class=table-wrap><table class=data><thead><tr><th>成员<th>状态<th>能力<th>并发<th><span data-zh="优先级" data-en="Priority">优先级</span><th><span data-zh="免费额度" data-en="Free quota">免费额度</span><th><span data-zh="已完成" data-en="Done">已完成</span><th>入驻 / 最后在线<th>操作</thead><tbody>'+rows.map(w=>'<tr><td><span class="badge badge-blue">'+escHtml(w.name)+'</span> <span class=muted>v'+escHtml(w.version||"?")+(w.outdated?" 落后":"")+'</span>'+(w.enrolled?"":' <span class=muted>环境令牌</span>')+'</td><td>'+(w.online?'<span class="badge badge-green">在线</span>':w.presence==="alert"?'<span class="badge badge-red">🔴 离线告警 '+Math.floor((w.offline_seconds||0)/60)+'分钟</span>':'<span class="badge badge-gray">离线</span>')+'</td><td>'+escHtml((w.caps||[]).join(",")||"-")+'</td><td>'+escHtml(w.mc??"-")+'</td><td><input type=number min=-1000 max=1000 value='+escHtml(w.prio||0)+' id="prio-'+escHtml(w.name)+'" style="width:64px" title="越大越优先，0=未指定随机"> <button class="btn btn-sm" data-act="prio" data-name="'+escHtml(w.name)+'">保存</button></td><td>'+(w.quota==null?escHtml(w.tier||"unknown"):escHtml(w.quota)+"% ("+escHtml(w.tier||"")+")")+'</td><td>'+escHtml(w.done)+'</td><td class=muted>'+fmt(w.enrolled_at)+' / '+fmt(w.last_seen)+'</td><td><button class="btn btn-sm" data-act="repreauth" data-name="'+escHtml(w.name)+'">重新预授权</button> '+(w.enrolled?'<button class="btn btn-sm" data-act="revoke" data-name="'+escHtml(w.name)+'">撤销令牌</button> ':"")+'<button class="btn btn-sm" data-act="delete" data-name="\'+escHtml(w.name)+\'">删除成员</button> <a class="btn btn-sm" href="#concurrency">并发/改名</a></td></tr>').join("")+'</tbody></table></div>':'<p class=muted>暂无成员，去「添加新 Muse」生成第一条添加命令</p>')
+box.innerHTML=(rows.length?'<div class=table-wrap><table class=data><thead><tr><th>成员<th>状态<th>能力<th>并发<th><span data-zh="优先级" data-en="Priority">优先级</span><th><span data-zh="免费额度" data-en="Free quota">免费额度</span><th><span data-zh="已完成" data-en="Done">已完成</span><th>入驻 / 最后在线<th>操作</thead><tbody>'+rows.map(w=>'<tr><td><span class="badge badge-blue">'+escHtml(w.name)+'</span> <span class=muted>v'+escHtml(w.version||"?")+(w.outdated?" 落后":"")+'</span>'+(w.enrolled?"":' <span class=muted>环境令牌</span>')+'</td><td>'+(w.online?'<span class="badge badge-green">在线</span>':w.presence==="busy"?'<span class="badge badge-amber">🟡 忙碌无心跳 '+Math.floor((w.offline_seconds||0)/60)+'分钟</span>':w.presence==="alert"?'<span class="badge badge-red">🔴 离线告警 '+Math.floor((w.offline_seconds||0)/60)+'分钟</span>':'<span class="badge badge-gray">离线</span>')+'</td><td>'+escHtml((w.caps||[]).join(",")||"-")+'</td><td>'+escHtml(w.mc??"-")+'</td><td><input type=number min=-1000 max=1000 value='+escHtml(w.prio||0)+' id="prio-'+escHtml(w.name)+'" style="width:64px" title="越大越优先，0=未指定随机"> <button class="btn btn-sm" data-act="prio" data-name="'+escHtml(w.name)+'">保存</button></td><td>'+(w.quota==null?escHtml(w.tier||"unknown"):escHtml(w.quota)+"% ("+escHtml(w.tier||"")+")")+'</td><td>'+escHtml(w.done)+'</td><td class=muted>'+fmt(w.enrolled_at)+' / '+fmt(w.last_seen)+'</td><td><button class="btn btn-sm" data-act="repreauth" data-name="'+escHtml(w.name)+'">重新预授权</button> '+(w.enrolled?'<button class="btn btn-sm" data-act="revoke" data-name="'+escHtml(w.name)+'">撤销令牌</button> ':"")+'<button class="btn btn-sm" data-act="delete" data-name="\'+escHtml(w.name)+\'">删除成员</button> <a class="btn btn-sm" href="#concurrency">并发/改名</a></td></tr>').join("")+'</tbody></table></div>':'<p class=muted>暂无成员，去「添加新 Muse」生成第一条添加命令</p>')
 +(pre.length?pre.map(c=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%"><span class="badge badge-amber">'+escHtml(c.worker)+'</span><span class=muted>预授权待领取，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期</span><button class="btn btn-sm" data-act="revoke-preauth" data-name="'+escHtml(c.worker)+'">撤销窗口</button></div>').join(""):"")
 +(pend.length?pend.map(c=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%"><span class="badge badge-amber">'+escHtml(c.worker)+'</span><span class=muted>配对码待兑换，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期</span></div>').join(""):"");}catch(e){box.innerHTML='<p class=muted>成员列表读取失败：'+escHtml(e.message)+'</p>';}}
 async function loadEnrollStatus(){return loadMembers();}
