@@ -20,8 +20,20 @@ and prints the four-element report; exit code 1.
 Security: the hub URL is strictly validated (https only, http
 only for loopback/localhost, no userinfo/query/fragment, LDH or
 IP host, whitelisted path segments) and every request uses an
-opener that never follows redirects and never uses proxy env, so
-the bearer token cannot be bounced to a second hop.
+opener that never follows redirects, so the bearer token cannot
+be bounced to a second hop. Proxy env is ignored unless
+MUSE_HUB_USE_ENV_PROXY=1, and even then only the https proxy is
+used (CONNECT tunnel; certificate verification stays on, http
+loopback is never proxied).
+
+Polling honesty (v0.7.78): writing poll_seconds to config is NOT
+polling. After the switch this script tries to install (copy to
+the config dir) and start poll-hub.py and verifies the process
+is still alive; only then may it report "polling every Ns" and
+complete the wake task with ok:true. If no poller could be
+started it says so plainly (waiting-to-start + exact command)
+and parks the wake task with input_required instead of claiming
+success for work that never ran.
 
 Paths are parameters: --config (default ~/.muse-hub/config.json),
 --credentials (default ~/.muse-hub/credentials.json) and
@@ -39,13 +51,16 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
+import ssl
+import subprocess
 import sys
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-UA = ("muse-task-coordinator/0.7.77 "
+UA = ("muse-task-coordinator/0.7.78 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
@@ -133,9 +148,29 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise _RedirectRefused(code)
 
 
-# No proxy env either: a stray http_proxy must not see the token.
-_OPENER = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}), _NoRedirect())
+def _proxy_handler():
+    """Proxy env is opt-in only (MUSE_HUB_USE_ENV_PROXY=1) and
+    https-only: a stray http_proxy must not see the token, and
+    http loopback traffic is never proxied. The https proxy is a
+    CONNECT tunnel; TLS to the hub is still verified end to end."""
+    if os.environ.get("MUSE_HUB_USE_ENV_PROXY") != "1":
+        return urllib.request.ProxyHandler({})
+    https_proxy = urllib.request.getproxies().get("https")
+    if not https_proxy:
+        return urllib.request.ProxyHandler({})
+    return urllib.request.ProxyHandler({"https": https_proxy})
+
+
+def _build_opener():
+    # Explicit default TLS context: certificate verification is
+    # never disabled, with or without the proxy opt-in.
+    return urllib.request.build_opener(
+        _proxy_handler(), _NoRedirect(),
+        urllib.request.HTTPSHandler(
+            context=ssl.create_default_context()))
+
+
+_OPENER = _build_opener()
 
 
 class StepFailure(Exception):
@@ -294,6 +329,105 @@ def rollback(pairs):
             pass
 
 
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def find_poll_script(explicit, config_path):
+    """Locate poll-hub.py: explicit path, next to this script,
+    already installed in the config dir, or a repo checkout cwd."""
+    if explicit:
+        path = os.path.expanduser(explicit)
+        return path if os.path.isfile(path) else None
+    here = os.path.dirname(os.path.abspath(__file__))
+    config_dir = os.path.dirname(os.path.abspath(config_path))
+    for cand in (os.path.join(here, "poll-hub.py"),
+                 os.path.join(config_dir, "poll-hub.py"),
+                 os.path.join(os.getcwd(), "scripts", "poll-hub.py"),
+                 os.path.join(os.getcwd(), "poll-hub.py")):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def start_poller(explicit, config_path, token_path, wait_seconds):
+    """Install (copy into the config dir) and start poll-hub.py,
+    verifying the process survives a short wait.
+
+    Returns dict(state=started|already|waiting, pid, script,
+    command, reason). "waiting" means NO poller is running: the
+    caller must not report polling or complete the wake task."""
+    config_dir = os.path.dirname(os.path.abspath(config_path))
+    os.makedirs(config_dir, exist_ok=True)
+    pid_path = os.path.join(config_dir, "poll-hub.pid")
+    installed = os.path.join(config_dir, "poll-hub.py")
+    command = (f"{shlex.quote(sys.executable)} "
+               f"{shlex.quote(installed)} "
+               f"--config {shlex.quote(config_path)} "
+               f"--token-file {shlex.quote(token_path)}")
+    old_pid = read_text(pid_path)
+    if old_pid and _pid_alive(old_pid):
+        return {"state": "already", "pid": int(old_pid),
+                "script": installed, "command": command,
+                "reason": "poll-hub 已在运行"}
+    source = find_poll_script(explicit, config_path)
+    if not source:
+        return {"state": "waiting", "pid": None, "script": None,
+                "command": command,
+                "reason": "本地找不到 poll-hub.py，未能安装/启动"}
+    try:
+        if os.path.abspath(source) != os.path.abspath(installed):
+            with open(source, encoding="utf-8") as f:
+                atomic_write_text(installed, f.read(), mode=0o600)
+        log_path = os.path.join(config_dir, "poll-hub.log")
+        log = open(log_path, "a", encoding="utf-8")
+        try:
+            os.chmod(log_path, 0o600)
+        except OSError:
+            pass
+        proc = subprocess.Popen(
+            [sys.executable, installed, "--config", config_path,
+             "--token-file", token_path],
+            stdin=subprocess.DEVNULL, stdout=log,
+            stderr=subprocess.STDOUT, start_new_session=True,
+            close_fds=True)
+        log.close()
+    except Exception as e:
+        return {"state": "waiting", "pid": None,
+                "script": installed, "command": command,
+                "reason": f"poll-hub 启动失败：{type(e).__name__}: {e}"}
+    deadline = time.time() + max(0.0, wait_seconds)
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    if proc.poll() is not None:
+        return {"state": "waiting", "pid": None,
+                "script": installed, "command": command,
+                "reason": (f"poll-hub 启动后立即退出"
+                           f"（exit {proc.returncode}），"
+                           f"看 {os.path.join(config_dir, 'poll-hub.log')}")}
+    atomic_write_text(pid_path, str(proc.pid) + "\n")
+    return {"state": "started", "pid": proc.pid,
+            "script": installed, "command": command,
+            "reason": "poll-hub 已安装并启动，进程存活已核验"}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--hub", required=True, help="new hub base URL")
@@ -319,12 +453,30 @@ def main(argv=None):
                     help="plain local token file (600); polling "
                          "scripts read the token from here")
     ap.add_argument("--poll-seconds", type=int, default=5)
+    ap.add_argument("--poll-script", default="",
+                    help="path to poll-hub.py to install/start "
+                         "after the switch (default: next to "
+                         "this script / config dir / cwd)")
+    ap.add_argument("--no-start-poller", action="store_true",
+                    help="do not start poll-hub.py; report "
+                         "waiting-to-start honestly instead of "
+                         "claiming polling")
+    ap.add_argument("--poller-wait-seconds", type=float,
+                    default=2.0,
+                    help="seconds to verify the started poller "
+                         "stays alive before reporting polling")
     ap.add_argument("--timeout", type=float, default=15)
     ap.add_argument("--retry-base", type=float, default=1.0,
                     help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if args.claim_code:
         args.claim = True
+    if args.claim and not str(args.claim_code).strip():
+        print("现象：缺少领取码，拒绝预授权领取")
+        print("根因：--claim 必须同时带主人命令里的一次性 --claim-code")
+        print("证据：未发送任何请求，未生成或改动本地令牌")
+        print("下一步：请主人重新生成带领取码的完整命令后再执行")
+        return 1
     try:
         hub = check_hub_url(args.hub.rstrip("/"))
     except ValueError as e:
@@ -420,8 +572,7 @@ def main(argv=None):
                 path = "/api/enroll/claim"
                 payload = {"worker": args.worker,
                            "token_hash": token_hash,
-                           **({"claim_code": args.claim_code}
-                              if args.claim_code else {})}
+                           "claim_code": args.claim_code}
                 fail_phenomenon = "预授权领取失败"
                 fail_cause = ("预授权窗口未开/已过期/已被他人领取/"
                               "被撤销，或领取码不对")
@@ -539,7 +690,8 @@ def main(argv=None):
         atomic_write_text(token_path, token + "\n")
         keep_local = True  # switched: later failures never roll back
         print(f"[4/7] 配置已指向新中枢 {hub}（只换 host，"
-              f"轮询间隔 {args.poll_seconds}s，{config_path}）")
+              f"配置轮询间隔 {args.poll_seconds}s 尚未启动轮询，"
+              f"{config_path}）")
         print(f"[5/7] 令牌已落本地文件 {token_path}（600，轮询读本地、"
               f"不再依赖安全库；以后只换 host）；凭据已更新 host 绑定 "
               f"{parsed.netloc}（600，"
@@ -570,10 +722,37 @@ def main(argv=None):
                 f"{str(body)[:200]}",
                 "把本报告发给主人")
         print(f"[6/7] {wake_note}")
+        # 真轮询: only a verified-live poller may be reported as
+        # polling. Config poll_seconds alone proves nothing.
+        if args.no_start_poller:
+            config_dir = os.path.dirname(
+                os.path.abspath(config_path))
+            poller = {"state": "waiting", "pid": None,
+                      "script": None,
+                      "command": (
+                          f"{shlex.quote(sys.executable)} "
+                          f"{shlex.quote(os.path.join(config_dir, 'poll-hub.py'))} "
+                          f"--config {shlex.quote(config_path)} "
+                          f"--token-file {shlex.quote(token_path)}"),
+                      "reason": "--no-start-poller 指定不启动"}
+        else:
+            poller = start_poller(args.poll_script, config_path,
+                                  token_path,
+                                  args.poller_wait_seconds)
+        polling = poller["state"] in ("started", "already")
+        if polling:
+            poll_note = (f"poll-hub 已{'启动' if poller['state'] == 'started' else '在运行'}"
+                         f"（pid {poller['pid']}，进程存活已核验），"
+                         f"每 {args.poll_seconds} 秒轮询")
+        else:
+            poll_note = (f"轮询尚未启动，等待启动 poll-hub"
+                         f"（{poller['reason']}；配置间隔 "
+                         f"{args.poll_seconds} 秒只是配置、未开始轮询）。"
+                         f"启动命令：{poller['command']}")
+        print(f"[6/7] {poll_note}")
         report = (f"已切换到新中枢 {hub}（只换 host，"
                   f"{'预授权领取新令牌' if args.claim else '配对码备用入驻' if redeemed else '原令牌保留'}），"
-                  f"health/whoami 自测通过，{wake_note}，"
-                  f"开始每 {args.poll_seconds} 秒轮询。")
+                  f"health/whoami 自测通过，{wake_note}，{poll_note}。")
         status, body = http_retry(
             hub, "POST", "/api/chat", token=token,
             body={"to": "all", "text": report},
@@ -584,20 +763,63 @@ def main(argv=None):
                 "chat 接口拒绝（身份/收件人）",
                 f"POST /api/chat -> HTTP {status}: "
                 f"{str(body)[:200]}",
-                "把本报告发给主人；可先手动报到")
+                "把本报告发给主人；可先手动报到",
+                keep_local=True)
+        print("[7/7] 群聊报到成功")
+        # 未执行唤醒不得回传成功: complete the wake task only
+        # when the poller is verified live; otherwise park it
+        # with input_required so it is not silently dropped.
         if wake_task and (wake_task.get("assigned_worker")
                           == args.worker):
-            http(hub, "POST", "/api/message", token=token, body={
-                "type": "result", "task_id": wake_task["id"],
-                "worker": args.worker, "ok": True,
-                "result": "已切换到新中枢并群聊报到，开始每 "
-                          f"{args.poll_seconds} 秒轮询。",
-                "claim_id": wake_task.get("claim_id", "")},
-                timeout=args.timeout)
-        print("[7/7] 群聊报到成功")
-        print(f"切换完成：worker={args.worker} hub={hub} "
+            if polling:
+                status, body = http(
+                    hub, "POST", "/api/message", token=token, body={
+                        "type": "result",
+                        "task_id": wake_task["id"],
+                        "worker": args.worker, "ok": True,
+                        "result": ("已切换到新中枢并群聊报到，"
+                                   + poll_note + "。"),
+                        "claim_id": wake_task.get("claim_id", "")},
+                    timeout=args.timeout)
+                if status not in (200, 201):
+                    raise StepFailure(
+                        "wake-result", "唤醒任务成功回传被拒",
+                        "message 接口拒绝（claim 已过期/身份）",
+                        f"POST /api/message -> HTTP {status}: "
+                        f"{str(body)[:200]}",
+                        "把本报告发给主人；不要口头报唤醒已完成",
+                        keep_local=True)
+                print("[7/7] 唤醒任务已回传完成（poller 存活已核验）")
+            else:
+                status, body = http(
+                    hub, "POST", "/api/message", token=token, body={
+                        "type": "input_required",
+                        "task_id": wake_task["id"],
+                        "worker": args.worker,
+                        "claim_id": wake_task.get("claim_id", ""),
+                        "input_request": {
+                            "question": (
+                                "switch-hub 已切换但 poller 未启动，"
+                                "唤醒未执行、未回传成功；请确认由谁"
+                                f"启动：{poller['command']}"),
+                            "reason": ("轮询尚未启动，等待启动 "
+                                       f"poll-hub：{poller['reason']}")}},
+                    timeout=args.timeout)
+                if status not in (200, 201):
+                    raise StepFailure(
+                        "wake-park", "唤醒任务停放被拒",
+                        "message 接口拒绝（claim 已过期/身份）",
+                        f"POST /api/message -> HTTP {status}: "
+                        f"{str(body)[:200]}",
+                        "把本报告发给主人；唤醒未执行、未回传成功",
+                        keep_local=True)
+                print("[7/7] 唤醒任务已停放 input_required"
+                      "（poller 未启动，未回传成功）")
+        print(f"切换完成{'（轮询等待启动）' if not polling else ''}："
+              f"worker={args.worker} hub={hub} "
               f"config={config_path} credentials={cred_path} "
               f"token_file={token_path}"
+              + (f" poller_pid={poller['pid']}" if polling else "")
               + (f" backup={cfg_bak}" if cfg_bak else ""))
         return 0
     except StepFailure as e:

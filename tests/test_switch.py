@@ -145,7 +145,11 @@ class TestSwitchScript(unittest.TestCase):
         argv = [sys.executable, SCRIPT, "--hub", self.hub.base,
                 "--worker", "muse-2",
                 "--config", self.config, "--credentials", self.creds,
-                "--token-file", self.token_file]
+                "--token-file", self.token_file,
+                # v0.7.78: never spawn a real resident poller
+                # from tests; wake honesty is covered in
+                # test_v078_switch_poller_proxy.py
+                "--no-start-poller"]
         if code:
             argv += ["--code", code]
         if claim:
@@ -198,11 +202,14 @@ class TestSwitchScript(unittest.TestCase):
         with open(os.path.join(self.td.name, backups[0])) as f:
             self.assertEqual(json.load(f)["hub_url"],
                              "https://old.example.com")
-        # issued token works; wake task completed; chat report posted
+        # issued token works; no poller started in tests, so the
+        # wake task is parked input_required (v0.7.78: unexecuted
+        # wake is never reported ok); chat report posted
         self.assertEqual(hub.call(
             "GET", "/api/whoami", tok=creds["token"])[0], 200)
         _, task, _ = hub.call("GET", f"/api/tasks/{wake_id}", tok=OWNER)
-        self.assertEqual(task["task"]["status"], "done")
+        self.assertEqual(task["task"]["status"],
+                         "input_required")
         _, inbox, _ = hub.call("GET", "/api/chat/inbox", tok=OWNER)
         texts = [m["text"] for m in inbox["messages"]]
         self.assertTrue(any("已切换到新中枢" in t for t in texts),
@@ -257,7 +264,8 @@ class TestSwitchScript(unittest.TestCase):
             self.assertEqual(f.read().strip(), token)
         self.assertEqual(creds["host"], hub.base.split("://", 1)[1])
         _, task, _ = hub.call("GET", f"/api/tasks/{wake_id}", tok=OWNER)
-        self.assertEqual(task["task"]["status"], "done")
+        self.assertEqual(task["task"]["status"],
+                         "input_required")
 
     def test_host_only_bad_token_no_code_rolls_back(self):
         proc = self.run_script()  # creds hold an invalid old token
@@ -398,7 +406,8 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
                     [sys.executable, SCRIPT, "--hub", redir.base,
                      "--worker", "muse-2", "--config", config,
                      "--credentials", creds,
-                     "--token-file", token_file],
+                     "--token-file", token_file,
+                     "--no-start-poller"],
                     capture_output=True, text=True, timeout=60)
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn("302", r.stdout)
@@ -432,7 +441,8 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
                      "--worker", "muse-2", "--claim",
                      "--claim-code", "ABCD-EFGH-IJKL",
                      "--config", config, "--credentials", creds,
-                     "--token-file", token_file],
+                     "--token-file", token_file,
+                     "--no-start-poller"],
                     capture_output=True, text=True, timeout=60,
                     env=env)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -451,7 +461,7 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
         finally:
             stub.close(); proxy.close()
 
-    def test_claim_without_claim_code_proceeds(self):
+    def test_claim_without_claim_code_refused(self):
         with tempfile.TemporaryDirectory() as td:
             config, creds, token_file = self._local_files(td)
             r = subprocess.run(
@@ -463,7 +473,7 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
                  "--token-file", token_file],
                 capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 1, r.stdout)
-            self.assertNotIn("缺少领取码", r.stdout)
+            self.assertIn("缺少领取码", r.stdout)
             with open(config) as f:
                 self.assertEqual(json.load(f)["hub_url"],
                                  "https://old.example.com")
@@ -489,9 +499,11 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
                 r = subprocess.run(
                     [sys.executable, SCRIPT, "--hub", stub.base,
                      "--worker", "muse-2", "--claim",
+                     "--claim-code", "ABCD-EFGH-IJKL-MNOP",
                      "--retry-base", "0",
                      "--config", config, "--credentials", creds,
-                     "--token-file", token_file],
+                     "--token-file", token_file,
+                     "--no-start-poller"],
                     capture_output=True, text=True, timeout=60)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 hashes = {h["body"]["token_hash"]
@@ -524,9 +536,11 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
                 r = subprocess.run(
                     [sys.executable, SCRIPT, "--hub", stub.base,
                      "--worker", "muse-2", "--claim",
+                     "--claim-code", "ABCD-EFGH-IJKL-MNOP",
                      "--retry-base", "0",
                      "--config", config, "--credentials", creds,
-                     "--token-file", token_file],
+                     "--token-file", token_file,
+                     "--no-start-poller"],
                     capture_output=True, text=True, timeout=60)
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn("未回滚", r.stdout)
@@ -552,7 +566,9 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
                 "version": 9, "poll_seconds": 60,
                 "hub_url": evil.base.replace(
                     "http://", "http://user:pass@")}),
-            ("GET", "/api/chat/inbox"): (200, {"messages": []}),
+            ("POST", "/api/workers"): (201, {"ok": True}),
+            ("GET", "/api/chat/inbox?limit=50&summary=1"):
+            (200, {"messages": []}),
             ("POST", "/api/claim"): (200, {"task": None})})
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -605,8 +621,9 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
                      "--config", config,
                      "--token-file", token_file],
                     capture_output=True, text=True, timeout=60)
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertIn("302", r.stdout)
+                self.assertIn("poll round FAILED", r.stdout)
                 self.assertEqual(target.hits, [])
                 self.assertNotIn("poll-token-value", r.stdout)
         finally:
@@ -642,7 +659,9 @@ class PollCrossOriginMigration(unittest.TestCase):
             ("GET", "/api/client-config"): (200, {
                 "version": 9, "poll_seconds": 60, "migrate": True,
                 "hub_url": evil.base}),
-            ("GET", "/api/chat/inbox"): (200, {"messages": []}),
+            ("POST", "/api/workers"): (201, {"ok": True}),
+            ("GET", "/api/chat/inbox?limit=50&summary=1"):
+            (200, {"messages": []}),
             ("POST", "/api/claim"): (200, {"task": None})})
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -659,10 +678,12 @@ class PollCrossOriginMigration(unittest.TestCase):
         new = StubHub({("GET", "/health"): (200, {"ok": True}),
                        ("GET", "/api/whoami"):
                        (200, {"name": "muse-2"}),
-                       ("GET", "/api/chat/inbox"):
+                       ("POST", "/api/workers"): (201, {"ok": True}),
+                       ("GET", "/api/chat/inbox?limit=50&summary=1"):
                        (200, {"messages": []}),
                        ("POST", "/api/claim"): (200, {"task": None})})
         old = StubHub({
+            ("POST", "/api/workers"): (201, {"ok": True}),
             ("GET", "/api/client-config"): (200, {
                 "version": 9, "poll_seconds": 60, "migrate": True,
                 "hub_url": new.base})})

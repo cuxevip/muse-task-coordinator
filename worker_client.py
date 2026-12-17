@@ -56,7 +56,7 @@ retries/fails explicitly instead of looping forever on the same
 rejected output after lease expiry. Heartbeat/result echo the claim_id
 from the envelope, so a stale attempt cannot move a re-claimed task.
 """
-import argparse, collections, json, os, signal, subprocess, sys, threading, time, urllib.parse, urllib.request, urllib.error, uuid
+import argparse, collections, json, os, signal, ssl, subprocess, sys, threading, time, urllib.parse, urllib.request, urllib.error, uuid
 
 _SECRET_ENV = ("COORDINATOR_TOKEN", "COORDINATOR_OWNER_TOKEN",
                "COORDINATOR_WORKER_TOKENS", "BARK_KEY",
@@ -546,7 +546,29 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise HubError(f"hub redirected to {newurl!r}; refusing to follow "
                        "with the bearer token")
-_OPENER = urllib.request.build_opener(_NoRedirect)
+def _proxy_handler():
+    """Proxy env is opt-in only (MUSE_HUB_USE_ENV_PROXY=1) and
+    https-only: a stray http_proxy must not see the token, and
+    http loopback traffic is never proxied. The https proxy is a
+    CONNECT tunnel; TLS to the hub is still verified end to end."""
+    if os.environ.get("MUSE_HUB_USE_ENV_PROXY") != "1":
+        return urllib.request.ProxyHandler({})
+    https_proxy = urllib.request.getproxies().get("https")
+    if not https_proxy:
+        return urllib.request.ProxyHandler({})
+    return urllib.request.ProxyHandler({"https": https_proxy})
+
+
+def _build_opener():
+    # Explicit default TLS context: certificate verification is
+    # never disabled, with or without the proxy opt-in.
+    return urllib.request.build_opener(
+        _proxy_handler(), _NoRedirect(),
+        urllib.request.HTTPSHandler(
+            context=ssl.create_default_context()))
+
+
+_OPENER = _build_opener()
 
 def call_with_headers(hub, token, path, obj, allow_http=False,
                       timeout=30):

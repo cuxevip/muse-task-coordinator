@@ -43,9 +43,12 @@ class HeartbeatTaskMatchTests(unittest.TestCase):
 
 class SpoolCrossProcessLeaseTests(unittest.TestCase):
     def test_two_processes_cannot_drain_same_inflight_message(self):
+        # v0.7.78: lease lengthened 0.5s -> 3s. The second process
+        # must start and drain well inside the lease window; at
+        # 0.5s a loaded host could expire it first and flake.
         spec = """import importlib.util,sys,time
 s=importlib.util.spec_from_file_location('poll',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
-r=m.drain_spool(sys.argv[2],lease_seconds=0.5);print(len(r),flush=True);time.sleep(1.2)
+r=m.drain_spool(sys.argv[2],lease_seconds=3.0);print(len(r),flush=True);time.sleep(3.8)
 """
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "claimed.jsonl")
@@ -62,7 +65,7 @@ r=m.drain_spool(sys.argv[2],lease_seconds=0.5);print(len(r),flush=True);time.sle
                      str(ROOT / "scripts/poll-hub.py"), path], text=True)
                 self.assertEqual(second.strip(), "0")
             finally:
-                first.wait(timeout=4)
+                first.wait(timeout=10)
                 if first.stdout:
                     first.stdout.close()
             third = subprocess.check_output(

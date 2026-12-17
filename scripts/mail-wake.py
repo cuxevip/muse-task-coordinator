@@ -29,7 +29,7 @@ import os
 import sys
 import urllib.request
 
-UA = ("muse-task-coordinator/0.7.77 "
+UA = ("muse-task-coordinator/0.7.78 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 RULE = ("省 token 靠脚本轮询/预筛/不读全文；判断与回复不能"
         "压短到出错，正确优先于省；回复不能一两字敷衍。")

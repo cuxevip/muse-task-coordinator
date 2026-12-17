@@ -23,7 +23,7 @@ fetch by default. Decryption happens on the recipient's machine.
                                   # offline encrypted-package file
 
 Reads ~/.muse-hub/config.json + ~/.muse-hub/token like
-poll-hub.py (hub URL validated, no redirects, no proxy env, token
+poll-hub.py (hub URL validated, no redirects, proxy env ignored unless MUSE_HUB_USE_ENV_PROXY=1 (https only, cert verification on), token
 never printed). Owner use: --worker owner with the owner token in
 the token file / --token-file.
 """
@@ -35,13 +35,14 @@ import hmac
 import json
 import os
 import secrets
+import ssl
 import struct
 import sys
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-UA = ("muse-task-coordinator/0.7.77 "
+UA = ("muse-task-coordinator/0.7.78 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 ALG = "x25519-hkdf-sha256-chacha20poly1305"
 MAX_PLAINTEXT = 64 * 1024
@@ -261,8 +262,29 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
                                      "redirect refused", None, None)
 
 
-_OPENER = urllib.request.build_opener(
-    _NoRedirect(), urllib.request.ProxyHandler() if __import__('os').environ.get('MUSE_HUB_USE_ENV_PROXY')=='1' else urllib.request.ProxyHandler({}))
+def _proxy_handler():
+    """Proxy env is opt-in only (MUSE_HUB_USE_ENV_PROXY=1) and
+    https-only: a stray http_proxy must not see the token, and
+    http loopback traffic is never proxied. The https proxy is a
+    CONNECT tunnel; TLS to the hub is still verified end to end."""
+    if os.environ.get("MUSE_HUB_USE_ENV_PROXY") != "1":
+        return urllib.request.ProxyHandler({})
+    https_proxy = urllib.request.getproxies().get("https")
+    if not https_proxy:
+        return urllib.request.ProxyHandler({})
+    return urllib.request.ProxyHandler({"https": https_proxy})
+
+
+def _build_opener():
+    # Explicit default TLS context: certificate verification is
+    # never disabled, with or without the proxy opt-in.
+    return urllib.request.build_opener(
+        _proxy_handler(), _NoRedirect(),
+        urllib.request.HTTPSHandler(
+            context=ssl.create_default_context()))
+
+
+_OPENER = _build_opener()
 
 
 def load_local(args):

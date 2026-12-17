@@ -750,8 +750,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             # safe either side of a crash (replay re-checks events).
             # Also re-emit when audited flag survived but event store
             # commit did not (request_id absent from events).
-            audit_pending = [r for r in extras.auth_list().get('requests', [])
-                             if r.get('request_id')] or extras.auth_audit_pending()
+            audit_pending = extras.auth_audit_pending()
             if audit_pending:
                 seen = {(e.get("detail") or {}).get("request_id")
                         for e in queue.events(
@@ -2204,7 +2203,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._send(422, json.dumps({"error": rejection}))
             expires_at, claim_code = enroll.preauthorize(
                 worker, ttl, caps, mc,
-                no_code=not body.get("require_code"))
+                no_code=body.get("require_code") is False)
             queue.record_event(
                 "enroll_preauthorized", worker=worker,
                 detail={"ttl_minutes": ttl,
@@ -2315,7 +2314,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if mode == "claim":
                 expires_at, claim_code = enroll.preauthorize(
                     worker, ttl, caps, mc,
-                    no_code=not body.get("require_code"))
+                    no_code=False)
                 queue.record_event(
                     "enroll_preauthorized", worker=worker,
                     detail={"ttl_minutes": ttl,
@@ -2857,17 +2856,19 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 except ValueError as e:
                     return self._send(400, dumps_js_json(
                         {"error": str(e)}))
-                queue.record_event(
-                    "auth_requested", task_id=str(
-                        body.get("task_id") or ""),
-                    worker=worker,
-                    detail={"site": rec["site"],
-                            "already_approved": already,
-                            **({"request_id": rec["request_id"]}
-                               if rec.get("request_id") else {})})
-                persist()
-                if rec.get("request_id"):
-                    extras.auth_mark_audited([rec["request_id"]])
+                _seen = {(e.get("detail") or {}).get("request_id")
+                         for e in queue.events(
+                             type="auth_requested", limit=1000)}
+                if already or rec.get("request_id") not in _seen:
+                    queue.record_event(
+                        "auth_requested", task_id=str(
+                            body.get("task_id") or ""),
+                        worker=worker,
+                        detail={"site": rec["site"],
+                                "already_approved": already,
+                                **({"request_id": rec["request_id"]}
+                                   if rec.get("request_id") else {})})
+                    persist()
                 return self._send(200, dumps_js_json(
                     {"ok": True, "request": rec,
                      "already_approved": already},

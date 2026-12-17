@@ -1,5 +1,11 @@
 # 更新日志
 
+## v0.7.78
+
+- GPT 第五轮 4P1+2P2 全修（老三 busy 校验、老四 spool 唯一租约 token、老五真轮询+代理、老六默认带码/缺码拒绝/poll 失败报错，老二审计幂等老大补）：预授权默认带一次性领取码、无码须主人显式 require_code:false、switch 包恒带码，switch-hub 缺码在任何请求前拒绝；auth_requested 同 request_id 恰一条、replay 只处理未审计 outbox 不复活；长任务保护须 fresh 心跳+(busy 或 executing)+executing_task 匹配，残留 ID 不钉死任务；spool 每次认领唯一 lease_token，同 owner 双进程只执行一次；poll-hub 失败轮次报错退出非零、收件箱不完整不推进游标、过期执行状态不报 busy。
+
+- switch-hub 真轮询：写配置不再冒充轮询。切换后安装（复制到配置目录）并启动 poll-hub、核验进程存活，才报「每 N 秒轮询」并回传唤醒成功；未启动（找不到/启动即退出/--no-start-poller）明说等待启动+启动命令，唤醒停放 input_required、绝不回 ok。入驻命令（Python/Worker/quick-add）一并下载 poll-hub.py 并传 --poll-script。
+- 代理 opt-in：switch-hub/poll-hub/secret-hub/worker_client 统一 `MUSE_HUB_USE_ENV_PROXY=1` 才用环境代理，且仅 https 代理（CONNECT 隧道，http 回环不走代理），证书校验保持开启（显式默认 TLS 上下文）；worker_client 不再被 build_opener 默认带上环境代理。
 ## v0.7.77
 
 - GPT 第四轮审核 3P1+2P2 修复（GPT 补丁 + 老二 claim/审计 + 老四 spool 租约 + 老五 ACK 清理合并）：Python claim 前 replay 授权恢复（锁序在 claim_guard 外），auth_requested 审计按 request_id 可重放补齐，pending 双端统一含 approving。

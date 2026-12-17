@@ -28,7 +28,8 @@ switch: the owner pushes the new address from the board and
 pollers follow.
 
 Security: every request uses an opener that never follows
-redirects and never uses proxy env, and the hub URL (local or
+redirects and ignores proxy env unless MUSE_HUB_USE_ENV_PROXY=1
+(https proxy only, certificate verification stays on), and the hub URL (local or
 pushed) is validated before the token is sent anywhere, so a
 compromised old hub cannot repoint pollers at a fake hub or
 harvest their tokens via a 302. A pushed address on a DIFFERENT
@@ -50,6 +51,7 @@ import json
 import os
 import re
 import secrets
+import ssl
 import sys
 import threading
 import time
@@ -60,8 +62,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-LOCAL_VERSION = "0.7.77"
-UA = ("muse-task-coordinator/0.7.77 "
+LOCAL_VERSION = "0.7.78"
+UA = ("muse-task-coordinator/0.7.78 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
@@ -144,9 +146,29 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise _RedirectRefused(code)
 
 
-# No proxy env either: a stray http_proxy must not see the token.
-_OPENER = urllib.request.build_opener(
-    urllib.request.ProxyHandler() if __import__('os').environ.get('MUSE_HUB_USE_ENV_PROXY')=='1' else urllib.request.ProxyHandler({}), _NoRedirect())
+def _proxy_handler():
+    """Proxy env is opt-in only (MUSE_HUB_USE_ENV_PROXY=1) and
+    https-only: a stray http_proxy must not see the token, and
+    http loopback traffic is never proxied. The https proxy is a
+    CONNECT tunnel; TLS to the hub is still verified end to end."""
+    if os.environ.get("MUSE_HUB_USE_ENV_PROXY") != "1":
+        return urllib.request.ProxyHandler({})
+    https_proxy = urllib.request.getproxies().get("https")
+    if not https_proxy:
+        return urllib.request.ProxyHandler({})
+    return urllib.request.ProxyHandler({"https": https_proxy})
+
+
+def _build_opener():
+    # Explicit default TLS context: certificate verification is
+    # never disabled, with or without the proxy opt-in.
+    return urllib.request.build_opener(
+        _proxy_handler(), _NoRedirect(),
+        urllib.request.HTTPSHandler(
+            context=ssl.create_default_context()))
+
+
+_OPENER = _build_opener()
 
 
 def _redact(text, cap=300):
@@ -751,6 +773,11 @@ _SPOOL_EXECUTORS_LOCK = threading.RLock()
 # claiming is check-and-rewrite under _spool_lock, so exactly one
 # process wins. An expired lease is the crash-recovery path: a new
 # owner may take over, an unexpired lease is never stolen.
+# v0.7.78: lease_owner is only an identity label -- two processes
+# started with the same --lease-owner must not both execute. Every
+# claim mints a unique lease_token and bumps lease_generation;
+# renewal, release and ACK authorize by that token alone, and an
+# unexpired lease blocks every drain, same owner included.
 DEFAULT_SPOOL_LEASE_SECONDS = 600.0
 _SPOOL_LEASE_OWNER = None
 _SPOOL_LEASE_OWNER_PID = None
@@ -773,6 +800,33 @@ def _lease_until_value(record):
         return float(record.get("lease_until") or 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _lease_generation_value(record):
+    try:
+        return max(0, int(record.get("lease_generation") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _lease_credential_matches(record, current):
+    """True when record may act on current's lease (v0.7.78).
+
+    The unique per-claim lease_token is the only credential;
+    lease_owner is an identity label and authorizes nothing.
+    Legacy in-flight records minted before tokens existed (no
+    lease_token stored) keep owner matching so an upgrade does
+    not strand them; once a token exists, a missing or different
+    token never matches, whatever the owner label says.
+    """
+    current_token = str(current.get("lease_token") or "")
+    if current_token:
+        record_token = str(record.get("lease_token") or "")
+        return bool(record_token) and secrets.compare_digest(
+            record_token, current_token)
+    record_owner = str(record.get("lease_owner") or "")
+    return bool(record_owner) and record_owner == str(
+        current.get("lease_owner") or "")
 
 
 def _check_lease_seconds(lease_seconds):
@@ -860,13 +914,18 @@ def ack_spool(path, record):
     A crash after the handler's side effect but before this call can redeliver;
     handlers must use record['message_id'] as their idempotency key.
 
-    Lease check (v0.7.77), under the spool lock: when the record
-    carries a lease_owner and the in-flight file is now held by a
-    different owner with an unexpired lease, this ACK is stale (the
-    lease expired mid-handler and another process took over) and is
-    rejected with RuntimeError -- no ACK marker is written and the
-    in-flight file is left for the current owner. Records without a
-    lease_owner keep the legacy behavior. Repeat ACKs are idempotent.
+    Lease check (v0.7.78), under the spool lock: the ACK must
+    present the unique lease_token minted for the current claim;
+    lease_owner is only an identity label. A missing/different
+    token means this delivery is stale (its lease expired or was
+    released and another claim -- possibly under the same owner
+    label -- took over) and the ACK is rejected with RuntimeError:
+    no ACK marker is written and the in-flight file is left for
+    the current claim. Legacy in-flight records without a token
+    keep owner matching; a record with no lease fields at all
+    against a token-less in-flight file keeps the pre-lease
+    behavior. Repeat ACKs are idempotent and never retire an
+    in-flight file belonging to a newer generation.
     """
     if not isinstance(record, dict):
         raise TypeError("spool record must be an object")
@@ -875,31 +934,43 @@ def ack_spool(path, record):
     ack_path = _acked_path(path, message_id)
     inflight = _inflight_path(path, message_id)
     with _spool_lock(path):
-        if not os.path.exists(ack_path):
-            record_owner = str(record.get("lease_owner") or "")
-            if record_owner and os.path.exists(inflight):
-                current = _read_inflight_record(inflight)
-                if current is not None:
-                    current_owner = str(current.get("lease_owner") or "")
-                    if (current_owner and current_owner != record_owner
-                            and _lease_until_value(current) > time.time()):
-                        raise RuntimeError(
-                            f"stale spool lease for {message_id}: "
-                            f"held by {current_owner}, "
-                            f"ACK attempted by {record_owner}")
-            # Publish the ACK atomically. Creating the final marker
-            # directly could leave an empty file after a crash and
-            # falsely suppress redelivery.
-            _atomic_json(ack_path, {"message_id": message_id,
-                                    "acked_at": time.time()})
-        else:
-            _atomic_json(ack_path, {"message_id": message_id,
-                                    "acked_at": time.time()})
-        try:
-            os.unlink(inflight)
-            _fsync_dir(os.path.dirname(inflight))
-        except FileNotFoundError:
-            pass
+        current = _read_inflight_record(inflight) \
+            if os.path.exists(inflight) else None
+        retire_inflight = True
+        if current is not None and str(current.get("lease_token") or ""):
+            if not _lease_credential_matches(record, current):
+                if not os.path.exists(ack_path):
+                    raise RuntimeError(
+                        f"stale spool lease for {message_id}: "
+                        f"generation "
+                        f"{_lease_generation_value(current)} held by "
+                        f"{current.get('lease_owner') or '?'}, ACK "
+                        f"without its lease_token")
+                retire_inflight = False  # newer claim's file: keep it
+        elif current is not None and (
+                str(record.get("lease_token") or "")
+                or str(record.get("lease_owner") or "")):
+            # Token-less (legacy) in-flight: a credentialed ACK
+            # must still match its owner label.
+            if not _lease_credential_matches(record, current):
+                if not os.path.exists(ack_path):
+                    raise RuntimeError(
+                        f"stale spool lease for {message_id}: held by "
+                        f"{current.get('lease_owner') or '?'}, ACK "
+                        f"attempted by "
+                        f"{record.get('lease_owner') or '?'}")
+                retire_inflight = False
+        # Publish the ACK atomically. Creating the final marker
+        # directly could leave an empty file after a crash and
+        # falsely suppress redelivery.
+        _atomic_json(ack_path, {"message_id": message_id,
+                                "acked_at": time.time()})
+        if retire_inflight:
+            try:
+                os.unlink(inflight)
+                _fsync_dir(os.path.dirname(inflight))
+            except FileNotFoundError:
+                pass
         with _SPOOL_ACTIVE_LOCK:
             _SPOOL_ACTIVE.discard((path, message_id))
     return message_id
@@ -1027,19 +1098,21 @@ def compact_acked(path, retention_seconds=None, now=None,
 def _release_spool_delivery(path, record):
     """Release a failed delivery for immediate retry.
 
-    Clears the durable lease (lease_until=0, owner match only) under
-    the spool lock so another owner/process need not wait for lease
-    expiry, and drops the process-local active mark.
+    Clears the durable lease (lease_until=0) under the spool lock
+    only when the record presents the current claim's unique
+    lease_token (v0.7.78; owner label alone never releases, so a
+    same-owner twin cannot free a lease it does not hold), so
+    another process need not wait for lease expiry. Drops the
+    process-local active mark either way.
     """
     path = os.path.abspath(path)
     message_id = str(record.get("message_id") or _spool_message_id(record))
-    record_owner = str(record.get("lease_owner") or "")
     inflight = _inflight_path(path, message_id)
     with _spool_lock(path):
-        if record_owner and os.path.exists(inflight):
+        if os.path.exists(inflight):
             current = _read_inflight_record(inflight)
             if (current is not None
-                    and str(current.get("lease_owner") or "") == record_owner):
+                    and _lease_credential_matches(record, current)):
                 current["lease_until"] = 0
                 _atomic_json(inflight, current)
                 record["lease_until"] = 0
@@ -1048,12 +1121,17 @@ def _release_spool_delivery(path, record):
 
 
 def _renew_spool_lease(path, record, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS):
-    """Extend our own lease; False when the lease was lost/taken over."""
+    """Extend our own lease; False when the lease was lost/taken over.
+
+    Authorized by the unique lease_token only (v0.7.78): a twin
+    process sharing the --lease-owner label cannot renew (and
+    thereby pin) a claim it did not make.
+    """
     lease_seconds = _check_lease_seconds(lease_seconds)
     path = os.path.abspath(path)
     message_id = str(record.get("message_id") or _spool_message_id(record))
-    record_owner = str(record.get("lease_owner") or "")
-    if not record_owner:
+    if not (str(record.get("lease_token") or "")
+            or str(record.get("lease_owner") or "")):
         return False
     inflight = _inflight_path(path, message_id)
     with _spool_lock(path):
@@ -1062,7 +1140,7 @@ def _renew_spool_lease(path, record, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS):
         current = _read_inflight_record(inflight)
         if current is None:
             return False
-        if str(current.get("lease_owner") or "") != record_owner:
+        if not _lease_credential_matches(record, current):
             return False
         current["lease_until"] = time.time() + lease_seconds
         _atomic_json(inflight, current)
@@ -1080,14 +1158,19 @@ def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
     scanned and unacked records are replayed. Call ack_spool only after the
     handler succeeds. Delivery is at-least-once; handlers deduplicate by ID.
 
-    Cross-process lease (v0.7.77): each claimed record is atomically
-    rewritten in its in-flight file with lease_owner/lease_until
-    under the spool lock (check-and-write, one winner across
-    processes). Records held by another owner with an unexpired
-    lease are skipped; an expired (or released) lease may be taken
-    over, which is the crash-recovery path. Returned records carry
-    the lease fields. Duplicate message_id rows collapse into one
-    in-flight record and one delivery; ACKed IDs never redeliver.
+    Cross-process lease (v0.7.77, tokenized v0.7.78): each claimed
+    record is atomically rewritten in its in-flight file under the
+    spool lock (check-and-write, one winner across processes) with
+    lease_owner (identity label), a fresh unique lease_token, an
+    incremented lease_generation and lease_until. A record under an
+    unexpired lease is skipped by every drain -- including one
+    using the same --lease-owner label, so twin processes sharing
+    an owner execute it once; an expired (or released) lease may
+    be taken over, which is the crash-recovery path. Returned
+    records carry the lease fields; renewal/release/ACK must
+    present the lease_token. Duplicate message_id rows collapse
+    into one in-flight record and one delivery; ACKed IDs never
+    redeliver.
     """
     lease_seconds = _check_lease_seconds(lease_seconds)
     owner = str(owner) if owner else _default_lease_owner()
@@ -1119,6 +1202,8 @@ def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
                         # own; the claim below assigns one.
                         rec.pop("lease_owner", None)
                         rec.pop("lease_until", None)
+                        rec.pop("lease_token", None)
+                        rec.pop("lease_generation", None)
                         _atomic_json(inflight, rec)
             tmp = path + f".drain-{os.getpid()}-{time.time_ns()}"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1154,21 +1239,23 @@ def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
                 except OSError:
                     pass
                 continue
-            current_owner = str(rec.get("lease_owner") or "")
             lease_until = _lease_until_value(rec)
-            if (current_owner and current_owner != owner
-                    and lease_until > now):
-                continue  # another process holds an unexpired lease
+            if lease_until > now and (
+                    str(rec.get("lease_token") or "")
+                    or str(rec.get("lease_owner") or "")):
+                # Unexpired lease blocks every drain, same
+                # --lease-owner included (v0.7.78): the owner
+                # label does not identify a claim, the token
+                # does, and only its holder may act on it.
+                continue
             key = (path, message_id)
-            with _SPOOL_ACTIVE_LOCK:
-                already_active = key in _SPOOL_ACTIVE
-            if (already_active and current_owner == owner
-                    and lease_until > now):
-                continue  # already delivered in this process
             # Atomic claim: still under _spool_lock, so no other
             # process can interleave between the check above and
-            # this rewrite.
+            # this rewrite. Mint the unique credential for this
+            # claim; generation counts claims of this record.
             rec["lease_owner"] = owner
+            rec["lease_token"] = uuid.uuid4().hex
+            rec["lease_generation"] = _lease_generation_value(rec) + 1
             rec["lease_until"] = now + lease_seconds
             _atomic_json(full, rec)
             with _SPOOL_ACTIVE_LOCK:
@@ -1316,13 +1403,17 @@ def executor_state(base_dir):
     exe = read_json(os.path.join(base_dir, "executing.json"))
     task = str(exe.get("task_id") or exe.get("task")
                or exe.get("title") or "")[:128]
+    try:
+        since = float(exe.get("started_at") or exe.get("since") or 0)
+    except (TypeError, ValueError):
+        since = 0
+    if task and since and not (0 <= time.time() - since <= 600):
+        task = ""; since = 0
     return {"busy": bool(task or pending),
             "executing": bool(task),
             "executing_task": task,
-            "executing_since": float(
-                exe.get("started_at") or exe.get("since") or 0),
-            "executing_tasks": exe.get("tasks") or (
-                [task] if task else []),
+            "executing_since": since,
+            "executing_tasks": (exe.get("tasks") or [task]) if task else [],
             "spool_pending": pending}
 
 
@@ -1487,7 +1578,10 @@ def poll_once(config, config_path, token, allow_migration=False,
     # Heartbeat FIRST (v0.7.74): config fetch / version check /
     # inbox / claim must never starve presence -- muse-2 lost
     # ~82 min of heartbeat behind a long serial round.
-    heartbeat(hub, token, worker, base_dir, left)
+    errors = []
+    _hs = heartbeat(hub, token, worker, base_dir, left)
+    if _hs not in (200, 201, 204):
+        errors.append(f'heartbeat HTTP {_hs}')
     config, note = self_update(config, config_path, token,
                                allow_migration)
     print(note, flush=True)
@@ -1559,6 +1653,7 @@ def poll_once(config, config_path, token, allow_migration=False,
                                  timeout=left(10))
             if status != 200 or not isinstance(inbox, dict):
                 print(f"inbox HTTP {status}", flush=True)
+                errors.append(f"inbox HTTP {status}")
                 break
             msgs = inbox.get("messages") or []
             if cursor and msgs:
@@ -1574,10 +1669,15 @@ def poll_once(config, config_path, token, allow_migration=False,
                                           timeout=left(10))
                         if fs != 200 or not isinstance(finbox, dict):
                             print(f"inbox full HTTP {fs}", flush=True)
+                            errors.append(f"inbox full HTTP {fs}")
                             break
                         want = {m.get("id") for m in relevant}
                         full = [m for m in finbox.get("messages") or []
                                 if m.get("id") in want]
+                    if len(full) < len(relevant):
+                        print("inbox full incomplete; cursor kept", flush=True)
+                        errors.append("inbox full incomplete")
+                        break
                     for m in full:
                         _append_spool(
                             os.path.join(base_dir, "inbox.jsonl"), m)
@@ -1610,10 +1710,15 @@ def poll_once(config, config_path, token, allow_migration=False,
                     {"claimed_at": int(time.time()), "task": task})
                 state["last_claim_id"] = task.get("id", "")
                 write_json600(state_path, state)
+            if status not in (200, 204):
+                errors.append(f"claim HTTP {status}")
             print(f"claim HTTP {status} "
                   f"task={(task or {}).get('id', '')[:8] or 'none'}"
                   + (" spooled for executor" if task else ""),
                   flush=True)
+    config["_poll_ok"] = not errors
+    if errors:
+        print("poll round FAILED: " + "; ".join(errors), flush=True)
     config["_activity"] = bool(locals().get("new_count") or locals().get("task") or config.get("_update_notice"))
     print(f"round {time.monotonic() - started:.1f}s "
           f"(cap {round_timeout}s)", flush=True)
@@ -1656,8 +1761,8 @@ def main(argv=None):
                          "其它进程回收认领）")
     ap.add_argument("--lease-owner", default="",
                     help="spool 租约 owner 标识（默认本进程唯一；"
-                         "外部执行器跨多次 CLI 调用复用同一 owner "
-                         "时显式指定）")
+                         "仅作身份标签不作凭证，同 owner 双进程"
+                         "靠每次认领的唯一 lease_token 只执行一次）")
     ap.add_argument("--max-workers", type=int, default=10,
                     help="--handler 执行池并发上限（默认 10）")
     ap.add_argument("--wait-timeout", type=float, default=None,
@@ -1670,7 +1775,11 @@ def main(argv=None):
                     help="--ack-spool 要 ACK 的 message_id")
     ap.add_argument("--ack-lease-owner", default="",
                     help="--ack-spool 时 drain 返回的 lease_owner"
-                         "（租约已被他人接管时 ACK 会被拒绝）")
+                         "（仅标识；ACK 凭证是 --ack-lease-token）")
+    ap.add_argument("--ack-lease-token", default="",
+                    help="--ack-spool 时 drain 返回的唯一 "
+                         "lease_token（缺失/不匹配即 stale ACK "
+                         "被拒绝，owner 相同也不能替代）")
     ap.add_argument("--compact-acked", default="",
                     help="压缩指定 spool 的 ACK 账本后退出（默认保留 "
                          "30 天，见 --ack-retention-days）")
@@ -1702,6 +1811,8 @@ def main(argv=None):
         record = {"message_id": args.ack_message_id}
         if args.ack_lease_owner:
             record["lease_owner"] = args.ack_lease_owner
+        if args.ack_lease_token:
+            record["lease_token"] = args.ack_lease_token
         try:
             acked = ack_spool(os.path.expanduser(args.ack_spool), record)
         except RuntimeError as e:
@@ -1819,7 +1930,7 @@ def main(argv=None):
             if args.spool_dir else None,
             round_timeout=args.round_timeout)
         if args.once:
-            return 0
+            return 0 if config.pop("_poll_ok", False) else 1
         base = _clean_poll_seconds(config.get("poll_seconds"))
         if config.pop("_activity", False):
             idle_streak = 0

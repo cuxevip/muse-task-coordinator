@@ -119,8 +119,17 @@ class SpoolLeaseTests(unittest.TestCase):
         self.assertEqual(POLL.drain_spool(self.path, owner="owner-b"), [])
 
     def test_ack_without_lease_fields_keeps_legacy_behavior(self):
+        # Legacy = in-flight minted before lease tokens existed
+        # (v0.7.78): no token stored, field-less ACK still works.
+        # Against a tokened lease it is rejected -- see
+        # test_v0778_spool_lease_token.
         self.append({"message_id": "m-legacy"})
         POLL.drain_spool(self.path, lease_seconds=600, owner="owner-a")
+        stored = self.inflight_record("m-legacy")
+        stored.pop("lease_token", None)
+        stored.pop("lease_generation", None)
+        POLL._atomic_json(POLL._inflight_path(self.path, "m-legacy"),
+                          stored)
         self.assertEqual(
             POLL.ack_spool(self.path, {"message_id": "m-legacy"}),
             "m-legacy")
@@ -238,22 +247,30 @@ class SpoolLeaseTests(unittest.TestCase):
         second = self.run_cli("--drain-spool", self.path)
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(json.loads(second.stdout), [])
-        # External executor ACKs with the drained lease owner.
+        # External executor ACKs with the drained lease token
+        # (v0.7.78: owner is only a label, never the credential).
         owner = records[0]["lease_owner"]
+        token = records[0]["lease_token"]
         wrong = self.run_cli("--ack-spool", self.path,
                              "--ack-message-id", "cli-1",
                              "--ack-lease-owner", "not-the-owner")
         self.assertEqual(wrong.returncode, 1)
+        owner_only = self.run_cli("--ack-spool", self.path,
+                                  "--ack-message-id", "cli-1",
+                                  "--ack-lease-owner", owner)
+        self.assertEqual(owner_only.returncode, 1)
         self.assertFalse(os.path.exists(
             POLL._acked_path(self.path, "cli-1")))
         acked = self.run_cli("--ack-spool", self.path,
                              "--ack-message-id", "cli-1",
-                             "--ack-lease-owner", owner)
+                             "--ack-lease-owner", owner,
+                             "--ack-lease-token", token)
         self.assertEqual(acked.returncode, 0, acked.stderr)
         self.assertEqual(json.loads(acked.stdout), {"acked": "cli-1"})
         again = self.run_cli("--ack-spool", self.path,
                              "--ack-message-id", "cli-1",
-                             "--ack-lease-owner", owner)
+                             "--ack-lease-owner", owner,
+                             "--ack-lease-token", token)
         self.assertEqual(again.returncode, 0, again.stderr)
 
     def test_cli_handler_mode_processes_and_acks(self):
