@@ -8,11 +8,11 @@
 
 [![▶️ YouTube installation tutorial](https://img.shields.io/badge/YouTube-Installation%20tutorial-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/FwLCi-eZQJI) [![▶️ YouTube Doubao & Xiaodou AI](https://img.shields.io/badge/YouTube-Doubao%20%26%20Xiaodou%20AI-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/ls21n7F3S4k)
 
-[![YouTube 安装教程](https://img.shields.io/badge/YouTube-%E5%AE%89%E8%A3%85%E6%95%99%E7%A8%8B%20youtu.be%2FPnb--s548Nwo-FFD700?style=for-the-badge&logo=youtube&logoColor=black)](https://youtu.be/Pnb-s548Nwo)
+[![YouTube INSTALL TUTORIAL](https://img.shields.io/badge/YouTube-%E5%AE%89%E8%A3%85%E6%95%99%E7%A8%8B%20youtu.be%2FPnb--s548Nwo-FFD700?style=for-the-badge&logo=youtube&logoColor=black)](https://youtu.be/Pnb-s548Nwo)
 
 # # # # # # # # # # # # # #
 
-# Muse 不听话、不肯执行安装的，YouTube 评论区留言，我来教
+# If your Muse won't listen or refuses to install, leave a comment on YouTube — I'll teach it
 
 ## https://youtu.be/Pnb-s548Nwo
 
