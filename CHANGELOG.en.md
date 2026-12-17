@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.7.77
+
+- Fourth-round GPT audit 3P1+2P2 fixes (GPT patch merged with muse-2 claim/audit, muse-4 spool lease, muse-5 ACK compaction): Python claim replays auth approvals before claiming (outside claim_guard lock order), auth_requested audit is replayable by request_id, pending includes approving on both hubs.
+- Cross-process spool lease: durable lease_owner/lease_until in in-flight records, atomic claim, lease-checked ACK, expiry recovery, no duplicate consumption across processes; run_spool_executor wired in.
+- ACK ledger compaction: markers carry acked_at, --compact-acked keeps 30 days by default, never deletes in-flight/in-source/corrupt/future markers; stress script included.
+- Long-task liveness: only fresh heartbeat with matching executing_task protects a task; online-but-executor-dead tasks are reclaimable.
+
 ## v0.7.76
 
 - GPT round-3 audit 4P1+3P2 all fixed (GPT patch baseline merged with muse-2 auth-transaction tests and muse-5 allow-sites/claim): approved_at set on auth resume, replayable approving auth transaction with startup recovery scan, busy/executing long tasks no longer falsely parked, spool in-flight+ACK survives crashes without losing messages, persistent 10-slot executor not blocked by the slowest task, approved sites incrementally synced to the local list, audit events identical on both hubs.

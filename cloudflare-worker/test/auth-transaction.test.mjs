@@ -1,4 +1,4 @@
-// v0.7.76 auth transaction (GPT round-3 P1-01/P1-02/P2-03).
+// v0.7.77 auth transaction (GPT round-3 P1-01/P1-02/P2-03).
 // Same scenario group as tests/test_auth_transaction.py:
 // member task parked input_required -> central approve ->
 // re-claim authorized=true; crash left in approving -> first
@@ -121,8 +121,10 @@ test("parked -> approve -> re-claim authorized, events", async () => {
   assert.equal(env.task.authorization.authorized, true);
   const evs = await events(h);
   const byType = t => evs.filter(e => e.type === t);
-  assert.deepEqual(byType("auth_requested")[0].detail,
-    { site: "example.com", already_approved: false });
+  assert.equal(byType("auth_requested")[0].detail.site, "example.com");
+  assert.equal(byType("auth_requested")[0].detail.already_approved, false);
+  assert.ok(byType("auth_requested")[0].detail.request_id
+    .startsWith("auth-req:example.com:"));
   assert.equal(byType("auth_requested")[0].task_id, tid);
   assert.equal(byType("task_resumed")[0].task_id, tid);
   assert.equal(byType("task_resumed")[0].detail.site, "example.com");

@@ -1,5 +1,12 @@
 # 更新日志
 
+## v0.7.77
+
+- GPT 第四轮审核 3P1+2P2 修复（GPT 补丁 + 老二 claim/审计 + 老四 spool 租约 + 老五 ACK 清理合并）：Python claim 前 replay 授权恢复（锁序在 claim_guard 外），auth_requested 审计按 request_id 可重放补齐，pending 双端统一含 approving。
+- spool 跨进程消费租约：in-flight 持久化 lease_owner/lease_until、原子认领、ACK 校验租约、过期恢复、双进程竞争不重复消费；`run_spool_executor` 持续执行池接入。
+- ACK 账本清理：标记带 acked_at，`--compact-acked` 默认保留 30 天，in-flight/source 中/损坏/未来标记不删，附压测脚本。
+- 长任务存活：只有 fresh 心跳且 executing_task 匹配才保护，成员在线但执行器失联可回收。
+
 ## v0.7.76
 
 - GPT 第三轮审核 4P1+3P2 全修（GPT 补丁基线 + 老二授权事务测试 + 老五 allow-sites/claim 合并）：授权批准恢复设 approved_at、授权事务 approving 可重放且启动扫描恢复（批准中强杀重启自动恢复）、长任务 busy/executing 不误停、spool in-flight+ACK 崩溃不丢消息、持续执行池 10 槽不被最慢任务拖住、已批准站点增量同步本地清单、审计事件双端一致。

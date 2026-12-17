@@ -742,6 +742,32 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         after queue persistence but before journal completion is safe.
         """
         with _auth_replay_lock:
+            # Audit outbox first (v0.7.77): a crash between the
+            # auth-request commit and the queue event persist must
+            # not lose auth_requested. Emit iff no event carries
+            # the stable request_id; marking audited afterwards is
+            # safe either side of a crash (replay re-checks events).
+            # Also re-emit when audited flag survived but event store
+            # commit did not (request_id absent from events).
+            audit_pending = [r for r in extras.auth_list().get('requests', [])
+                             if r.get('request_id')] or extras.auth_audit_pending()
+            if audit_pending:
+                seen = {(e.get("detail") or {}).get("request_id")
+                        for e in queue.events(
+                            type="auth_requested", limit=1000)}
+                for rec in audit_pending:
+                    if rec["request_id"] in seen:
+                        continue
+                    queue.record_event(
+                        "auth_requested",
+                        task_id=(rec.get("task_ids") or [""])[0],
+                        worker=(rec.get("workers") or [""])[0],
+                        detail={"site": rec["site"],
+                                "already_approved": False,
+                                "request_id": rec["request_id"]})
+                persist()
+                extras.auth_mark_audited(
+                    [r["request_id"] for r in audit_pending])
             approvals = extras.auth_pending_approvals(sites)
             if not approvals:
                 return []
@@ -2401,6 +2427,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     {"ok": True, "locks": extras.list_locks()},
                     ensure_ascii=False))
             elif path == "/api/auth-requests":
+                # Worker parity: replay before presenting state;
+                # pending = pending+approving on both hubs.
+                replay_auth_approvals()
                 return self._send(200, dumps_js_json(
                     {"ok": True, **extras.auth_list()},
                     ensure_ascii=False))
@@ -2796,8 +2825,12 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         body.get("task_id") or ""),
                     worker=worker,
                     detail={"site": rec["site"],
-                            "already_approved": already})
+                            "already_approved": already,
+                            **({"request_id": rec["request_id"]}
+                               if rec.get("request_id") else {})})
                 persist()
+                if rec.get("request_id"):
+                    extras.auth_mark_audited([rec["request_id"]])
                 return self._send(200, dumps_js_json(
                     {"ok": True, "request": rec,
                      "already_approved": already},
@@ -3051,6 +3084,15 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 env["task"]["claim_id"] = ""
                 self._send(200 if dedup else 201, dumps_js_json(env, ensure_ascii=False))
             elif path == "/api/claim":
+                # Worker parity (v0.7.77): replay interrupted auth
+                # approvals/audit before claiming, so a task resumed
+                # by a crashed approval is claimable in this same
+                # poll. MUST stay outside claim_guard: replay takes
+                # _auth_replay_lock -> extras/queue locks, while
+                # claim_guard IS the extras lock; acquiring replay
+                # inside it would invert the approve path's order
+                # and deadlock against a concurrent approve.
+                replay_auth_approvals()
                 with extras.claim_guard():
                     worker = body.get("worker", "anon")
                     # Claim idempotency (v0.7.62 audit): a poller that
