@@ -133,6 +133,8 @@ curl -s -X POST "$HUB/api/enroll" \
 
 轮询不依赖连接器/浏览器登录态：`poll-hub.py` 只读本地 `~/.muse-hub/config.json` + `~/.muse-hub/token`（600），每轮先发心跳（`POST /api/workers` 刷新 last_seen）再读收件箱/领取。常驻二选一：直接跑 `python3 scripts/poll-hub.py`（自带间隔循环），或 `python3 scripts/poll-hub.py --print-cron` 打印 crontab 一行每分钟 `--once`。成员超过 10 分钟无心跳，看板标红「离线告警」且群聊系统消息告警一次（恢复在线再报一次）；唤醒任务超过 5 分钟未领取，群聊系统消息升级提醒一次。
 
+心跳与执行分离（v0.7.73）：常驻 poll-hub 独立心跳线程每 30 秒保活、单轮心跳前置；心跳带 busy/executing_task/spool_pending，忙碌成员看板标「忙碌无心跳」不误报离线；spool 损坏改名 `.corrupt-<ts>` 隔离保留数据。
+
 领取/执行拆分（v0.7.58）：轮询单轮有界（默认 25 秒封顶）且永不执行任务——新消息增量落 `~/.muse-hub/inbox.jsonl`、领取任务落 `claimed.jsonl`（600），执行器（主聊天/子代理）另行 drain，长任务不堵领取；收件箱用游标增量读（`?after=<ts>:<id>`，游标存 `poll-state.json`），不再每轮全量拉。只领不用执行时跑 `--claim-only`，只读收件箱跑 `--inbox-only`。
 
 ## 定时更新与版本跟随（v0.7.72）

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.7.73
+- **Heartbeat/execution separation**: resident poll-hub runs an independent 30s heartbeat thread and heartbeats first in every round, before config/version/inbox/claim; long work no longer starves presence (a member once lost ~82 min of heartbeat). Wake merging stays one pending wake per member.
+- **Busy is not offline (both hubs)**: heartbeat carries busy/executing_task/spool_pending; board and watchdog distinguish "busy, no heartbeat" from offline alerts; member presence gains `busy`.
+- **Corrupt spool isolation**: poll-hub validates inbox/claimed/update spools; corrupt files are renamed `.corrupt-<ts>` with data preserved and never block heartbeat; backlog rides the heartbeat.
+- **Minimal update envelope (both hubs)**: scheduled updates carry only target version + acceptance, no stacked download/execute wording; once per version, no auto re-dispatch of the same envelope after input_required; tasks gain `safety_returned` labelling. No bypassing system safety checks.
+
 ## v0.7.72
 - **Thread-exhaustion guard**: after the 2026-12-18 hub stall (129 threads, full backlog, health refused), backlog 5→128, configurable business thread cap (`COORDINATOR_MAX_THREADS`, default 128) with explicit 503, /health on its own semaphore never starved by long-poll/slow clients, socket timeout 30→15s, claim long-poll cap 55→25s.
 - **5s token-saving poll completed (both hubs)**: server default poll_seconds 30→5, floor 10→5 (enroll/client-config validation/board cc-poll/switch-hub default); poll-hub already polls every 5s as a script, zero LLM tokens.

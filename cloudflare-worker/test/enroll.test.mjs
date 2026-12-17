@@ -357,7 +357,7 @@ test("v0.7.72 client-config poll5 + summary + scheduled update once", async () =
   const h = hub();
   const cfg0 = await (await get(h, "/api/client-config", OWNER)).json();
   assert.equal(cfg0.poll_seconds, 5);
-  assert.equal(cfg0.hub_version, "0.7.72");
+  assert.equal(cfg0.hub_version, "0.7.73");
   assert.equal((await post(h, "/api/client-config",
     { hub_url: "https://hub.example.com/muse", poll_seconds: 4 },
     OWNER)).status, 400);
@@ -386,7 +386,34 @@ test("v0.7.72 client-config poll5 + summary + scheduled update once", async () =
   h._schedTickAt = 0; // bypass 20s lazy-tick throttle in test
   const tasks = await (await get(h, "/api/tasks", OWNER)).json();
   const ups = (tasks.tasks || []).filter(t =>
-    String(t.title || "").startsWith("定时更新"));
+    String(t.title || "").startsWith("版本更新"));
   assert.equal(ups.length, 1);
   assert.equal(ups[0].assigned_worker, "muse-2");
+});
+
+test("v0.7.73 busy presence + minimal update envelope", async () => {
+  const h = hub();
+  const pkg = await create(h, "muse-2");
+  const w2 = (await (await redeem(h, pkg.code)).json()).token;
+  await post(h, "/api/workers", { worker: "muse-2", meta: {
+    version: "0.7.72", busy: true, executing_task: "t-1",
+    spool_pending: 2 } }, w2);
+  const workers = h.store.get("workers");
+  workers["muse-2"].last_seen = Date.now() / 1000 - 900;
+  h.store.set("workers", workers);
+  const wk = await (await get(h, "/api/workers", OWNER)).json();
+  const card = wk.workers.find(w => w.name === "muse-2");
+  assert.equal(card.busy, true);
+  assert.equal(card.presence, "busy");
+  assert.equal(card.executing_task, "t-1");
+  assert.equal(card.spool_pending, 2);
+  // back online + outdated -> one minimal update task
+  await post(h, "/api/workers", { worker: "muse-2", meta: {
+    version: "0.7.72" } }, w2);
+  h._schedTickAt = 0;
+  await get(h, "/api/client-config", w2);
+  const tasks = await (await get(h, "/api/tasks", OWNER)).json();
+  const ups = (tasks.tasks || []).filter(t =>
+    String(t.title || "").startsWith("版本更新"));
+  assert.equal(ups.length, 1);
 });

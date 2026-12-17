@@ -49,13 +49,14 @@ import os
 import re
 import secrets
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-LOCAL_VERSION = "0.7.72"
-UA = ("muse-task-coordinator/0.7.72 "
+LOCAL_VERSION = "0.7.73"
+UA = ("muse-task-coordinator/0.7.73 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
@@ -439,6 +440,71 @@ def _append_spool(path, obj):
     os.chmod(path, 0o600)
 
 
+SPOOL_FILES = ("inbox.jsonl", "claimed.jsonl", "update.jsonl")
+
+
+def spool_check(base_dir):
+    """Validate spool files (v0.7.73): a corrupt spool must
+    never block heartbeat/claim on resident restart. Bad
+    JSON lines -> whole file renamed aside (.corrupt-<ts>,
+    data preserved, never deleted), fresh spool starts.
+    Returns {name: pending_lines} for heartbeat busy state."""
+    counts = {}
+    for name in SPOOL_FILES:
+        path = os.path.join(base_dir, name)
+        counts[name] = 0
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines = [ln for ln in f if ln.strip()]
+            for ln in lines:
+                json.loads(ln)
+            counts[name] = len(lines)
+        except Exception as e:
+            aside = f"{path}.corrupt-{int(time.time())}"
+            try:
+                os.replace(path, aside)
+                os.chmod(aside, 0o600)
+                print(f"spool {name} corrupt ({type(e).__name__}), "
+                      f"isolated to {os.path.basename(aside)} "
+                      "(data preserved)", flush=True)
+            except OSError as e2:
+                print(f"spool {name} corrupt and isolate "
+                      f"failed: {e2}", flush=True)
+    return counts
+
+
+def executor_state(base_dir):
+    """Busy state for heartbeat (v0.7.73): executing.json
+    written by the executor + spool backlog. Heartbeat and
+    execution are separate: poller only heartbeats/claims,
+    executor drains spool; hub can tell busy from offline."""
+    counts = spool_check(base_dir)
+    pending = sum(counts.values())
+    exe = read_json(os.path.join(base_dir, "executing.json"))
+    task = str(exe.get("task_id") or exe.get("task")
+               or exe.get("title") or "")[:128]
+    return {"busy": bool(task or pending),
+            "executing": bool(task),
+            "executing_task": task,
+            "spool_pending": pending}
+
+
+def heartbeat(hub, token, worker, base_dir, left=None):
+    """One heartbeat with busy meta; never executes work."""
+    if not worker or not hub:
+        return None
+    meta = {"version": LOCAL_VERSION}
+    meta.update(executor_state(base_dir))
+    if left is None:
+        left = lambda cap: cap
+    hs, _ = _post_retry(hub, "/api/workers", token,
+                        {"worker": worker, "meta": meta}, left)
+    print(f"heartbeat HTTP {hs} busy={meta['busy']} "
+          f"spool={meta['spool_pending']}", flush=True)
+    return hs
+
 
 def _post_retry(hub, path, token, body, left, tries=3):
     """POST with bounded retry on transient gateway errors.
@@ -470,13 +536,19 @@ def poll_once(config, config_path, token, allow_migration=False,
     deadline = started + max(5, round_timeout)
     def left(cap):
         return max(1, min(cap, deadline - time.monotonic()))
+    hub = (config.get("hub_url") or "").rstrip("/")
+    worker = config.get("worker") or ""
+    base_dir = spool_dir or os.path.dirname(
+        os.path.abspath(config_path))
+    # Heartbeat FIRST (v0.7.73): config fetch / version check /
+    # inbox / claim must never starve presence -- muse-2 lost
+    # ~82 min of heartbeat behind a long serial round.
+    heartbeat(hub, token, worker, base_dir, left)
     config, note = self_update(config, config_path, token,
                                allow_migration)
     print(note, flush=True)
     hub = (config.get("hub_url") or "").rstrip("/")
     worker = config.get("worker") or ""
-    base_dir = spool_dir or os.path.dirname(
-        os.path.abspath(config_path))
     state_path = state_path or os.path.join(base_dir,
                                             "poll-state.json")
     state = read_json(state_path)
@@ -516,17 +588,7 @@ def poll_once(config, config_path, token, allow_migration=False,
             config["_update_notice"] = target
             print(f"update available target={target} "
                   f"local={LOCAL_VERSION} spooled", flush=True)
-    # Heartbeat first (v0.7.52): presence must not depend on a
-    # connector/browser login session -- the local token file is
-    # the only credential, and this refreshes last_seen even when
-    # inbox/claim have nothing, so the hub offline watchdog
-    # (>10 min, red alert) measures the poller, not the login.
-    if worker:
-        hs, _hb = _post_retry(hub, "/api/workers", token,
-                              {"worker": worker,
-                              "meta": {"version": LOCAL_VERSION}},
-                             left)
-        print(f"heartbeat HTTP {hs}", flush=True)
+    # Presence already refreshed at round start (above).
     if mode in ("all", "inbox"):
         cursor = state.get("inbox_cursor") or ""
         new_count = 0
@@ -649,6 +711,24 @@ def main(argv=None):
         print("下一步：执行一键切换包后重试")
         return 1
     config = read_json(config_path)
+    if not args.once:
+        # Independent heartbeat thread (v0.7.73): even if a poll
+        # round hangs on network, presence keeps refreshing
+        # every 30s; execution lives in the executor, not here.
+        def _hb_loop():
+            while True:
+                try:
+                    cfg = read_json(config_path)
+                    base = os.path.expanduser(args.spool_dir) \
+                        if args.spool_dir else os.path.dirname(
+                            os.path.abspath(config_path))
+                    heartbeat((cfg.get("hub_url") or "").rstrip("/"),
+                              token, cfg.get("worker") or "", base)
+                except Exception as e:
+                    print(f"heartbeat thread: {e}", flush=True)
+                time.sleep(30)
+        threading.Thread(target=_hb_loop, daemon=True,
+                         name="hub-heartbeat").start()
     idle_streak = 0
     while True:
         config = poll_once(

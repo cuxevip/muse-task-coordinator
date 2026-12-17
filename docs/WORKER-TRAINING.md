@@ -117,6 +117,7 @@
 - 轮询默认 **5 秒**（脚本零 LLM token，真领到任务才唤醒 agent）；收件箱先拉 `GET /api/chat/inbox?summary=1` 只看 id/ts/from/to/文件数/首行预览，**是给自己的（from=owner 或 to/recipients 含自己/all/multi）才读全文**，不是给自己的不读全文、不唤醒。
 - **定时更新任务**：中枢每 24 小时检查一次在线成员（env `COORDINATOR_UPDATE_TASKS_HOURS` 改周期，`0` 关闭），给落后成员定向派一条「定时更新」任务；同一目标版本只派一次（幂等键+持久状态），离线不堆积，成员已在目标版本静默不派。
 - **版本跟随**：目标版本以 GitHub 公开仓 main 的 `VERSION` 为准，最新 Release tag 应与之一致；不一致时先报告、不自动更。poll-hub 每小时（config `update_check_seconds`，默认 3600，`0` 关闭；`github_repo` 改仓库、空字符串关 GitHub 检查只看中枢版本）只读比对 GitHub VERSION 与本地版本，有新版才落 `update.jsonl` 唤醒，GitHub 读取失败不误派、只打印报告。更新任务要拉对应 main（`git pull --ff-only`，只拉公开仓、校验 VERSION）、重启 poller、群报「已更新到 vX.Y.Z」；心跳带 `meta.version`，看板成员表与 `GET /api/workers` 显示每人版本/最新版本/是否落后。不要未经验证自动执行任意远程代码，失败回滚并写四要素报告。
+- **心跳与执行分离（v0.7.73）**：常驻 poll-hub 独立心跳线程每 30 秒保活、单轮心跳前置，只管心跳+领取落 spool，执行器另行 drain；执行时写 `~/.muse-hub/executing.json`（task_id），心跳带 busy/executing_task/spool_pending，看板/告警区分忙碌与离线。spool 损坏自动改名隔离保留数据、不阻塞心跳。
 - 邮件双发唤醒：邮件到达时一份 Bark 推主人手机，一份用 `scripts/mail-wake.py`（主人令牌只存本地文件）建幂等定向唤醒任务给老大，5 秒轮询领取处理评论；改生产邮件路由须主人确认后单独做。
 
 ## English Summary
