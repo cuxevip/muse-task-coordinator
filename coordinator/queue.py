@@ -4731,16 +4731,16 @@ class TaskQueue:
                                   detail={"dependency":pid,"reason":reason,
                                           "notification":"not_required"})
             return [tid for tid,_ in failed]
-    def approve_task(self, tid, response=None):
-        """input_required -> pending, owner response appended to context.
-
-        Returns the task, None if unknown; ValueError if not awaiting input.
-        """
+    def approve_task(self, tid, response=None, approval_id=""):
+        """input_required -> pending; approval_id makes saga replay idempotent."""
         # State check and write in one critical section: a concurrent
         # second approval (or cancel) can never also succeed/append.
         with self._lock:
             t=self._tasks.get(tid)
             if t is None: return None
+            marker = "\n[auth-approval:" + str(approval_id) + "]" if approval_id else ""
+            if marker and marker in str(t.context or ""):
+                return t  # crash replay after task commit: do not append twice
             if t.status!=TaskStatus.INPUT_REQUIRED:
                 raise ValueError("task is not awaiting input")
             # Empty-prompt legacy task: approving back to pending
@@ -4758,12 +4758,27 @@ class TaskQueue:
                 ensure_ascii=False,
                 separators=(", ", ": "))
             t.context=normalize_lone_surrogates(t.context or "") \
-                +"\n\nOwner response:\n"+text
+                +"\n\nOwner response:\n"+text+marker
             t.status=TaskStatus.PENDING; t.input_request=None
             t.approved_at=time.time()
             t.claimed_by=""; t.heartbeat_at=0.0; t.claim_id=""
             t.updated_at=time.time()
-            self.record_event("owner_approved", t.id, detail={"response":response})
+            if approval_id:
+                _sites = response.get("auth_approved_sites", []) \
+                    if isinstance(response, dict) else []
+                _detail = {"auth_approved_sites": list(_sites),
+                           "approval_id": str(approval_id)}
+            else:
+                _detail = {"response": response}
+            self.record_event("owner_approved", t.id, worker="owner",
+                              detail=_detail)
+            if approval_id:
+                self.record_event("task_resumed", t.id, worker="owner",
+                                  detail={
+                                      "site": (_sites[0] if _sites else ""),
+                                      "approval_id": str(approval_id),
+                                      "from_status": "input_required",
+                                      "to_status": "pending"})
             return t
     def requeue_owner_wake(self, tid, max_retries=3, now=None):
         """Re-dispatch a stale owner-chat wake in either pending or
@@ -4816,6 +4831,13 @@ class TaskQueue:
                 if now - last < threshold:
                     continue
                 worker = t.claimed_by or t.assigned_worker or ""
+                # A fresh member heartbeat is authoritative evidence that
+                # the execution host is alive. Long-running work may not
+                # emit task progress while a child process is working; do
+                # not misclassify it as an authorization-card stall.
+                card = self._workers.get(worker) if worker else None
+                if card and now - float(card.get("last_seen") or 0) <= WORKER_ONLINE_SEC:
+                    continue
                 t.status = TaskStatus.INPUT_REQUIRED
                 t.input_request = {
                     "reason": "任务长时间无进展自动停放，疑似卡在"
@@ -4927,11 +4949,18 @@ class TaskQueue:
         now=now or time.time(); out=[]
         with self._lock:
             for t in self._tasks.values():
-                if t.status==TaskStatus.RUNNING and t.heartbeat_at and now-t.heartbeat_at>timeout:
-                    t.status=TaskStatus.PENDING; t.error="heartbeat expired, requeued"
-                    t.updated_at=now
-                    out.append((t.id,t.claimed_by)); t.claimed_by=""
-                    t.heartbeat_at=0.0; t.claim_id=""
+                if t.status!=TaskStatus.RUNNING or not t.heartbeat_at or now-t.heartbeat_at<=timeout:
+                    continue
+                worker = t.claimed_by or t.assigned_worker or ""
+                card = self._workers.get(worker) if worker else None
+                # The task heartbeat can pause while a child process runs;
+                # a fresh worker heartbeat means the executor is alive.
+                if timeout > 0 and card and now-float(card.get("last_seen") or 0)<=WORKER_ONLINE_SEC:
+                    continue
+                t.status=TaskStatus.PENDING; t.error="heartbeat expired, requeued"
+                t.updated_at=now
+                out.append((t.id,t.claimed_by)); t.claimed_by=""
+                t.heartbeat_at=0.0; t.claim_id=""
             for tid,worker in out:
                 self.record_event("task_requeued", tid, worker=worker,
                                   detail={"reason":"heartbeat_expired"})

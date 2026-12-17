@@ -51,6 +51,7 @@ import secrets
 import sys
 import threading
 import time
+import hashlib
 from contextlib import contextmanager
 import urllib.error
 import urllib.request
@@ -350,6 +351,12 @@ def self_update(config, config_path, token, allow_migration=False):
                           token=token)
     if status != 200 or not isinstance(pushed, dict):
         return config, f"配置下发读取失败 HTTP {status}，保持旧配置"
+    _approved = pushed.get("approved_sites")
+    _approved_version = pushed.get("approved_sites_version")
+    if isinstance(_approved, list) and isinstance(_approved_version, str) \
+            and re.fullmatch(r"[0-9a-f]{64}", _approved_version):
+        config = dict(config, _approved_sites=_approved,
+                      _approved_sites_version=_approved_version)
     config = dict(config, _hub_version=pushed.get("hub_version"))
     version = pushed.get("version") or 0
     if isinstance(version, bool) or not isinstance(version, int):
@@ -466,6 +473,9 @@ def _append_spool(path, obj):
         os.chmod(directory, 0o700)
     except OSError:
         pass
+    if isinstance(obj, dict):
+        obj = dict(obj)
+        obj.setdefault("message_id", _spool_message_id(obj))
     payload = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
     with _spool_lock(path):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -563,37 +573,177 @@ def spool_check(base_dir):
     return counts
 
 
+_SPOOL_ACTIVE = set()  # (absolute spool path, message_id), process-local leases
+_SPOOL_ACTIVE_LOCK = threading.RLock()
+_SPOOL_EXECUTORS = {}  # absolute spool path -> persistent ThreadPoolExecutor
+_SPOOL_EXECUTORS_LOCK = threading.RLock()
+
+
+def _spool_message_id(rec):
+    """Return a stable ID. Prefer upstream IDs; hash canonical legacy rows."""
+    for key in ("message_id", "update_id", "event_id", "id"):
+        value = rec.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()[:200]
+    task = rec.get("task") if isinstance(rec.get("task"), dict) else {}
+    for key in ("task_id", "claim_id"):
+        value = rec.get(key) or task.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()[:200]
+    canonical = json.dumps(rec, sort_keys=True, ensure_ascii=False,
+                           separators=(",", ":"), default=str)
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _spool_paths(path):
+    base = os.path.abspath(path)
+    return (base + ".inflight", base + ".acked")
+
+
+def _fsync_dir(directory):
+    try:
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def _atomic_json(path, value):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    tmp = path + f".tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        _write_all(fd, (json.dumps(value, ensure_ascii=False,
+                                  sort_keys=True) + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    _fsync_dir(directory)
+
+
+def _acked_path(path, message_id):
+    _, acked_dir = _spool_paths(path)
+    digest = hashlib.sha256(message_id.encode("utf-8")).hexdigest()
+    return os.path.join(acked_dir, digest + ".ack")
+
+
+def _inflight_path(path, message_id):
+    inflight_dir, _ = _spool_paths(path)
+    digest = hashlib.sha256(message_id.encode("utf-8")).hexdigest()
+    return os.path.join(inflight_dir, digest + ".json")
+
+
+def ack_spool(path, record):
+    """Durably ACK a successfully handled record, then retire in-flight data.
+
+    A crash after the handler's side effect but before this call can redeliver;
+    handlers must use record['message_id'] as their idempotency key.
+    """
+    if not isinstance(record, dict):
+        raise TypeError("spool record must be an object")
+    message_id = str(record.get("message_id") or _spool_message_id(record))
+    ack_path = _acked_path(path, message_id)
+    # Publish the ACK atomically. Creating the final marker directly could
+    # leave an empty file after a crash and falsely suppress redelivery.
+    if not os.path.exists(ack_path):
+        _atomic_json(ack_path, {"message_id": message_id})
+    inflight = _inflight_path(path, message_id)
+    try:
+        os.unlink(inflight)
+    except FileNotFoundError:
+        pass
+    with _SPOOL_ACTIVE_LOCK:
+        _SPOOL_ACTIVE.discard((os.path.abspath(path), message_id))
+    return message_id
+
+
+def _release_spool_delivery(path, record):
+    message_id = str(record.get("message_id") or _spool_message_id(record))
+    with _SPOOL_ACTIVE_LOCK:
+        _SPOOL_ACTIVE.discard((os.path.abspath(path), message_id))
+
+
 def drain_spool(path):
-    """Executor side of the spool contract (v0.7.74): atomically take
-    all complete records under the SAME <path>.lock flock the poller
-    appends with, leaving an empty 600 spool. Returns parsed records;
-    malformed lines are isolated by spool_check first, never dropped
-    silently here -- unparseable lines stay in the file."""
-    if not os.path.exists(path):
-        return []
+    """Claim durable records into <path>.inflight and return unacked deliveries.
+
+    The source spool is only truncated after every valid row has been written
+    and fsynced to its in-flight file. Repeated drains in this process do not
+    redeliver active IDs; after process restart the in-flight directory is
+    scanned and unacked records are replayed. Call ack_spool only after the
+    handler succeeds. Delivery is at-least-once; handlers deduplicate by ID.
+    """
+    path = os.path.abspath(path)
+    inflight_dir, _ = _spool_paths(path)
+    os.makedirs(inflight_dir, mode=0o700, exist_ok=True)
     with _spool_lock(path):
         records, keep = [], []
-        with open(path, "rb") as f:
-            for raw in f:
-                if not raw.strip():
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                for raw in f:
+                    if not raw.strip():
+                        continue
+                    try:
+                        rec = json.loads(raw)
+                        if not isinstance(rec, dict):
+                            raise ValueError("spool row is not an object")
+                    except (ValueError, TypeError, UnicodeDecodeError):
+                        keep.append(raw if raw.endswith(b"\n") else raw + b"\n")
+                        continue
+                    message_id = _spool_message_id(rec)
+                    rec["message_id"] = message_id
+                    ack_path = _acked_path(path, message_id)
+                    if os.path.exists(ack_path):
+                        continue
+                    inflight = _inflight_path(path, message_id)
+                    if not os.path.exists(inflight):
+                        _atomic_json(inflight, rec)
+            tmp = path + f".drain-{os.getpid()}-{time.time_ns()}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                for raw in keep:
+                    _write_all(fd, raw)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+            os.chmod(path, 0o600)
+            _fsync_dir(os.path.dirname(path))
+            _SPOOL_COUNT_CACHE.pop(path, None)
+
+        # Include pre-existing unacked in-flight rows (crash recovery).
+        for name in sorted(os.listdir(inflight_dir)):
+            if not name.endswith(".json"):
+                continue
+            full = os.path.join(inflight_dir, name)
+            try:
+                with open(full, encoding="utf-8") as f:
+                    rec = json.load(f)
+                if not isinstance(rec, dict):
                     continue
-                try:
-                    records.append(json.loads(raw))
-                except (ValueError, TypeError, UnicodeDecodeError):
-                    keep.append(raw if raw.endswith(b"\n")
-                                else raw + b"\n")
-        tmp = path + f".drain-{os.getpid()}-{time.time_ns()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            for raw in keep:
-                _write_all(fd, raw)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
-        os.chmod(path, 0o600)
-        _SPOOL_COUNT_CACHE.pop(path, None)
-        return records
+                message_id = str(rec.get("message_id") or "")
+                if not message_id:
+                    continue
+                if os.path.exists(_acked_path(path, message_id)):
+                    try:
+                        os.unlink(full)
+                    except OSError:
+                        pass
+                    continue
+                key = (path, message_id)
+                with _SPOOL_ACTIVE_LOCK:
+                    if key in _SPOOL_ACTIVE:
+                        continue
+                    _SPOOL_ACTIVE.add(key)
+                records.append(rec)
+            except (OSError, ValueError, TypeError):
+                # Keep damaged in-flight data for operator recovery.
+                continue
+    return sorted(records, key=_spool_priority)
 
 
 def _spool_priority(rec):
@@ -605,17 +755,78 @@ def _spool_priority(rec):
     return (0 if owner else 1,
             -(task.get("priority") or rec.get("priority") or 0))
 
-def drain_spool_concurrent(path, handler, max_workers=10):
-    """Drain spool and execute concurrently (default 10):
-    a long/stuck task never blocks short or owner-wake tasks.
-    Returns handler results in priority order."""
+def _spool_executor(path, max_workers):
     from concurrent.futures import ThreadPoolExecutor
-    records = sorted(drain_spool(path), key=_spool_priority)
+    key = os.path.abspath(path)
+    with _SPOOL_EXECUTORS_LOCK:
+        pool = _SPOOL_EXECUTORS.get(key)
+        if pool is None:
+            pool = ThreadPoolExecutor(
+                max_workers=max(1, min(10, int(max_workers))),
+                thread_name_prefix="muse-spool")
+            _SPOOL_EXECUTORS[key] = pool
+        return pool
+
+
+def drain_spool_concurrent(path, handler, max_workers=10, wait_timeout=1.0):
+    """Schedule durable spool deliveries on a persistent bounded pool.
+
+    At most 10 handlers execute concurrently. A blocked handler occupies only
+    its own slot; completed workers immediately take queued deliveries, and a
+    later call can submit newly arrived records while earlier calls are still
+    waiting. Successful handlers are ACKed; exceptions release the in-process
+    lease but leave the in-flight file for retry. wait_timeout (default 1s)
+    bounds only this caller's wait; it does not cancel running handlers or
+    block the persistent pool.
+    """
+    from concurrent.futures import wait, ALL_COMPLETED
+    records = drain_spool(path)
     if not records:
         return []
-    with ThreadPoolExecutor(
-            max_workers=max(1, min(32, max_workers))) as ex:
-        return list(ex.map(handler, records))
+    pool = _spool_executor(path, max_workers)
+    futures = {}
+    for rec in records:
+        def run_one(item=rec):
+            try:
+                result = handler(item)
+                ack_spool(path, item)
+                return result
+            except BaseException:
+                _release_spool_delivery(path, item)
+                raise
+        futures[pool.submit(run_one)] = rec
+    done, pending = wait(tuple(futures), timeout=wait_timeout,
+                         return_when=ALL_COMPLETED)
+    results = []
+    for future in futures:
+        if future in done:
+            results.append(future.result())
+    # Keep the legacy result-list behavior when all handlers complete. If a
+    # caller supplies a timeout, return completed results; pending work remains
+    # active in the persistent executor and will ACK on success.
+    return results
+
+
+def spool_inflight_count(path):
+    """Count durable unacked in-flight deliveries for heartbeat accounting."""
+    inflight_dir, _ = _spool_paths(path)
+    try:
+        names = [n for n in os.listdir(inflight_dir) if n.endswith(".json")]
+    except OSError:
+        return 0
+    count = 0
+    for name in names:
+        full = os.path.join(inflight_dir, name)
+        try:
+            with open(full, encoding="utf-8") as f:
+                rec = json.load(f)
+            message_id = str(rec.get("message_id") or "")
+            if message_id and not os.path.exists(_acked_path(path, message_id)):
+                count += 1
+        except (OSError, ValueError, TypeError):
+            # Corrupt in-flight data is pending operator recovery, not empty.
+            count += 1
+    return count
 
 
 def executor_state(base_dir):
@@ -624,7 +835,9 @@ def executor_state(base_dir):
     execution are separate: poller only heartbeats/claims,
     executor drains spool; hub can tell busy from offline."""
     counts = spool_check(base_dir)
-    pending = sum(counts.values())
+    pending = sum(counts.values()) + sum(
+        spool_inflight_count(os.path.join(base_dir, name))
+        for name in SPOOL_FILES)
     exe = read_json(os.path.join(base_dir, "executing.json"))
     task = str(exe.get("task_id") or exe.get("task")
                or exe.get("title") or "")[:128]
@@ -670,6 +883,115 @@ def _post_retry(hub, path, token, body, left, tries=3):
             return status, out
         time.sleep(min(2 * (i + 1), max(0, left(3) - 1)))
 
+
+_APPROVED_BEGIN = "# BEGIN MUSE HUB APPROVED SITES (managed; do not edit)"
+_APPROVED_END = "# END MUSE HUB APPROVED SITES"
+_SITE_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z]{2,63}$")
+
+def sync_approved_sites(config, state, state_path, script_path=None, now=None):
+    """Atomically merge the hub-approved domains into a managed block.
+
+    Human-maintained lines outside the block are never rewritten semantically.
+    A failed/invalid response never clears the existing file or sync cursor.
+    The server-provided content hash is the change detector; the interval is
+    a low-frequency guard against unnecessary local writes.
+    """
+    sites = config.get("_approved_sites")
+    version = config.get("_approved_sites_version")
+    if not isinstance(sites, list) or not isinstance(version, str) \
+            or not re.fullmatch(r"[0-9a-f]{64}", version):
+        return False
+    try:
+        interval = int(config.get("approved_sites_sync_seconds", 300))
+    except (TypeError, ValueError):
+        interval = 300
+    interval = max(60, min(interval, 86400))
+    now = time.time() if now is None else float(now)
+    if state.get("approved_sites_version") == version:
+        return False
+    try:
+        last_sync = float(state.get("last_approved_sites_sync") or 0)
+    except (TypeError, ValueError):
+        last_sync = 0
+    if now - last_sync < interval and state.get("approved_sites_version"):
+        return False
+    if any(not isinstance(x, str) or not _SITE_RE.fullmatch(
+            x.strip().lower()) for x in sites):
+        return False
+    clean = sorted({x.strip().lower() for x in sites})
+    expected_version = hashlib.sha256(json.dumps(
+        clean, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")).hexdigest()
+    if expected_version != version:
+        return False
+    if script_path is None:
+        script_path = os.path.abspath(__file__)
+    target = config.get("allow_sites_path") or os.path.join(
+        os.path.dirname(script_path), "..", "docs", "allow-sites.txt")
+    target = os.path.abspath(os.path.expanduser(str(target)))
+    directory = os.path.dirname(target)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        try:
+            with open(target, encoding="utf-8") as f:
+                original = f.read()
+            mode = os.stat(target).st_mode & 0o777
+        except FileNotFoundError:
+            original = "# Manually maintained allow-sites list\n"
+            mode = 0o600
+        lines = original.splitlines()
+        begin = [i for i, line in enumerate(lines) if line == _APPROVED_BEGIN]
+        end = [i for i, line in enumerate(lines) if line == _APPROVED_END]
+        if len(begin) == 1 and len(end) == 1 and begin[0] < end[0]:
+            existing_managed = [x for x in lines[begin[0] + 1:end[0]]
+                                if x and not x.startswith("#")]
+            # Approved sites are append-only in both backends. An empty
+            # snapshot cannot legitimately revoke a previously synced list.
+            if existing_managed and not clean:
+                return False
+        block = [_APPROVED_BEGIN, *clean, _APPROVED_END]
+        if not begin and not end:
+            if lines and lines[-1] != "":
+                lines.append("")
+            lines.extend(block)
+        elif len(begin) == 1 and len(end) == 1 and begin[0] < end[0]:
+            lines[begin[0]:end[0] + 1] = block
+        else:
+            return False
+        content = "\n".join(lines).rstrip("\n") + "\n"
+        import tempfile as _tempfile
+        fd, tmp = _tempfile.mkstemp(prefix=".allow-sites.",
+                                    suffix=".tmp", dir=directory)
+        try:
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, target)
+            try:
+                dfd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+    except (OSError, UnicodeError, ValueError):
+        return False
+    state["approved_sites_version"] = version
+    state["last_approved_sites_sync"] = now
+    write_json600(state_path, state)
+    return True
+
 def poll_once(config, config_path, token, allow_migration=False,
               mode="all", state_path=None, spool_dir=None,
               round_timeout=25):
@@ -699,6 +1021,8 @@ def poll_once(config, config_path, token, allow_migration=False,
     state_path = state_path or os.path.join(base_dir,
                                             "poll-state.json")
     state = read_json(state_path)
+    if sync_approved_sites(config, state, state_path):
+        print("approved sites synchronized", flush=True)
     # Scheduled update check (v0.7.72): hourly by default
     # (config update_check_seconds, 0=off), zero LLM token.
     # Hub version rides client-config; mismatch spools ONE

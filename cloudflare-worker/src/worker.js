@@ -4494,17 +4494,21 @@ export class CoordinatorHub {
   // pending/input_required 180s after (re)dispatch is requeued
   // (input_required cleared) up to 3 retries, then failed visibly
   // instead of silently sitting in pending/input_required.
-  requeueStaleWakes(tasks, events) {
+  requeueStaleWakes(tasks, events, workers = {}) {
     let dirty = false;
-    // v0.7.75 anti-stuck parity: park stale running tasks
-    // (suspected authorization card) to input_required.
+    // A task can legitimately run for hours without task-level progress
+    // while a child process works. Match Python: only park after the
+    // claiming member itself has gone offline (>120s without heartbeat).
     for (const t of tasks) {
       if (t.status !== "running") continue;
       const last = Math.max(t.heartbeat_at || 0,
         t.updated_at || 0) || (t.created_at || 0);
       if (now() - last < 1800) continue;
-      dirty = true;
       const worker = t.claimed_by || t.assigned_worker || "";
+      const card = workers[worker];
+      if (card && now() - (Number(card.last_seen) || 0) <= 120)
+        continue;
+      dirty = true;
       t.status = "input_required";
       t.input_request = { reason: "任务长时间无进展自动停放，疑似卡在新链接授权/安全检查；请确认后放行，不要自旋重试。", parked_stale: true, worker };
       t.claimed_by = ""; t.claim_id = ""; t.heartbeat_at = 0;
@@ -4533,6 +4537,59 @@ export class CoordinatorHub {
     }
     return dirty;
   }
+  async replayAuthApprovals() {
+    const journal = await this.state.storage.get("auth-approval-journal") || [];
+    if (!journal.length) return false;
+    const tasks = await this.load();
+    const events = await this.loadEvents();
+    const reqs = await this.state.storage.get("auth-requests") || [];
+    for (const entry of journal) {
+      const marker = "\n[auth-approval:" + entry.approval_id + "]";
+      for (const tid of entry.task_ids || []) {
+        const t = tasks.find(x => x.id === tid);
+        if (!t || String(t.context || "").includes(marker)) continue;
+        if (t.status !== "input_required") continue;
+        t.context = String(t.context || "") +
+          "\n\nOwner response:\n" + JSON.stringify({
+            auth_approved_sites: [entry.site],
+            note: "老大集中批准授权，继续执行"
+          }) + marker;
+        t.status = "pending"; t.input_request = null;
+        t.approved_at = now(); t.claimed_by = "";
+        t.claim_id = ""; t.heartbeat_at = 0;
+        t.updated_at = now();
+        this.record(events, "owner_approved", t.id, "owner", {
+          auth_approved_sites: [entry.site],
+          approval_id: entry.approval_id
+        });
+        this.record(events, "task_resumed", t.id, "owner", {
+          site: entry.site, approval_id: entry.approval_id,
+          from_status: "input_required", to_status: "pending"
+        });
+      }
+      if (!events.some(ev => ev.type === "auth_approved" &&
+          (ev.detail || {}).approval_id === entry.approval_id))
+        this.record(events, "auth_approved", "", "owner", {
+          sites: [entry.site], resumed: entry.task_ids || [],
+          approval_id: entry.approval_id
+        });
+    }
+    // Task state and audit events commit together. If the following
+    // request/journal completion write is interrupted, replay sees the
+    // per-task marker and cannot append the owner response twice.
+    await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
+    const completed = new Set(journal.map(x => x.approval_id));
+    for (const r of reqs)
+      if (completed.has(r.approval_id) && r.status === "approving") {
+        r.status = "approved"; r.updated_at = now();
+      }
+    await this.state.storage.put({
+      "auth-requests": reqs,
+      "auth-approval-journal": journal.filter(
+        x => !completed.has(x.approval_id))
+    });
+    return true;
+  }
   record(events, type, taskId = "", worker = "", detail = {}) {
     // Rejection spam must not evict the audit trace: collapse an
     // identical rejection (same type/task/worker) within 60s into
@@ -4558,10 +4615,16 @@ export class CoordinatorHub {
                   detail: capEventDetail(detail) });
     return events;
   }
-  async reap(tasks, events) {
+  async reap(tasks, events, workers = {}) {
     const timeout = Number(this.env.HEARTBEAT_TIMEOUT_SEC ?? DEFAULT_HEARTBEAT_TIMEOUT_SEC);
     let changed = false;
     for (const t of tasks) if (t.status === "running" && t.heartbeat_at && now() - t.heartbeat_at > timeout) {
+      const worker = t.claimed_by || t.assigned_worker || "";
+      const card = workers[worker];
+      // Do not requeue a long child-process job while its poll-hub is
+      // still sending fresh presence heartbeats. Python uses 120s too.
+      if (timeout > 0 && card &&
+          now() - (Number(card.last_seen) || 0) <= 120) continue;
       // Rewriting error on a spilled task must preserve its
       // stored result/artifacts: hydrate this one payload first.
       // A missing/corrupt record keeps the split marker and is
@@ -7559,10 +7622,16 @@ export class CoordinatorHub {
       // requests before fetchInner loads its task snapshot, so same-key
       // retries observe the first request's persisted outcome.
       const u = new URL(req.url);
-      if (req.method === "POST" && u.pathname === "/api/claim") {
-        const prior = this._claimTail || Promise.resolve();
+      // Claim and authorization replay both mutate the active task set.
+      // Serialize these routes on one tail so a claim cannot overwrite a
+      // just-approved snapshot, and duplicate approval cannot append twice.
+      if ((req.method === "POST" && [
+            "/api/claim", "/api/auth-requests/approve"
+          ].includes(u.pathname)) ||
+          (req.method === "GET" && u.pathname === "/api/auth-requests")) {
+        const prior = this._taskMutationTail || Promise.resolve();
         let release;
-        this._claimTail = new Promise(resolve => { release = resolve; });
+        this._taskMutationTail = new Promise(resolve => { release = resolve; });
         await prior;
         try { return await this.fetchInner(req); }
         finally { release(); }
@@ -7912,11 +7981,19 @@ export class CoordinatorHub {
       // it now is never handed to pollers as a redirect target.
       const stored = cfgRec?.hub_url
         ? validateHubUrl(cfgRec.hub_url) : "";
+      const approvedSites = [...new Set(
+        (await this.state.storage.get("allow-sites-approved") || [])
+          .map(x => String(x || "").trim().toLowerCase())
+          .filter(x => /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(x)))].sort();
+      const approvedSitesVersion = await sha256Hex(
+        new TextEncoder().encode(JSON.stringify(approvedSites)));
       return json({ ok: true, hub_version: VERSION, ...(cfgRec ||
         { version: 0, hub_url: "", poll_seconds: 5,
           updated_at: null, migrate: false }),
         hub_url: stored || "",
-        migrate: cfgRec?.migrate === true });
+        migrate: cfgRec?.migrate === true,
+        approved_sites: approvedSites,
+        approved_sites_version: approvedSitesVersion });
     }
     if (req.method === "POST" && url.pathname === "/api/client-config") {
       if (!this.ownerAuthorized(principal))
@@ -8003,6 +8080,8 @@ export class CoordinatorHub {
       return this.handleChatMessages(principal, url);
     if (url.pathname === "/api/auth-requests" ||
         url.pathname === "/api/auth-requests/approve") {
+      // Replay any interrupted approval before presenting or changing state.
+      await this.replayAuthApprovals();
       // v0.7.75 authorization queue parity.
       const cleanSite = (raw) => {
         let site = String(raw || "").trim().toLowerCase()
@@ -8021,37 +8100,46 @@ export class CoordinatorHub {
         if (!this.ownerAuthorized(principal))
           return json({ error: "owner token required" }, 403);
         let sites = body.all_pending
-          ? reqs.filter(r => r.status === "pending").map(r => r.site)
+          ? reqs.filter(r => ["pending", "approving"].includes(r.status))
+              .map(r => r.site)
           : (body.sites || (body.site ? [body.site] : []));
-        const done = [], resume = [];
+        const journal = await this.state.storage.get(
+          "auth-approval-journal") || [];
+        const done = [];
         for (const raw of sites) {
           const site = cleanSite(raw); if (!site) continue;
           if (!approved.includes(site)) approved.push(site);
           done.push(site);
-          for (const r of reqs)
-            if (r.site === site && r.status === "pending") {
-              r.status = "approved"; r.updated_at = now();
-              resume.push(...(r.task_ids || []));
+          for (const r of reqs) {
+            if (r.site !== site || !["pending", "approving"].includes(r.status))
+              continue;
+            if (r.status === "pending") {
+              r.status = "approving"; r.updated_at = now();
+              r.approval_id = "auth:" + site + ":" +
+                String(r.created_at || now());
             }
-        }
-        await this.state.storage.put("auth-requests", reqs);
-        await this.state.storage.put("allow-sites-approved", approved);
-        const tasks = await this.load(); const events = await this.loadEvents();
-        const resumed = [];
-        for (const tid of resume) {
-          const t = tasks.find(x => x.id === tid);
-          if (t && t.status === "input_required") {
-            t.status = "pending"; t.input_request = null;
-            t.claimed_by = ""; t.claim_id = "";
-            t.heartbeat_at = 0; t.updated_at = now();
-            resumed.push(tid);
+            if (!journal.some(x => x.approval_id === r.approval_id))
+              journal.push({ site, approval_id: r.approval_id,
+                task_ids: [...(r.task_ids || [])], created_at: now() });
           }
         }
-        if (resumed.length)
-          await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
+        // Journal is durable before any task transition. If a later write
+        // fails, a retry of this route or /api/tasks replays it.
+        await this.state.storage.put({
+          "auth-approval-journal": journal,
+          "auth-requests": reqs,
+          "allow-sites-approved": approved
+        });
+        await this.replayAuthApprovals();
+        const finalReqs = await this.state.storage.get("auth-requests") || [];
+        const doneSet = new Set(done);
+        const resumed = [...new Set(journal
+          .filter(x => doneSet.has(x.site))
+          .flatMap(x => x.task_ids || []))];
         return json({ ok: true, approved_sites: done,
           resumed_task_ids: resumed,
-          allow_sites_approved: approved });
+          allow_sites_approved: approved,
+          requests: finalReqs });
       }
       const worker = body.worker ||
         (principal[0] === "worker" ? principal[1] : "");
@@ -8059,11 +8147,17 @@ export class CoordinatorHub {
         return json({ error: "worker can only report its own" }, 403);
       const site = cleanSite(body.site);
       if (!site) return json({ error: "bad site domain" }, 400);
-      if (approved.includes(site))
+      if (approved.includes(site)) {
+        const taskId = body.task_id ? String(body.task_id) : "";
+        const authEvents = await this.loadEvents();
+        this.record(authEvents, "auth_requested", taskId, worker, {
+          site, already_approved: true
+        });
+        await this.saveEvents(authEvents);
         return json({ ok: true, already_approved: true,
           request: { site, status: "approved",
-            workers: [worker],
-            task_ids: body.task_id ? [String(body.task_id)] : [] } });
+            workers: [worker], task_ids: taskId ? [taskId] : [] } });
+      }
       let rec = reqs.find(r => r.site === site &&
         r.status === "pending");
       if (!rec) {
@@ -8077,6 +8171,12 @@ export class CoordinatorHub {
         rec.task_ids.push(String(body.task_id));
       rec.updated_at = now();
       await this.state.storage.put("auth-requests", reqs);
+      const authEvents = await this.loadEvents();
+      this.record(authEvents, "auth_requested",
+        String(body.task_id || ""), worker, {
+          site, already_approved: false
+        });
+      await this.saveEvents(authEvents);
       return json({ ok: true, request: rec,
         already_approved: false });
     }
@@ -8132,6 +8232,8 @@ export class CoordinatorHub {
       return this.handleSkillPublish(principal, body);
     const hubSecrets = [cfg.token, cfg.owner,
       ...Object.values(cfg.identities).map(x => x.token)].filter(Boolean);
+    if (req.method === "POST" && url.pathname === "/api/claim")
+      await this.replayAuthApprovals();
     const tasks = await this.load();
     tasks.forEach(normalizeTask);
     if (req.method === "GET" &&
@@ -8210,8 +8312,14 @@ export class CoordinatorHub {
        url.pathname === "/api/maintenance/rollback-payloads" ||
        url.pathname === "/api/maintenance/retry-notifications" ||
        url.pathname === "/api/maintenance/confirm-notifications");
-    if (!skipReap && await this.reap(tasks, events))
-      await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
+    if (!skipReap) {
+      const hasExpiredRunning = tasks.some(t => t.status === "running" &&
+        t.heartbeat_at && now() - t.heartbeat_at >
+          Number(this.env.HEARTBEAT_TIMEOUT_SEC ?? DEFAULT_HEARTBEAT_TIMEOUT_SEC));
+      const reapWorkers = hasExpiredRunning ? await this.loadWorkers() : {};
+      if (await this.reap(tasks, events, reapWorkers))
+        await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
+    }
     await this.tickSchedules(tasks, events);
     if (req.method === "GET" && url.pathname === "/api/workers") {
       const workers = await this.loadWorkers();
@@ -8270,7 +8378,7 @@ export class CoordinatorHub {
         const workersNow = await this.loadWorkers();
         const online = new Set(Object.values(workersNow)
           .filter(w => now() - w.last_seen <= 120).map(w => w.name));
-        let dirty = this.requeueStaleWakes(tasks, events);
+        let dirty = this.requeueStaleWakes(tasks, events, workersNow);
         for (const t of tasks) {
           if (t.status === "pending" && t.deadline_at &&
               now() > t.deadline_at && t.deadline_action === "fail") {
@@ -9286,7 +9394,8 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
       // retention cleanup would prune the whole trace, and
       // never this request's own registration event).
       const persistedEvents = events.slice();
-      this.requeueStaleWakes(tasks, events);
+      const watchdogWorkers = await this.loadWorkers();
+      this.requeueStaleWakes(tasks, events, watchdogWorkers);
       let w, workers;
       try {
         ({ card: w, workers } =

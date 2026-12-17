@@ -734,6 +734,46 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         store.save(queue)
         queue.mark_notifications_persisted(pending)
         queue.mark_notification_channels_persisted(channel_pending)
+    _auth_replay_lock = threading.RLock()
+    def replay_auth_approvals(sites=None):
+        """Replay durable ExtrasStore approval intents after a crash.
+
+        Queue task transitions carry an approval_id marker, so a retry
+        after queue persistence but before journal completion is safe.
+        """
+        with _auth_replay_lock:
+            approvals = extras.auth_pending_approvals(sites)
+            if not approvals:
+                return []
+            resumed = []
+            for rec in approvals:
+                site = rec.get("site") or ""
+                approval_id = rec.get("approval_id") or ("auth:" + site)
+                for tid in rec.get("task_ids") or []:
+                    try:
+                        t = queue.approve_task(tid, {
+                            "auth_approved_sites": [site],
+                            "note": "老大集中批准授权，继续执行"},
+                            approval_id=approval_id)
+                        if t and t.status.value == "pending":
+                            resumed.append(tid)
+                    except ValueError:
+                        # A task already moved by another valid transition is
+                        # not re-opened; the approval record can still settle.
+                        pass
+                existing = [e for e in queue.events(type="auth_approved", limit=1000)
+                            if (e.get("detail") or {}).get("approval_id") == approval_id]
+                if not existing:
+                    queue.record_event("auth_approved", worker="owner",
+                        detail={"sites": [site],
+                                "resumed": list(rec.get("task_ids") or []),
+                                "approval_id": approval_id})
+            # Queue snapshot is durable before the journal is marked complete.
+            persist()
+            extras.auth_complete_approvals([r.get("site") for r in approvals])
+            return list(dict.fromkeys(resumed))
+
+
     def flush_stale_notifications():
         """Deadline/stale sweep and wake-up delivery under one critical section.
 
@@ -747,6 +787,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         a slow SMTP/webhook channel must finish before another list request
         can observe the same stale task and start a second wake-up attempt.
         """
+        replay_auth_approvals()
         with _stale_notify_lock, queue._lock:
             _now = time.time()
             _online = {w["name"] for w in queue.workers() if w.get("online")}
@@ -2451,9 +2492,23 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                          "rotate via owner re-authorization or secrets"),
                      "board_session_ttl_days": 7}))
             elif path == "/api/client-config":
+                import hashlib as _hashlib
+                _approved_sites = sorted({
+                    x.strip().lower()
+                    for x in (extras.auth_list().get("approved_sites") or [])
+                    if isinstance(x, str) and re.fullmatch(
+                        r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}"
+                        r"[a-z0-9])?\.)+[a-z]{2,63}$",
+                        x.strip().lower())})
+                _approved_blob = dumps_js_json(
+                    _approved_sites, ensure_ascii=False,
+                    separators=(",", ":")).encode("utf-8")
                 self._send(200, dumps_js_json(
                     {"ok": True, "hub_version": __version__,
-                     **enroll.client_config()},
+                     **enroll.client_config(),
+                     "approved_sites": _approved_sites,
+                     "approved_sites_version": _hashlib.sha256(
+                         _approved_blob).hexdigest()},
                     ensure_ascii=False))
             elif path == "/api/settings":
                 stored = bool(extras.owner_token_hash())
@@ -2750,19 +2805,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     sites = [r["site"] for r in
                              extras.auth_list()["pending"]]
                 done, resume = extras.auth_approve(sites)
-                resumed = []
-                for tid in resume:
-                    try:
-                        if queue.approve_task(tid, {
-                                "auth_approved_sites": done,
-                                "note": "老大集中批准授权，继续执行"}):
-                            resumed.append(tid)
-                    except ValueError:
-                        pass
-                queue.record_event(
-                    "auth_approved", detail={
-                        "sites": done, "resumed": resumed})
-                persist()
+                # The durable approving journal is replayed both here and
+                # from the regular task watchdog after process restart.
+                resumed = replay_auth_approvals(done)
                 return self._send(200, dumps_js_json(
                     {"ok": True, "approved_sites": done,
                      "resumed_task_ids": resumed,
