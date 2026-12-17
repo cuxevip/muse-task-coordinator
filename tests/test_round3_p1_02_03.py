@@ -111,8 +111,8 @@ class CrossBackendSourceParityTests(unittest.TestCase):
     def test_python_and_worker_share_offline_only_rule_and_replay_markers(self):
         py = (ROOT / "coordinator/queue.py").read_text()
         js = (ROOT / "cloudflare-worker/src/worker.js").read_text()
-        self.assertIn("now - float(card.get(\"last_seen\") or 0) <= WORKER_ONLINE_SEC", py)
-        self.assertIn("now() - (Number(card.last_seen) || 0) <= 120", js)
+        self.assertIn("executing_task", py); self.assertIn("WORKER_ONLINE_SEC", py)
+        self.assertIn("executingThis", js)
         self.assertIn("[auth-approval:", py)
         self.assertIn("[auth-approval:", js)
         self.assertIn("WORKER_ONLINE_SEC", py[py.index("def reap_stale("):])

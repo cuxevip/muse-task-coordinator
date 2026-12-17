@@ -4521,7 +4521,12 @@ export class CoordinatorHub {
       if (now() - last < 1800) continue;
       const worker = t.claimed_by || t.assigned_worker || "";
       const card = workers[worker];
-      if (card && now() - (Number(card.last_seen) || 0) <= 120)
+      // P1-03: protect only explicit executing-this-task.
+      const meta = (card && card.meta) || {};
+      const executingThis = String(meta.executing_task || "") === t.id
+        || (Array.isArray(meta.executing) && meta.executing.includes(t.id));
+      if (card && executingThis
+          && now() - (Number(card.last_seen) || 0) <= 120)
         continue;
       dirty = true;
       t.status = "input_required";
@@ -4636,9 +4641,11 @@ export class CoordinatorHub {
     for (const t of tasks) if (t.status === "running" && t.heartbeat_at && now() - t.heartbeat_at > timeout) {
       const worker = t.claimed_by || t.assigned_worker || "";
       const card = workers[worker];
-      // Do not requeue a long child-process job while its poll-hub is
-      // still sending fresh presence heartbeats. Python uses 120s too.
-      if (timeout > 0 && card &&
+      // P1-03: protect only explicit executing-this-task heartbeat.
+      const meta = (card && card.meta) || {};
+      const executingThis = String(meta.executing_task || "") === t.id
+        || (Array.isArray(meta.executing) && meta.executing.includes(t.id));
+      if (timeout > 0 && card && executingThis &&
           now() - (Number(card.last_seen) || 0) <= 120) continue;
       // Rewriting error on a spilled task must preserve its
       // stored result/artifacts: hydrate this one payload first.
