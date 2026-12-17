@@ -773,6 +773,12 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             extras.auth_complete_approvals([r.get("site") for r in approvals])
             return list(dict.fromkeys(resumed))
 
+    # Crash recovery: replay approving auth intents at startup
+    # (muse-2 test caught GPT patch only replaying on task list).
+    try:
+        replay_auth_approvals()
+    except Exception:
+        pass
 
     def flush_stale_notifications():
         """Deadline/stale sweep and wake-up delivery under one critical section.

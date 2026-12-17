@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.7.76
+
+- GPT round-3 P1-01/P1-02/P2-03 auth transaction: one state machine on both hubs, pending -> approving -> tasks_resumed -> approved; approval and the resume task_id snapshot commit atomically (single sqlite transaction / single multi-key put), startup/first-request scans replay unfinished approving idempotently, so a kill mid-approve recovers on restart instead of parking tasks forever.
+- Resumed tasks always get approved_at=now plus the owner-response append (the Worker previously skipped approved_at, so re-claims read authorized=false); repeat approval never re-appends context.
+- Audit events identical on both hubs: auth_requested / auth_approved / task_resumed with the same detail shape, never duplicated by repeat approval.
+
 ## v0.7.75
 
 - Gemini audit fixes: Worker board delete-member button data-name quoting fixed.
