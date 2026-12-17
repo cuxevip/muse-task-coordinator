@@ -8,6 +8,8 @@
 
 [![▶️ YouTube 安装教程](https://img.shields.io/badge/YouTube-%E5%AE%89%E8%A3%85%E6%95%99%E7%A8%8B-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/Pnb-s548Nwo) [![▶️ YouTube 豆包·小豆AI接入](https://img.shields.io/badge/YouTube-%E8%B1%86%E5%8C%85%C2%B7%E5%B0%8F%E8%B1%86AI%E6%8E%A5%E5%85%A5-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/E9iO_tUTpXA)
 
+<h2><font color="#FFD700">GitHub：<a href="https://github.com/jimu2000/muse-task-coordinator">https://github.com/jimu2000/muse-task-coordinator</a></font></h2>
+
 **多 Muse 任务自动化分发与共同协作——任务队列 + 并行子代理 + 协作协议 + Web 看板，几个 Muse 连同一个中枢一起干活。**
 
 简体中文 | [English](README.en.md) · 当前版本 **v0.7.77** · [更新记录](CHANGELOG.md)
