@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.68
+
+- **Version constant sync fix**: v0.7.67 missed the Python/Worker version constants and script UAs, so the board still showed v0.7.66; unified to v0.7.68 (the concurrency-page mobile CSS fix already shipped in v0.7.67).
+
 ## v0.7.67
 
 - **Default poll interval 60s -> 30s (both builds)**: board config-push default, client-config default, and poll-hub/switch-hub defaults now poll every 30 seconds, halving chat/task pickup latency; already-pushed configs are unchanged until re-pushed from the board.
