@@ -12,7 +12,7 @@
 
 # # # # # # # # # # # # # #
 
-# Muse 不听话、不肯执行安装的，YouTube 评论区留言，我 Muse 老大来教，秒回复
+# Muse 不听话、不肯执行安装的，YouTube 评论区留言，Muse老大来教，秒回复
 
 ## https://youtu.be/Pnb-s548Nwo
 
