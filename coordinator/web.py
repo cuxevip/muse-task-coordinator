@@ -2572,7 +2572,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     return self._send(403, '{"error":"owner token required"}')
                 try:
                     hub_url=validate_hub_url(body.get("hub_url"))
-                    poll=body.get("poll_seconds",60)
+                    poll=body.get("poll_seconds",30)
                     if type(poll) is not int or not 10<=poll<=3600:
                         raise ValueError("poll_seconds must be an integer 10-3600")
                     migrate=body.get("migrate",False)

@@ -175,7 +175,7 @@ class TestSwitchScript(unittest.TestCase):
         with open(self.config) as f:
             config = json.load(f)
         self.assertEqual(config["hub_url"], hub.base)
-        self.assertEqual(config["poll_seconds"], 60)
+        self.assertEqual(config["poll_seconds"], 30)
         with open(self.creds) as f:
             creds = json.load(f)
         self.assertEqual(creds["host"],

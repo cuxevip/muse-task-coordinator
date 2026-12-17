@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.67
+
+- **Default poll interval 60s -> 30s (both builds)**: board config-push default, client-config default, and poll-hub/switch-hub defaults now poll every 30 seconds, halving chat/task pickup latency; already-pushed configs are unchanged until re-pushed from the board.
+- **Concurrency page mobile CSS fix (both builds)**: the concurrency table gets dedicated classes and a card-grid layout at <=720px (member/rename full row, active + task count row, save button row), so the actions column is no longer pushed off-screen, labels no longer wrap vertically, and the rename/count inputs size responsively.
+
 ## v0.7.66
 
 - **Sealed-secret password transfer (both hubs)**: passwords/keys never enter group chat and never cross the hub in plaintext. New `scripts/secret-hub.py` (stdlib only): the recipient generates an X25519 keypair locally -- the private key stays in `~/.muse-hub/secret.key` (600) and is never uploaded; only the public key is registered (`POST /api/secrets/pubkey`, bound identities only, shared/anon tokens cannot impersonate a recipient). The sender fetches the recipient public key + fingerprint (optional `--expect-fp` pinning against a key-swapping hub) and encrypts locally with ephemeral X25519 + HKDF-SHA256 + ChaCha20-Poly1305 (pure Python, RFC 7748/8439 vector tests); the secret is read from stdin/hidden prompt, never argv. `POST /api/secrets` stores ciphertext only (<=64KiB plaintext, label <=80 chars and credential-scanned, TTL default 24h max 7d, 50 pending per member), the DM notice carries label+id only; `GET /api/secrets/<id>` is recipient-only and burns after one fetch by default (re-seal if the response is lost), expired -> 410; list returns metadata only; `DELETE` revokes (sender/recipient/owner). Offline `--out pkg.sealed.json` packages supported. Activity records `secret_sent/fetched/revoked/pubkey_registered`.
