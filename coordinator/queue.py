@@ -4831,12 +4831,19 @@ class TaskQueue:
                 if now - last < threshold:
                     continue
                 worker = t.claimed_by or t.assigned_worker or ""
-                # A fresh member heartbeat is authoritative evidence that
-                # the execution host is alive. Long-running work may not
-                # emit task progress while a child process is working; do
-                # not misclassify it as an authorization-card stall.
+                # P1-03: protect only explicit executing-this-task
+                # heartbeat; poller heartbeat alone stays fresh even
+                # when the executor is stuck on an auth card.
                 card = self._workers.get(worker) if worker else None
-                if card and now - float(card.get("last_seen") or 0) <= WORKER_ONLINE_SEC:
+                _meta = card.get("meta") if card and isinstance(
+                    card.get("meta"), dict) else {}
+                _exec = _meta.get("executing")
+                if (card and (str(_meta.get("executing_task") or "")
+                              == t.id
+                              or (isinstance(_exec, (list, tuple))
+                                  and t.id in _exec))
+                        and now - float(card.get("last_seen") or 0)
+                        <= WORKER_ONLINE_SEC):
                     continue
                 t.status = TaskStatus.INPUT_REQUIRED
                 t.input_request = {
@@ -4953,9 +4960,21 @@ class TaskQueue:
                     continue
                 worker = t.claimed_by or t.assigned_worker or ""
                 card = self._workers.get(worker) if worker else None
-                # The task heartbeat can pause while a child process runs;
-                # a fresh worker heartbeat means the executor is alive.
-                if timeout > 0 and card and now-float(card.get("last_seen") or 0)<=WORKER_ONLINE_SEC:
+                # P1-03: protect only when the member heartbeat
+                # explicitly says it is executing THIS task; a
+                # merely-online worker must not block requeue of
+                # a task whose heartbeat expired (GPT patch bug
+                # caught by test_coordinator reap tests).
+                _meta = card.get("meta") if card and isinstance(
+                    card.get("meta"), dict) else {}
+                _exec = _meta.get("executing")
+                _executing_this = (
+                    str(_meta.get("executing_task") or "") == t.id
+                    or (isinstance(_exec, (list, tuple))
+                        and t.id in _exec))
+                if (timeout > 0 and card and _executing_this
+                        and now-float(card.get("last_seen") or 0)
+                        <= WORKER_ONLINE_SEC):
                     continue
                 t.status=TaskStatus.PENDING; t.error="heartbeat expired, requeued"
                 t.updated_at=now

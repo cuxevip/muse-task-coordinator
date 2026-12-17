@@ -203,6 +203,20 @@ class ExtrasStore:
                     r["status"]="approved"; r["updated_at"]=now
             self._auth_save(reqs, approved)
 
+    def auth_mark_resumed(self, site, task_ids=None):
+        """Compat (muse-2 API): approving -> tasks_resumed/approved."""
+        site=self._clean_site(site)
+        with self._lock:
+            reqs, approved=self._auth_state()
+            hit=False
+            for r in reqs:
+                if r["site"]==site and r.get("status") in ("pending","approving"):
+                    r["status"]="approved"; r["updated_at"]=time.time(); hit=True
+            if hit: self._auth_save(reqs, approved)
+            return hit
+    def auth_mark_approved(self, site):
+        return self.auth_mark_resumed(site)
+
     # ---- resource locks -------------------------------------------
     def _purge(self, now):
         self._db.execute(
