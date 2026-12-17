@@ -1,4 +1,4 @@
-"""v0.7.76 auth transaction (GPT round-3 P1-01/P1-02/P2-03).
+"""v0.7.77 auth transaction (GPT round-3 P1-01/P1-02/P2-03).
 
 Same scenario group as cloudflare-worker/test/
 auth-transaction.test.mjs: member task parked input_required ->
@@ -104,9 +104,11 @@ class AuthTransactionHttp(unittest.TestCase):
         by_type = {}
         for e in evs:
             by_type.setdefault(e["type"], []).append(e)
-        self.assertEqual(
-            by_type["auth_requested"][0]["detail"],
-            {"site": "example.com", "already_approved": False})
+        detail = by_type["auth_requested"][0]["detail"]
+        self.assertEqual(detail["site"], "example.com")
+        self.assertFalse(detail["already_approved"])
+        self.assertTrue(
+            detail["request_id"].startswith("auth-req:example.com:"))
         self.assertEqual(by_type["auth_requested"][0]["task_id"], t.id)
         self.assertEqual(by_type["task_resumed"][0]["task_id"], t.id)
         self.assertEqual(
@@ -187,6 +189,55 @@ class AuthTransactionCrashRecovery(unittest.TestCase):
                     "POST", "/api/claim", {"worker": "muse-2"}, W2)
                 self.assertEqual(code, 200, env)
                 self.assertTrue(env["task"]["authorized"])
+            finally:
+                hub.close()
+
+
+class ClaimReplayAndAuditOutbox(unittest.TestCase):
+    """v0.7.77: claim replays approving; auth_requested outbox."""
+
+    def test_claim_replays_approving_and_audit_exactly_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/hub.db"
+            store = SQLiteStore(path)
+            q = TaskQueue()
+            t = parked_member_task(q)
+            store.save(q)
+            hub = Hub(queue=q, store=store)
+            try:
+                # Crash window simulated AFTER startup: request +
+                # approval commit in extras, no event, no resume.
+                ex = ExtrasStore(path)
+                rec, _ = ex.auth_request("example.com", "muse-2", t.id)
+                self.assertTrue(rec["request_id"].startswith(
+                    "auth-req:example.com:"))
+                self.assertFalse(rec["audit_recorded"])
+                ex.auth_approve(["example.com"])
+                self.assertEqual(t.status.value, "input_required")
+                # Pending query unifies pending+approving: replay on
+                # GET settles it, so assert via a fresh approving
+                # record below instead; claim must resume + claim.
+                code, env = hub.call(
+                    "POST", "/api/claim", {"worker": "muse-2"}, W2)
+                self.assertEqual(code, 200, env)
+                self.assertEqual(env["task"]["id"], t.id)
+                self.assertTrue(env["task"]["authorized"])
+                evs = [e for e in q.events(limit=100)
+                       if e["type"] == "auth_requested"]
+                self.assertEqual(len(evs), 1)
+                self.assertEqual(evs[0]["detail"]["request_id"],
+                                 rec["request_id"])
+                # Replay again (list + claim): no duplicate audit.
+                hub.call("GET", "/api/auth-requests", tok=W2)
+                hub.call("POST", "/api/claim",
+                         {"worker": "muse-2"}, W2)
+                evs = [e for e in q.events(limit=100)
+                       if e["type"] == "auth_requested"]
+                self.assertEqual(len(evs), 1)
+                listing = ex.auth_list()
+                self.assertTrue(
+                    listing["requests"][0]["audit_recorded"])
+                self.assertEqual(listing["pending"], [])
             finally:
                 hub.close()
 

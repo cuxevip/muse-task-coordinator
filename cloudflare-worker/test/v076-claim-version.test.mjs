@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { CoordinatorHub } from "../src/worker.js";
 
-// v0.7.76: claim long-poll reloads the task list only when
+// v0.7.77: claim long-poll reloads the task list only when
 // the tasks change version moved; wait cap unified at 25s.
 function makeState(store, counter) {
   return { storage: {

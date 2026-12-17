@@ -139,12 +139,21 @@ class ExtrasStore:
                         r["workers"].append(worker)
                     if task_id and task_id not in r["task_ids"]:
                         r["task_ids"].append(task_id)
+                    # Stable audit id (v0.7.77 outbox): backfill legacy
+                    # records so a lost auth_requested event can be
+                    # replayed exactly once by request_id.
+                    if not r.get("request_id"):
+                        r["request_id"]="auth-req:"+site+":"+str(
+                            r.get("created_at") or now)
+                        r.setdefault("audit_recorded", False)
                     r["updated_at"]=now
                     self._auth_save(reqs, approved)
                     return r, False
             r={"site":site,"status":"pending",
                "workers":[worker] if worker else [],
                "task_ids":[task_id] if task_id else [],
+               "request_id":"auth-req:"+site+":"+str(now),
+               "audit_recorded":False,
                "created_at":now,"updated_at":now}
             reqs.append(r); self._auth_save(reqs, approved)
             return r, False
@@ -182,6 +191,42 @@ class ExtrasStore:
                     resume.extend(r.get("task_ids") or [])
             self._auth_save(reqs, approved)
             return done, list(dict.fromkeys(resume))
+
+    def auth_audit_pending(self):
+        """Auth requests whose auth_requested audit event may be lost.
+
+        The request row (with stable request_id) commits in the same
+        transaction as the request itself, so it is the durable
+        outbox: replay emits the event iff no event carries this
+        request_id, then marks audit_recorded. Legacy rows without
+        an id get one synthesized from site+created_at and persisted
+        before any event is emitted for them.
+        """
+        with self._lock:
+            reqs, approved=self._auth_state()
+            dirty=False; out=[]
+            for r in reqs:
+                if r.get("audit_recorded"):
+                    continue
+                if not r.get("request_id"):
+                    r["request_id"]="auth-req:"+r["site"]+":"+str(
+                        r.get("created_at") or "")
+                    dirty=True
+                out.append(dict(r))
+            if dirty:
+                self._auth_save(reqs, approved)
+            return out
+
+    def auth_mark_audited(self, request_ids):
+        wanted=set(request_ids or [])
+        if not wanted:
+            return
+        with self._lock:
+            reqs, approved=self._auth_state()
+            for r in reqs:
+                if r.get("request_id") in wanted:
+                    r["audit_recorded"]=True
+            self._auth_save(reqs, approved)
 
     def auth_pending_approvals(self, sites=None):
         """Return durable approval journal entries awaiting task replay."""

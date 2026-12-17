@@ -44,6 +44,7 @@ never hub-pushed). Same-origin path changes still auto-apply.
 import argparse
 import hashlib
 import http.client as http_client
+import importlib
 import ipaddress
 import json
 import os
@@ -52,14 +53,15 @@ import secrets
 import sys
 import threading
 import time
+import uuid
 import hashlib
 from contextlib import contextmanager
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-LOCAL_VERSION = "0.7.76"
-UA = ("muse-task-coordinator/0.7.76 "
+LOCAL_VERSION = "0.7.77"
+UA = ("muse-task-coordinator/0.7.77 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
@@ -585,13 +587,32 @@ def _write_all(fd, data):
             raise OSError("short spool write")
         view = view[n:]
 
+_SPOOL_LOCK_LOCAL = threading.local()
+
+
 @contextmanager
 def _spool_lock(path):
+    # Re-entrant for the holding thread: flock is per open-file
+    # description, so a nested acquisition in the same thread would
+    # deadlock against itself even though _SPOOL_THREAD_LOCK is an
+    # RLock. Nested holders simply share the outer flock.
+    key = os.path.abspath(path)
+    depths = getattr(_SPOOL_LOCK_LOCAL, "depths", None)
+    if depths is None:
+        depths = _SPOOL_LOCK_LOCAL.depths = {}
+    if depths.get(key):
+        depths[key] += 1
+        try:
+            yield
+        finally:
+            depths[key] -= 1
+        return
     lock_path = path + ".lock"
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     with _SPOOL_THREAD_LOCK:
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        depths[key] = 1
         try:
             try:
                 import fcntl
@@ -600,6 +621,7 @@ def _spool_lock(path):
                 pass
             yield
         finally:
+            depths.pop(key, None)
             try:
                 import fcntl
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -715,10 +737,52 @@ def spool_check(base_dir):
     return counts
 
 
-_SPOOL_ACTIVE = set()  # (absolute spool path, message_id), process-local leases
+_SPOOL_ACTIVE = set()  # diagnostic, process-local active IDs
 _SPOOL_ACTIVE_LOCK = threading.RLock()
+_SPOOL_LEASE_FDS = {}  # (absolute path, message_id) -> flock-held fd
+_SPOOL_LEASE_LOCK = threading.RLock()
 _SPOOL_EXECUTORS = {}  # absolute spool path -> persistent ThreadPoolExecutor
 _SPOOL_EXECUTORS_LOCK = threading.RLock()
+
+# v0.7.77: cross-process consumption lease. _SPOOL_ACTIVE alone only
+# deduplicates inside one process, so two executor processes could
+# both drain (and handle) the same in-flight record. The durable
+# lease lives in the in-flight file itself (lease_owner/lease_until);
+# claiming is check-and-rewrite under _spool_lock, so exactly one
+# process wins. An expired lease is the crash-recovery path: a new
+# owner may take over, an unexpired lease is never stolen.
+DEFAULT_SPOOL_LEASE_SECONDS = 600.0
+_SPOOL_LEASE_OWNER = None
+_SPOOL_LEASE_OWNER_PID = None
+_SPOOL_LEASE_OWNER_LOCK = threading.Lock()
+
+
+def _default_lease_owner():
+    """Process-unique lease owner (pid + uuid), regenerated after fork."""
+    global _SPOOL_LEASE_OWNER, _SPOOL_LEASE_OWNER_PID
+    pid = os.getpid()
+    with _SPOOL_LEASE_OWNER_LOCK:
+        if _SPOOL_LEASE_OWNER is None or _SPOOL_LEASE_OWNER_PID != pid:
+            _SPOOL_LEASE_OWNER = f"{pid}-{uuid.uuid4().hex}"
+            _SPOOL_LEASE_OWNER_PID = pid
+        return _SPOOL_LEASE_OWNER
+
+
+def _lease_until_value(record):
+    try:
+        return float(record.get("lease_until") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _check_lease_seconds(lease_seconds):
+    try:
+        value = float(lease_seconds)
+    except (TypeError, ValueError):
+        raise ValueError("lease_seconds must be a positive number")
+    if not value > 0:
+        raise ValueError("lease_seconds must be a positive number")
+    return value
 
 
 def _spool_message_id(rec):
@@ -780,37 +844,234 @@ def _inflight_path(path, message_id):
     return os.path.join(inflight_dir, digest + ".json")
 
 
+def _read_inflight_record(full):
+    """Best-effort in-flight read; None when missing/damaged/not an object."""
+    try:
+        with open(full, encoding="utf-8") as f:
+            rec = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
 def ack_spool(path, record):
     """Durably ACK a successfully handled record, then retire in-flight data.
 
     A crash after the handler's side effect but before this call can redeliver;
     handlers must use record['message_id'] as their idempotency key.
+
+    Lease check (v0.7.77), under the spool lock: when the record
+    carries a lease_owner and the in-flight file is now held by a
+    different owner with an unexpired lease, this ACK is stale (the
+    lease expired mid-handler and another process took over) and is
+    rejected with RuntimeError -- no ACK marker is written and the
+    in-flight file is left for the current owner. Records without a
+    lease_owner keep the legacy behavior. Repeat ACKs are idempotent.
     """
     if not isinstance(record, dict):
         raise TypeError("spool record must be an object")
+    path = os.path.abspath(path)
     message_id = str(record.get("message_id") or _spool_message_id(record))
     ack_path = _acked_path(path, message_id)
-    # Publish the ACK atomically. Creating the final marker directly could
-    # leave an empty file after a crash and falsely suppress redelivery.
-    if not os.path.exists(ack_path):
-        _atomic_json(ack_path, {"message_id": message_id})
     inflight = _inflight_path(path, message_id)
-    try:
-        os.unlink(inflight)
-    except FileNotFoundError:
-        pass
-    with _SPOOL_ACTIVE_LOCK:
-        _SPOOL_ACTIVE.discard((os.path.abspath(path), message_id))
+    with _spool_lock(path):
+        if not os.path.exists(ack_path):
+            record_owner = str(record.get("lease_owner") or "")
+            if record_owner and os.path.exists(inflight):
+                current = _read_inflight_record(inflight)
+                if current is not None:
+                    current_owner = str(current.get("lease_owner") or "")
+                    if (current_owner and current_owner != record_owner
+                            and _lease_until_value(current) > time.time()):
+                        raise RuntimeError(
+                            f"stale spool lease for {message_id}: "
+                            f"held by {current_owner}, "
+                            f"ACK attempted by {record_owner}")
+            # Publish the ACK atomically. Creating the final marker
+            # directly could leave an empty file after a crash and
+            # falsely suppress redelivery.
+            _atomic_json(ack_path, {"message_id": message_id,
+                                    "acked_at": time.time()})
+        else:
+            _atomic_json(ack_path, {"message_id": message_id,
+                                    "acked_at": time.time()})
+        try:
+            os.unlink(inflight)
+            _fsync_dir(os.path.dirname(inflight))
+        except FileNotFoundError:
+            pass
+        with _SPOOL_ACTIVE_LOCK:
+            _SPOOL_ACTIVE.discard((path, message_id))
     return message_id
 
 
+ACK_RETENTION_DAYS_DEFAULT = 30
+ACK_COMPACT_BATCH_DEFAULT = 1000
+
+
+def compact_acked(path, retention_seconds=None, now=None,
+                  dry_run=False, batch_limit=ACK_COMPACT_BATCH_DEFAULT):
+    """Safely compact the ACK ledger for one spool (v0.7.77).
+
+    Retention policy: a marker is deletable only when ALL hold --
+    (1) its age (``acked_at`` in the marker, else file mtime for legacy
+    markers) exceeds ``retention_seconds`` (default 30 days; <=0 disables
+    compaction entirely); (2) no in-flight copy of the same message still
+    exists; (3) the source spool no longer contains that message_id, so a
+    pending duplicate cannot be redelivered by removing its ACK;
+    (4) the marker parses, names the message_id its filename hashes to,
+    and is a regular file (symlinks/corrupt/future-dated markers are kept
+    for operator recovery). The whole scan+delete runs under the spool
+    lock, serializing against append/drain; deletion is batch-capped and
+    the directory is fsynced afterwards. Returns a stats dict; never
+    raises for individual bad markers.
+    """
+    path = os.path.abspath(path)
+    if retention_seconds is None:
+        retention_seconds = ACK_RETENTION_DAYS_DEFAULT * 86400
+    stats = {"scanned": 0, "deleted": 0, "kept_young": 0,
+             "kept_inflight": 0, "kept_in_source": 0, "kept_bad": 0,
+             "kept_over_batch": 0,
+             "dry_run": bool(dry_run),
+             "retention_seconds": retention_seconds}
+    if retention_seconds != retention_seconds \
+            or retention_seconds in (float("inf"), float("-inf")):
+        stats["kept_bad"] += 1
+        return stats  # fail closed: non-finite retention deletes nothing
+    if retention_seconds <= 0:
+        stats["disabled"] = True
+        return stats
+    now = time.time() if now is None else float(now)
+    inflight_dir, acked_dir = _spool_paths(path)
+    if not os.path.isdir(acked_dir):
+        return stats
+    with _spool_lock(path):
+        source_ids = set()
+        try:
+            with open(path, "rb") as f:
+                for raw in f:
+                    if not raw.strip():
+                        continue
+                    try:
+                        rec = json.loads(raw)
+                    except (ValueError, TypeError, UnicodeDecodeError):
+                        rec = None
+                    if not isinstance(rec, dict):
+                        # A corrupt source row might be a pending duplicate
+                        # awaiting operator repair; fail closed and delete
+                        # no markers this run.
+                        stats["kept_bad"] += 1
+                        return stats
+                    source_ids.add(_spool_message_id(rec))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            stats["kept_bad"] += 1
+            return stats  # fail closed: unreadable source, delete nothing
+        for name in sorted(os.listdir(acked_dir)):
+            if not name.endswith(".ack"):
+                continue
+            stats["scanned"] += 1
+            full = os.path.join(acked_dir, name)
+            try:
+                st = os.lstat(full)
+                if os.path.islink(full) or not os.path.isfile(full):
+                    stats["kept_bad"] += 1
+                    continue
+                with open(full, encoding="utf-8") as f:
+                    marker = json.load(f)
+                message_id = str(marker.get("message_id") or "")
+                digest = hashlib.sha256(
+                    message_id.encode("utf-8")).hexdigest()
+                if not message_id or digest + ".ack" != name:
+                    stats["kept_bad"] += 1
+                    continue
+                acked_at = marker.get("acked_at")
+                if not isinstance(acked_at, (int, float)) \
+                        or isinstance(acked_at, bool):
+                    acked_at = st.st_mtime  # legacy marker
+                if acked_at != acked_at or acked_at in (
+                        float("inf"), float("-inf")):
+                    stats["kept_bad"] += 1  # NaN/inf would slip age checks
+                    continue
+            except (OSError, ValueError, TypeError, AttributeError):
+                stats["kept_bad"] += 1
+                continue
+            if acked_at > now or now - acked_at < retention_seconds:
+                stats["kept_young"] += 1
+                continue
+            if os.path.exists(os.path.join(inflight_dir, digest + ".json")):
+                stats["kept_inflight"] += 1
+                continue
+            if message_id in source_ids:
+                stats["kept_in_source"] += 1
+                continue
+            if stats["deleted"] >= max(1, int(batch_limit)):
+                stats["kept_over_batch"] += 1  # over batch cap: next run
+                continue
+            if not dry_run:
+                try:
+                    os.unlink(full)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    stats["kept_bad"] += 1
+                    continue
+            stats["deleted"] += 1
+        if stats["deleted"] and not dry_run:
+            _fsync_dir(acked_dir)
+    return stats
+
+
+
 def _release_spool_delivery(path, record):
+    """Release a failed delivery for immediate retry.
+
+    Clears the durable lease (lease_until=0, owner match only) under
+    the spool lock so another owner/process need not wait for lease
+    expiry, and drops the process-local active mark.
+    """
+    path = os.path.abspath(path)
     message_id = str(record.get("message_id") or _spool_message_id(record))
-    with _SPOOL_ACTIVE_LOCK:
-        _SPOOL_ACTIVE.discard((os.path.abspath(path), message_id))
+    record_owner = str(record.get("lease_owner") or "")
+    inflight = _inflight_path(path, message_id)
+    with _spool_lock(path):
+        if record_owner and os.path.exists(inflight):
+            current = _read_inflight_record(inflight)
+            if (current is not None
+                    and str(current.get("lease_owner") or "") == record_owner):
+                current["lease_until"] = 0
+                _atomic_json(inflight, current)
+                record["lease_until"] = 0
+        with _SPOOL_ACTIVE_LOCK:
+            _SPOOL_ACTIVE.discard((path, message_id))
 
 
-def drain_spool(path):
+def _renew_spool_lease(path, record, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS):
+    """Extend our own lease; False when the lease was lost/taken over."""
+    lease_seconds = _check_lease_seconds(lease_seconds)
+    path = os.path.abspath(path)
+    message_id = str(record.get("message_id") or _spool_message_id(record))
+    record_owner = str(record.get("lease_owner") or "")
+    if not record_owner:
+        return False
+    inflight = _inflight_path(path, message_id)
+    with _spool_lock(path):
+        if os.path.exists(_acked_path(path, message_id)):
+            return False
+        current = _read_inflight_record(inflight)
+        if current is None:
+            return False
+        if str(current.get("lease_owner") or "") != record_owner:
+            return False
+        current["lease_until"] = time.time() + lease_seconds
+        _atomic_json(inflight, current)
+        record["lease_until"] = current["lease_until"]
+        return True
+
+
+def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
+                owner=None):
     """Claim durable records into <path>.inflight and return unacked deliveries.
 
     The source spool is only truncated after every valid row has been written
@@ -818,7 +1079,18 @@ def drain_spool(path):
     redeliver active IDs; after process restart the in-flight directory is
     scanned and unacked records are replayed. Call ack_spool only after the
     handler succeeds. Delivery is at-least-once; handlers deduplicate by ID.
+
+    Cross-process lease (v0.7.77): each claimed record is atomically
+    rewritten in its in-flight file with lease_owner/lease_until
+    under the spool lock (check-and-write, one winner across
+    processes). Records held by another owner with an unexpired
+    lease are skipped; an expired (or released) lease may be taken
+    over, which is the crash-recovery path. Returned records carry
+    the lease fields. Duplicate message_id rows collapse into one
+    in-flight record and one delivery; ACKed IDs never redeliver.
     """
+    lease_seconds = _check_lease_seconds(lease_seconds)
+    owner = str(owner) if owner else _default_lease_owner()
     path = os.path.abspath(path)
     inflight_dir, _ = _spool_paths(path)
     os.makedirs(inflight_dir, mode=0o700, exist_ok=True)
@@ -843,6 +1115,10 @@ def drain_spool(path):
                         continue
                     inflight = _inflight_path(path, message_id)
                     if not os.path.exists(inflight):
+                        # A spool row never carries a lease of its
+                        # own; the claim below assigns one.
+                        rec.pop("lease_owner", None)
+                        rec.pop("lease_until", None)
                         _atomic_json(inflight, rec)
             tmp = path + f".drain-{os.getpid()}-{time.time_ns()}"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -857,34 +1133,48 @@ def drain_spool(path):
             _fsync_dir(os.path.dirname(path))
             _SPOOL_COUNT_CACHE.pop(path, None)
 
-        # Include pre-existing unacked in-flight rows (crash recovery).
+        # Claim pre-existing + just-moved unacked in-flight rows
+        # (crash recovery), one durable lease per message_id.
+        now = time.time()
+        claimed_ids = set()
         for name in sorted(os.listdir(inflight_dir)):
             if not name.endswith(".json"):
                 continue
             full = os.path.join(inflight_dir, name)
-            try:
-                with open(full, encoding="utf-8") as f:
-                    rec = json.load(f)
-                if not isinstance(rec, dict):
-                    continue
-                message_id = str(rec.get("message_id") or "")
-                if not message_id:
-                    continue
-                if os.path.exists(_acked_path(path, message_id)):
-                    try:
-                        os.unlink(full)
-                    except OSError:
-                        pass
-                    continue
-                key = (path, message_id)
-                with _SPOOL_ACTIVE_LOCK:
-                    if key in _SPOOL_ACTIVE:
-                        continue
-                    _SPOOL_ACTIVE.add(key)
-                records.append(rec)
-            except (OSError, ValueError, TypeError):
+            rec = _read_inflight_record(full)
+            if rec is None:
                 # Keep damaged in-flight data for operator recovery.
                 continue
+            message_id = str(rec.get("message_id") or "")
+            if not message_id or message_id in claimed_ids:
+                continue
+            if os.path.exists(_acked_path(path, message_id)):
+                try:
+                    os.unlink(full)
+                except OSError:
+                    pass
+                continue
+            current_owner = str(rec.get("lease_owner") or "")
+            lease_until = _lease_until_value(rec)
+            if (current_owner and current_owner != owner
+                    and lease_until > now):
+                continue  # another process holds an unexpired lease
+            key = (path, message_id)
+            with _SPOOL_ACTIVE_LOCK:
+                already_active = key in _SPOOL_ACTIVE
+            if (already_active and current_owner == owner
+                    and lease_until > now):
+                continue  # already delivered in this process
+            # Atomic claim: still under _spool_lock, so no other
+            # process can interleave between the check above and
+            # this rewrite.
+            rec["lease_owner"] = owner
+            rec["lease_until"] = now + lease_seconds
+            _atomic_json(full, rec)
+            with _SPOOL_ACTIVE_LOCK:
+                _SPOOL_ACTIVE.add(key)
+            claimed_ids.add(message_id)
+            records.append(rec)
     return sorted(records, key=_spool_priority)
 
 
@@ -910,22 +1200,50 @@ def _spool_executor(path, max_workers):
         return pool
 
 
-def drain_spool_concurrent(path, handler, max_workers=10, wait_timeout=1.0):
+def drain_spool_concurrent(path, handler, max_workers=10, wait_timeout=1.0,
+                           lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
+                           owner=None):
     """Schedule durable spool deliveries on a persistent bounded pool.
 
     At most 10 handlers execute concurrently. A blocked handler occupies only
     its own slot; completed workers immediately take queued deliveries, and a
     later call can submit newly arrived records while earlier calls are still
-    waiting. Successful handlers are ACKed; exceptions release the in-process
-    lease but leave the in-flight file for retry. wait_timeout (default 1s)
-    bounds only this caller's wait; it does not cancel running handlers or
-    block the persistent pool.
+    waiting. Successful handlers are ACKed; exceptions release the lease
+    (durable lease cleared, in-flight file left for retry). While a
+    handler runs, its cross-process lease is renewed every
+    lease_seconds/3 so a long handler is never taken over; renewal
+    stops when the handler finishes. wait_timeout (default 1s;
+    None waits indefinitely) bounds only this caller's wait; it does
+    not cancel running handlers or block the persistent pool.
     """
     from concurrent.futures import wait, ALL_COMPLETED
-    records = drain_spool(path)
+    lease_seconds = _check_lease_seconds(lease_seconds)
+    records = drain_spool(path, lease_seconds=lease_seconds, owner=owner)
     if not records:
         return []
     pool = _spool_executor(path, max_workers)
+    # One renewer for the whole batch: leases are claimed at drain
+    # time, so queued deliveries need renewal too, not only the
+    # handler currently running.
+    unfinished = {id(rec): rec for rec in records}
+    unfinished_lock = threading.Lock()
+    stop_renew = threading.Event()
+
+    def renew_loop():
+        interval = max(0.01, lease_seconds / 3.0)
+        while not stop_renew.wait(interval):
+            with unfinished_lock:
+                pending = list(unfinished.values())
+            if not pending:
+                return
+            for item in pending:
+                try:
+                    _renew_spool_lease(path, item, lease_seconds)
+                except Exception:
+                    pass
+
+    threading.Thread(target=renew_loop, daemon=True,
+                     name="muse-spool-lease-renew").start()
     futures = {}
     for rec in records:
         def run_one(item=rec):
@@ -936,6 +1254,11 @@ def drain_spool_concurrent(path, handler, max_workers=10, wait_timeout=1.0):
             except BaseException:
                 _release_spool_delivery(path, item)
                 raise
+            finally:
+                with unfinished_lock:
+                    unfinished.pop(id(item), None)
+                    if not unfinished:
+                        stop_renew.set()
         futures[pool.submit(run_one)] = rec
     done, pending = wait(tuple(futures), timeout=wait_timeout,
                          return_when=ALL_COMPLETED)
@@ -947,6 +1270,16 @@ def drain_spool_concurrent(path, handler, max_workers=10, wait_timeout=1.0):
     # caller supplies a timeout, return completed results; pending work remains
     # active in the persistent executor and will ACK on success.
     return results
+
+
+def run_spool_executor(path, handler, max_workers=10, wait_timeout=1.0):
+    """Public executor entry point; bounded, persistent, and at-least-once.
+
+    The surrounding Muse execution loop supplies its task handler. This
+    poller intentionally does not invent a generic command interpreter.
+    """
+    return drain_spool_concurrent(path, handler, max_workers=max_workers,
+                                  wait_timeout=wait_timeout)
 
 
 def spool_inflight_count(path):
@@ -1310,8 +1643,42 @@ def main(argv=None):
     ap.add_argument("--spool-dir", default="",
                     help="inbox/claimed spool 目录（默认配置目录）")
     ap.add_argument("--drain-spool", default="",
-                    help="执行器 drain 指定 spool 文件（同 .lock 协议），"
-                         "记录以 JSON 数组打印后退出")
+                    help="执行器 drain 指定 spool 文件（同 .lock 协议，"
+                         "跨进程租约认领）；无 --handler 时记录以 JSON "
+                         "数组打印后退出，处理完用 --ack-spool 回 ACK")
+    ap.add_argument("--handler", default="",
+                    help="与 --drain-spool 同用：module:function 处理器，"
+                         "走持续执行池，成功自动 ACK，打印处理摘要 "
+                         "JSON 后退出")
+    ap.add_argument("--lease-seconds", type=float,
+                    default=DEFAULT_SPOOL_LEASE_SECONDS,
+                    help="spool 跨进程租约秒数（默认 600；过期可被"
+                         "其它进程回收认领）")
+    ap.add_argument("--lease-owner", default="",
+                    help="spool 租约 owner 标识（默认本进程唯一；"
+                         "外部执行器跨多次 CLI 调用复用同一 owner "
+                         "时显式指定）")
+    ap.add_argument("--max-workers", type=int, default=10,
+                    help="--handler 执行池并发上限（默认 10）")
+    ap.add_argument("--wait-timeout", type=float, default=None,
+                    help="--handler 等待秒数（默认不限，全部处理完"
+                         "才退出；超时未完成的仍在池中继续并 ACK）")
+    ap.add_argument("--ack-spool", default="",
+                    help="外部执行器处理完后 ACK 指定 spool 文件"
+                         "（须同 --ack-message-id）")
+    ap.add_argument("--ack-message-id", default="",
+                    help="--ack-spool 要 ACK 的 message_id")
+    ap.add_argument("--ack-lease-owner", default="",
+                    help="--ack-spool 时 drain 返回的 lease_owner"
+                         "（租约已被他人接管时 ACK 会被拒绝）")
+    ap.add_argument("--compact-acked", default="",
+                    help="压缩指定 spool 的 ACK 账本后退出（默认保留 "
+                         "30 天，见 --ack-retention-days）")
+    ap.add_argument("--ack-retention-days", type=float,
+                    default=ACK_RETENTION_DAYS_DEFAULT,
+                    help="ACK 标记保留天数（默认 30，<=0 禁用清理）")
+    ap.add_argument("--ack-compact-dry-run", action="store_true",
+                    help="只统计可清理 ACK 数，不删除")
     ap.add_argument("--allow-migration", action="store_true",
                     help="本地确认：允许下发配置把 poller 迁到"
                          "跨 origin 新地址（令牌会发往新地址）")
@@ -1321,10 +1688,93 @@ def main(argv=None):
         print(f"* * * * * /usr/bin/python3 {script} --once "
               f">> ~/.muse-hub/poll.log 2>&1")
         return 0
-    if args.drain_spool:
-        print(json.dumps(drain_spool(
-            os.path.expanduser(args.drain_spool)), ensure_ascii=False))
+    if args.lease_seconds <= 0:
+        ap.error("--lease-seconds 必须为正数")
+    if args.max_workers < 1:
+        ap.error("--max-workers 必须 >= 1")
+    if args.wait_timeout is not None and args.wait_timeout < 0:
+        ap.error("--wait-timeout 不能为负数")
+    if args.handler and not args.drain_spool:
+        ap.error("--handler 须与 --drain-spool 同用")
+    if bool(args.ack_spool) != bool(args.ack_message_id):
+        ap.error("--ack-spool 与 --ack-message-id 须同用")
+    if args.ack_spool:
+        record = {"message_id": args.ack_message_id}
+        if args.ack_lease_owner:
+            record["lease_owner"] = args.ack_lease_owner
+        try:
+            acked = ack_spool(os.path.expanduser(args.ack_spool), record)
+        except RuntimeError as e:
+            print(json.dumps({"acked": None, "error": str(e)},
+                             ensure_ascii=False), file=sys.stderr)
+            return 1
+        print(json.dumps({"acked": acked}, ensure_ascii=False))
         return 0
+    if args.compact_acked:
+        print(json.dumps(compact_acked(
+            os.path.expanduser(args.compact_acked),
+            retention_seconds=args.ack_retention_days * 86400,
+            dry_run=args.ack_compact_dry_run), ensure_ascii=False))
+        return 0
+    if args.drain_spool:
+        spool_path = os.path.expanduser(args.drain_spool)
+        owner = args.lease_owner or None
+        if not args.handler:
+            print(json.dumps(drain_spool(
+                spool_path, lease_seconds=args.lease_seconds,
+                owner=owner), ensure_ascii=False))
+            return 0
+        module_name, sep, func_name = args.handler.rpartition(":")
+        if not sep or not module_name or not func_name:
+            ap.error("--handler 须为 module:function")
+        try:
+            handler = getattr(importlib.import_module(module_name),
+                              func_name)
+            if not callable(handler):
+                raise TypeError(f"{args.handler} is not callable")
+        except Exception as e:
+            print(json.dumps({"processed": 0, "failed": 0,
+                              "error": f"handler import failed: {e}"},
+                             ensure_ascii=False), file=sys.stderr)
+            return 2
+        summary = {"processed": 0, "failed": 0, "started": 0,
+                   "results": [], "errors": []}
+        summary_lock = threading.Lock()
+
+        def counting_handler(record):
+            with summary_lock:
+                summary["started"] += 1
+            try:
+                result = handler(record)
+            except BaseException as e:
+                with summary_lock:
+                    summary["failed"] += 1
+                    summary["errors"].append(
+                        f"{record.get('message_id')}: {e}")
+                raise
+            with summary_lock:
+                summary["processed"] += 1
+                summary["results"].append(repr(result)[:500])
+            return result
+
+        exit_code = 0
+        try:
+            drain_spool_concurrent(
+                spool_path, counting_handler,
+                max_workers=args.max_workers,
+                wait_timeout=args.wait_timeout,
+                lease_seconds=args.lease_seconds, owner=owner)
+        except BaseException as e:
+            # Handler/ACK failure: failed records were released for
+            # retry by the pool; successes already ACKed. Report
+            # the summary instead of a traceback.
+            if not summary["errors"]:
+                summary["errors"].append(str(e))
+            exit_code = 1
+        if summary["failed"]:
+            exit_code = 1
+        print(json.dumps(summary, ensure_ascii=False))
+        return exit_code
     config_path = os.path.expanduser(args.config)
     token_path = os.path.expanduser(args.token_file)
     try:

@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.76";
+const VERSION = "0.7.77";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -2430,7 +2430,7 @@ export class CoordinatorHub {
     // without serialization concurrent claims both win and
     // concurrent schedule creates overwrite each other.
     this._extrasChain = Promise.resolve();
-    // Tasks change version (v0.7.76): bumped by persist()
+    // Tasks change version (v0.7.77): bumped by persist()
     // after every committed tasks write. This DO instance
     // (idFromName("main")) is the only writer, so an in-memory
     // counter is exact; eviction kills any in-flight claim
@@ -4558,6 +4558,37 @@ export class CoordinatorHub {
     return dirty;
   }
   async replayAuthApprovals() {
+    // Audit outbox (v0.7.77, Python parity): the request row commits
+    // with a stable request_id before its auth_requested event is
+    // saved; a crash in between is replayed here exactly once.
+    {
+      const reqsA = await this.state.storage.get("auth-requests") || [];
+      const pendingAudit = reqsA.filter(r => !r.audit_recorded);
+      if (pendingAudit.length) {
+        let dirty = false;
+        for (const r of pendingAudit)
+          if (!r.request_id) {
+            r.request_id = "auth-req:" + r.site + ":" +
+              String(r.created_at || "");
+            dirty = true;
+          }
+        if (dirty)
+          await this.state.storage.put("auth-requests", reqsA);
+        const evs = await this.loadEvents();
+        const seen = new Set(evs.filter(e => e.type === "auth_requested")
+          .map(e => (e.detail || {}).request_id));
+        for (const r of pendingAudit)
+          if (!seen.has(r.request_id))
+            this.record(evs, "auth_requested",
+              (r.task_ids || [])[0] || "",
+              (r.workers || [])[0] || "",
+              { site: r.site, already_approved: false,
+                request_id: r.request_id });
+        await this.saveEvents(evs);
+        for (const r of pendingAudit) r.audit_recorded = true;
+        await this.state.storage.put("auth-requests", reqsA);
+      }
+    }
     let journal = await this.state.storage.get("auth-approval-journal") || [];
     // Crash window: approving request persisted but journal write
     // lost (or legacy state) -> synthesize journal from requests.
@@ -8132,7 +8163,8 @@ export class CoordinatorHub {
       if (req.method === "GET")
         return json({ ok: true, requests: reqs,
           approved_sites: approved,
-          pending: reqs.filter(r => r.status === "pending") });
+          pending: reqs.filter(r =>
+            ["pending", "approving"].includes(r.status)) });
       if (url.pathname.endsWith("/approve")) {
         if (!this.ownerAuthorized(principal))
           return json({ error: "owner token required" }, 403);
@@ -8188,7 +8220,8 @@ export class CoordinatorHub {
         const taskId = body.task_id ? String(body.task_id) : "";
         const authEvents = await this.loadEvents();
         this.record(authEvents, "auth_requested", taskId, worker, {
-          site, already_approved: true
+          site, already_approved: true,
+          request_id: crypto.randomUUID()
         });
         await this.saveEvents(authEvents);
         return json({ ok: true, already_approved: true,
@@ -8196,11 +8229,18 @@ export class CoordinatorHub {
             workers: [worker], task_ids: taskId ? [taskId] : [] } });
       }
       let rec = reqs.find(r => r.site === site &&
-        r.status === "pending");
+        ["pending", "approving"].includes(r.status));
       if (!rec) {
         rec = { site, status: "pending", workers: [],
-          task_ids: [], created_at: now(), updated_at: now() };
+          task_ids: [], created_at: now(), updated_at: now(),
+          request_id: "auth-req:" + site + ":" + String(now()),
+          audit_recorded: false };
         reqs.push(rec);
+      }
+      if (!rec.request_id) {
+        rec.request_id = "auth-req:" + site + ":" +
+          String(rec.created_at || now());
+        rec.audit_recorded = rec.audit_recorded || false;
       }
       if (worker && !rec.workers.includes(worker))
         rec.workers.push(worker);
@@ -8211,9 +8251,12 @@ export class CoordinatorHub {
       const authEvents = await this.loadEvents();
       this.record(authEvents, "auth_requested",
         String(body.task_id || ""), worker, {
-          site, already_approved: false
+          site, already_approved: false,
+          request_id: rec.request_id
         });
       await this.saveEvents(authEvents);
+      rec.audit_recorded = true;
+      await this.state.storage.put("auth-requests", reqs);
       return json({ ok: true, request: rec,
         already_approved: false });
     }
@@ -9466,10 +9509,10 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
       }
       // Long poll (v0.7.6): wait up to 25s for a claimable
       // task instead of a 5-minute poll cycle (cap unified
-      // with the Python hub at 25s in v0.7.76; worker_client
+      // with the Python hub at 25s in v0.7.77; worker_client
       // already asks for 25). While waiting, reload the task
       // list only when the tasks change version moved
-      // (v0.7.76): no change, no full load/deserialize every
+      // (v0.7.77): no change, no full load/deserialize every
       // 2s. seenVersion starts null -- the snapshot loaded at
       // request start has no known version, so the first
       // check always reloads once; the version is captured

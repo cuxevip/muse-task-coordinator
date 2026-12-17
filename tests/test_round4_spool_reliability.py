@@ -26,11 +26,15 @@ class SpoolReliabilityTests(unittest.TestCase):
         POLL._append_spool(self.path, record)
 
     def simulate_process_restart(self):
-        with POLL._SPOOL_ACTIVE_LOCK:
-            POLL._SPOOL_ACTIVE = {
-                item for item in POLL._SPOOL_ACTIVE
-                if item[0] != os.path.abspath(self.path)
-            }
+        # Model process death + lease expiry (v0.7.77 time-based lease):
+        # expire every in-flight lease so replay can reclaim.
+        import glob, json as _json
+        for full in glob.glob(self.path + ".inflight/*.json"):
+            with open(full, encoding="utf-8") as f:
+                rec = _json.load(f)
+            rec["lease_until"] = 0
+            POLL._atomic_json(full, rec)
+        POLL._SPOOL_ACTIVE.clear()
 
     def test_drain_moves_to_inflight_and_restart_replays_unacked(self):
         self.append({"message_id": "m-1", "payload": "hello"})
@@ -66,7 +70,7 @@ class SpoolReliabilityTests(unittest.TestCase):
             side_effect_ids.append(record["message_id"])
             raise RuntimeError("simulated crash before ACK")
         with self.assertRaisesRegex(RuntimeError, "before ACK"):
-            POLL.drain_spool_concurrent(self.path, handler, max_workers=2)
+            POLL.run_spool_executor(self.path, handler, max_workers=2)
         retry = POLL.drain_spool(self.path)
         self.assertEqual([r["message_id"] for r in retry], ["retry-me"])
         self.assertEqual(side_effect_ids, ["retry-me"])
@@ -113,7 +117,7 @@ class SpoolReliabilityTests(unittest.TestCase):
         # The caller returns after its bounded wait although one handler is
         # still blocked; the persistent pool keeps that handler isolated.
         started_at = time.monotonic()
-        POLL.drain_spool_concurrent(
+        POLL.run_spool_executor(
             self.path, handler, max_workers=10, wait_timeout=0.15)
         self.assertLess(time.monotonic() - started_at, 1.0)
         self.assertTrue(blocker_started.is_set())
@@ -122,7 +126,7 @@ class SpoolReliabilityTests(unittest.TestCase):
         # A new call submits newly arrived work to the already-running pool;
         # it starts in a free slot before the blocked task is released.
         self.append({"message_id": "new-arrival"})
-        POLL.drain_spool_concurrent(
+        POLL.run_spool_executor(
             self.path, handler, max_workers=10, wait_timeout=1.0)
         self.assertTrue(new_started.wait(0.2),
                         "new task did not enter a free executor slot")

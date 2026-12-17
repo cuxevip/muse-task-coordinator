@@ -28,9 +28,24 @@ fsynced and atomically renamed into `<path>.inflight/`.
 This is **at-least-once delivery**, not exactly-once side effects. A process can
 crash after a handler performs an external side effect but before ACK is
 persisted. Therefore handlers MUST use `record['message_id']` as an idempotency
-key at the external side-effect boundary. The ACK ledger is durable and grows
-until an operator-defined retention/compaction policy is added; do not delete
-it while older duplicate messages may still be replayed.
+key at the external side-effect boundary. The ACK ledger is durable; markers
+carry `acked_at` (legacy markers fall back to file mtime).
+
+## ACK retention / compaction (v0.7.77)
+
+Default retention is 30 days. `compact_acked(path)` (CLI:
+`poll-hub.py --compact-acked <spool> [--ack-retention-days N]
+[--ack-compact-dry-run]`, retention <= 0 disables) deletes a marker only
+when it is older than the retention window AND no in-flight copy exists AND
+the source spool no longer contains that `message_id`; corrupt, symlinked,
+mismatched, non-finite or future-dated markers are kept, and a corrupt
+source row fails the whole run closed (nothing deleted). Re-ACKing slides
+`acked_at` forward under the spool lock. Scan+delete runs under the
+spool lock, is batch-capped (1000/run), fsyncs the directory, and returns
+stats. Run it daily per spool (cron/systemd timer); never delete markers by
+hand while older duplicates may still be replayed. Stress coverage:
+`scripts/stress-spool.py` (10-way concurrency + random delay, dual-process
+competition, SIGKILL-before-ACK recovery, compaction safety).
 
 The low-level `drain_spool()` and `--drain-spool` interface only claim and print
 records; a custom consumer must call `ack_spool()` after success. A record not
