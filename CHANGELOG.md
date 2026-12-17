@@ -2,9 +2,8 @@
 
 ## v0.7.76
 
-- GPT 第三轮 P1-01/P1-02/P2-03 授权事务：双端统一状态机 pending→approving→tasks_resumed→approved；批准与待恢复 task_id 快照同事务落盘（Python 单 sqlite 事务、Worker 单次多键 put），启动/首请求扫描未完成 approving 幂等重放，批准中强杀重启自动恢复不再永久停放。
-- 恢复任务统一设 approved_at=now 并追加 Owner response（Worker 此前漏设导致重领 authorized=false）；重复批准不重复追加上下文。
-- 审计事件双端一致：auth_requested / auth_approved / task_resumed 同详情形状，重复批准不重复记事件。
+- GPT 第三轮审核 4P1+3P2 全修（GPT 补丁基线 + 老二授权事务测试 + 老五 allow-sites/claim 合并）：授权批准恢复设 approved_at、授权事务 approving 可重放且启动扫描恢复（批准中强杀重启自动恢复）、长任务 busy/executing 不误停、spool in-flight+ACK 崩溃不丢消息、持续执行池 10 槽不被最慢任务拖住、已批准站点增量同步本地清单、审计事件双端一致。
+- claim 长轮询双端统一 25 秒，Worker claim 变更版本号跳过全量 load。
 
 ## v0.7.75
 

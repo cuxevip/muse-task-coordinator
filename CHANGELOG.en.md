@@ -2,9 +2,8 @@
 
 ## v0.7.76
 
-- GPT round-3 P1-01/P1-02/P2-03 auth transaction: one state machine on both hubs, pending -> approving -> tasks_resumed -> approved; approval and the resume task_id snapshot commit atomically (single sqlite transaction / single multi-key put), startup/first-request scans replay unfinished approving idempotently, so a kill mid-approve recovers on restart instead of parking tasks forever.
-- Resumed tasks always get approved_at=now plus the owner-response append (the Worker previously skipped approved_at, so re-claims read authorized=false); repeat approval never re-appends context.
-- Audit events identical on both hubs: auth_requested / auth_approved / task_resumed with the same detail shape, never duplicated by repeat approval.
+- GPT round-3 audit 4P1+3P2 all fixed (GPT patch baseline merged with muse-2 auth-transaction tests and muse-5 allow-sites/claim): approved_at set on auth resume, replayable approving auth transaction with startup recovery scan, busy/executing long tasks no longer falsely parked, spool in-flight+ACK survives crashes without losing messages, persistent 10-slot executor not blocked by the slowest task, approved sites incrementally synced to the local list, audit events identical on both hubs.
+- Claim long-poll unified at 25s on both hubs; Worker claim change-version skips full loads.
 
 ## v0.7.75
 
