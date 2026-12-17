@@ -367,13 +367,23 @@ class TestChatRecipients(unittest.TestCase):
             self.assertEqual(len(fourth["wake_tasks"]), 2)
             self.assertEqual(len(pending_wakes("muse-2")), 1)
             self.assertEqual(len(pending_wakes("muse-3")), 1)
-            # sender never woken: owner is not a wake target, and a
-            # worker broadcast creates no wakes at all
+            # sender never woken; a member broadcast wakes the
+            # OTHER members (v0.7.69: muse-main to=all woke
+            # nobody) with member_chat_wake, not owner auth
             self.assertEqual(pending_wakes("owner"), [])
             out = call("/api/chat", {"to": "all", "text": "老三报到"},
                        tok=w3)
-            self.assertEqual(out["wake_tasks"], [])
+            self.assertEqual(len(out["wake_tasks"]), 1)
             self.assertEqual(pending_wakes("muse-3"), [])
+            mw = [t for t in q.all()
+                  if t.id == out["wake_tasks"][0]][0]
+            self.assertEqual(mw.assigned_worker, "muse-2")
+            self.assertTrue(mw.context.startswith("member_chat_wake"))
+            self.assertEqual(mw.created_by, "muse-3")
+            from coordinator.protocol import authorization_info
+            auth = authorization_info(mw)
+            self.assertFalse(auth["authorized"])
+            self.assertEqual(auth["source"], "member_chat")
         finally:
             srv.shutdown(); srv.server_close()
 
