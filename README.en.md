@@ -8,7 +8,7 @@
 
 [![▶️ YouTube installation tutorial](https://img.shields.io/badge/YouTube-Installation%20tutorial-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/FwLCi-eZQJI) [![▶️ YouTube Doubao & Xiaodou AI](https://img.shields.io/badge/YouTube-Doubao%20%26%20Xiaodou%20AI-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/ls21n7F3S4k)
 
-<h2><font color="#FFD700">GitHub：<a href="https://github.com/jimu2000/muse-task-coordinator">https://github.com/jimu2000/muse-task-coordinator</a></font></h2>
+[![GitHub](https://img.shields.io/badge/GitHub-github.com%2Fjimu2000%2Fmuse--task--coordinator-FFD700?style=for-the-badge&logo=github&logoColor=black)](https://github.com/jimu2000/muse-task-coordinator)
 
 **Automated multi-Muse task dispatch and collaboration — queue + parallel sub-agents + protocol + web board; several Muse agents work off one hub.**
 
