@@ -40,7 +40,7 @@ import sys
 import urllib.error
 import urllib.request
 
-UA = ("muse-task-coordinator/0.7.73 "
+UA = ("muse-task-coordinator/0.7.74 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 TASK_COLS = (

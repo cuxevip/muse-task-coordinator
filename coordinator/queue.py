@@ -4034,8 +4034,11 @@ class TaskQueue:
         # running work is busy, not offline -- watchdog/board
         # must not misreport a long task as a dead poller.
         _meta=w.get("meta") if isinstance(w.get("meta"),dict) else {}
-        out["busy"]=bool(_meta.get("busy") or _meta.get("executing")
-                         or out["active_count"])
+        _meta_fresh = bool(w.get("last_seen") and
+                           now - w.get("last_seen", 0) <= 600)
+        out["busy"]=bool(out["active_count"] or
+                         (_meta_fresh and
+                          (_meta.get("busy") or _meta.get("executing"))))
         out["executing_task"]=str(_meta.get("executing_task")
                                   or "")[:128]
         try:
@@ -4762,6 +4765,40 @@ class TaskQueue:
             t.updated_at=time.time()
             self.record_event("owner_approved", t.id, detail={"response":response})
             return t
+    def requeue_owner_wake(self, tid, max_retries=3, now=None):
+        """Re-dispatch a stale owner-chat wake in either pending or
+        input_required. Only the explicitly tagged wake workflow qualifies.
+        Returns (task, action) where action is requeued/failed/None.
+        """
+        now = time.time() if now is None else now
+        with self._lock:
+            t = self._tasks.get(tid)
+            if t is None or not str(t.context or "").startswith(
+                    "owner_chat_wake") or t.status not in (
+                        TaskStatus.PENDING, TaskStatus.INPUT_REQUIRED):
+                return t, None
+            if int(getattr(t, "retries", 0) or 0) >= max_retries:
+                t.status = TaskStatus.FAILED
+                t.error = "owner wake unexecuted after 3 re-dispatches"
+                t.finished_at = now
+                action = "failed"
+            else:
+                t.status = TaskStatus.PENDING
+                t.claimed_by = ""
+                t.heartbeat_at = 0.0
+                t.claim_id = ""
+                t.input_request = None
+                t.retries = int(getattr(t, "retries", 0) or 0) + 1
+                t.created_at = now
+                t.updated_at = now
+                t.deadline_at = now + 300
+                t.stale_notified = False
+                action = "requeued"
+            self.record_event("wake_" + action, t.id,
+                              worker=t.assigned_worker or "",
+                              detail={"retries": t.retries})
+            return t, action
+
     def cancel_task(self, tid, reason=""):
         """Non-terminal -> canceled; dependents cascade to failed.
 

@@ -249,6 +249,15 @@ class ExtrasStore:
 
 
     # ---- claim idempotency (v0.7.62 audit) -------------------------
+    def claim_guard(self):
+        """Serialize the complete HTTP claim workflow in this hub process.
+
+        The caller holds this RLock across replay lookup, queue lease,
+        and outcome persistence; individual DB-method locks alone are
+        insufficient because they leave a check/claim/record race.
+        """
+        return self._lock
+
     def claim_replay(self, key, worker, now=None):
         """Recorded outcome for (worker, key) within 24h, else None.
         A claim POST retried after a gateway timeout replays the

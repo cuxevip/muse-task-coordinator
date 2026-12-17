@@ -459,6 +459,7 @@ class TestPresenceWatchdog(unittest.TestCase):
                      assigned_worker="muse-2",
                      context="owner_chat_wake msg=abc")
         wake.created_at = _time.time() - 600
+        wake.updated_at = _time.time() - 600
         srv = ThreadingHTTPServer(
             ("127.0.0.1", 0), make_handler(
                 q, owner_token=OWNER,
@@ -480,7 +481,9 @@ class TestPresenceWatchdog(unittest.TestCase):
                          json.loads(r.read())["messages"]]
             self.assertTrue(any("成员离线告警" in x and "muse-2" in x
                                 for x in texts))
-            self.assertTrue(any("唤醒未领取升级" in x for x in texts))
+            self.assertTrue(any("唤醒任务重新派发" in x for x in texts))
+            self.assertEqual(wake.status.value, "pending")
+            self.assertEqual(wake.retries, 1)
             with urllib.request.urlopen(urllib.request.Request(
                     base + "/", headers=auth)) as r:
                 board = r.read().decode()

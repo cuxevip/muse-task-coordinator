@@ -309,7 +309,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
  assert.ok(/logo-version>v\d+\.\d+\.\d+</.test(board)); // version beside logo
- assert.ok(board.includes("logo-version>v0.7.73<")); // v0.7.53 topbar version
+ assert.ok(board.includes("logo-version>v0.7.74<")); // v0.7.53 topbar version
  assert.ok(!board.includes(".logo-version{display:none}")); // visible on mobile
  assert.ok(board.includes(".logo-version{display:inline-flex"));
  assert.ok(board.includes("maximum-scale=1,user-scalable=no")); // zoom locked
@@ -592,4 +592,16 @@ test("rapid messages keep send order, ts strictly increases (v0.7.63)",async()=>
    Array.from({length:30},(_,i)=>"r"+(i+1)));
  const tail=await(await get(h,"/api/chat/inbox?limit=2",owner)).json();
  assert.deepEqual(tail.messages.map(m=>m.text),["r29","r30"]);
+});
+
+test("inbox scan cursor advances across invisible messages", async()=>{
+ const h=new CoordinatorHub(makeState(new Map()),env);
+ const owner="owner-token-0123456789abcdef0123456789";
+ const w2="worker2-token-0123456789abcdef0123";
+ assert.equal((await post(h,"/api/chat",{to:"muse-3",text:"private"},owner)).status,201);
+ const first=await(await get(h,"/api/chat/inbox?worker=muse-2&limit=10&summary=1",w2)).json();
+ assert.equal(first.messages.length,0); assert.ok(first.scanned_after);
+ assert.equal((await post(h,"/api/chat",{to:"muse-2",text:"for me"},owner)).status,201);
+ const second=await(await get(h,"/api/chat/inbox?worker=muse-2&limit=10&summary=1&after="+encodeURIComponent(first.scanned_after),w2)).json();
+ assert.deepEqual(second.messages.map(m=>m.preview),["for me"]);
 });

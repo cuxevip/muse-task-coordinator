@@ -104,6 +104,30 @@ class TestPrincipalBinding(unittest.TestCase):
 
 
 class TestClaimIdempotency(unittest.TestCase):
+    def test_concurrent_same_key_claims_only_one_task(self):
+        from concurrent.futures import ThreadPoolExecutor
+        q = TaskQueue()
+        hub = Hub(owner_token=OWNER, worker_tokens=json.dumps(
+            {"muse-2": W2}), queue=q)
+        try:
+            for title in ("first", "second"):
+                hub.call("POST", "/api/tasks",
+                         {"title": title, "prompt": "do " + title,
+                          "assigned_worker": "muse-2"}, OWNER)
+            body = {"worker": "muse-2", "capabilities": [],
+                    "claim_idempotency_key": "poll-concurrent-1234"}
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(
+                    lambda _: hub.call("POST", "/api/claim", body, W2),
+                    range(2)))
+            self.assertEqual([r[0] for r in results], [200, 200])
+            self.assertEqual(results[0][1]["task"]["id"],
+                             results[1][1]["task"]["id"])
+            self.assertEqual(len([t for t in q.all()
+                                  if t.status.value == "running"]), 1)
+        finally:
+            hub.close()
+
     def test_retry_replays_same_task(self):
         q = TaskQueue()
         hub = Hub(owner_token=OWNER, worker_tokens=json.dumps(

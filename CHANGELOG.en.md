@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.7.74
+- **Claim idempotency race (both hubs)**: Python serializes replay-check/claim/record in-process; the Cloudflare Durable Object serializes claim requests before loading its task snapshot, so same-key concurrency cannot claim two tasks. Long-poll waiting never holds the claim lock, so one waiting worker cannot block other claims.
+- **Spool concurrency**: append/validate/repair share a thread lock + Linux flock; malformed lines are isolated per line with valid JSONL records atomically retained; stat cache avoids rescanning unchanged spools. Executor drain ships in-repo (`poll-hub.py --drain-spool`, same `.lock` protocol, see `docs/SPOOL-CONCURRENCY.md`) with concurrent append/drain no-loss tests.
+- **Inbox scanned_after (both hubs)**: scan cursor advances over rows hidden by visibility filtering; first poll baselines to the newest raw message.
+- **Health exact path**: only complete-header exact GET/HEAD `/health` enters the dedicated pool; `/healthXYZ`, other methods and half-open requests stay in the bounded business pool.
+- **Stale busy metadata**: busy metadata older than 10 minutes no longer suppresses offline alerts; a real running lease stays busy.
+- **Owner wake parity**: Python watchdog requeues stale pending/input_required owner wakes, failing visibly after 3 re-dispatches, matching the Worker.
+
 ## v0.7.73
 - **Heartbeat/execution separation**: resident poll-hub runs an independent 30s heartbeat thread and heartbeats first in every round, before config/version/inbox/claim; long work no longer starves presence (a member once lost ~82 min of heartbeat). Wake merging stays one pending wake per member.
 - **Busy is not offline (both hubs)**: heartbeat carries busy/executing_task/spool_pending; board and watchdog distinguish "busy, no heartbeat" from offline alerts; member presence gains `busy`.

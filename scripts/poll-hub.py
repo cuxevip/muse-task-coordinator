@@ -51,12 +51,13 @@ import secrets
 import sys
 import threading
 import time
+from contextlib import contextmanager
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-LOCAL_VERSION = "0.7.73"
-UA = ("muse-task-coordinator/0.7.73 "
+LOCAL_VERSION = "0.7.74"
+UA = ("muse-task-coordinator/0.7.74 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
@@ -422,33 +423,73 @@ def self_update(config, config_path, token, allow_migration=False):
     return config, f"自更新完成：{hub} -> {new_hub}（配置 v{version}）"
 
 
+# One lock per process plus an advisory lock file coordinates the poller
+# with a separate executor process. All spool readers/writers must use it.
+_SPOOL_THREAD_LOCK = threading.RLock()
+_SPOOL_COUNT_CACHE = {}  # path -> (mtime_ns, size, valid_line_count)
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("short spool write")
+        view = view[n:]
+
+@contextmanager
+def _spool_lock(path):
+    lock_path = path + ".lock"
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    with _SPOOL_THREAD_LOCK:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except ImportError:  # Windows development/test fallback
+                pass
+            yield
+        finally:
+            try:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except ImportError:
+                pass
+            os.close(fd)
+
 def _append_spool(path, obj):
-    """Append one JSON line to a 600 spool file (executor drains
-    it separately; the poller itself never executes)."""
+    """Append one complete JSON line under the shared spool lock."""
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     try:
         os.chmod(directory, 0o700)
     except OSError:
         pass
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        os.write(fd, (json.dumps(obj, ensure_ascii=False)
-                      + "\n").encode())
-    finally:
-        os.close(fd)
-    os.chmod(path, 0o600)
-
+    payload = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+    with _spool_lock(path):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short spool write")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(path, 0o600)
 
 SPOOL_FILES = ("inbox.jsonl", "claimed.jsonl", "update.jsonl")
 
-
 def spool_check(base_dir):
-    """Validate spool files (v0.7.73): a corrupt spool must
-    never block heartbeat/claim on resident restart. Bad
-    JSON lines -> whole file renamed aside (.corrupt-<ts>,
-    data preserved, never deleted), fresh spool starts.
-    Returns {name: pending_lines} for heartbeat busy state."""
+    """Validate each JSONL record without discarding valid neighbors.
+
+    Valid lines are atomically retained; malformed lines are copied to a
+    timestamped .corrupt file. A trailing partial JSON line is treated as
+    corrupt data, never as a reason to quarantine the whole spool.
+    """
     counts = {}
     for name in SPOOL_FILES:
         path = os.path.join(base_dir, name)
@@ -456,27 +497,107 @@ def spool_check(base_dir):
         if not os.path.exists(path):
             continue
         try:
-            with open(path, encoding="utf-8") as f:
-                lines = [ln for ln in f if ln.strip()]
-            for ln in lines:
-                json.loads(ln)
-            counts[name] = len(lines)
-        except Exception as e:
-            aside = f"{path}.corrupt-{int(time.time())}"
-            try:
-                os.replace(path, aside)
-                os.chmod(aside, 0o600)
-                print(f"spool {name} corrupt ({type(e).__name__}), "
-                      f"isolated to {os.path.basename(aside)} "
-                      "(data preserved)", flush=True)
-            except OSError as e2:
-                print(f"spool {name} corrupt and isolate "
-                      f"failed: {e2}", flush=True)
+            with _spool_lock(path):
+                try:
+                    st = os.stat(path)
+                except FileNotFoundError:
+                    _SPOOL_COUNT_CACHE.pop(path, None)
+                    continue
+                signature = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)),
+                             st.st_size)
+                cached = _SPOOL_COUNT_CACHE.get(path)
+                if cached and cached[:2] == signature:
+                    counts[name] = cached[2]
+                    continue
+                tmp = path + f".repair-{os.getpid()}-{time.time_ns()}"
+                aside = path + f".corrupt-{int(time.time())}-{os.getpid()}-{time.time_ns()}"
+                tmp_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                bad_fd = None
+                good_count = bad_count = 0
+                try:
+                    with open(path, "rb") as source:
+                        for raw in source:
+                            if not raw.strip():
+                                continue
+                            try:
+                                json.loads(raw)
+                            except (ValueError, TypeError, UnicodeDecodeError):
+                                if bad_fd is None:
+                                    bad_fd = os.open(
+                                        aside, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                                        0o600)
+                                _write_all(bad_fd, raw if raw.endswith(b"\n")
+                                           else raw + b"\n")
+                                bad_count += 1
+                            else:
+                                _write_all(tmp_fd, raw if raw.endswith(b"\n")
+                                           else raw + b"\n")
+                                good_count += 1
+                    os.fsync(tmp_fd)
+                    if bad_fd is not None:
+                        os.fsync(bad_fd)
+                finally:
+                    os.close(tmp_fd)
+                    if bad_fd is not None:
+                        os.close(bad_fd)
+                if bad_count:
+                    os.replace(tmp, path)
+                    os.chmod(path, 0o600)
+                    print(f"spool {name}: retained {good_count} valid lines; "
+                          f"isolated {bad_count} malformed lines to "
+                          f"{os.path.basename(aside)}", flush=True)
+                else:
+                    os.unlink(tmp)
+                try:
+                    st2 = os.stat(path)
+                    sig2 = (getattr(st2, "st_mtime_ns", int(st2.st_mtime * 1e9)),
+                            st2.st_size)
+                    _SPOOL_COUNT_CACHE[path] = (sig2[0], sig2[1], good_count)
+                except OSError:
+                    _SPOOL_COUNT_CACHE.pop(path, None)
+                counts[name] = good_count
+        except OSError as e:
+            # Fail closed for accounting: report no trusted pending count,
+            # but never rename/delete a file on an I/O error.
+            print(f"spool {name} check failed: {e}", flush=True)
     return counts
 
 
+def drain_spool(path):
+    """Executor side of the spool contract (v0.7.74): atomically take
+    all complete records under the SAME <path>.lock flock the poller
+    appends with, leaving an empty 600 spool. Returns parsed records;
+    malformed lines are isolated by spool_check first, never dropped
+    silently here -- unparseable lines stay in the file."""
+    if not os.path.exists(path):
+        return []
+    with _spool_lock(path):
+        records, keep = [], []
+        with open(path, "rb") as f:
+            for raw in f:
+                if not raw.strip():
+                    continue
+                try:
+                    records.append(json.loads(raw))
+                except (ValueError, TypeError, UnicodeDecodeError):
+                    keep.append(raw if raw.endswith(b"\n")
+                                else raw + b"\n")
+        tmp = path + f".drain-{os.getpid()}-{time.time_ns()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            for raw in keep:
+                _write_all(fd, raw)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+        _SPOOL_COUNT_CACHE.pop(path, None)
+        return records
+
+
 def executor_state(base_dir):
-    """Busy state for heartbeat (v0.7.73): executing.json
+    """Busy state for heartbeat (v0.7.74): executing.json
     written by the executor + spool backlog. Heartbeat and
     execution are separate: poller only heartbeats/claims,
     executor drains spool; hub can tell busy from offline."""
@@ -540,7 +661,7 @@ def poll_once(config, config_path, token, allow_migration=False,
     worker = config.get("worker") or ""
     base_dir = spool_dir or os.path.dirname(
         os.path.abspath(config_path))
-    # Heartbeat FIRST (v0.7.73): config fetch / version check /
+    # Heartbeat FIRST (v0.7.74): config fetch / version check /
     # inbox / claim must never starve presence -- muse-2 lost
     # ~82 min of heartbeat behind a long serial round.
     heartbeat(hub, token, worker, base_dir, left)
@@ -630,12 +751,12 @@ def poll_once(config, config_path, token, allow_migration=False,
                     new_count += len(full)
             # first run (no cursor) only baselines: no replay of
             # the newest page into the executor spool
-            nxt = inbox.get("next_after")
+            nxt = inbox.get("scanned_after") or inbox.get("next_after")
             if nxt:
                 cursor = nxt
                 state["inbox_cursor"] = cursor
                 write_json600(state_path, state)
-            if not inbox.get("has_more") or not msgs:
+            if not inbox.get("has_more") or (not msgs and not nxt):
                 break
         print(f"inbox new={new_count} cursor={'set' if cursor else 'none'}",
               flush=True)
@@ -688,6 +809,9 @@ def main(argv=None):
                     help="游标状态文件（默认配置目录 poll-state.json）")
     ap.add_argument("--spool-dir", default="",
                     help="inbox/claimed spool 目录（默认配置目录）")
+    ap.add_argument("--drain-spool", default="",
+                    help="执行器 drain 指定 spool 文件（同 .lock 协议），"
+                         "记录以 JSON 数组打印后退出")
     ap.add_argument("--allow-migration", action="store_true",
                     help="本地确认：允许下发配置把 poller 迁到"
                          "跨 origin 新地址（令牌会发往新地址）")
@@ -696,6 +820,10 @@ def main(argv=None):
         script = os.path.abspath(__file__)
         print(f"* * * * * /usr/bin/python3 {script} --once "
               f">> ~/.muse-hub/poll.log 2>&1")
+        return 0
+    if args.drain_spool:
+        print(json.dumps(drain_spool(
+            os.path.expanduser(args.drain_spool)), ensure_ascii=False))
         return 0
     config_path = os.path.expanduser(args.config)
     token_path = os.path.expanduser(args.token_file)
@@ -712,7 +840,7 @@ def main(argv=None):
         return 1
     config = read_json(config_path)
     if not args.once:
-        # Independent heartbeat thread (v0.7.73): even if a poll
+        # Independent heartbeat thread (v0.7.74): even if a poll
         # round hangs on network, presence keeps refreshing
         # every 30s; execution lives in the executor, not here.
         def _hb_loop():

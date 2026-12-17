@@ -87,6 +87,38 @@ test("worker cannot speak as owner; claim idempotency replays",
     assert.notEqual(t3.task.id, t1.task.id);
   });
 
+test("concurrent same-key claims replay one lease", async () => {
+  const h = envHub();
+  for (const title of ["first", "second"])
+    assert.equal((await post(h, "/api/tasks", {
+      title, prompt: "do " + title, assigned_worker: "muse-2",
+      acceptance: "evidence" }, OWNER)).status, 201);
+  const body = { worker: "muse-2", capabilities: [],
+    claim_idempotency_key: "poll-concurrent-1234" };
+  const [r1, r2] = await Promise.all([
+    post(h, "/api/claim", body, W2), post(h, "/api/claim", body, W2) ]);
+  assert.equal(r1.status, 200); assert.equal(r2.status, 200);
+  const [a, b] = await Promise.all([r1.json(), r2.json()]);
+  assert.equal(a.task.id, b.task.id);
+  assert.equal(a.task.claim_id, b.task.claim_id);
+  const tasks = await (await get(h, "/api/tasks", OWNER)).json();
+  assert.equal(tasks.tasks.filter(t => t.status === "running").length, 1);
+});
+
+test("stale owner wake input_required is requeued with bounded retries", () => {
+  const h = envHub();
+  const t = { id: "wake-1", context: "owner_chat_wake msg=abc",
+    status: "input_required", updated_at: Date.now() / 1000 - 181,
+    created_at: Date.now() / 1000 - 300, retries: 0,
+    assigned_worker: "muse-2", claimed_by: "muse-2",
+    claim_id: "old", input_request: { question: "need input" } };
+  const events = [];
+  assert.equal(h.requeueStaleWakes([t], events), true);
+  assert.equal(t.status, "pending"); assert.equal(t.retries, 1);
+  assert.equal(t.claim_id, ""); assert.equal(t.input_request, null);
+  assert.equal(events.some(e => e.type === "wake_requeued"), true);
+});
+
 test("enrolled token carries expiry; shared cannot impersonate",
   async () => {
     const h = hub({ COORDINATOR_TOKEN: SHARED });
