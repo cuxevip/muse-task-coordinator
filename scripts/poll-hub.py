@@ -54,7 +54,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-UA = ("muse-task-coordinator/0.7.70 "
+UA = ("muse-task-coordinator/0.7.71 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
@@ -481,6 +481,7 @@ def poll_once(config, config_path, token, allow_migration=False,
                   f"task={(task or {}).get('id', '')[:8] or 'none'}"
                   + (" spooled for executor" if task else ""),
                   flush=True)
+    config["_activity"] = bool(locals().get("new_count") or locals().get("task"))
     print(f"round {time.monotonic() - started:.1f}s "
           f"(cap {round_timeout}s)", flush=True)
     return config
@@ -531,6 +532,7 @@ def main(argv=None):
         print("下一步：执行一键切换包后重试")
         return 1
     config = read_json(config_path)
+    idle_streak = 0
     while True:
         config = poll_once(
             config, config_path, token, args.allow_migration,
@@ -543,8 +545,15 @@ def main(argv=None):
             round_timeout=args.round_timeout)
         if args.once:
             return 0
-        time.sleep(max(10, _clean_poll_seconds(
-            config.get("poll_seconds"))))
+        base = _clean_poll_seconds(config.get("poll_seconds"))
+        if config.pop("_activity", False):
+            idle_streak = 0
+            delay = min(base, 10)
+        else:
+            idle_streak += 1
+            delay = min(120, base * (2 ** min(idle_streak // 3, 2)))
+        print(f"next poll in {delay}s (auto, idle={idle_streak})", flush=True)
+        time.sleep(delay)
 
 
 if __name__ == "__main__":

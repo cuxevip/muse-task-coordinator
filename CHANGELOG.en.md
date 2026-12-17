@@ -1,5 +1,7 @@
 # Changelog
 
+## v0.7.71
+- poll-hub auto-adjusts fetch interval: 10s when active, easing to max 120s when idle.
 
 ## v0.7.70
 
