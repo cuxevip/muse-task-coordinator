@@ -297,7 +297,7 @@ for name in $NAMES; do
 if preauthorize "$name"; then
 echo ""
 echo "预授权已开（${EXPIRES} 过期）：$name"
-echo "curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/scripts/switch-hub.py -o /tmp/switch-hub.py && python3 /tmp/switch-hub.py --hub $(sq "$HUB_URL") --claim --claim-code $(sq "$CLAIM_CODE") --worker $(sq "$name")"
+echo "curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/scripts/switch-hub.py -o /tmp/switch-hub.py && curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/scripts/poll-hub.py -o /tmp/poll-hub.py && python3 /tmp/switch-hub.py --hub $(sq "$HUB_URL") --claim --claim-code $(sq "$CLAIM_CODE") --worker $(sq "$name") --poll-script /tmp/poll-hub.py"
 else
 FAILED="$FAILED $name"
 echo ""

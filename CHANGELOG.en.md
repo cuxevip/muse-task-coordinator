@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.7.78
+
+- GPT round-5 4P1+2P2 all fixed (muse-3 busy check, muse-4 unique spool lease token, muse-5 real polling+proxy, muse-6 code-by-default/missing-code refusal/poll failure reporting, audit idempotency completed by lead): preauthorization mints a one-time claim code by default, code-free only on explicit require_code:false, switch packages always carry a code, switch-hub refuses a bare --claim before any request; auth_requested exactly once per request_id, replay only unaudited outbox; long-task protection requires fresh heartbeat + (busy or executing) + executing_task match; unique lease_token per spool claim so same-owner processes execute once; poll-hub failed rounds exit non-zero, incomplete inbox keeps cursor, stale executor state not busy.
+
+- switch-hub real polling: writing config no longer poses as polling. After the switch it installs (copies into the config dir) and starts poll-hub and verifies the process is alive before reporting "polling every Ns" or completing the wake task ok:true; if no poller started (missing/exits at once/--no-start-poller) it says waiting-to-start with the exact command and parks the wake as input_required, never ok. Enrollment commands (Python/Worker/quick-add) also download poll-hub.py and pass --poll-script.
+- Proxy opt-in: switch-hub/poll-hub/secret-hub/worker_client use env proxies only with `MUSE_HUB_USE_ENV_PROXY=1`, https proxy only (CONNECT tunnel, http loopback never proxied), certificate verification stays on (explicit default TLS context); worker_client no longer inherits env proxies via build_opener defaults.
+
 ## v0.7.77
 
 - Fourth-round GPT audit 3P1+2P2 fixes (GPT patch merged with muse-2 claim/audit, muse-4 spool lease, muse-5 ACK compaction): Python claim replays auth approvals before claiming (outside claim_guard lock order), auth_requested audit is replayable by request_id, pending includes approving on both hubs.

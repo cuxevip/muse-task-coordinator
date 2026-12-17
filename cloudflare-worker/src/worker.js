@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.77";
+const VERSION = "0.7.78";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -2234,6 +2234,9 @@ function parseEnrollParams(body) {
 const SWITCH_SCRIPT_URL =
   "https://raw.githubusercontent.com/jimu2000/" +
   "muse-task-coordinator/main/scripts/switch-hub.py";
+const POLL_SCRIPT_URL =
+  "https://raw.githubusercontent.com/jimu2000/" +
+  "muse-task-coordinator/main/scripts/poll-hub.py";
 // Strong hub_url validation (H6): the value is interpolated into
 // a shell command the worker pastes, and handed to pollers as a
 // redirect target, so it must be a plain origin+path and nothing
@@ -2313,10 +2316,13 @@ function switchPackage(worker, hubUrl, code, expiresAt,
     const expiresIso = new Date(expiresAt * 1000).toISOString()
       .replace(/\.\d{3}Z$/, "Z");
     const command = `curl -fsSL ${shellQuote(SWITCH_SCRIPT_URL)} ` +
-      `-o /tmp/switch-hub.py && python3 /tmp/switch-hub.py ` +
+      `-o /tmp/switch-hub.py && curl -fsSL ` +
+      `${shellQuote(POLL_SCRIPT_URL)} -o /tmp/poll-hub.py && ` +
+      `python3 /tmp/switch-hub.py ` +
       `--hub ${shellQuote(hubUrl)} --claim ` +
       `--worker ${shellQuote(worker)}` +
-      (code ? ` --claim-code ${shellQuote(code)}` : "");
+      (code ? ` --claim-code ${shellQuote(code)}` : "") +
+      ` --poll-script /tmp/poll-hub.py`;
     const prompt =
       `【一键切换中枢·预授权领取】worker=${worker}\n` +
       `新中枢地址：${hubUrl}\n` +
@@ -2326,8 +2332,8 @@ function switchPackage(worker, hubUrl, code, expiresAt,
       `凭一次性领取码领取新令牌写本地 ~/.muse-hub/token（600）→` +
       `health/whoami 自测→领取唤醒任务→群聊报到；` +
       `任一步失败自动回滚并输出四要素）：\n${command}\n` +
-      `注意：令牌不要贴进聊天/群聊；切换成功后恢复每 60 秒` +
-      `轮询；预授权过期/已领取把四要素回报主人重新预授权，` +
+      `注意：令牌不要贴进聊天/群聊；脚本会安装并启动 poll-hub、核验进程存活后才报轮询；未启动会明说等待启动并停放唤醒，不得口头报已轮询；` +
+      `预授权过期/已领取把四要素回报主人重新预授权，` +
       `不要自己生成令牌。`;
     return { prompt, command, mode, expires_at: expiresAt,
              expires_at_iso: expiresIso };
@@ -2336,9 +2342,11 @@ function switchPackage(worker, hubUrl, code, expiresAt,
     const expiresIso = new Date(expiresAt * 1000).toISOString()
       .replace(/\.\d{3}Z$/, "Z");
     const command = `curl -fsSL ${shellQuote(SWITCH_SCRIPT_URL)} ` +
-      `-o /tmp/switch-hub.py && python3 /tmp/switch-hub.py ` +
+      `-o /tmp/switch-hub.py && curl -fsSL ` +
+      `${shellQuote(POLL_SCRIPT_URL)} -o /tmp/poll-hub.py && ` +
+      `python3 /tmp/switch-hub.py ` +
       `--hub ${shellQuote(hubUrl)} --code ${shellQuote(code)} ` +
-      `--worker ${shellQuote(worker)}`;
+      `--worker ${shellQuote(worker)} --poll-script /tmp/poll-hub.py`;
     const prompt =
       `【一键切换中枢·配对码备用】worker=${worker}\n` +
       `新中枢地址：${hubUrl}\n` +
@@ -2349,15 +2357,18 @@ function switchPackage(worker, hubUrl, code, expiresAt,
       `领取唤醒任务→群聊报到；任一步失败自动回滚旧配置并` +
       `输出四要素）：\n${command}\n` +
       `注意：兑换/保留的令牌会写本地 ~/.muse-hub/token（600），轮询脚本读本地文件、不再依赖安全库，以后换中枢只换 host；令牌不要贴进聊天/群聊；切换成功后` +
-      `恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素` +
+      `脚本会安装并启动 poll-hub、核验进程存活后才报轮询；未启动会明说等待启动并停放唤醒，不得口头报已轮询；失败把脚本输出的四要素` +
       `（现象/根因/证据/下一步）回报，不要退回旧地址乱试、` +
       `不要自己生成令牌。`;
     return { prompt, command, mode, expires_at: expiresAt,
              expires_at_iso: expiresIso };
   }
   const command = `curl -fsSL ${shellQuote(SWITCH_SCRIPT_URL)} ` +
-    `-o /tmp/switch-hub.py && python3 /tmp/switch-hub.py ` +
-    `--hub ${shellQuote(hubUrl)} --worker ${shellQuote(worker)}`;
+    `-o /tmp/switch-hub.py && curl -fsSL ` +
+    `${shellQuote(POLL_SCRIPT_URL)} -o /tmp/poll-hub.py && ` +
+    `python3 /tmp/switch-hub.py ` +
+    `--hub ${shellQuote(hubUrl)} --worker ${shellQuote(worker)} ` +
+    `--poll-script /tmp/poll-hub.py`;
   const prompt =
     `【一键切换中枢】worker=${worker}\n` +
     `新中枢地址：${hubUrl}\n` +
@@ -2366,7 +2377,7 @@ function switchPackage(worker, hubUrl, code, expiresAt,
     `health/whoami 用原令牌自测→领取唤醒任务→群聊报到；` +
     `任一步失败自动回滚旧配置并输出四要素）：\n${command}\n` +
     `注意：兑换/保留的令牌会写本地 ~/.muse-hub/token（600），轮询脚本读本地文件、不再依赖安全库，以后换中枢只换 host；令牌不要贴进聊天/群聊；切换成功后` +
-    `恢复每 60 秒轮询收件箱与任务；whoami 401 说明原令牌不可用，` +
+    `脚本会安装并启动 poll-hub、核验进程存活后才报轮询；未启动会明说等待启动并停放唤醒，不得口头报已轮询；whoami 401 说明原令牌不可用，` +
     `把四要素回报主人走配对码备用，不要自己生成令牌。`;
   return { prompt, command, mode: "host", expires_at: null,
            expires_at_iso: null };
@@ -4523,8 +4534,10 @@ export class CoordinatorHub {
       const card = workers[worker];
       // P1-03: protect only explicit executing-this-task.
       const meta = (card && card.meta) || {};
-      const executingThis = String(meta.executing_task || "") === t.id
-        || (Array.isArray(meta.executing) && meta.executing.includes(t.id));
+      const _names = k => Array.isArray(meta[k]) && meta[k].includes(t.id);
+      const executingThis = (String(meta.executing_task || "") === t.id
+        || _names("executing") || _names("executing_tasks"))
+        && (meta.busy === true || meta.executing === true || _names("executing"));
       if (card && executingThis
           && now() - (Number(card.last_seen) || 0) <= 120)
         continue;
@@ -4689,8 +4702,10 @@ export class CoordinatorHub {
       const card = workers[worker];
       // P1-03: protect only explicit executing-this-task heartbeat.
       const meta = (card && card.meta) || {};
-      const executingThis = String(meta.executing_task || "") === t.id
-        || (Array.isArray(meta.executing) && meta.executing.includes(t.id));
+      const _names = k => Array.isArray(meta[k]) && meta[k].includes(t.id);
+      const executingThis = (String(meta.executing_task || "") === t.id
+        || _names("executing") || _names("executing_tasks"))
+        && (meta.busy === true || meta.executing === true || _names("executing"));
       if (timeout > 0 && card && executingThis &&
           now() - (Number(card.last_seen) || 0) <= 120) continue;
       // Rewriting error on a spilled task must preserve its
@@ -5800,9 +5815,11 @@ export class CoordinatorHub {
         index.preauth.push(params.worker);
       // One-time claim code (H1): only the hash is stored; the
       // code itself appears in this response exactly once.
-      // no-code window by default (v0.7.57); require_code opts in.
-      const claimCode = body?.require_code
-        ? generateClaimCode() : null;
+      // Claim code required by default (v0.7.78): worker names are
+      // predictable. Only explicit require_code:false opens a
+      // code-free window; switch packages always carry a code.
+      const claimCode = (body?.require_code === false && !switchPkg)
+        ? null : generateClaimCode();
       const claimCodeHash = claimCode
         ? await tokenHash(normalizeClaimCode(claimCode)) : null;
       const entries = {
@@ -8305,14 +8322,18 @@ export class CoordinatorHub {
         rec.task_ids.push(String(body.task_id));
       rec.updated_at = now();
       await this.state.storage.put("auth-requests", reqs);
-      const authEvents = await this.loadEvents();
-      this.record(authEvents, "auth_requested",
-        String(body.task_id || ""), worker, {
-          site, already_approved: false,
-          request_id: rec.request_id
-        });
-      await this.saveEvents(authEvents);
-      rec.audit_recorded = true;
+      if (!rec.audit_recorded) {
+        const authEvents = await this.loadEvents();
+        if (!authEvents.some(e => e.type === "auth_requested" &&
+            (e.detail || {}).request_id === rec.request_id)) {
+          this.record(authEvents, "auth_requested",
+            String(body.task_id || ""), worker, {
+              site, already_approved: false,
+              request_id: rec.request_id
+            });
+          await this.saveEvents(authEvents);
+        }
+      }
       await this.state.storage.put("auth-requests", reqs);
       return json({ ok: true, request: rec,
         already_approved: false });

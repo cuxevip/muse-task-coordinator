@@ -22,6 +22,25 @@ MIN_MAX_CONCURRENCY = 5  # owner floor: stored/requested 1-4 raise to 5
 MAX_MAX_CONCURRENCY = 32
 
 
+def executing_this_task(card, task_id, now=None):
+    """True only if busy/executing AND id matches (v0.7.78).
+
+    Residual executing_task with busy=False must not pin a dead task."""
+    if not card:
+        return False
+    meta = card.get("meta") if isinstance(card.get("meta"), dict) else {}
+    if now is not None and now - float(card.get("last_seen") or 0) > WORKER_ONLINE_SEC:
+        return False
+    def _names(k):
+        v = meta.get(k)
+        return isinstance(v, (list, tuple)) and task_id in v
+    id_match = (str(meta.get("executing_task") or "") == task_id
+                or _names("executing") or _names("executing_tasks"))
+    active = (meta.get("busy") is True or meta.get("executing") is True
+              or _names("executing"))
+    return bool(id_match and active)
+
+
 def floor_concurrency(value):
     return max(MIN_MAX_CONCURRENCY, min(MAX_MAX_CONCURRENCY, value))
 
@@ -4837,13 +4856,7 @@ class TaskQueue:
                 card = self._workers.get(worker) if worker else None
                 _meta = card.get("meta") if card and isinstance(
                     card.get("meta"), dict) else {}
-                _exec = _meta.get("executing")
-                if (card and (str(_meta.get("executing_task") or "")
-                              == t.id
-                              or (isinstance(_exec, (list, tuple))
-                                  and t.id in _exec))
-                        and now - float(card.get("last_seen") or 0)
-                        <= WORKER_ONLINE_SEC):
+                if (card and executing_this_task(card, t.id, now)):
                     continue
                 t.status = TaskStatus.INPUT_REQUIRED
                 t.input_request = {
@@ -4960,21 +4973,14 @@ class TaskQueue:
                     continue
                 worker = t.claimed_by or t.assigned_worker or ""
                 card = self._workers.get(worker) if worker else None
-                # P1-03: protect only when the member heartbeat
+                # P1-03: fresh (<=WORKER_ONLINE_SEC) + busy/executing
                 # explicitly says it is executing THIS task; a
                 # merely-online worker must not block requeue of
                 # a task whose heartbeat expired (GPT patch bug
                 # caught by test_coordinator reap tests).
                 _meta = card.get("meta") if card and isinstance(
                     card.get("meta"), dict) else {}
-                _exec = _meta.get("executing")
-                _executing_this = (
-                    str(_meta.get("executing_task") or "") == t.id
-                    or (isinstance(_exec, (list, tuple))
-                        and t.id in _exec))
-                if (timeout > 0 and card and _executing_this
-                        and now-float(card.get("last_seen") or 0)
-                        <= WORKER_ONLINE_SEC):
+                if (timeout > 0 and card and executing_this_task(card, t.id, now)):
                     continue
                 t.status=TaskStatus.PENDING; t.error="heartbeat expired, requeued"
                 t.updated_at=now

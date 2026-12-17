@@ -644,6 +644,8 @@ class EnrollStore:
 
 SWITCH_SCRIPT_URL = ("https://raw.githubusercontent.com/jimu2000/"
                      "muse-task-coordinator/main/scripts/switch-hub.py")
+POLL_SCRIPT_URL = ("https://raw.githubusercontent.com/jimu2000/"
+                   "muse-task-coordinator/main/scripts/poll-hub.py")
 
 
 def validate_hub_url(raw):
@@ -753,10 +755,12 @@ def switch_package(worker, hub_url, code=None, expires_at=None,
                 "%Y-%m-%dT%H:%M:%SZ")
         command = (
             f"curl -fsSL {q(SWITCH_SCRIPT_URL)} -o /tmp/switch-hub.py && "
+        f"curl -fsSL {q(POLL_SCRIPT_URL)} -o /tmp/poll-hub.py && "
+            f"curl -fsSL {q(POLL_SCRIPT_URL)} -o /tmp/poll-hub.py && "
             f"python3 /tmp/switch-hub.py --hub {q(hub_url)} "
             f"--claim"
             + (f" --claim-code {q(code)}" if code else "")
-            + f" --worker {q(worker)}")
+            + f" --worker {q(worker)} --poll-script /tmp/poll-hub.py")
         prompt = (
             f"【一键切换中枢·预授权领取】worker={worker}\n"
             f"新中枢地址：{hub_url}\n"
@@ -768,8 +772,8 @@ def switch_package(worker, hub_url, code=None, expires_at=None,
             f"带领取码领取新令牌写本地 ~/.muse-hub/token（600）→"
             f"health/whoami 自测→领取唤醒任务→群聊报到；"
             f"任一步失败自动回滚并输出四要素）：\n{command}\n"
-            f"注意：令牌和领取码不要贴进聊天/群聊；切换成功后恢复每 60 秒"
-            f"轮询；预授权过期/已领取把四要素回报主人重新预授权，"
+            f"注意：令牌和领取码不要贴进聊天/群聊；脚本会安装并启动 poll-hub、核验进程存活后才报轮询；未启动会明说等待启动并停放唤醒，不得口头报已轮询；"
+            f"预授权过期/已领取把四要素回报主人重新预授权，"
             f"不要自己生成令牌。")
         return {"prompt": prompt, "command": command, "mode": mode,
                 "expires_at": expires_at,
@@ -780,8 +784,11 @@ def switch_package(worker, hub_url, code=None, expires_at=None,
                 "%Y-%m-%dT%H:%M:%SZ")
         command = (
             f"curl -fsSL {q(SWITCH_SCRIPT_URL)} -o /tmp/switch-hub.py && "
+        f"curl -fsSL {q(POLL_SCRIPT_URL)} -o /tmp/poll-hub.py && "
+            f"curl -fsSL {q(POLL_SCRIPT_URL)} -o /tmp/poll-hub.py && "
             f"python3 /tmp/switch-hub.py --hub {q(hub_url)} "
-            f"--code {q(code)} --worker {q(worker)}")
+            f"--code {q(code)} --worker {q(worker)} "
+            f"--poll-script /tmp/poll-hub.py")
         prompt = (
             f"【一键切换中枢·配对码备用】worker={worker}\n"
             f"新中枢地址：{hub_url}\n"
@@ -792,7 +799,7 @@ def switch_package(worker, hub_url, code=None, expires_at=None,
             f"领取唤醒任务→群聊报到；任一步失败自动回滚旧配置并"
             f"输出四要素）：\n{command}\n"
             f"注意：兑换/保留的令牌会写本地 ~/.muse-hub/token（600），轮询脚本读本地文件、不再依赖安全库，以后换中枢只换 host；令牌不要贴进聊天/群聊；切换成功后"
-            f"恢复每 30 秒轮询收件箱与任务；失败把脚本输出的四要素"
+            f"脚本会安装并启动 poll-hub、核验进程存活后才报轮询；未启动会明说等待启动并停放唤醒，不得口头报已轮询；失败把脚本输出的四要素"
             f"（现象/根因/证据/下一步）回报，不要退回旧地址乱试、"
             f"不要自己生成令牌。")
         return {"prompt": prompt, "command": command, "mode": mode,
@@ -800,8 +807,9 @@ def switch_package(worker, hub_url, code=None, expires_at=None,
                 "expires_at_iso": expires_iso}
     command = (
         f"curl -fsSL {q(SWITCH_SCRIPT_URL)} -o /tmp/switch-hub.py && "
+        f"curl -fsSL {q(POLL_SCRIPT_URL)} -o /tmp/poll-hub.py && "
         f"python3 /tmp/switch-hub.py --hub {q(hub_url)} "
-        f"--worker {q(worker)}")
+        f"--worker {q(worker)} --poll-script /tmp/poll-hub.py")
     prompt = (
         f"【一键切换中枢】worker={worker}\n"
         f"新中枢地址：{hub_url}\n"
@@ -810,7 +818,7 @@ def switch_package(worker, hub_url, code=None, expires_at=None,
         f"health/whoami 用原令牌自测→领取唤醒任务→群聊报到；"
         f"任一步失败自动回滚旧配置并输出四要素）：\n{command}\n"
         f"注意：兑换/保留的令牌会写本地 ~/.muse-hub/token（600），轮询脚本读本地文件、不再依赖安全库，以后换中枢只换 host；令牌不要贴进聊天/群聊；切换成功后"
-        f"恢复每 30 秒轮询收件箱与任务；whoami 401 说明原令牌不可用，"
+        f"脚本会安装并启动 poll-hub、核验进程存活后才报轮询；未启动会明说等待启动并停放唤醒，不得口头报已轮询；whoami 401 说明原令牌不可用，"
         f"把四要素回报主人走配对码备用，不要自己生成令牌。")
     return {"prompt": prompt, "command": command, "mode": "host",
             "expires_at": None, "expires_at_iso": None}
