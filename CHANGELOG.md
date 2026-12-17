@@ -1,5 +1,11 @@
 # 更新日志
 
+## v0.7.76
+
+- allow-sites 同步：poll-hub 低频（默认每小时，`allow_sites_sync_seconds`，0=关）拉中枢 `approved_sites` 增量合并进本地 `allow-sites.txt`（`allow_sites_file` 可改路径），保留人工清单与注释、哈希不变不写、原子替换、失败不清空（5 分钟后重试）。
+- claim wait 双端统一上限 25 秒（Worker 55→25，与 Python 一致，worker_client 本就请求 25）。
+- Worker claim 长轮询变更版本号：persist 提交后递增内存版本号，等待期间版本未变不再每 2 秒全量 load/反序列化任务表；首检必重载一次、版本在 load 前捕获，提交落在 load 期间也不会漏。
+
 ## v0.7.75
 
 - Gemini 审核修复：Worker 看板删除成员按钮 data-name 引号转义修正，点删除能拿到成员名。

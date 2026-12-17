@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.7.76
+
+- allow-sites sync: poll-hub pulls hub `approved_sites` at low frequency (hourly by default, `allow_sites_sync_seconds`, 0=off) and merges them into the local `allow-sites.txt` (`allow_sites_file` overrides the path), preserving the manual list and comments, skipping the write when the content hash is unchanged, replacing atomically, and never clearing the list on failure (retry in 5 minutes).
+- Claim wait cap unified at 25s on both ends (Worker 55 to 25, matching Python; worker_client already asks for 25).
+- Worker claim long-poll change version: persist bumps an in-memory version after each committed tasks write, and the wait loop skips the full task-list load/deserialize every 2s while the version is unchanged; the first check always reloads once and the version is captured before load(), so a commit landing mid-load is never missed.
+
 ## v0.7.75
 
 - Gemini audit fixes: Worker board delete-member button data-name quoting fixed.
