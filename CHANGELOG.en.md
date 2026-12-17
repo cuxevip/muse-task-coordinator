@@ -1,5 +1,10 @@
 # Changelog
 
+
+## v0.7.70
+
+- poll-hub.py/secret-hub.py: MUSE_HUB_USE_ENV_PROXY=1 opt-in for proxied networks (proxy still off by default).
+
 ## v0.7.69
 
 - **Member chat wake fix (both builds)**: previously only owner messages created wake tasks, so a to=all broadcast from the lead (muse-main) woke nobody and claim-polling workers never saw it. Now any member message creates merged wakes for its recipients (broadcast = everyone except the sender; direct/multi/thread = recipients only). Member wakes use `member_chat_wake` context, priority 900, and an authorization envelope marked `member_chat` that never claims owner authorization; the prompt asks members to flag bugs/problems in chat but stay silent on mere acknowledgements to avoid wake loops. Owner wakes are unchanged (950, `owner_chat_wake`). Speaking dissolves your own pending owner+member wakes.
