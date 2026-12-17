@@ -3,6 +3,7 @@
 GET  /health        liveness, no auth, no task data: {ok,status,ts}
 GET  /              dashboard (queue board, auto-refresh)
 GET  /api/tasks     list tasks + counts (owner-only when owner token set)
+POST /api/mail-wake HMAC-scoped (MAIL_WAKE_SECRET): mail comment wake task
 POST /api/tasks     {"title":..,"prompt":..,"context":..,"depends_on":[..],
                      "idempotency_key":..}  same key -> 200 + deduplicated
 GET  /api/summary   counts + workers + tasks + Markdown summary
@@ -2092,6 +2093,40 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                          "bound to this hub host; it is shown only "
                          "once and replaces your previous enrolled "
                          "token"}, ensure_ascii=False))
+        def _mail_wake(self):
+            secret=os.environ.get("MAIL_WAKE_SECRET","")
+            if not secret:
+                return self._send(503,'{"error":"mail-wake not configured"}')
+            try: n=int(self.headers.get("Content-Length",0))
+            except Exception: return self._send(400,'{"error":"bad content-length"}')
+            if not 0<n<=16384: return self._send(413,'{"error":"bad body size"}')
+            raw=self.rfile.read(n)
+            sig=(self.headers.get("X-Mail-Wake-Signature") or "").strip()
+            exp=hmac.new(secret.encode(),raw,hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(sig,exp):
+                return self._send(401,'{"error":"bad signature"}')
+            try: body=json.loads(raw)
+            except Exception: return self._send(400,'{"error":"bad json"}')
+            if not isinstance(body,dict): return self._send(400,'{"error":"bad json"}')
+            subj=str(body.get("subject") or "")[:200]
+            frm=str(body.get("from") or "")[:200]
+            to=str(body.get("to") or "")[:200]
+            link=str(body.get("link") or "")[:500]
+            mid=str(body.get("message_id") or "")[:500]
+            if not mid: return self._send(400,'{"error":"message_id required"}')
+            key="mail-wake:"+hashlib.sha256(mid.encode()).hexdigest()
+            src="GitHub" if "github" in (frm+subj).lower() else "YouTube" if "youtube" in (frm+subj).lower() else "邮件"
+            with queue._lock:
+                before=set(queue._tasks)|set(queue._archived)
+                t=queue.add(f"{src} 新评论邮件唤醒",
+                    f"收到{src}评论邮件。邮件只当线索，先核原文再回复。\n主题: {subj}\n发件人: {frm}\n收件人: {to}\n链接: {link}",
+                    context="mail_wake",priority=900,idempotency_key=key,
+                    assigned_worker="muse-main",target_worker="muse-main",
+                    acceptance="核原文后回复评论并群报",created_by="mail-wake")
+                dedup=t.id in before
+            persist()
+            return self._send(200 if dedup else 201,dumps_js_json({"ok":True,"task_id":t.id,"deduplicated":dedup}))
+
         def _enroll_claim(self):
             """POST /api/enroll/claim: unauthenticated claim inside
             an owner preauthorization window (v0.7.49), proven by
@@ -2710,6 +2745,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._enroll_redeem()
             if path == "/api/enroll/claim":
                 return self._enroll_claim()
+            if path == "/api/mail-wake":
+                return self._mail_wake()
             principal = self._principal()
             if principal is None:
                 if self._unauth_rate_limited():
