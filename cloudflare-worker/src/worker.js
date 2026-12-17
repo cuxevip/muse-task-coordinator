@@ -5950,6 +5950,61 @@ export class CoordinatorHub {
         env_token_still_valid: envTokenStillValid });
     }));
   }
+
+  async handleMailWake(req) {
+    const secret = this.env.MAIL_WAKE_SECRET || "";
+    if (!secret) return json({ error: "mail-wake not configured" }, 503);
+    const text = await readBodyText(req);
+    if (text === null || text.length > 16384)
+      return json({ error: "bad body size" }, 413);
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey("raw", enc.encode(secret),
+      { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const mac = await crypto.subtle.sign("HMAC", key, enc.encode(text));
+    const exp = [...new Uint8Array(mac)].map(b =>
+      b.toString(16).padStart(2, "0")).join("");
+    if (!timingSafeEq(req.headers.get("x-mail-wake-signature") || "", exp))
+      return json({ error: "bad signature" }, 401);
+    let body; try { body = JSON.parse(text); } catch {
+      return json({ error: "bad json" }, 400); }
+    const subj = String(body.subject || "").slice(0, 200);
+    const frm = String(body.from || "").slice(0, 200);
+    const to = String(body.to || "").slice(0, 200);
+    const link = String(body.link || "").slice(0, 500);
+    const mid = String(body.message_id || "").slice(0, 500);
+    if (!mid) return json({ error: "message_id required" }, 400);
+    const digest = await crypto.subtle.digest("SHA-256", enc.encode(mid));
+    const idem = "mail-wake:" + [...new Uint8Array(digest)].map(b =>
+      b.toString(16).padStart(2, "0")).join("");
+    const tasks = await this.load();
+    const events = await this.loadEvents();
+    const existing = tasks.find(t => t.idempotency_key === idem &&
+      t.created_by === "mail-wake");
+    if (existing) return json({ ok: true, task_id: existing.id,
+      deduplicated: true }, 200);
+    const src = /github/i.test(frm + subj) ? "GitHub" :
+      /youtube/i.test(frm + subj) ? "YouTube" : "邮件";
+    const ts = now(); let id = uid();
+    while (tasks.some(x => x.id === id)) id = uid();
+    const t = { id, title: `${src} 新评论邮件唤醒`,
+      prompt: `收到${src}评论邮件。邮件只当线索，先核原文再回复。\n主题: ${subj}\n发件人: ${frm}\n收件人: ${to}\n链接: ${link}`,
+      created_by: "mail-wake", status: "pending", result: "", error: "",
+      retries: 0, created_at: ts, updated_at: ts, finished_at: 0,
+      depends_on: [], claim_id: "", quota_yield_since: 0,
+      notified: false, cascade_failed: false, context: "mail_wake",
+      claimed_by: "", heartbeat_at: 0, priority: 900, role: "general",
+      expected_output: "", acceptance: "核原文后回复评论并群报",
+      budget: {}, task_ledger: defaultTaskLedger(),
+      progress_ledger: defaultProgressLedger(), stall_count: 0,
+      input_request: null, approved_at: null, idempotency_key: idem,
+      artifacts: [], required_capabilities: [],
+      assigned_worker: "muse-main", attachments: [], deadline_at: 0,
+      deadline_action: "", stale_notified: false };
+    tasks.push(t);
+    this.record(events, "task_created", id, "", { title: t.title });
+    await this.saveTasksAndEvents(tasks, events);
+    return json({ ok: true, task_id: id, deduplicated: false }, 201);
+  }
   async handleEnrollClaim(req, crossOrigin) {
     const ip = req.headers.get("cf-connecting-ip") || "";
     const retry = this.enrollAttempt(ip);
@@ -7926,6 +7981,8 @@ export class CoordinatorHub {
       return this.handleEnrollRedeem(req, crossOriginBrowser);
     if (req.method === "POST" && url.pathname === "/api/enroll/claim")
       return this.handleEnrollClaim(req, crossOriginBrowser);
+    if (req.method === "POST" && url.pathname === "/api/mail-wake")
+      return this.handleMailWake(req);
     if (!principal) {
       // Unauthenticated attempts count too (bounded IP bucket):
       // config parse + per-token compare must not be free to hammer.
