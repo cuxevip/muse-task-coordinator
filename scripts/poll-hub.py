@@ -54,7 +54,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-UA = ("muse-task-coordinator/0.7.69 "
+UA = ("muse-task-coordinator/0.7.70 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
@@ -139,7 +139,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 # No proxy env either: a stray http_proxy must not see the token.
 _OPENER = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}), _NoRedirect())
+    urllib.request.ProxyHandler() if __import__('os').environ.get('MUSE_HUB_USE_ENV_PROXY')=='1' else urllib.request.ProxyHandler({}), _NoRedirect())
 
 
 def _redact(text, cap=300):

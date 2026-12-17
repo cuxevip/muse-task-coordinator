@@ -41,7 +41,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-UA = ("muse-task-coordinator/0.7.69 "
+UA = ("muse-task-coordinator/0.7.70 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 ALG = "x25519-hkdf-sha256-chacha20poly1305"
 MAX_PLAINTEXT = 64 * 1024
@@ -262,7 +262,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(
-    _NoRedirect(), urllib.request.ProxyHandler({}))
+    _NoRedirect(), urllib.request.ProxyHandler() if __import__('os').environ.get('MUSE_HUB_USE_ENV_PROXY')=='1' else urllib.request.ProxyHandler({}))
 
 
 def load_local(args):

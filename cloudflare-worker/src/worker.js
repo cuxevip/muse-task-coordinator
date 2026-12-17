@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.69";
+const VERSION = "0.7.70";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -6594,7 +6594,7 @@ export class CoordinatorHub {
     // (all => every registered worker) so the per-minute claim loop
     // surfaces it; idempotent per message+worker.
     let wakeTasks = [];
-    // Chat wake (v0.7.69): ANY member message wakes recipients,
+    // Chat wake (v0.7.70): ANY member message wakes recipients,
     // not just owner's (muse-main to=all woke nobody). Member
     // wakes use member_chat_wake, never owner authorization.
     if (from !== "system" && !command) {
