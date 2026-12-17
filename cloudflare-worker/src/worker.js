@@ -4558,7 +4558,19 @@ export class CoordinatorHub {
     return dirty;
   }
   async replayAuthApprovals() {
-    const journal = await this.state.storage.get("auth-approval-journal") || [];
+    let journal = await this.state.storage.get("auth-approval-journal") || [];
+    // Crash window: approving request persisted but journal write
+    // lost (or legacy state) -> synthesize journal from requests.
+    const reqs0 = await this.state.storage.get("auth-requests") || [];
+    for (const r of reqs0) {
+      if (r.status !== "approving") continue;
+      if (!r.approval_id)
+        r.approval_id = "auth:" + r.site + ":" + String(r.created_at || now());
+      if (!journal.some(x => x.approval_id === r.approval_id))
+        journal.push({ site: r.site, approval_id: r.approval_id,
+          task_ids: [...(r.task_ids || r.resume_task_ids || [])],
+          created_at: now() });
+    }
     if (!journal.length) return false;
     const tasks = await this.load();
     const events = await this.loadEvents();
@@ -4599,10 +4611,13 @@ export class CoordinatorHub {
     // per-task marker and cannot append the owner response twice.
     await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
     const completed = new Set(journal.map(x => x.approval_id));
-    for (const r of reqs)
+    for (const r of reqs) {
+      if (!r.approval_id && r.status === "approving")
+        r.approval_id = "auth:" + r.site + ":" + String(r.created_at || now());
       if (completed.has(r.approval_id) && r.status === "approving") {
         r.status = "approved"; r.updated_at = now();
       }
+    }
     await this.state.storage.put({
       "auth-requests": reqs,
       "auth-approval-journal": journal.filter(

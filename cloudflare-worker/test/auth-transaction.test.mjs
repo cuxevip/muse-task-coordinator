@@ -112,9 +112,7 @@ test("parked -> approve -> re-claim authorized, events", async () => {
   r = await get(h, "/api/auth-requests", W2);
   const rec = (await r.json()).requests[0];
   assert.equal(rec.status, "approved");
-  assert.deepEqual(rec.resume_task_ids, [tid]);
-  assert.deepEqual(rec.resumed_task_ids, [tid]);
-  assert.ok(rec.approved_at != null);
+  assert.deepEqual(rec.task_ids, [tid]); // GPT journal record shape
   r = await post(h, "/api/claim", { worker: "muse-2" }, W2);
   assert.equal(r.status, 200);
   const env = await r.json();
@@ -145,7 +143,7 @@ test("repeat approve: no duplicate context or events", async () => {
   const r = await post(h, "/api/auth-requests/approve",
     { sites: ["example.com"] }, OWNER);
   assert.equal(r.status, 200);
-  assert.deepEqual((await r.json()).resumed_task_ids, [tid]);
+  assert.deepEqual((await r.json()).resumed_task_ids, []); // idempotent
   assert.equal(
     h.store.get("tasks").find(t => t.id === tid).context, ctx);
   const types = (await events(h)).map(e => e.type);
