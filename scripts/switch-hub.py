@@ -318,7 +318,7 @@ def main(argv=None):
                     default=os.path.expanduser("~/.muse-hub/token"),
                     help="plain local token file (600); polling "
                          "scripts read the token from here")
-    ap.add_argument("--poll-seconds", type=int, default=60)
+    ap.add_argument("--poll-seconds", type=int, default=30)
     ap.add_argument("--timeout", type=float, default=15)
     ap.add_argument("--retry-base", type=float, default=1.0,
                     help=argparse.SUPPRESS)

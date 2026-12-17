@@ -218,7 +218,7 @@ def write_json600(path, obj):
     os.chmod(path, 0o600)
 
 
-def _clean_poll_seconds(value, default=60):
+def _clean_poll_seconds(value, default=30):
     if isinstance(value, bool) or not isinstance(value, int):
         return default
     return value if 10 <= value <= 3600 else default

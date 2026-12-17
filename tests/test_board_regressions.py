@@ -56,6 +56,15 @@ class TestBoardJsSyntax(unittest.TestCase):
         self.assertIn("weekly_free_quota_percent", html)
         self.assertIn('data-en="Free quota"', html)
         self.assertIn('data-en="New Muse name"', html)
+        # Concurrency table must not squeeze into vertical text on
+        # phones (owner screenshot 2026-12-17): dedicated classes +
+        # card-grid media query, mirrored in the Worker board.
+        self.assertIn('class="data conc-table"', html)
+        for cls in ("conc-member", "conc-active", "conc-count",
+                    "conc-actions"):
+            self.assertIn("class=" + cls, html)
+        self.assertIn("table.conc-table tbody tr{display:grid", html)
+        self.assertIn('grid-template-areas:"member member"', html)
 
 
 class TestBoardCsp(unittest.TestCase):
