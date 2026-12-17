@@ -612,22 +612,23 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 queue.record_event("member_back_online",
                                    detail={"worker": name})
         for t in queue.all():
-            if t.status.value != "pending" or \
+            if t.status.value not in ("pending", "input_required") or \
                     not str(t.context or "").startswith(
                         "owner_chat_wake") or not t.assigned_worker:
                 continue
-            age = now - t.created_at
-            if age > 300 and t.id not in wake_escalated:
-                wake_escalated[t.id] = now
-                changed = True
-                sys_msg(
-                    f"🚨 唤醒未领取升级：{t.assigned_worker} 的唤醒"
-                    f"任务 {t.id[:8]} 已等待 {int(age // 60)} 分钟"
-                    "未领取，请检查该成员轮询/登录态。")
-                queue.record_event(
-                    "wake_escalated", task_id=t.id,
-                    detail={"worker": t.assigned_worker,
-                            "waiting_seconds": int(age)})
+            age = now - (getattr(t, "updated_at", 0) or t.created_at)
+            if age >= 180:
+                _wake, action = queue.requeue_owner_wake(t.id, 3, now)
+                if action:
+                    changed = True
+                    wake_escalated.pop(t.id, None)
+                    if action == "failed":
+                        sys_msg(f"🚨 唤醒任务失败：{t.assigned_worker} 的唤醒"
+                                f"任务 {t.id[:8]} 已重派 3 次仍未执行。")
+                    else:
+                        sys_msg(f"🔄 唤醒任务重新派发：{t.assigned_worker} "
+                                f"的唤醒任务 {t.id[:8]} 已超时，正在第 "
+                                f"{_wake.retries} 次重派。")
         # prune escalations for tasks no longer pending
         pending_ids = {t.id for t in queue.all()
                        if t.status.value == "pending"}
@@ -1148,12 +1149,16 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             want = limit + 1
             visible = []
             cur_before, cur_after = before, after
-            while len(visible) < want:
+            latest_scanned = None
+            scan_batches = 0
+            scan_cap = 4  # bound hidden-message scans per HTTP request
+            while len(visible) < want and scan_batches < scan_cap:
                 batch = chat.list_messages(
                     since=since, thread_id=qs.get("thread_id", ""),
                     limit=200, before=cur_before, after=cur_after)
                 if not batch:
                     break
+                scan_batches += 1
                 page = [m for m in batch
                         if self._msg_visible(m, me, my_threads)]
                 if after is not None:
@@ -1162,13 +1167,27 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     cur_after = (float(edge.get("ts") or 0),
                                  edge["id"])
                 else:
+                    if before is None and latest_scanned is None:
+                        # First poll is a baseline, not a replay: remember
+                        # newest raw row even when this member cannot see it.
+                        edge = batch[-1]
+                        latest_scanned = (float(edge.get("ts") or 0),
+                                          edge["id"])
                     visible = page + visible
                     edge = batch[0]
                     cur_before = (float(edge.get("ts") or 0),
                                   edge["id"])
+                # Initial poll only establishes the newest raw baseline;
+                # it must not walk the entire history for a member with no
+                # visible rows. Older-page scans remain bounded above.
+                if after is None and before is None:
+                    break
                 if len(batch) < 200:
                     break
-            has_more = len(visible) > limit
+            scan_limited = bool(
+                scan_batches >= scan_cap and len(visible) < want and
+                locals().get("batch") and len(batch) == 200)
+            has_more = len(visible) > limit or scan_limited
             if after is not None:
                 msgs = visible[:limit]
             else:
@@ -1201,13 +1220,25 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 files = [chat.get_file_meta(fid)
                          for fid in m.get("file_ids") or []]
                 out.append({**m, "files": [f for f in files if f]})
+            # `scanned_after` advances over store rows hidden by the
+            # visibility filter. It is safe only when the visible page
+            # did not overflow; otherwise advancing past the extra
+            # visible row would skip it on the next poll.
+            scanned_after = None
+            if after is not None and len(visible) <= limit and cur_after:
+                scanned_after = (f"{cur_after[0]}:{cur_after[1]}"
+                                 if isinstance(cur_after, tuple)
+                                 else _cur(cur_after))
+            elif after is None and before is None and latest_scanned:
+                scanned_after = f"{latest_scanned[0]}:{latest_scanned[1]}"
             return self._send(200, dumps_js_json(
                 {"ok": True, "summary": summary,
                  "messages": out, "count": len(out),
                  "has_more": has_more,
                  "next_before": _cur(msgs[0]) if msgs and
                  (has_more or before is not None) else None,
-                 "next_after": _cur(msgs[-1]) if msgs else None},
+                 "next_after": _cur(msgs[-1]) if msgs else None,
+                 "scanned_after": scanned_after},
                 ensure_ascii=False))
         def _chat_messages(self, qs):
             # Owner-only incremental board feed (the GET gate above
@@ -2892,143 +2923,173 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 env["task"]["claim_id"] = ""
                 self._send(200 if dedup else 201, dumps_js_json(env, ensure_ascii=False))
             elif path == "/api/claim":
-                worker = body.get("worker", "anon")
-                # Claim idempotency (v0.7.62 audit): a poller that
-                # retries this POST after a 502/503/timeout sends
-                # the same claim_idempotency_key; the recorded
-                # outcome replays instead of claiming a 2nd task.
-                _ckey = body.get("claim_idempotency_key") or \
-                    body.get("idempotency_key")
-                if _ckey is not None and not (
-                        isinstance(_ckey, str)
-                        and 8 <= len(_ckey) <= 128
-                        and re.fullmatch(r"[A-Za-z0-9._:-]+", _ckey)):
-                    return self._send(400, dumps_js_json(
-                        {"error": "claim_idempotency_key must be "
-                                  "8-128 chars [A-Za-z0-9._:-]"}))
-                if _ckey:
-                    _replay = extras.claim_replay(_ckey, worker)
-                    if _replay is not None:
-                        _t = queue.get(_replay["task_id"]) \
-                            if _replay["task_id"] else None
-                        if _t is not None and \
-                                _t.status.value == "running" and \
-                                _t.claimed_by == worker:
-                            return self._send(200, dumps_js_json(
-                                task_envelope(_t, queue),
-                                ensure_ascii=False,
-                                separators=(",", ":")))
-                        return self._send(204, b"", headers={
-                            "Retry-After": "5",
-                            "X-Claim-Replay": "1"})
-                # capabilities/caps unified, same precedence as the
-                # protocol claim and the identity gate: non-null
-                # capabilities wins, caps is its alias, an explicit
-                # empty list is a real declaration (never a fallback
-                # to the registered card), and only both-absent
-                # (None) means "use the card". The identity gate
-                # has already stamped the ceiling-filtered list
-                # into capabilities for worker identities.
-                caps = body.get("capabilities")
-                if caps is None:
-                    caps = body.get("caps")
-                # The request's max_concurrency (already folded with
-                # any identity ceiling by _identity_gate) is a
-                # per-claim ceiling, never a card update: writing it
-                # to the registered card first would let any claim
-                # request raise its own limit. Validate it before
-                # touching the card so a bad value changes nothing.
-                rejection = secret_rejection(
-                    {k: body.get(k) for k in
-                     ("capabilities", "caps", "tools", "meta", "metadata",
-                      "model_tier", "cost_level")}, "worker card")
-                if rejection:
-                    return self._send(422, dumps_js_json(
-                        {"error": rejection}))
-                requested_mc = body.get("max_concurrency")
-                if requested_mc is not None and (
-                        type(requested_mc) is not int
-                        or not 1 <= requested_mc <= 32):
-                    return self._send(400, dumps_js_json(
-                        {"error": "max_concurrency must be between 1 and 32"}))
-                try:
-                    queue.register_worker(  # None keeps registered card fields
-                        worker, caps, tools=body.get("tools"),
-                        model_tier=body.get("model_tier"),
-                        cost_level=body.get("cost_level"),
-                        max_concurrency=None,
-                        weekly_free_quota_percent=body.get(
-                            "weekly_free_quota_percent"),
-                        weekly_free_quota_resets_at=body.get(
-                            "weekly_free_quota_resets_at"),
-                        capabilities_trusted=(
-                            principal[0] == "worker" and
-                            self._worker_spec(principal).get(
-                                "capabilities") is not None),
-                        owner_set_concurrency=
-                            principal[0] == "owner")
-                except (ValueError, TypeError) as e:
-                    return self._send(400, dumps_js_json({"error": str(e)}))
-                # Capacity check + selection + claim are one atomic
-                # queue operation at min(requested, registered card):
-                # concurrent claims by this worker can never both pass
-                # a stale active_count or a just-raised card. caps=None
-                # inside claim_next falls back to the registered card;
-                # no requested ceiling uses the card limit alone. The
-                # upstream-envelope cap is checked inside that same
-                # critical section, before the lease: oversize
-                # candidates are skipped in ready order (no lease,
-                # no per-poll event) and only when every candidate
-                # this worker could take is oversize does
-                # UpstreamTooLarge raise, with those tasks still
-                # pending and no claim_id minted (structured 413,
-                # never a saved lease the client cannot receive).
-                # Long poll (v0.7.6): wait up to 55s for a task
-                # instead of forcing a 5-minute poll cycle.
-                _wait = body.get("wait")
-                _wait = min(25, max(0, _wait)) \
-                    if type(_wait) in (int, float) else 0
-                _deadline = __import__("time").time() + _wait
-                try:
-                    t = queue.claim_next(worker, caps,
-                                         max_concurrency=requested_mc,
-                                         identity_limits=yield_identities)
-                    while t is None and __import__("time").time() < _deadline:
-                        __import__("time").sleep(0.5)
-                        queue.reap_stale(heartbeat_timeout)
-                        t = queue.claim_next(
-                            worker, caps, max_concurrency=requested_mc,
-                            identity_limits=yield_identities)
-                except UpstreamTooLarge as e:
-                    persist()  # rejection event / card, never a lease
-                    return self._send(413, upstream_too_large_body(e))
-                if t is None:
+                with extras.claim_guard():
+                    worker = body.get("worker", "anon")
+                    # Claim idempotency (v0.7.62 audit): a poller that
+                    # retries this POST after a 502/503/timeout sends
+                    # the same claim_idempotency_key; the recorded
+                    # outcome replays instead of claiming a 2nd task.
+                    _ckey = body.get("claim_idempotency_key") or \
+                        body.get("idempotency_key")
+                    if _ckey is not None and not (
+                            isinstance(_ckey, str)
+                            and 8 <= len(_ckey) <= 128
+                            and re.fullmatch(r"[A-Za-z0-9._:-]+", _ckey)):
+                        return self._send(400, dumps_js_json(
+                            {"error": "claim_idempotency_key must be "
+                                      "8-128 chars [A-Za-z0-9._:-]"}))
                     if _ckey:
-                        extras.claim_record(_ckey, worker, "")
+                        _replay = extras.claim_replay(_ckey, worker)
+                        if _replay is not None:
+                            _t = queue.get(_replay["task_id"]) \
+                                if _replay["task_id"] else None
+                            if _t is not None and \
+                                    _t.status.value == "running" and \
+                                    _t.claimed_by == worker:
+                                return self._send(200, dumps_js_json(
+                                    task_envelope(_t, queue),
+                                    ensure_ascii=False,
+                                    separators=(",", ":")))
+                            return self._send(204, b"", headers={
+                                "Retry-After": "5",
+                                "X-Claim-Replay": "1"})
+                    # capabilities/caps unified, same precedence as the
+                    # protocol claim and the identity gate: non-null
+                    # capabilities wins, caps is its alias, an explicit
+                    # empty list is a real declaration (never a fallback
+                    # to the registered card), and only both-absent
+                    # (None) means "use the card". The identity gate
+                    # has already stamped the ceiling-filtered list
+                    # into capabilities for worker identities.
+                    caps = body.get("capabilities")
+                    if caps is None:
+                        caps = body.get("caps")
+                    # The request's max_concurrency (already folded with
+                    # any identity ceiling by _identity_gate) is a
+                    # per-claim ceiling, never a card update: writing it
+                    # to the registered card first would let any claim
+                    # request raise its own limit. Validate it before
+                    # touching the card so a bad value changes nothing.
+                    rejection = secret_rejection(
+                        {k: body.get(k) for k in
+                         ("capabilities", "caps", "tools", "meta", "metadata",
+                          "model_tier", "cost_level")}, "worker card")
+                    if rejection:
+                        return self._send(422, dumps_js_json(
+                            {"error": rejection}))
+                    requested_mc = body.get("max_concurrency")
+                    if requested_mc is not None and (
+                            type(requested_mc) is not int
+                            or not 1 <= requested_mc <= 32):
+                        return self._send(400, dumps_js_json(
+                            {"error": "max_concurrency must be between 1 and 32"}))
+                    try:
+                        queue.register_worker(  # None keeps registered card fields
+                            worker, caps, tools=body.get("tools"),
+                            model_tier=body.get("model_tier"),
+                            cost_level=body.get("cost_level"),
+                            max_concurrency=None,
+                            weekly_free_quota_percent=body.get(
+                                "weekly_free_quota_percent"),
+                            weekly_free_quota_resets_at=body.get(
+                                "weekly_free_quota_resets_at"),
+                            capabilities_trusted=(
+                                principal[0] == "worker" and
+                                self._worker_spec(principal).get(
+                                    "capabilities") is not None),
+                            owner_set_concurrency=
+                                principal[0] == "owner")
+                    except (ValueError, TypeError) as e:
+                        return self._send(400, dumps_js_json({"error": str(e)}))
+                    # Capacity check + selection + claim are one atomic
+                    # queue operation at min(requested, registered card):
+                    # concurrent claims by this worker can never both pass
+                    # a stale active_count or a just-raised card. caps=None
+                    # inside claim_next falls back to the registered card;
+                    # no requested ceiling uses the card limit alone. The
+                    # upstream-envelope cap is checked inside that same
+                    # critical section, before the lease: oversize
+                    # candidates are skipped in ready order (no lease,
+                    # no per-poll event) and only when every candidate
+                    # this worker could take is oversize does
+                    # UpstreamTooLarge raise, with those tasks still
+                    # pending and no claim_id minted (structured 413,
+                    # never a saved lease the client cannot receive).
+                    # Long poll (v0.7.6): wait up to 55s for a task
+                    # instead of forcing a 5-minute poll cycle.
+                    _wait = body.get("wait")
+                    _wait = min(25, max(0, _wait)) \
+                        if type(_wait) in (int, float) else 0
+                    _deadline = __import__("time").time() + _wait
+                    try:
+                        t = queue.claim_next(worker, caps,
+                                             max_concurrency=requested_mc,
+                                             identity_limits=yield_identities)
+                        while t is None and __import__("time").time() < _deadline:
+                            # Never hold the claim guard across the
+                            # long-poll sleep: one waiting worker would
+                            # block every other claim for up to 25s
+                            # (GPT v0.7.74 regression, fixed here).
+                            # Release, sleep, re-acquire, then re-check
+                            # replay before claiming so a same-key
+                            # duplicate that won meanwhile cannot make
+                            # us claim a second task.
+                            _guard = extras.claim_guard()
+                            _guard.release()
+                            try:
+                                __import__("time").sleep(0.5)
+                                queue.reap_stale(heartbeat_timeout)
+                            finally:
+                                _guard.acquire()
+                            if _ckey:
+                                _replay = extras.claim_replay(
+                                    _ckey, worker)
+                                if _replay is not None:
+                                    _t = queue.get(_replay["task_id"]) \
+                                        if _replay["task_id"] else None
+                                    if _t is not None and \
+                                            _t.status.value == "running" \
+                                            and _t.claimed_by == worker:
+                                        return self._send(200, dumps_js_json(
+                                            task_envelope(_t, queue),
+                                            ensure_ascii=False,
+                                            separators=(",", ":")))
+                                    return self._send(204, b"", headers={
+                                        "Retry-After": "5",
+                                        "X-Claim-Replay": "1"})
+                            t = queue.claim_next(
+                                worker, caps, max_concurrency=requested_mc,
+                                identity_limits=yield_identities)
+                    except UpstreamTooLarge as e:
+                        persist()  # rejection event / card, never a lease
+                        return self._send(413, upstream_too_large_body(e))
+                    if t is None:
+                        if _ckey:
+                            extras.claim_record(_ckey, worker, "")
+                        persist()
+                        _blocked=sum(1 for x in queue.all() if x.status.value=="input_required")
+                        return self._send(204, b"", headers={"Retry-After": "5", "X-Blocked-Input-Required": str(_blocked)})
+                    # Encode the envelope BEFORE persisting the lease, so
+                    # an encoding failure can roll the lease back instead
+                    # of stranding the task running under a claim_id the
+                    # client never received. Compact separators, the
+                    # same encoding the 4 MiB upstream check meters: an
+                    # upstream_results object exactly at the cap must
+                    # not grow past it from default-separator spaces in
+                    # the body actually sent (Worker JSON.stringify
+                    # parity).
+                    try:
+                        payload = dumps_js_json(
+                            task_envelope(t, queue), ensure_ascii=False,
+                            separators=(",", ":")).encode("utf-8")
+                    except UpstreamTooLarge as e:
+                        queue.rollback_claim(t.id, worker, t.claim_id)
+                        persist()
+                        return self._send(413, upstream_too_large_body(e))
+                    if _ckey:
+                        extras.claim_record(_ckey, worker, t.id)
                     persist()
-                    _blocked=sum(1 for x in queue.all() if x.status.value=="input_required")
-                    return self._send(204, b"", headers={"Retry-After": "5", "X-Blocked-Input-Required": str(_blocked)})
-                # Encode the envelope BEFORE persisting the lease, so
-                # an encoding failure can roll the lease back instead
-                # of stranding the task running under a claim_id the
-                # client never received. Compact separators, the
-                # same encoding the 4 MiB upstream check meters: an
-                # upstream_results object exactly at the cap must
-                # not grow past it from default-separator spaces in
-                # the body actually sent (Worker JSON.stringify
-                # parity).
-                try:
-                    payload = dumps_js_json(
-                        task_envelope(t, queue), ensure_ascii=False,
-                        separators=(",", ":")).encode("utf-8")
-                except UpstreamTooLarge as e:
-                    queue.rollback_claim(t.id, worker, t.claim_id)
-                    persist()
-                    return self._send(413, upstream_too_large_body(e))
-                if _ckey:
-                    extras.claim_record(_ckey, worker, t.id)
-                persist()
-                self._send(200, payload)
+                    self._send(200, payload)
             elif path == "/api/message":
                 if body.get("type") == "register":
                     rejection = secret_rejection(
@@ -3765,9 +3826,20 @@ def make_server(queue, host="127.0.0.1", port=9529, store=None,
                 import select as _select
                 if not _select.select([request], [], [], 0.05)[0]:
                     return False
-                peek = request.recv(64, 2)  # MSG_PEEK
-                return peek.startswith(
-                    (b"GET /health", b"HEAD /health"))
+                peek = request.recv(2048, 2)  # MSG_PEEK; never consume
+                # Require a complete small HTTP header block before granting
+                # the scarce health slot; a half-open client must stay in the
+                # bounded business pool, not pin a health worker.
+                if b"\r\n\r\n" not in peek:
+                    return False
+                line = peek.split(b"\r\n", 1)[0]
+                # Exact origin-form path only; query strings are allowed.
+                # Prefix matches such as /healthXYZ must use business slots.
+                parts = line.split(b" ")
+                if len(parts) != 3 or parts[0] not in (b"GET", b"HEAD"):
+                    return False
+                target = parts[1].split(b"?", 1)[0]
+                return target == b"/health" and parts[2].startswith(b"HTTP/1.")
             except Exception:
                 return False
         def process_request(self, request, client_address):

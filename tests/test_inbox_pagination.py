@@ -91,6 +91,36 @@ class TestInboxPagination(unittest.TestCase):
         self.assertEqual(t, ["m4", "m5"])
         self.assertFalse(a2["has_more"])
 
+
+    def test_hidden_messages_advance_scan_cursor(self):
+        # A member must advance past rows it cannot see, or an inbox made
+        # entirely of other recipients is rescanned on every poll.
+        hub = Hub()
+        try:
+            hub.call("POST", "/api/workers", {"worker": "muse-2"}, W2)
+            hub.call("POST", "/api/workers", {"worker": "muse-3"},
+                     OWNER)
+            status, _ = hub.call("POST", "/api/chat",
+                                 {"to": "muse-3", "text": "private to other"}, OWNER)
+            self.assertEqual(status, 201)
+            code, first = hub.call(
+                "GET", "/api/chat/inbox?worker=muse-2&limit=10&summary=1",
+                tok=W2)
+            self.assertEqual(code, 200)
+            self.assertEqual(first["messages"], [])
+            self.assertTrue(first["scanned_after"])
+            cursor = quote(first["scanned_after"])
+            hub.call("POST", "/api/chat",
+                     {"to": "muse-2", "text": "for me"}, OWNER)
+            code, second = hub.call(
+                "GET", "/api/chat/inbox?worker=muse-2&limit=10&summary=1&after="
+                + cursor, tok=W2)
+            self.assertEqual(code, 200)
+            self.assertEqual([m["preview"] for m in second["messages"]],
+                             ["for me"])
+        finally:
+            hub.close()
+
     def test_bad_cursor_400(self):
         code, _ = self.hub.call("GET", "/api/chat/inbox?before=nope",
                                 tok=OWNER)
@@ -224,7 +254,7 @@ class TestSummaryAndPoll5AndUpdate(unittest.TestCase):
     def test_client_config_default5_floor5(self):
         code, cfg = self.hub.call("GET", "/api/client-config", tok=W2)
         self.assertEqual(cfg["poll_seconds"], 5)
-        self.assertEqual(cfg["hub_version"], "0.7.73")
+        self.assertEqual(cfg["hub_version"], "0.7.74")
         code, _ = self.hub.call(
             "POST", "/api/client-config",
             {"hub_url": "https://hub.example.com/muse",
@@ -268,7 +298,7 @@ class TestSummaryAndPoll5AndUpdate(unittest.TestCase):
                if str(t.context or "").startswith("scheduled_update")]
         self.assertEqual(len(ups), 1, [t.context for t in ups])
         self.assertEqual(ups[0].assigned_worker, "muse-2")
-        self.assertIn("目标版本 v0.7.73", ups[0].prompt)
+        self.assertIn("目标版本 v0.7.74", ups[0].prompt)
         self.assertNotIn("git pull", ups[0].prompt)
 
 
@@ -293,7 +323,7 @@ class TestVersionFollow(unittest.TestCase):
         try:
             hub.call("POST", "/api/workers",
                      {"worker": "muse-2",
-                      "meta": {"version": "0.7.73"}}, W2)
+                      "meta": {"version": "0.7.74"}}, W2)
             hub.call("GET", "/api/client-config", tok=W2)
             ups = [t for t in hub.q.all() if str(
                 t.context or "").startswith("scheduled_update")]
@@ -301,7 +331,7 @@ class TestVersionFollow(unittest.TestCase):
             code, ws = hub.call("GET", "/api/workers", tok=OWNER)
             w = [x for x in ws["workers"]
                  if x["name"] == "muse-2"][0]
-            self.assertEqual(w["version"], "0.7.73")
+            self.assertEqual(w["version"], "0.7.74")
             self.assertFalse(w["outdated"])
         finally:
             hub.close()
@@ -314,7 +344,7 @@ class TestVersionFollow(unittest.TestCase):
             ups = [t for t in hub.q.all() if str(
                 t.context or "").startswith("scheduled_update")]
             self.assertEqual(len(ups), 1)
-            self.assertIn("目标版本 v0.7.73", ups[0].prompt)
+            self.assertIn("目标版本 v0.7.74", ups[0].prompt)
             self.assertIn("群报", ups[0].prompt)
         finally:
             hub.close()
@@ -333,6 +363,18 @@ class TestHealthNotStarved(unittest.TestCase):
         acquired = 0
         try:
             self.assertEqual(srv.request_queue_size, 128)
+            # Prefix lookalikes must not consume the dedicated health pool.
+            import socket
+            for request, expected in ((b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n", True),
+                                      (b"GET /healthXYZ HTTP/1.1\r\nHost: x\r\n\r\n", False),
+                                      (b"POST /health HTTP/1.1\r\nHost: x\r\n\r\n", False),
+                                      (b"GET /health HTTP/1.1\r\n", False)):
+                client, peer = socket.socketpair()
+                try:
+                    client.sendall(request)
+                    self.assertEqual(srv._is_health(peer), expected)
+                finally:
+                    client.close(); peer.close()
             while srv._global_sem.acquire(blocking=False):
                 acquired += 1
             with urllib.request.urlopen(base + "/health",

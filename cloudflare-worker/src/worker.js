@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.73";
+const VERSION = "0.7.74";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -1459,17 +1459,19 @@ function workerDict(w, tasks) {
     online: now() - w.last_seen <= 120,
     offline_seconds: w.last_seen
       ? Math.max(0, Math.floor(now() - w.last_seen)) : null,
-    // Busy/executing (v0.7.73, Python parity): running work
+    // Busy/executing (v0.7.74, Python parity): running work
     // is busy, not offline.
-    busy: !!((w.meta || {}).busy || (w.meta || {}).executing ||
-      activeCount(tasks, w.name)),
+    busy: !!(activeCount(tasks, w.name) ||
+      (now() - w.last_seen <= 600 &&
+       ((w.meta || {}).busy || (w.meta || {}).executing))),
     executing_task: String((w.meta || {}).executing_task || "")
       .slice(0, 128),
     spool_pending: Math.max(0,
       parseInt((w.meta || {}).spool_pending) || 0),
     presence: now() - w.last_seen <= 120 ? "online"
-      : ((w.meta || {}).busy || (w.meta || {}).executing ||
-         activeCount(tasks, w.name)) ? "busy"
+      : (activeCount(tasks, w.name) ||
+         (now() - w.last_seen <= 600 &&
+          ((w.meta || {}).busy || (w.meta || {}).executing))) ? "busy"
       : w.last_seen && now() - w.last_seen > 600 ? "alert"
       : "offline" };
 }
@@ -6762,29 +6764,45 @@ export class CoordinatorHub {
     for (const t of threadCache.values())
       if (t && (me === "owner" || t.participants.includes(me) ||
           t.participants.includes("all"))) myThreads.set(t.id, t);
-    const out = [];
+    const candidates = [];
     for (const msg of chatCache.values()) {
       if (!msg || msg.ts <= since) continue;
       if (threadFilter && msg.thread_id !== threadFilter) continue;
-      if (me === "owner" || msg.from === me || msg.to === me ||
-          msg.to === "all" || (msg.recipients || []).includes(me) ||
-          (msg.recipients || []).includes("all") ||
-          (msg.to.startsWith("thread:") && myThreads.has(msg.thread_id)))
-        out.push(msg);
+      candidates.push(msg);
     }
-    out.sort((a, b) => a.ts - b.ts ||
+    candidates.sort((a, b) => a.ts - b.ts ||
       (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const visibleToMe = msg => me === "owner" || msg.from === me ||
+      msg.to === me || msg.to === "all" ||
+      (msg.recipients || []).includes(me) ||
+      (msg.recipients || []).includes("all") ||
+      (msg.to.startsWith("thread:") && myThreads.has(msg.thread_id));
+    const out = candidates.filter(visibleToMe);
     const cmp = (m, c) => m.ts !== c.ts ? m.ts - c.ts
       : (m.id < c.id ? -1 : m.id > c.id ? 1 : 0);
-    let page, hasMore;
+    let page, hasMore, scannedAfter = null;
     if (after) {
-      const rest = out.filter(m => cmp(m, after) > 0);
-      page = rest.slice(0, limit);
-      hasMore = rest.length > limit;
+      // Advance over a bounded raw scan window even when every row in it
+      // is invisible. If visible rows overflow the response page, leave
+      // the scan cursor unset so the next request cannot skip them.
+      const rawRest = candidates.filter(m => cmp(m, after) > 0);
+      const rawBatch = rawRest.slice(0, 200);
+      const visibleBatch = rawBatch.filter(visibleToMe);
+      page = visibleBatch.slice(0, limit);
+      hasMore = rawRest.length > rawBatch.length ||
+        visibleBatch.length > limit;
+      if (visibleBatch.length <= limit && rawBatch.length)
+        scannedAfter = `${rawBatch[rawBatch.length - 1].ts}:` +
+          rawBatch[rawBatch.length - 1].id;
     } else {
       const rest = before ? out.filter(m => cmp(m, before) < 0) : out;
       page = rest.slice(-limit);
       hasMore = rest.length > limit;
+      // First poll is a baseline, not a replay. Advance past the newest
+      // raw message even when visibility filtering leaves this page empty.
+      if (!before && candidates.length)
+        scannedAfter = `${candidates[candidates.length - 1].ts}:` +
+          candidates[candidates.length - 1].id;
     }
     const cur = (m) => m ? `${m.ts}:${m.id}` : null;
     // Summary prefilter (v0.7.72, Python parity): ?summary=1
@@ -6809,6 +6827,7 @@ export class CoordinatorHub {
           ? cur(messages[0]) : null,
         next_after: messages.length
           ? cur(messages[messages.length - 1]) : null,
+        scanned_after: scannedAfter,
         messages };
     }
     if (!this._fileMetaCache) this._fileMetaCache = new Map();
@@ -6840,6 +6859,7 @@ export class CoordinatorHub {
         ? cur(messages[0]) : null,
       next_after: messages.length ? cur(messages[messages.length - 1])
         : null,
+      scanned_after: scannedAfter,
       display_names: Object.fromEntries(Object.values(workers)
         .map(w => [w.name, effectiveDisplay(w)])),
       threads: [...myThreads.values()], messages };
@@ -7519,6 +7539,18 @@ export class CoordinatorHub {
   }
   async fetch(req) {
     try {
+      // Durable Object requests may interleave at awaits. Serialize claim
+      // requests before fetchInner loads its task snapshot, so same-key
+      // retries observe the first request's persisted outcome.
+      const u = new URL(req.url);
+      if (req.method === "POST" && u.pathname === "/api/claim") {
+        const prior = this._claimTail || Promise.resolve();
+        let release;
+        this._claimTail = new Promise(resolve => { release = resolve; });
+        await prior;
+        try { return await this.fetchInner(req); }
+        finally { release(); }
+      }
       return await this.fetchInner(req);
     } catch (e) {
       // The one controlled refusal every enlarging write path

@@ -357,7 +357,7 @@ test("v0.7.72 client-config poll5 + summary + scheduled update once", async () =
   const h = hub();
   const cfg0 = await (await get(h, "/api/client-config", OWNER)).json();
   assert.equal(cfg0.poll_seconds, 5);
-  assert.equal(cfg0.hub_version, "0.7.73");
+  assert.equal(cfg0.hub_version, "0.7.74");
   assert.equal((await post(h, "/api/client-config",
     { hub_url: "https://hub.example.com/muse", poll_seconds: 4 },
     OWNER)).status, 400);
@@ -391,7 +391,7 @@ test("v0.7.72 client-config poll5 + summary + scheduled update once", async () =
   assert.equal(ups[0].assigned_worker, "muse-2");
 });
 
-test("v0.7.73 busy presence + minimal update envelope", async () => {
+test("v0.7.74 busy presence + minimal update envelope", async () => {
   const h = hub();
   const pkg = await create(h, "muse-2");
   const w2 = (await (await redeem(h, pkg.code)).json()).token;
@@ -403,8 +403,8 @@ test("v0.7.73 busy presence + minimal update envelope", async () => {
   h.store.set("workers", workers);
   const wk = await (await get(h, "/api/workers", OWNER)).json();
   const card = wk.workers.find(w => w.name === "muse-2");
-  assert.equal(card.busy, true);
-  assert.equal(card.presence, "busy");
+  assert.equal(card.busy, false);
+  assert.equal(card.presence, "alert");
   assert.equal(card.executing_task, "t-1");
   assert.equal(card.spool_pending, 2);
   // back online + outdated -> one minimal update task

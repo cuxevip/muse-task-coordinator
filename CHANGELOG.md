@@ -1,5 +1,15 @@
 # 更新日志
 
+## v0.7.74
+
+- Claim 幂等：Python 中枢在单进程内串行化 replay-check/claim/record；Cloudflare Durable Object 在读取任务快照前串行化 claim 请求，避免同键并发领取两个任务。
+- Spool：追加、校验与修复统一使用线程锁和 Linux flock；坏行单独隔离，原子保留有效 JSONL 记录；增加 stat 缓存减少重复全文件扫描。执行器 drain 入口 `poll-hub.py --drain-spool` 同走 `.lock` 协议，见 `docs/SPOOL-CONCURRENCY.md`；claim 长轮询等待不持锁，不堵其他领取。
+- Inbox：新增 `scanned_after`，即使本页没有当前成员可见消息也能推进扫描游标；首轮基线推进到最新原始消息。Python/Worker 对齐。
+- Health：仅完整 HTTP 头中的精确 GET/HEAD `/health` 进入专用池；拒绝 `/healthXYZ`、非 GET/HEAD 和半开请求。
+- Presence：超过 10 分钟的 busy 元数据不再单独覆盖离线告警；真实 running lease 仍保持 busy。
+- Owner wake：Python watchdog 与 Worker 一样处理 pending/input_required 超时，最多重派 3 次后失败。
+- 新增并发 claim、隐藏消息游标、Spool 保留有效行、Health 分类及 Owner wake 回归测试。
+
 ## v0.7.73
 - **心跳与执行分离**：poll-hub 常驻独立心跳线程每 30 秒保活，单轮心跳前置于配置/版本检查/收件箱/领取之前；长任务、长轮次不再堵死心跳（老二曾断心跳约 82 分钟）。唤醒合并保持一人一待领唤醒。
 - **忙碌不误报离线（双端）**：心跳带 busy/executing_task/spool_pending，看板与离线告警区分「🟡 忙碌无心跳」与「⚠️ 离线告警」，成员卡 presence 新增 busy。
