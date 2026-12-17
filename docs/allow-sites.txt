@@ -1,6 +1,10 @@
 # 常见大网站批量授权清单，一行一个域名
 # 用法：逐个打开首页，弹授权卡选「总是允许此站点」，只开首页不登录不提交
 github.com
+raw.githubusercontent.com
+api.github.com
+objects.githubusercontent.com
+codeload.github.com
 google.com
 youtube.com
 cloudflare.com

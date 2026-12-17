@@ -24,7 +24,7 @@ class TestWebSend(unittest.TestCase):
         self.assertIn('ip not in ("127.0.0.1", "::1")', src)
         self.assertIn('if ip in ("127.0.0.1", "::1"):', src)
         # Global thread bound stays.
-        self.assertIn("BoundedSemaphore(128)", src)
+        self.assertIn("BoundedSemaphore(max_threads)", src)
 
     def test_chat_media_does_not_saturate_connections(self):
         msg = {"id": "m1", "from": "muse-2", "to": "all",

@@ -229,7 +229,7 @@ class EnrollStore:
     def client_config(self):
         with self._lock:
             row=self._db.execute("SELECT version,hub_url,poll_seconds,updated_at,migrate FROM client_config WHERE id=1").fetchone()
-        if not row: return {"version":0,"hub_url":"","poll_seconds":30,"updated_at":None,"migrate":False}
+        if not row: return {"version":0,"hub_url":"","poll_seconds":5,"updated_at":None,"migrate":False}
         return {"version":row[0],"hub_url":row[1],"poll_seconds":row[2],"updated_at":row[3],"migrate":bool(row[4])}
 
     def set_client_config(self, hub_url, poll_seconds, migrate=False):

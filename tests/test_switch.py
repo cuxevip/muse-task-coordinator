@@ -175,7 +175,7 @@ class TestSwitchScript(unittest.TestCase):
         with open(self.config) as f:
             config = json.load(f)
         self.assertEqual(config["hub_url"], hub.base)
-        self.assertEqual(config["poll_seconds"], 30)
+        self.assertEqual(config["poll_seconds"], 5)
         with open(self.creds) as f:
             creds = json.load(f)
         self.assertEqual(creds["host"],
@@ -704,7 +704,7 @@ class PollAlternateEntryAndRetry(unittest.TestCase):
                 "version": 1, "poll_seconds": 60,
                 "hub_url": other.base}),
             ("POST", "/api/workers"): (201, {"ok": True}),
-            ("GET", "/api/chat/inbox?limit=50"):
+            ("GET", "/api/chat/inbox?limit=50&summary=1"):
                 (200, {"messages": []}),
             ("POST", "/api/claim"): (200, {"task": None})})
         try:
@@ -724,7 +724,7 @@ class PollAlternateEntryAndRetry(unittest.TestCase):
                 "version": 0, "poll_seconds": 60, "hub_url": ""}),
             ("POST", "/api/workers"):
                 [(503, {}), (201, {"ok": True})],
-            ("GET", "/api/chat/inbox?limit=50"):
+            ("GET", "/api/chat/inbox?limit=50&summary=1"):
                 (200, {"messages": []}),
             ("POST", "/api/claim"):
                 [(503, {}), (503, {}), (200, {"task": None})]})

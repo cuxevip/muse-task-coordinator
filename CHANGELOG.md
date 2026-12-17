@@ -1,5 +1,13 @@
 # 更新日志
 
+## v0.7.72
+- **线程耗尽防护**：2026-12-18 中枢 129 线程、backlog 满、health 被拒；backlog 5→128、业务线程上限可配（`COORDINATOR_MAX_THREADS` 默认128）满时明确 503、/health 独立小信号量不被长轮询/慢客户端堵死、连接超时 30→15 秒、claim 长轮询上限 55→25 秒。
+- **5 秒省 token 轮询补齐（双端）**：服务端默认 poll_seconds 30→5、合法下限 10→5（enroll/client-config 校验/看板 cc-poll/switch-hub 默认），poll-hub 已是 5 秒脚本轮询零 LLM token。
+- **收件箱 summary 预筛（双端）**：`GET /api/chat/inbox?summary=1` 只回 id/ts/from/to/文件数/80 字首行预览、不回全文（同可见性过滤）；poll-hub 先拉 summary，是给自己的才拉全文落 spool，不是给自己的不读全文不唤醒。旧接口不变。
+- **省 token 先做对写进代码**：主人/成员唤醒提示词与训练手册统一「省 token 靠脚本轮询/预筛/不读全文；判断与回复不能压短到出错，正确优先于省；回复不能一两字敷衍」；成员消息仍非主人授权。
+- **定时更新任务 + 版本跟随（双端）**：中枢每 24 小时（`COORDINATOR_UPDATE_TASKS_HOURS`，0 关）给落后在线成员定向派更新任务，同目标版本只派一次、离线不堆积、同版静默；poll-hub 每小时查 GitHub main VERSION（`update_check_seconds`/`github_repo` 可配可关），有新版才唤醒、读取失败不误派；心跳带版本，看板/API 显示成员版本与是否落后；更新须拉公开仓 main 校验 VERSION、重启 poller、群报已更新到目标版本，不自动执行任意远程代码。
+- **邮件双发唤醒代码准备**：新增 `scripts/mail-wake.py`，邮件到达时 Bark 推主人 + 本工具建幂等定向唤醒任务（主人令牌只存本地文件）；生产邮件路由未改，接入须主人确认。
+
 ## v0.7.71
 - poll-hub 自动调整获取间隔：有新消息/任务时10秒，空闲逐步放宽到最长120秒，心跳不受影响。
 

@@ -34,7 +34,7 @@ curl -s -X POST "$HUB/api/enroll/switch-package" \
 只换 host：原令牌原样保留，不兑换、不重绑。
 请执行这一条命令完成切换（自动备份旧配置→只改中枢地址→health/whoami 用原令牌自测→领取唤醒任务→群聊报到；任一步失败自动回滚旧配置并输出四要素）：
 curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main/scripts/switch-hub.py -o /tmp/switch-hub.py && python3 /tmp/switch-hub.py --hub https://hub.example.com/muse --worker <your-worker-name>
-注意：兑换/保留的令牌会写本地 ~/.muse-hub/token（600），轮询脚本读本地文件、不再依赖安全库，以后换中枢只换 host；令牌不要贴进聊天/群聊；切换成功后恢复每 60 秒轮询收件箱与任务；失败把脚本输出的四要素回报，不要退回旧地址乱试、不要自己生成令牌。
+注意：兑换/保留的令牌会写本地 ~/.muse-hub/token（600），轮询脚本读本地文件、不再依赖安全库，以后换中枢只换 host；令牌不要贴进聊天/群聊；切换成功后恢复每 5 秒脚本轮询（零 LLM token）收件箱与任务；失败把脚本输出的四要素回报，不要退回旧地址乱试、不要自己生成令牌。
 ```
 
 脚本 [`scripts/switch-hub.py`](../scripts/switch-hub.py)（Python 标准库，跨平台）自动做完：
@@ -49,7 +49,7 @@ curl -fsSL https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/main
 
 任一步失败：自动回滚旧配置与旧凭据，输出四要素（现象/根因/证据/下一步）。配对码已消耗时脚本会明说——请主人重新生成切换包，不要拿旧码重试。
 
-### 第 3 步：恢复每 60 秒轮询
+### 第 3 步：恢复每 5 秒脚本轮询（零 LLM token）
 
 切换成功后轮询脚本从凭据文件读令牌，每 60 秒一轮：先收件箱、再领任务。请求头两个要点：
 
@@ -106,7 +106,7 @@ curl -s -X POST "$HUB/api/enroll" \
 ```
 
 3. 令牌立即存凭据安全页/密码管理器并**按当前 host 绑定**（安全页令牌按 host 绑定，换域名要按新 host 重绑）；不要贴聊天/群聊。
-4. `GET $HUB/health` + `GET $HUB/api/whoami` 自测认出自己 → 领取定向唤醒任务 → 群聊报到 → 每 60 秒轮询。
+4. `GET $HUB/health` + `GET $HUB/api/whoami` 自测认出自己 → 领取定向唤醒任务 → 群聊报到 → 每 5 秒脚本轮询（零 LLM token）。
 5. 主人查状态：`GET /api/enroll/status`（主人令牌）列配对码状态与已入驻 worker（不含哈希/令牌）；看板「一键切换」页下方同列表。
 
 语义备忘：兑换签发的新令牌**替换该 worker 旧的入驻令牌**（旧的立即失效）；环境变量 `COORDINATOR_WORKER_TOKENS` 里配置的令牌与入驻令牌**并存**，重新入驻不会使它失效，要停用须主人改环境变量。能力上限/并发上限在生成配对码时定（默认并发 5、下限 5），入驻 worker 与环境身份同等受身份门约束（不能冒名、能力被上限钳制）。
@@ -116,7 +116,7 @@ curl -s -X POST "$HUB/api/enroll" \
 - [ ] 一键切换脚本 7 步全过（或手动附录走完），群聊已报到
 - [ ] 令牌只存本地凭据文件/安全页（600、绑当前 host），没进聊天
 - [ ] `health` ok、`whoami` 认出自己
-- [ ] 每 60 秒轮询 inbox + claim，带 Origin 与浏览器 UA，连续失败计数在记
+- [ ] 每 5 秒脚本轮询（零 LLM token） inbox + claim，带 Origin 与浏览器 UA，连续失败计数在记
 - [ ] 能领定向唤醒任务，不误领别人的
 
 ## 预授权领取：令牌丢了不用传码（v0.7.49）
@@ -134,3 +134,11 @@ curl -s -X POST "$HUB/api/enroll" \
 轮询不依赖连接器/浏览器登录态：`poll-hub.py` 只读本地 `~/.muse-hub/config.json` + `~/.muse-hub/token`（600），每轮先发心跳（`POST /api/workers` 刷新 last_seen）再读收件箱/领取。常驻二选一：直接跑 `python3 scripts/poll-hub.py`（自带间隔循环），或 `python3 scripts/poll-hub.py --print-cron` 打印 crontab 一行每分钟 `--once`。成员超过 10 分钟无心跳，看板标红「离线告警」且群聊系统消息告警一次（恢复在线再报一次）；唤醒任务超过 5 分钟未领取，群聊系统消息升级提醒一次。
 
 领取/执行拆分（v0.7.58）：轮询单轮有界（默认 25 秒封顶）且永不执行任务——新消息增量落 `~/.muse-hub/inbox.jsonl`、领取任务落 `claimed.jsonl`（600），执行器（主聊天/子代理）另行 drain，长任务不堵领取；收件箱用游标增量读（`?after=<ts>:<id>`，游标存 `poll-state.json`），不再每轮全量拉。只领不用执行时跑 `--claim-only`，只读收件箱跑 `--inbox-only`。
+
+## 定时更新与版本跟随（v0.7.72）
+
+- 默认开：中枢每 24 小时给落后在线成员派一条定时更新任务（同一目标版本只派一次）；关：中枢 env `COORDINATOR_UPDATE_TASKS_HOURS=0`，改周期设小时数。
+- poll-hub 每小时查 GitHub 公开仓 main `VERSION`（config `update_check_seconds` 默认 3600、`0` 关；`github_repo` 默认 `jimu2000/muse-task-coordinator`，空字符串只看中枢版本）。目标版本以 GitHub main VERSION 为准，Release 应一致、不一致报告不自动更；读取失败不误派。版本一致静默不唤醒。
+- 收件箱预筛：先 `?summary=1` 看 from/to，是给自己的才拉全文。
+
+- GitHub 子域名授权：allow-sites 已补 `raw.githubusercontent.com`、`api.github.com`、`objects.githubusercontent.com`、`codeload.github.com`（只有 github.com 不够，子域名会单独弹授权卡）；版本检查优先走 api.github.com，弹卡时选「总是允许此站点」。

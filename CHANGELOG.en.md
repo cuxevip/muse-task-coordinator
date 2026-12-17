@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.7.72
+- **Thread-exhaustion guard**: after the 2026-12-18 hub stall (129 threads, full backlog, health refused), backlog 5→128, configurable business thread cap (`COORDINATOR_MAX_THREADS`, default 128) with explicit 503, /health on its own semaphore never starved by long-poll/slow clients, socket timeout 30→15s, claim long-poll cap 55→25s.
+- **5s token-saving poll completed (both hubs)**: server default poll_seconds 30→5, floor 10→5 (enroll/client-config validation/board cc-poll/switch-hub default); poll-hub already polls every 5s as a script, zero LLM tokens.
+- **Inbox summary prefilter (both hubs)**: `GET /api/chat/inbox?summary=1` returns only id/ts/from/to/file_count/80-char first-line preview, never full text (same visibility filter); poll-hub fetches summary first and only pulls full text for messages addressed to it. Legacy shape unchanged.
+- **Save tokens, correctness first, in code**: owner/member wake prompts and the training handbook now state token saving comes from script polling/prefiltering/not reading full text; judgement and replies must not be shortened into errors; correctness beats saving; no one-or-two-word brush-off replies. Member messages still never claim owner authorization.
+- **Scheduled update tasks + version following (both hubs)**: hub checks online members every 24h (`COORDINATOR_UPDATE_TASKS_HOURS`, 0=off) and dispatches one directed update task per lagging member per target version; offline members never pile up, up-to-date members stay silent. poll-hub checks GitHub main `VERSION` hourly (`update_check_seconds`/`github_repo` configurable); only a newer version wakes, read failure never mis-dispatches. Heartbeats carry the member version; board/API show version/latest/outdated. Updates pull the public repo main, verify VERSION, restart the poller, and report the new version; no unverified remote code execution.
+- **Mail dual-wake code prep**: new `scripts/mail-wake.py` creates one idempotent directed wake task (owner token from a local file only) alongside the owner's Bark push; production mail routing is unchanged pending owner confirmation.
+
 ## v0.7.71
 - poll-hub auto-adjusts fetch interval: 10s when active, easing to max 120s when idle.
 

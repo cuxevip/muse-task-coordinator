@@ -54,7 +54,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-UA = ("muse-task-coordinator/0.7.71 "
+LOCAL_VERSION = "0.7.72"
+UA = ("muse-task-coordinator/0.7.72 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
@@ -224,6 +225,66 @@ def _clean_poll_seconds(value, default=5):
     return value if 5 <= value <= 3600 else default
 
 
+def _is_for_me(msg, worker):
+    """Inbox summary prefilter (v0.7.72): only fetch/spool full
+    text when summary says it is for me -- from=owner, or
+    to/recipients contain me/all/multi, or a visible thread.
+    Own messages never wake me; not-for-me is not read in full."""
+    if not isinstance(msg, dict) or not worker:
+        return False
+    if msg.get("from") == worker:
+        return False
+    if msg.get("from") == "owner":
+        return True
+    to = msg.get("to") or ""
+    if to in (worker, "all", "multi") or str(to).startswith("thread:"):
+        return True
+    return any(r in (worker, "all", "multi")
+               for r in msg.get("recipients") or [])
+
+
+def _version_tuple(v):
+    try:
+        return tuple(int(x) for x in str(v).strip().lstrip("v")
+                     .split("."))
+    except ValueError:
+        return None
+
+
+def _is_newer(target, local):
+    t, l = _version_tuple(target), _version_tuple(local)
+    return bool(t and l and t > l)
+
+
+def _github_version(config):
+    """Target version = GitHub public repo main VERSION
+    (v0.7.72; Release tag should match it -- mismatch is
+    reported by the agent, never auto-updated blindly).
+    Returns version string, '' if disabled, None on failure
+    (failure = no update notice, never a mis-dispatch)."""
+    repo = config.get("github_repo",
+                      "jimu2000/muse-task-coordinator")
+    if not repo:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
+                        str(repo)):
+        return None
+    # Prefer api.github.com over raw.githubusercontent.com:
+    # fewer new-domain authorization cards (owner hit a card on
+    # raw.* 2026-12-18; allow-sites now lists both, pick
+    # "always allow this site" if a card appears).
+    url = f"https://api.github.com/repos/{repo}/contents/VERSION"
+    req = urllib.request.Request(
+        url, headers={"User-Agent": UA,
+                      "Accept": "application/vnd.github.raw+json"})
+    try:
+        with _OPENER.open(req, timeout=10) as r:
+            text = r.read().decode().strip()
+    except Exception:
+        return None
+    return text if _version_tuple(text) else None
+
+
 def _origin(hub):
     u = urlparse(hub)
     return f"{u.scheme}://{u.netloc}".lower()
@@ -287,6 +348,7 @@ def self_update(config, config_path, token, allow_migration=False):
                           token=token)
     if status != 200 or not isinstance(pushed, dict):
         return config, f"配置下发读取失败 HTTP {status}，保持旧配置"
+    config = dict(config, _hub_version=pushed.get("hub_version"))
     version = pushed.get("version") or 0
     if isinstance(version, bool) or not isinstance(version, int):
         return config, "下发配置 version 非法，保持旧配置"
@@ -418,6 +480,42 @@ def poll_once(config, config_path, token, allow_migration=False,
     state_path = state_path or os.path.join(base_dir,
                                             "poll-state.json")
     state = read_json(state_path)
+    # Scheduled update check (v0.7.72): hourly by default
+    # (config update_check_seconds, 0=off), zero LLM token.
+    # Hub version rides client-config; mismatch spools ONE
+    # update.jsonl notice per version and wakes the agent via
+    # _activity. Never auto-executes remote code / git pull.
+    try:
+        uinterval = int(config.get("update_check_seconds", 3600))
+    except (TypeError, ValueError):
+        uinterval = 3600
+    hub_version = config.get("_hub_version")
+    if uinterval > 0 and \
+            time.time() - float(state.get("last_update_check")
+                                or 0) >= uinterval:
+        state["last_update_check"] = time.time()
+        write_json600(state_path, state)
+        gh = _github_version(config)
+        if gh is None:
+            print("github version check failed; no update "
+                  "notice this round (no mis-dispatch)",
+                  flush=True)
+            gh = ""
+            target = None
+        else:
+            target = gh or hub_version
+        if target and _is_newer(target, LOCAL_VERSION) and \
+                state.get("last_update_notice") != target:
+            _append_spool(os.path.join(base_dir, "update.jsonl"),
+                          {"target_version": target,
+                           "hub_version": hub_version,
+                           "local_version": LOCAL_VERSION,
+                           "ts": int(time.time())})
+            state["last_update_notice"] = target
+            write_json600(state_path, state)
+            config["_update_notice"] = target
+            print(f"update available target={target} "
+                  f"local={LOCAL_VERSION} spooled", flush=True)
     # Heartbeat first (v0.7.52): presence must not depend on a
     # connector/browser login session -- the local token file is
     # the only credential, and this refreshes last_seen even when
@@ -425,7 +523,9 @@ def poll_once(config, config_path, token, allow_migration=False,
     # (>10 min, red alert) measures the poller, not the login.
     if worker:
         hs, _hb = _post_retry(hub, "/api/workers", token,
-                              {"worker": worker}, left)
+                              {"worker": worker,
+                              "meta": {"version": LOCAL_VERSION}},
+                             left)
         print(f"heartbeat HTTP {hs}", flush=True)
     if mode in ("all", "inbox"):
         cursor = state.get("inbox_cursor") or ""
@@ -435,7 +535,8 @@ def poll_once(config, config_path, token, allow_migration=False,
                 print("inbox round deadline hit, rest next round",
                       flush=True)
                 break
-            path = "/api/chat/inbox?limit=50"
+            page_cursor = cursor
+            path = "/api/chat/inbox?limit=50&summary=1"
             if cursor:
                 path += "&after=" + cursor
             status, inbox = http(hub, "GET", path, token=token,
@@ -444,11 +545,27 @@ def poll_once(config, config_path, token, allow_migration=False,
                 print(f"inbox HTTP {status}", flush=True)
                 break
             msgs = inbox.get("messages") or []
-            if cursor:
-                for m in msgs:
-                    _append_spool(
-                        os.path.join(base_dir, "inbox.jsonl"), m)
-                new_count += len(msgs)
+            if cursor and msgs:
+                relevant = [m for m in msgs if _is_for_me(m, worker)]
+                if relevant:
+                    if all("text" in m for m in relevant):
+                        full = relevant  # old hub ignored summary
+                    else:
+                        fpath = "/api/chat/inbox?limit=50"
+                        if page_cursor:
+                            fpath += "&after=" + page_cursor
+                        fs, finbox = http(hub, "GET", fpath, token=token,
+                                          timeout=left(10))
+                        if fs != 200 or not isinstance(finbox, dict):
+                            print(f"inbox full HTTP {fs}", flush=True)
+                            break
+                        want = {m.get("id") for m in relevant}
+                        full = [m for m in finbox.get("messages") or []
+                                if m.get("id") in want]
+                    for m in full:
+                        _append_spool(
+                            os.path.join(base_dir, "inbox.jsonl"), m)
+                    new_count += len(full)
             # first run (no cursor) only baselines: no replay of
             # the newest page into the executor spool
             nxt = inbox.get("next_after")
@@ -481,7 +598,7 @@ def poll_once(config, config_path, token, allow_migration=False,
                   f"task={(task or {}).get('id', '')[:8] or 'none'}"
                   + (" spooled for executor" if task else ""),
                   flush=True)
-    config["_activity"] = bool(locals().get("new_count") or locals().get("task"))
+    config["_activity"] = bool(locals().get("new_count") or locals().get("task") or config.get("_update_notice"))
     print(f"round {time.monotonic() - started:.1f}s "
           f"(cap {round_timeout}s)", flush=True)
     return config
