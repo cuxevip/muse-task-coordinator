@@ -218,10 +218,10 @@ def write_json600(path, obj):
     os.chmod(path, 0o600)
 
 
-def _clean_poll_seconds(value, default=30):
+def _clean_poll_seconds(value, default=5):
     if isinstance(value, bool) or not isinstance(value, int):
         return default
-    return value if 10 <= value <= 3600 else default
+    return value if 5 <= value <= 3600 else default
 
 
 def _origin(hub):
@@ -548,10 +548,10 @@ def main(argv=None):
         base = _clean_poll_seconds(config.get("poll_seconds"))
         if config.pop("_activity", False):
             idle_streak = 0
-            delay = min(base, 10)
+            delay = min(base, 5)
         else:
             idle_streak += 1
-            delay = min(120, base * (2 ** min(idle_streak // 3, 2)))
+            delay = 5  # owner: 5s script poll, zero LLM token
         print(f"next poll in {delay}s (auto, idle={idle_streak})", flush=True)
         time.sleep(delay)
 
