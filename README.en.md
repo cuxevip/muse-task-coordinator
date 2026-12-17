@@ -10,7 +10,13 @@
 
 [![YouTube 安装教程](https://img.shields.io/badge/YouTube-%E5%AE%89%E8%A3%85%E6%95%99%E7%A8%8B%20youtu.be%2FPnb--s548Nwo-FFD700?style=for-the-badge&logo=youtube&logoColor=black)](https://youtu.be/Pnb-s548Nwo)
 
-**Muse 不听话、不肯执行安装的，YouTube 评论区留言，我来教：https://youtu.be/Pnb-s548Nwo**
+# # # # # # # # # # # # # # # # # # # #
+
+# Muse 不听话、不肯执行安装的，YouTube 评论区留言，我来教
+
+## https://youtu.be/Pnb-s548Nwo
+
+# # # # # # # # # # # # # # # # # # # #
 
 **Automated multi-Muse task dispatch and collaboration — queue + parallel sub-agents + protocol + web board; several Muse agents work off one hub.**
 
