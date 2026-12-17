@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.76
+
+- GPT round-3 audit 4P1+3P2 all fixed (GPT patch baseline merged with muse-2 auth-transaction tests and muse-5 allow-sites/claim): approved_at set on auth resume, replayable approving auth transaction with startup recovery scan, busy/executing long tasks no longer falsely parked, spool in-flight+ACK survives crashes without losing messages, persistent 10-slot executor not blocked by the slowest task, approved sites incrementally synced to the local list, audit events identical on both hubs.
+- Claim long-poll unified at 25s on both hubs; Worker claim change-version skips full loads.
+
 ## v0.7.75
 
 - Gemini audit fixes: Worker board delete-member button data-name quoting fixed.

@@ -1,5 +1,10 @@
 # 更新日志
 
+## v0.7.76
+
+- GPT 第三轮审核 4P1+3P2 全修（GPT 补丁基线 + 老二授权事务测试 + 老五 allow-sites/claim 合并）：授权批准恢复设 approved_at、授权事务 approving 可重放且启动扫描恢复（批准中强杀重启自动恢复）、长任务 busy/executing 不误停、spool in-flight+ACK 崩溃不丢消息、持续执行池 10 槽不被最慢任务拖住、已批准站点增量同步本地清单、审计事件双端一致。
+- claim 长轮询双端统一 25 秒，Worker claim 变更版本号跳过全量 load。
+
 ## v0.7.75
 
 - Gemini 审核修复：Worker 看板删除成员按钮 data-name 引号转义修正，点删除能拿到成员名。

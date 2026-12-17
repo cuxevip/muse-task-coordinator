@@ -98,8 +98,22 @@ class ExtrasStore:
         return reqs, approved
     def _auth_save(self, reqs, approved):
         import json as _j
-        self.set_setting("auth_requests", _j.dumps(reqs))
-        self.set_setting("allow_sites_approved", _j.dumps(approved))
+        # Both authorization facts must cross the SQLite commit boundary
+        # together; otherwise a crash can expose an approving request
+        # without its approved-site sediment (or vice versa).
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO hub_settings VALUES(?,?)",
+                    ("auth_requests", _j.dumps(reqs)))
+                self._db.execute(
+                    "INSERT OR REPLACE INTO hub_settings VALUES(?,?)",
+                    ("allow_sites_approved", _j.dumps(approved)))
+                self._db.commit()
+            except Exception:
+                self._db.rollback()
+                raise
     @staticmethod
     def _clean_site(site):
         site=str(site or "").strip().lower()
@@ -120,7 +134,7 @@ class ExtrasStore:
                 return {"site":site,"status":"approved",
                         "workers":[worker],"task_ids":[task_id] if task_id else []}, True
             for r in reqs:
-                if r["site"]==site and r["status"]=="pending":
+                if r["site"]==site and r["status"] in ("pending", "approving"):
                     if worker and worker not in r["workers"]:
                         r["workers"].append(worker)
                     if task_id and task_id not in r["task_ids"]:
@@ -139,10 +153,14 @@ class ExtrasStore:
             reqs, approved=self._auth_state()
             return {"requests":reqs,"approved_sites":approved,
                     "pending":[r for r in reqs
-                               if r["status"]=="pending"]}
+                               if r["status"] in ("pending", "approving")]}
     def auth_approve(self, sites, now=None):
-        """Batch approve: sediment into allow-sites approved list.
-        Returns (approved_sites, task_ids_to_resume)."""
+        """Begin/replay batch approval; task resumption is a durable saga.
+
+        Requests remain ``approving`` until the caller has persisted all
+        task transitions. Repeated calls return the same task ids so a
+        crash between task persistence and completion can be replayed.
+        """
         now=time.time() if now is None else now
         with self._lock:
             reqs, approved=self._auth_state()
@@ -153,11 +171,51 @@ class ExtrasStore:
                 if site not in approved: approved.append(site)
                 done.append(site)
                 for r in reqs:
-                    if r["site"]==site and r["status"]=="pending":
-                        r["status"]="approved"; r["updated_at"]=now
-                        resume.extend(r["task_ids"])
+                    if r["site"] != site or r.get("status") not in (
+                            "pending", "approving"):
+                        continue
+                    if r.get("status") == "pending":
+                        r["status"]="approving"
+                        r["approval_id"] = "auth:" + site + ":" + str(
+                            r.get("created_at") or now)
+                        r["updated_at"]=now
+                    resume.extend(r.get("task_ids") or [])
             self._auth_save(reqs, approved)
-            return done, resume
+            return done, list(dict.fromkeys(resume))
+
+    def auth_pending_approvals(self, sites=None):
+        """Return durable approval journal entries awaiting task replay."""
+        wanted=set(sites or [])
+        with self._lock:
+            reqs, _ = self._auth_state()
+            return [dict(r) for r in reqs
+                    if r.get("status") == "approving" and
+                    (not wanted or r.get("site") in wanted)]
+
+    def auth_complete_approvals(self, sites=None, now=None):
+        now=time.time() if now is None else now
+        wanted=set(sites or [])
+        with self._lock:
+            reqs, approved=self._auth_state()
+            for r in reqs:
+                if r.get("status") == "approving" and (
+                        not wanted or r.get("site") in wanted):
+                    r["status"]="approved"; r["updated_at"]=now
+            self._auth_save(reqs, approved)
+
+    def auth_mark_resumed(self, site, task_ids=None):
+        """Compat (muse-2 API): approving -> tasks_resumed/approved."""
+        site=self._clean_site(site)
+        with self._lock:
+            reqs, approved=self._auth_state()
+            hit=False
+            for r in reqs:
+                if r["site"]==site and r.get("status") in ("pending","approving"):
+                    r["status"]="approved"; r["updated_at"]=time.time(); hit=True
+            if hit: self._auth_save(reqs, approved)
+            return hit
+    def auth_mark_approved(self, site):
+        return self.auth_mark_resumed(site)
 
     # ---- resource locks -------------------------------------------
     def _purge(self, now):

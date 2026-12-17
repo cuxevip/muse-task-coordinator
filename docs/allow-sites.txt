@@ -346,3 +346,6 @@ upwork.com
 fiverr.com
 freelancer.com
 toptal.com
+
+# BEGIN MUSE HUB APPROVED SITES (managed; do not edit)
+# END MUSE HUB APPROVED SITES

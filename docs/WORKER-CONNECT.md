@@ -144,6 +144,7 @@ curl -s -X POST "$HUB/api/enroll" \
 - 收件箱预筛：先 `?summary=1` 看 from/to，是给自己的才拉全文。
 
 - GitHub 子域名授权：allow-sites 已补 `raw.githubusercontent.com`、`api.github.com`、`objects.githubusercontent.com`、`codeload.github.com`（只有 github.com 不够，子域名会单独弹授权卡）；版本检查优先走 api.github.com，弹卡时选「总是允许此站点」。
+- 集中批准站点同步（v0.7.76）：poll-hub 从 `/api/client-config` 读取 `approved_sites` 与 SHA-256 `approved_sites_version`；默认至少每 5 分钟检查一次变化，只替换 `docs/allow-sites.txt` 中 `BEGIN/END MUSE HUB APPROVED SITES` 托管区块，区块外人工条目保留。同步响应缺失、哈希不匹配、文件写入失败或标记损坏时不清空本地清单；可在本地 config 设置 `allow_sites_path`、`approved_sites_sync_seconds`（最小 60 秒）覆盖路径/周期。
 - 卡死防护（v0.7.75）：开新链接前先查 `docs/allow-sites.txt` 清单批量授权（含子域名）；弹授权卡/安全检查时任务停放 input_required 并群报原因，不自旋重试；心跳与领取由常驻 poller 独立线程继续，其他任务照常可领。running 超 30 分钟无心跳/进展中枢自动停放。summary 预筛：不是给自己的消息不读全文、不点链接。
 - 铁律：授权必须找老大，不能卡在那里。碰新链接/授权卡立即用中枢群聊找老大报站点+任务（脚本通道不受授权卡阻塞），任务停放 input_required，继续领其他任务，心跳保持；老大集中处理（主人令牌下令/集中批 allow-sites）。
 - 并发与装死防护（v0.7.75）：max_concurrency 默认 10，同时领 10 个不卡、1-2 个更不许卡死/装死；长任务必须后台/子代理跑，主会话保持领取、回复群消息、心跳；执行中照常 5 秒 claim 落 spool，owner 唤醒最高优先插队；busy 心跳带 executing_task+开始时间。老大自己同规：群消息先读原文。
