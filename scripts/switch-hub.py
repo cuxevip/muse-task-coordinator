@@ -45,7 +45,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-UA = ("muse-task-coordinator/0.7.71 "
+UA = ("muse-task-coordinator/0.7.72 "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
@@ -318,7 +318,7 @@ def main(argv=None):
                     default=os.path.expanduser("~/.muse-hub/token"),
                     help="plain local token file (600); polling "
                          "scripts read the token from here")
-    ap.add_argument("--poll-seconds", type=int, default=30)
+    ap.add_argument("--poll-seconds", type=int, default=5)
     ap.add_argument("--timeout", type=float, default=15)
     ap.add_argument("--retry-base", type=float, default=1.0,
                     help=argparse.SUPPRESS)

@@ -352,3 +352,41 @@ test("delete member: card + token gone, owner-only, idempotent", async () => {
   assert.equal(del2.deleted, false);
   assert.equal(del2.revoked, false);
 });
+
+test("v0.7.72 client-config poll5 + summary + scheduled update once", async () => {
+  const h = hub();
+  const cfg0 = await (await get(h, "/api/client-config", OWNER)).json();
+  assert.equal(cfg0.poll_seconds, 5);
+  assert.equal(cfg0.hub_version, "0.7.72");
+  assert.equal((await post(h, "/api/client-config",
+    { hub_url: "https://hub.example.com/muse", poll_seconds: 4 },
+    OWNER)).status, 400);
+  assert.equal((await post(h, "/api/client-config",
+    { hub_url: "https://hub.example.com/muse", poll_seconds: 5 },
+    OWNER)).status, 200);
+  // summary: no full text
+  await post(h, "/api/chat",
+    { to: "all", text: "首行\n全文秘密全文秘密" }, OWNER);
+  const sum = await (await get(h,
+    "/api/chat/inbox?summary=1&limit=5", OWNER)).json();
+  assert.equal(sum.summary, true);
+  const m = sum.messages[sum.messages.length - 1];
+  assert.equal(m.from, "owner"); assert.equal(m.preview, "首行");
+  assert.ok(!("text" in m));
+  assert.ok(!JSON.stringify(sum).includes("全文秘密"));
+  // scheduled update: register online worker, tick via GETs
+  const pkg = await create(h, "muse-2");
+  const w2 = (await (await redeem(h, pkg.code)).json()).token;
+  assert.equal((await post(h, "/api/workers",
+    { worker: "muse-2", meta: { version: "0.7.71" } }, w2)).status, 201);
+  await get(h, "/api/client-config", w2);
+  await get(h, "/api/client-config", w2);
+  const wk = await (await get(h, "/api/workers", OWNER)).json();
+  assert.ok(wk.workers.some(w => w.name === "muse-2" && w.online), JSON.stringify(wk));
+  h._schedTickAt = 0; // bypass 20s lazy-tick throttle in test
+  const tasks = await (await get(h, "/api/tasks", OWNER)).json();
+  const ups = (tasks.tasks || []).filter(t =>
+    String(t.title || "").startsWith("定时更新"));
+  assert.equal(ups.length, 1);
+  assert.equal(ups[0].assigned_worker, "muse-2");
+});

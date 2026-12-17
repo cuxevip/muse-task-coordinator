@@ -166,8 +166,8 @@ Both hubs (Python stdlib `coordinator/server.py` and Cloudflare Worker) expose t
 - `max_concurrency` 未声明默认 5；下限 5 定死：存量卡片/注册/claim/身份上限写 1–4 一律抬到 5，上限 32。主人看板「并发设置」改每人任务数量（5–32）保存即生效（`max_concurrency_owner` 优先于身份上限）。群聊主人发 `@老二 打开网页 <url>` 自动建定向任务+系统回执。文件图片只传中枢，不生成公开/签名链接（生成 403、下载一律鉴权）；失败回传必须带非空原因（四要素：什么失败/根因/证据/下一步）。
 - `GET /api/tasks` 默认只列活跃（pending/running/input_required）；`?include_terminal=1` 含终态；`?archived=1` 只列终态+已归档；`GET /api/tasks/{id}` 按 id 查（含归档，404 不存在）。事件日志保留：`GET /api/events?task_id=` 回放。
 - webhook 即时事件（NOTIFY_WEBHOOK_URL）：`task_assigned`（新定向任务）、`input_required`、`input_supplement`，载荷 `{event,task_id,title,worker,body}`。
-- `POST /api/claim {"wait":55}` 长轮询：最长等 55 秒，有可领任务立即返回，超时 204。
-- Default concurrency 5 when undeclared (registration and identity ceiling); list hides terminal by default (`include_terminal=1` / `archived=1` / `GET /api/tasks/{id}` for history, events replayable); instant webhook events `task_assigned`/`input_required`/`input_supplement`; claim `wait` long-poll up to 55s.
+- `POST /api/claim {"wait":25}` 长轮询：最长等 25 秒，有可领任务立即返回，超时 204。
+- Default concurrency 5 when undeclared (registration and identity ceiling); list hides terminal by default (`include_terminal=1` / `archived=1` / `GET /api/tasks/{id}` for history, events replayable); instant webhook events `task_assigned`/`input_required`/`input_supplement`; claim `wait` long-poll up to 25s.
 
 - 建任务 `deadline_at`(epoch)/`deadline_seconds`，`deadline_action:"fail"` 超时自动失败；列表字段 `overdue`/`urgent_offline`。
 - Bark：env `BARK_KEY`/`BARK_URL`（默认 https://api.day.app），急事事件推送，脱敏。

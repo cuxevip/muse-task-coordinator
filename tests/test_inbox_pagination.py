@@ -191,3 +191,160 @@ class TestMonotonicMessageTs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSummaryAndPoll5AndUpdate(unittest.TestCase):
+    """v0.7.72: summary prefilter, poll default 5/floor 5,
+    scheduled update dispatch once per version."""
+    def setUp(self):
+        self.hub = Hub()
+    def tearDown(self):
+        self.hub.close()
+
+    def test_summary_no_full_text(self):
+        long_text = "首行标题\n" + "全文秘密" * 50
+        self.hub.call("POST", "/api/chat",
+                      {"to": "all", "text": long_text}, OWNER)
+        code, out = self.hub.call(
+            "GET", "/api/chat/inbox?summary=1&limit=5", tok=W2)
+        self.assertEqual(code, 200, out)
+        self.assertTrue(out["summary"])
+        m = out["messages"][-1]
+        self.assertEqual(m["from"], "owner")
+        self.assertEqual(m["to"], "all")
+        self.assertEqual(m["preview"], "首行标题")
+        self.assertEqual(m["file_count"], 0)
+        self.assertNotIn("text", m)
+        self.assertNotIn("全文秘密", json.dumps(out, ensure_ascii=False))
+        # legacy full shape unchanged
+        code, full = self.hub.call("GET", "/api/chat/inbox?limit=5",
+                                   tok=W2)
+        self.assertIn("全文秘密", full["messages"][-1]["text"])
+
+    def test_client_config_default5_floor5(self):
+        code, cfg = self.hub.call("GET", "/api/client-config", tok=W2)
+        self.assertEqual(cfg["poll_seconds"], 5)
+        self.assertEqual(cfg["hub_version"], "0.7.72")
+        code, _ = self.hub.call(
+            "POST", "/api/client-config",
+            {"hub_url": "https://hub.example.com/muse",
+             "poll_seconds": 4}, OWNER)
+        self.assertEqual(code, 400)
+        code, cfg = self.hub.call(
+            "POST", "/api/client-config",
+            {"hub_url": "https://hub.example.com/muse",
+             "poll_seconds": 5}, OWNER)
+        self.assertEqual(code, 200, cfg)
+        self.assertEqual(cfg["poll_seconds"], 5)
+
+    def test_poll_prefilter(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "poll_hub", os.path.join(os.path.dirname(__file__),
+                                     "..", "scripts", "poll-hub.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertTrue(mod._is_for_me(
+            {"from": "owner", "to": "muse-3"}, "muse-2"))
+        self.assertTrue(mod._is_for_me(
+            {"from": "muse-3", "to": "all"}, "muse-2"))
+        self.assertTrue(mod._is_for_me(
+            {"from": "muse-3", "recipients": ["muse-2"]}, "muse-2"))
+        self.assertFalse(mod._is_for_me(
+            {"from": "muse-3", "to": "muse-4"}, "muse-2"))
+        self.assertFalse(mod._is_for_me(
+            {"from": "muse-2", "to": "all"}, "muse-2"))
+        self.assertEqual(mod._clean_poll_seconds(5), 5)
+        self.assertEqual(mod._clean_poll_seconds(4), 5)
+
+    def test_scheduled_update_once_per_version(self):
+        self.hub.call("POST", "/api/workers",
+                      {"worker": "muse-2",
+                       "meta": {"version": "0.7.71"}}, W2)
+        # authenticated GET ticks schedules + update dispatch
+        self.hub.call("GET", "/api/client-config", tok=W2)
+        self.hub.call("GET", "/api/client-config", tok=W2)
+        ups = [t for t in self.hub.q.all()
+               if str(t.context or "").startswith("scheduled_update")]
+        self.assertEqual(len(ups), 1, [t.context for t in ups])
+        self.assertEqual(ups[0].assigned_worker, "muse-2")
+        self.assertIn("正确优先于省", ups[0].prompt)
+
+
+class TestVersionFollow(unittest.TestCase):
+    def test_newer_and_github_fail(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "poll_hub", os.path.join(os.path.dirname(__file__),
+                                     "..", "scripts", "poll-hub.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertTrue(mod._is_newer("0.7.73", "0.7.72"))
+        self.assertFalse(mod._is_newer("0.7.72", "0.7.72"))
+        self.assertFalse(mod._is_newer("0.7.71", "0.7.72"))
+        self.assertIsNone(mod._github_version(
+            {"github_repo": "bad repo!!"}))
+        self.assertEqual(mod._github_version(
+            {"github_repo": ""}), "")
+
+    def test_same_version_no_dispatch_old_dispatches(self):
+        hub = Hub()
+        try:
+            hub.call("POST", "/api/workers",
+                     {"worker": "muse-2",
+                      "meta": {"version": "0.7.72"}}, W2)
+            hub.call("GET", "/api/client-config", tok=W2)
+            ups = [t for t in hub.q.all() if str(
+                t.context or "").startswith("scheduled_update")]
+            self.assertEqual(ups, [])
+            code, ws = hub.call("GET", "/api/workers", tok=OWNER)
+            w = [x for x in ws["workers"]
+                 if x["name"] == "muse-2"][0]
+            self.assertEqual(w["version"], "0.7.72")
+            self.assertFalse(w["outdated"])
+        finally:
+            hub.close()
+        hub = Hub()
+        try:
+            hub.call("POST", "/api/workers",
+                     {"worker": "muse-2",
+                      "meta": {"version": "0.7.71"}}, W2)
+            hub.call("GET", "/api/client-config", tok=W2)
+            ups = [t for t in hub.q.all() if str(
+                t.context or "").startswith("scheduled_update")]
+            self.assertEqual(len(ups), 1)
+            self.assertIn("目标版本 v0.7.72", ups[0].prompt)
+            self.assertIn("已更新到 v0.7.72", ups[0].prompt)
+        finally:
+            hub.close()
+
+
+class TestHealthNotStarved(unittest.TestCase):
+    def test_health_bypasses_full_business_semaphore(self):
+        import urllib.request
+        from coordinator.web import make_server
+        from coordinator import TaskQueue as TQ
+        srv = make_server(TQ(), host="127.0.0.1", port=0,
+                          allow_no_auth=True)
+        threading.Thread(target=srv.serve_forever,
+                         daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        acquired = 0
+        try:
+            self.assertEqual(srv.request_queue_size, 128)
+            while srv._global_sem.acquire(blocking=False):
+                acquired += 1
+            with urllib.request.urlopen(base + "/health",
+                                        timeout=5) as r:
+                self.assertEqual(r.status, 200)
+            # business request gets explicit 503, not a hang
+            try:
+                urllib.request.urlopen(base + "/api/tasks",
+                                       timeout=5)
+                self.fail("expected 503")
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 503)
+        finally:
+            for _ in range(acquired):
+                srv._global_sem.release()
+            srv.shutdown(); srv.server_close()
