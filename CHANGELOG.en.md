@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.79
+
+- Board: localised free-quota labels, language toggle shows current language, members table mobile card layout.
+
 ## v0.7.78
 
 - GPT round-5 4P1+2P2 all fixed (muse-3 busy check, muse-4 unique spool lease token, muse-5 real polling+proxy, muse-6 code-by-default/missing-code refusal/poll failure reporting, audit idempotency completed by lead): preauthorization mints a one-time claim code by default, code-free only on explicit require_code:false, switch packages always carry a code, switch-hub refuses a bare --claim before any request; auth_requested exactly once per request_id, replay only unaudited outbox; long-task protection requires fresh heartbeat + (busy or executing) + executing_task match; unique lease_token per spool claim so same-owner processes execute once; poll-hub failed rounds exit non-zero, incomplete inbox keeps cursor, stale executor state not busy.
