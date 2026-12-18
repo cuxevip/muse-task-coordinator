@@ -523,7 +523,8 @@ def self_update(config, config_path, token, allow_migration=False):
             and re.fullmatch(r"[0-9a-f]{64}", _approved_version):
         config = dict(config, _approved_sites=_approved,
                       _approved_sites_version=_approved_version)
-    config = dict(config, _hub_version=pushed.get("hub_version"))
+    config = dict(config, _hub_version=pushed.get("hub_version"),
+                  _push_enabled=pushed.get("push_enabled") is True)
     version = pushed.get("version") or 0
     if isinstance(version, bool) or not isinstance(version, int):
         return config, "下发配置 version 非法，保持旧配置"
@@ -1725,6 +1726,31 @@ def poll_once(config, config_path, token, allow_migration=False,
     return config
 
 
+def stream_wait(config, token, state_path=None, timeout=25):
+    """Push phase 1: block on GET /api/stream until a visible chat
+    message lands or timeout expires. Returns (outcome, detail):
+    outcome is "event", "timeout", "disabled" or "error". The
+    inbox cursor in poll-state is only read here; poll_once stays
+    the single writer that spools messages and advances it, so a
+    stream event simply triggers an immediate poll round."""
+    hub = (config.get("hub_url") or "").rstrip("/")
+    state = read_json(state_path) if state_path else {}
+    cursor = state.get("inbox_cursor") or ""
+    path = f"/api/stream?timeout={max(0, min(30, int(timeout)))}"
+    if cursor:
+        path += "&after=" + cursor
+    status, data = http(hub, "GET", path, token=token,
+                        timeout=max(5, int(timeout) + 10))
+    if status == 409:
+        return "disabled", "push stream disabled on hub"
+    if status != 200 or not isinstance(data, dict):
+        return "error", f"stream HTTP {status}"
+    events = data.get("events") or []
+    if events:
+        return "event", f"{len(events)} chat event(s)"
+    return "timeout", "no event"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config",
@@ -1733,6 +1759,11 @@ def main(argv=None):
     ap.add_argument("--token-file",
                     default=os.path.expanduser("~/.muse-hub/token"))
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--stream-wait", type=int, default=0,
+                    metavar="SECONDS",
+                    help="长轮询等待推送事件（0=不用）；有事件退出码 0，"
+                         "超时 2，推送关闭/出错 1。供外部 --once 循环"
+                         "在两轮之间等待，替代固定 sleep")
     ap.add_argument("--print-cron", action="store_true",
                     help="只打印 crontab 一行（每分钟 --once，"
                          "不依赖连接器/浏览器登录态）后退出")
@@ -1900,6 +1931,15 @@ def main(argv=None):
         print("下一步：执行一键切换包后重试")
         return 1
     config = read_json(config_path)
+    if args.stream_wait:
+        state_path = os.path.expanduser(args.state_file) \
+            if args.state_file else os.path.join(
+                os.path.dirname(os.path.abspath(config_path)),
+                "poll-state.json")
+        outcome, detail = stream_wait(
+            config, token, state_path, args.stream_wait)
+        print(f"stream {outcome}: {detail}", flush=True)
+        return {"event": 0, "timeout": 2}.get(outcome, 1)
     if not args.once:
         # Independent heartbeat thread (v0.7.74): even if a poll
         # round hangs on network, presence keeps refreshing
@@ -1938,6 +1978,20 @@ def main(argv=None):
         else:
             idle_streak += 1
             delay = 5  # owner: 5s script poll, zero LLM token
+        if config.get("_push_enabled") and delay >= 5:
+            # Push phase 1: block on the stream (25s) instead of
+            # sleeping 5s; an event polls immediately, timeout
+            # still polls (heartbeat/claim freshness), any stream
+            # failure falls back to the plain 5s sleep below.
+            state_path = os.path.expanduser(args.state_file) \
+                if args.state_file else os.path.join(
+                    os.path.dirname(os.path.abspath(config_path)),
+                    "poll-state.json")
+            outcome, detail = stream_wait(
+                config, token, state_path, 25)
+            print(f"stream {outcome}: {detail}", flush=True)
+            if outcome in ("event", "timeout"):
+                continue
         print(f"next poll in {delay}s (auto, idle={idle_streak})", flush=True)
         time.sleep(delay)
 
