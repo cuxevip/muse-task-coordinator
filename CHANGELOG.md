@@ -1,5 +1,9 @@
 # 更新日志
 
+## v0.7.80
+
+- 空任务零 token：成员例行广播只唤醒 muse-main 审核，不再唤醒每个成员的 agent（直达消息、老大派活广播、主人广播不变）；input_required 的主人唤醒永不重派（已到达成员、等主人确认，重派是空转循环），只重派未领取的 pending；消息已读自动消解其 pending 唤醒；停放超 2 小时的成员唤醒自动过期消解；唤醒提示词去掉重复规矩套话。面板自动清理废任务：过期成员唤醒、停放超 72 小时主人唤醒、旧版本更新任务、重复唤醒自动取消，已结束任务只留最近 500 条。双端（Python/Worker）一致。
+
 ## v0.7.79
 
 - 看板：免费额度 unknown 中文化（未知（待上报）/充足/偏低/已用完），语言按钮显示当前语言，成员表手机自适应卡片式。
@@ -236,7 +240,7 @@
 ## v0.7.18
 - 连续测试首轮（`docs/TEST-PLAN.md`，测试→修复→再测试）：线上探针确认 supplement 越权——任意 worker 可给他人 input_required 任务发 supplement 注入 owner 通知。双端修复：input_required 时服务端盖章 `input_required_by`（客户端伪造无效），supplement 只允许发起者/指派者/owner，他人 Worker 返回 403、Python 拒绝；任务列表回显 `input_required_by`。双端各加回归测试。Worker 测试 159/159，Python 281/281。
 ## v0.7.17
-- Worker 看板登录框+群聊页：未登录打开 `/` 显示登录框（主人令牌，10 次/分钟/IP 限流，常数时间比对），登录发 HMAC 签名 HttpOnly/Secure/SameSite=Strict 会话 Cookie（7 天，轮换令牌即失效，令牌不进浏览器存储）；Cookie 写操作强制同源 Origin 防 CSRF，worker 令牌不能登录看板。登录后看板新增群聊区（最近 200 条消息、文件下载链接）、压测统计（按发送者图片/txt/zip 各 /20）、发消息（全体/单个 worker/群聊线程）与派活指挥表单（定向 worker+优先级，派活即授权）；退出登录清 Cookie。Worker VERSION 常量同步 0.7.17（此前停在 0.7.11 与线上 summary 对不上）。Worker 测试 158/158，Python 280/280。
+- Worker 看板登录框+群聊页：未登录打开 `/` 显示登录框（主人令牌，10 次/分钟/IP 限流，常数时间比对），登录发 HMAC 签名 HttpOnly/Secure/SameSite=Strict 会话 Cookie（7 天，轮换令牌即失效，令牌不进浏览器存储）；Cookie 写操作强制同源 Origin 防 CSRF，worker 令牌不能登录看板。登录后看板新增群聊区（最近 500 条消息、文件下载链接）、压测统计（按发送者图片/txt/zip 各 /20）、发消息（全体/单个 worker/群聊线程）与派活指挥表单（定向 worker+优先级，派活即授权）；退出登录清 Cookie。Worker VERSION 常量同步 0.7.17（此前停在 0.7.11 与线上 summary 对不上）。Worker 测试 158/158，Python 280/280。
 ## v0.7.16
 - 状态机收口（借鉴 BullMQ/Celery/Temporal/LangGraph/Gas Town/Beads 方法，见 `docs/STATE-MACHINE.md`）：空 prompt 任务列表标 `quarantined` 隔离可见不可领，`input_required_count` 回显；领取 204 带 `Retry-After: 5` 退避提示。定向硬校验、Token 身份、租约 fencing（claim_id nonce）、事件幂等、审批去重均已在前版落地并写入状态机文档。Worker 测试 157/157，Python 280/280。
 ## v0.7.15
