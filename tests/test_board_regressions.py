@@ -367,14 +367,17 @@ class TestChatRecipients(unittest.TestCase):
             self.assertEqual(len(fourth["wake_tasks"]), 2)
             self.assertEqual(len(pending_wakes("muse-2")), 1)
             self.assertEqual(len(pending_wakes("muse-3")), 1)
-            # sender never woken; a member broadcast wakes the
-            # OTHER members (v0.7.69: muse-main to=all woke
-            # nobody) with member_chat_wake, not owner auth
+            # sender never woken; member broadcast wakes only
+            # muse-main (v0.7.80 empty-task zero-token; none
+            # registered here -> no wake); direct still wakes
             self.assertEqual(pending_wakes("owner"), [])
             out = call("/api/chat", {"to": "all", "text": "老三报到"},
                        tok=w3)
-            self.assertEqual(len(out["wake_tasks"]), 1)
+            self.assertEqual(len(out["wake_tasks"]), 0)
             self.assertEqual(pending_wakes("muse-3"), [])
+            out = call("/api/chat", {"to": "muse-2", "text": "老三报到"},
+                       tok=w3)
+            self.assertEqual(len(out["wake_tasks"]), 1)
             mw = [t for t in q.all()
                   if t.id == out["wake_tasks"][0]][0]
             self.assertEqual(mw.assigned_worker, "muse-2")

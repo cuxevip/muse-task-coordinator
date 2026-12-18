@@ -4800,16 +4800,17 @@ class TaskQueue:
                                       "to_status": "pending"})
             return t
     def requeue_owner_wake(self, tid, max_retries=3, now=None):
-        """Re-dispatch a stale owner-chat wake in either pending or
-        input_required. Only the explicitly tagged wake workflow qualifies.
-        Returns (task, action) where action is requeued/failed/None.
+        """Re-dispatch a stale unclaimed owner-chat wake (pending
+        only, v0.7.80: input_required already reached the worker
+        and waits on owner confirmation; requeueing it is an empty
+        agent wake loop). Returns (task, action).
         """
         now = time.time() if now is None else now
         with self._lock:
             t = self._tasks.get(tid)
             if t is None or not str(t.context or "").startswith(
-                    "owner_chat_wake") or t.status not in (
-                        TaskStatus.PENDING, TaskStatus.INPUT_REQUIRED):
+                    "owner_chat_wake") or t.status is not (
+                        TaskStatus.PENDING):
                 return t, None
             if int(getattr(t, "retries", 0) or 0) >= max_retries:
                 t.status = TaskStatus.FAILED
