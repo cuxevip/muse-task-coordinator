@@ -254,7 +254,7 @@ class TestSummaryAndPoll5AndUpdate(unittest.TestCase):
     def test_client_config_default5_floor5(self):
         code, cfg = self.hub.call("GET", "/api/client-config", tok=W2)
         self.assertEqual(cfg["poll_seconds"], 5)
-        self.assertEqual(cfg["hub_version"], "0.7.78")
+        self.assertEqual(cfg["hub_version"], "0.7.79")
         code, _ = self.hub.call(
             "POST", "/api/client-config",
             {"hub_url": "https://hub.example.com/muse",
@@ -298,7 +298,7 @@ class TestSummaryAndPoll5AndUpdate(unittest.TestCase):
                if str(t.context or "").startswith("scheduled_update")]
         self.assertEqual(len(ups), 1, [t.context for t in ups])
         self.assertEqual(ups[0].assigned_worker, "muse-2")
-        self.assertIn("目标版本 v0.7.78", ups[0].prompt)
+        self.assertIn("目标版本 v0.7.79", ups[0].prompt)
         self.assertNotIn("git pull", ups[0].prompt)
 
 
@@ -323,7 +323,7 @@ class TestVersionFollow(unittest.TestCase):
         try:
             hub.call("POST", "/api/workers",
                      {"worker": "muse-2",
-                      "meta": {"version": "0.7.78"}}, W2)
+                      "meta": {"version": "0.7.79"}}, W2)
             hub.call("GET", "/api/client-config", tok=W2)
             ups = [t for t in hub.q.all() if str(
                 t.context or "").startswith("scheduled_update")]
@@ -331,7 +331,7 @@ class TestVersionFollow(unittest.TestCase):
             code, ws = hub.call("GET", "/api/workers", tok=OWNER)
             w = [x for x in ws["workers"]
                  if x["name"] == "muse-2"][0]
-            self.assertEqual(w["version"], "0.7.78")
+            self.assertEqual(w["version"], "0.7.79")
             self.assertFalse(w["outdated"])
         finally:
             hub.close()
@@ -344,7 +344,7 @@ class TestVersionFollow(unittest.TestCase):
             ups = [t for t in hub.q.all() if str(
                 t.context or "").startswith("scheduled_update")]
             self.assertEqual(len(ups), 1)
-            self.assertIn("目标版本 v0.7.78", ups[0].prompt)
+            self.assertIn("目标版本 v0.7.79", ups[0].prompt)
             self.assertIn("群报", ups[0].prompt)
         finally:
             hub.close()

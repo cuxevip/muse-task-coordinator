@@ -1,5 +1,9 @@
 # 更新日志
 
+## v0.7.79
+
+- 看板：免费额度 unknown 中文化（未知（待上报）/充足/偏低/已用完），语言按钮显示当前语言，成员表手机自适应卡片式。
+
 ## v0.7.78
 
 - GPT 第五轮 4P1+2P2 全修（老三 busy 校验、老四 spool 唯一租约 token、老五真轮询+代理、老六默认带码/缺码拒绝/poll 失败报错，老二审计幂等老大补）：预授权默认带一次性领取码、无码须主人显式 require_code:false、switch 包恒带码，switch-hub 缺码在任何请求前拒绝；auth_requested 同 request_id 恰一条、replay 只处理未审计 outbox 不复活；长任务保护须 fresh 心跳+(busy 或 executing)+executing_task 匹配，残留 ID 不钉死任务；spool 每次认领唯一 lease_token，同 owner 双进程只执行一次；poll-hub 失败轮次报错退出非零、收件箱不完整不推进游标、过期执行状态不报 busy。
