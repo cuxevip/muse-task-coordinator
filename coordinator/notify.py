@@ -7,6 +7,7 @@ WEBHOOK_URL = ""                      # generic JSON webhook, empty disables
 NTFY_SERVER = ""                      # self-hosted ntfy base, empty disables
 NTFY_TOKEN = ""                       # ntfy access token (Bearer), env only
 NTFY_TOPIC_PREFIX = "muse-wake-"      # per-worker topic = prefix + worker
+NTFY_WAKE_HMAC_KEY = ""               # optional wake payload HMAC, env only
 # ===== 配置区结束 =====
 """Completion notifications: Bark / Telegram / generic webhook (stdlib only).
 
@@ -25,7 +26,7 @@ of re-sending to them, re-attempting only the channels still owed.
 `notified` settles only when every currently-configured channel is
 on the delivered record (a deconfigured channel is no longer owed).
 """
-import inspect, urllib.request
+import hashlib, hmac, inspect, re, time, urllib.request, uuid
 from .netguard import check_url, urlopen
 from .queue import (channel_identity, normalize_lone_surrogates,
                     dumps_js_json, sanitize_text_value, _js_string)
@@ -54,26 +55,35 @@ def _task_body_text(task):
     return dumps_js_json(sanitize_text_value(value),
                          ensure_ascii=False)
 
+_WORKER_RE=re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+_PREFIX_RE=re.compile(r"[A-Za-z0-9_-]{0,48}\Z")
+_EVENT_RE=re.compile(r"[A-Za-z0-9_-]{1,80}\Z")
+
 def ntfy_topic(prefix, worker):
-    """Per-worker ntfy topic; worker names are [a-z0-9-], anything
-    else collapses to '-' so a crafted name cannot escape into
-    another topic or a path segment."""
-    safe="".join(c if c.isalnum() or c in "-_" else "-"
-                 for c in str(worker or "").lower()).strip("-")
-    return (prefix or "") + safe if safe else ""
+    """Per-worker ntfy topic. Reject (never normalize) invalid
+    worker/prefix: collapsing '../evil' to 'evil' collides distinct
+    workers onto one topic (Gemini+GPT review). '' = invalid."""
+    if not isinstance(worker, str) or not _WORKER_RE.match(worker):
+        return ""
+    prefix = prefix or ""
+    if not isinstance(prefix, str) or not _PREFIX_RE.match(prefix):
+        return ""
+    return prefix + worker
 
 class Notifier:
     def __init__(self, bark_key=BARK_KEY, bark_server=BARK_SERVER,
                  telegram_token=TELEGRAM_BOT_TOKEN, telegram_chat=TELEGRAM_CHAT_ID,
                  webhook_url=WEBHOOK_URL, sender=None,
                  ntfy_server=NTFY_SERVER, ntfy_token=NTFY_TOKEN,
-                 ntfy_topic_prefix=NTFY_TOPIC_PREFIX):
+                 ntfy_topic_prefix=NTFY_TOPIC_PREFIX,
+                 ntfy_hmac_key=NTFY_WAKE_HMAC_KEY):
         self.bark_key=bark_key; self.bark_server=bark_server.rstrip("/")
         self.telegram_token=telegram_token; self.telegram_chat=telegram_chat
         self.webhook_url=webhook_url; self._sender=sender or _post
         self.ntfy_server=(ntfy_server or "").rstrip("/")
         self.ntfy_token=ntfy_token or ""
         self.ntfy_topic_prefix=ntfy_topic_prefix or ""
+        self.ntfy_hmac_key=ntfy_hmac_key or ""
     @property
     def configured_channels(self):
         """Channels that will actually be attempted, in send order.
@@ -86,28 +96,37 @@ class Notifier:
             channels.append("telegram")
         if self.webhook_url: channels.append("webhook")
         return channels
+    def _wake_payload(self, worker, title, body, event, task_id):
+        event = event if isinstance(event,str) and _EVENT_RE.match(event) else "wake"
+        hint = normalize_lone_surrogates(_js_string(body or title or ""))
+        hint = "".join(c for c in hint if c.isprintable())[:160]
+        payload={"event_id":str(uuid.uuid4()),"ts":int(time.time()),
+                 "worker":worker,"event":event,
+                 "task_id":normalize_lone_surrogates(_js_string(task_id))[:128],
+                 "hint":hint}
+        if self.ntfy_hmac_key:
+            canonical="|".join([payload["event_id"],str(payload["ts"]),
+                worker,event,payload["task_id"],hint]).encode()
+            payload["sig"]=hmac.new(self.ntfy_hmac_key.encode(),
+                canonical,hashlib.sha256).hexdigest()
+        return payload
     def publish_wake(self, worker, title, body, event="wake",
                      task_id=""):
-        """ntfy publish to the worker's topic (fusion wake leg):
-        the worker's subscribe script holds a long connection and
-        wakes its agent on receipt -- zero polling, zero tokens
-        while idle. Payload carries ids/event only in tags; body
-        is a short hint, never a token/credential. Returns True
-        when published, False when ntfy is unconfigured or the
-        worker has no topic. Raises on delivery failure like the
-        other channels so callers can record it."""
+        """ntfy wake leg (best-effort doorbell, NOT a terminal
+        channel): payload is ids/event/short hint + optional HMAC,
+        never credentials or full body. False = unconfigured or
+        invalid worker; raises on delivery failure for recording."""
         topic=ntfy_topic(self.ntfy_topic_prefix, worker)
         if not self.ntfy_server or not topic:
             return False
+        payload=self._wake_payload(worker,title,body,event,task_id)
         headers={}
         if self.ntfy_token:
             headers["Authorization"]="Bearer "+self.ntfy_token
         self._sender(self.ntfy_server+"/", {
-            "topic":topic,
-            "title":normalize_lone_surrogates(_js_string(title))[:200],
-            "message":normalize_lone_surrogates(_js_string(body))[:500],
-            "tags":[normalize_lone_surrogates(_js_string(event))],
-            "priority":4}, headers)
+            "topic":topic,"title":"muse wake",
+            "message":dumps_js_json(payload,separators=(",",":")),
+            "tags":[payload["event"]],"priority":4}, headers)
         return True
     def notify_detailed(self, title, body, event="task", task_id="",
                         skip_channels=(), worker=""):
@@ -146,29 +165,38 @@ class Notifier:
         if self.webhook_url:
             attempts.append(("webhook", self.webhook_url,
                 {"event":event,"task_id":task_id,"title":title,"body":body}))
-        # Fusion wake leg: same event also publishes to the target
-        # worker's ntfy topic so its subscribe script wakes the
-        # agent, while Bark above notifies the owner's phone.
-        _topic=ntfy_topic(self.ntfy_topic_prefix, worker)
-        if self.ntfy_server and _topic:
-            attempts.append(("ntfy", self.ntfy_server+"/",
-                {"topic":_topic,"title":title[:200],
-                 "message":body[:500],"tags":[event],"priority":4}))
         sent=[]; failed=[]; skipped=[]
         for name, url, payload in attempts:
             if name in skip:
                 skipped.append(name); continue
             try:
-                if name == "ntfy" and self.ntfy_token:
-                    self._sender(url, payload,
-                        {"Authorization":"Bearer "+self.ntfy_token})
-                else:
-                    self._sender(url, payload)
+                self._sender(url, payload)
                 sent.append(name)
             except Exception:
                 failed.append(name)
-        return {"configured":[name for name, _, _ in attempts],
+        # Fusion wake leg: ntfy is a doorbell, not a terminal
+        # channel -- kept OUT of configured/sent/failed/skipped
+        # settlement (Gemini+GPT): worker offline must not unsettle
+        # a delivered Bark, nor ntfy 200 claim delivery.
+        wake_attempts=[]
+        if worker and self.ntfy_server:
+            attempt={"channel":"ntfy_wake","worker":worker,
+                     "ok":False,"error":None}
+            try:
+                attempt["ok"]=bool(self.publish_wake(
+                    worker,title,body,event=event,task_id=task_id))
+                if not attempt["ok"]:
+                    attempt["error"]="invalid_worker_or_unconfigured"
+            except Exception as exc:
+                attempt["error"]=type(exc).__name__
+            wake_attempts.append(attempt)
+        result={"configured":[name for name, _, _ in attempts],
                 "sent":sent, "failed":failed, "skipped":skipped}
+        if wake_attempts:
+            result["wake_attempts"]=wake_attempts
+            result["wake_delivered"]=any(
+                a["ok"] for a in wake_attempts)
+        return result
     def notify(self, title, body, event="task", task_id="",
                worker=""):
         """Sent channel names (compat); use notify_detailed to tell

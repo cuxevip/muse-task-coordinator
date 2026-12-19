@@ -11,5 +11,6 @@ NOTIFY_WEBHOOK_URL = ""
 NTFY_SERVER = ""            # self-hosted ntfy, e.g. https://ntfy.example.com
 NTFY_TOKEN = ""             # Bearer token, env/secret file only
 NTFY_TOPIC_PREFIX = "muse-wake-"
+NTFY_WAKE_HMAC_KEY = ""  # optional, env only
 HEARTBEAT_TIMEOUT_SEC = 300
 # ===== 配置区结束 =====

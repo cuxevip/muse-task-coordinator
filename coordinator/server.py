@@ -90,7 +90,9 @@ def main():
               ntfy_server=os.environ.get("NTFY_SERVER", ""),
               ntfy_token=os.environ.get("NTFY_TOKEN", ""),
               ntfy_topic_prefix=os.environ.get(
-                  "NTFY_TOPIC_PREFIX", "muse-wake-")))
+                  "NTFY_TOPIC_PREFIX", "muse-wake-"),
+              ntfy_hmac_key=os.environ.get(
+                  "NTFY_WAKE_HMAC_KEY", "")))
 
 if __name__ == "__main__":
     main()

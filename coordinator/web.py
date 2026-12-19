@@ -321,11 +321,18 @@ def _notify_event(notifier, event, task, body_text=""):
     if not notifier or task is None:
         return False
     try:
+        kwargs={"event":event, "task_id":getattr(task, "id", "")}
+        # Duck-typed notifiers may predate the worker wake leg.
+        try:
+            import inspect as _inspect
+            params=_inspect.signature(notifier.notify).parameters
+            if "worker" in params or any(
+                    p.kind==p.VAR_KEYWORD for p in params.values()):
+                kwargs["worker"]=getattr(task,"assigned_worker","") or ""
+        except (TypeError, ValueError):
+            pass
         return bool(notifier.notify(getattr(task, "title", "") or event,
-                        str(body_text or "")[:500],
-                        event=event, task_id=getattr(task, "id", ""),
-                        worker=getattr(task, "assigned_worker", "")
-                        or ""))
+                        str(body_text or "")[:500], **kwargs))
     except Exception:
         return False
 

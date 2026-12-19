@@ -12,7 +12,7 @@
 - 群聊唤醒（owner/member_chat_wake）：只发 ntfy 给每个目标 worker，Bark 不逐条推主人防刷屏。
 - 任务终态通知不变（Bark/Telegram/webhook）；ntfy 不进终态通道结算，避免 worker 离线拖住归档。
 
-载荷只含 title/短 body/event tag，绝不带令牌/凭据；worker 收到后仍用自己的
+载荷只含 event_id/ts/worker/event/task_id/短 hint（可选 HMAC 签名，NTFY_WAKE_HMAC_KEY），绝不带令牌/凭据；worker 收到后仍用自己的
 worker 令牌回中枢读 inbox/claim，ntfy 只是门铃、不是授权。
 
 ## .121 自建 ntfy（验收后部署，本补丁未部署）
@@ -25,9 +25,9 @@ worker 令牌回中枢读 inbox/claim，ntfy 只是门铃、不是授权。
    `WAKE_CMD=<预筛/claim 脚本>` 常驻跑订阅脚本（systemd/hook 托管，断线自重连、
    since 续传、防抖 5 秒）。
 5. 验收：主人群发一条 → 目标 worker 秒级唤醒；定向派任务 → 主人手机 Bark +
-   worker 唤醒同时到；停 ntfy 后中枢不报错阻塞（best-effort，失败记 failed）。
+   worker 唤醒同时到；停 ntfy 后中枢不报错阻塞（best-effort，失败记 wake_attempts 不影响 Bark 结算）。
 
 ## 安全
-- topic 名清洗防路径逃逸；ntfy URL 走 netguard（https 或 loopback）。
+- topic 白名单拒绝非法 worker/prefix（不归一化防碰撞）；订阅端 flock 单实例、持久去重、游标唤醒成功后推进、退避带抖动、无 shell；ntfy URL 走 netguard（https 或 loopback）。
 - token 只在 Authorization 头，不进载荷/日志/群聊。
 - ntfy 消息伪造只能按门铃：worker 必须回中枢核对 msg id/任务才行动。
