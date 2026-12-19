@@ -323,7 +323,9 @@ def _notify_event(notifier, event, task, body_text=""):
     try:
         return bool(notifier.notify(getattr(task, "title", "") or event,
                         str(body_text or "")[:500],
-                        event=event, task_id=getattr(task, "id", "")))
+                        event=event, task_id=getattr(task, "id", ""),
+                        worker=getattr(task, "assigned_worker", "")
+                        or ""))
     except Exception:
         return False
 
@@ -1597,6 +1599,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                      str(to).startswith("thread:") else [to]))
             chat.put_message(msg)
             wake = []
+            wake_workers = []
             if sender not in ("owner", "system"):
                 # Wake dissolve (v0.7.55): a member who just spoke in
                 # chat has clearly seen the hub; their queued owner
@@ -1725,6 +1728,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                                 worker=worker,
                                 detail={"msg_id": msg["id"]})
                             wake.append(keep.id)
+                            wake_workers.append(worker)
                             continue
                         t = queue.add(
                             "主人群聊消息：请查看并回复" if is_owner
@@ -1742,10 +1746,23 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                             "已读成员消息，有问题已提醒/处理",
                             deadline_seconds=300)
                         wake.append(t.id)
+                        wake_workers.append(worker)
                     except Exception:
                         pass
                 if wake:
                     persist()
+                    # Fusion wake: ntfy publish per target worker so
+                    # its subscribe script wakes the agent at once
+                    # (Bark leg stays owner-only, not per chat msg).
+                    _pub=getattr(notifier, "publish_wake", None)
+                    if callable(_pub):
+                        for _w in dict.fromkeys(wake_workers):
+                            try:
+                                _pub(_w, "中枢唤醒",
+                                     "msg="+msg["id"],
+                                     event=wake_ctx)
+                            except Exception:
+                                pass
             return self._send(201, dumps_js_json(
                 {"ok": True, "message": msg, "command": None,
                  "wake_tasks": wake}, ensure_ascii=False))

@@ -1,5 +1,9 @@
 # 更新日志
 
+## v0.7.89
+
+- Bark+ntfy 融合推送：事件同时 Bark 推主人手机、ntfy publish 到目标 worker topic 唤醒 agent；群聊唤醒发 ntfy 门铃，订阅脚本长连零轮询零 token。部署见 docs/ntfy-fusion-deploy.md。
+
 ## v0.7.88
 
 - 优化循环第4/6轮：预算熔断（超时长/重试升级）、意图门控（纯确认零唤醒）、Gemini 补丁类型守卫。

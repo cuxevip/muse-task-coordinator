@@ -4,6 +4,9 @@ BARK_KEY = ""                         # empty disables Bark
 TELEGRAM_BOT_TOKEN = ""               # empty disables Telegram
 TELEGRAM_CHAT_ID = ""
 WEBHOOK_URL = ""                      # generic JSON webhook, empty disables
+NTFY_SERVER = ""                      # self-hosted ntfy base, empty disables
+NTFY_TOKEN = ""                       # ntfy access token (Bearer), env only
+NTFY_TOPIC_PREFIX = "muse-wake-"      # per-worker topic = prefix + worker
 # ===== 配置区结束 =====
 """Completion notifications: Bark / Telegram / generic webhook (stdlib only).
 
@@ -51,24 +54,63 @@ def _task_body_text(task):
     return dumps_js_json(sanitize_text_value(value),
                          ensure_ascii=False)
 
+def ntfy_topic(prefix, worker):
+    """Per-worker ntfy topic; worker names are [a-z0-9-], anything
+    else collapses to '-' so a crafted name cannot escape into
+    another topic or a path segment."""
+    safe="".join(c if c.isalnum() or c in "-_" else "-"
+                 for c in str(worker or "").lower()).strip("-")
+    return (prefix or "") + safe if safe else ""
+
 class Notifier:
     def __init__(self, bark_key=BARK_KEY, bark_server=BARK_SERVER,
                  telegram_token=TELEGRAM_BOT_TOKEN, telegram_chat=TELEGRAM_CHAT_ID,
-                 webhook_url=WEBHOOK_URL, sender=None):
+                 webhook_url=WEBHOOK_URL, sender=None,
+                 ntfy_server=NTFY_SERVER, ntfy_token=NTFY_TOKEN,
+                 ntfy_topic_prefix=NTFY_TOPIC_PREFIX):
         self.bark_key=bark_key; self.bark_server=bark_server.rstrip("/")
         self.telegram_token=telegram_token; self.telegram_chat=telegram_chat
         self.webhook_url=webhook_url; self._sender=sender or _post
+        self.ntfy_server=(ntfy_server or "").rstrip("/")
+        self.ntfy_token=ntfy_token or ""
+        self.ntfy_topic_prefix=ntfy_topic_prefix or ""
     @property
     def configured_channels(self):
-        """Channels that will actually be attempted, in send order."""
+        """Channels that will actually be attempted, in send order.
+        ntfy is worker-scoped (needs a target worker), so it is
+        not a terminal-notification channel and stays out of this
+        list; publish_wake reports it separately."""
         channels=[]
         if self.bark_key: channels.append("bark")
         if self.telegram_token and self.telegram_chat:
             channels.append("telegram")
         if self.webhook_url: channels.append("webhook")
         return channels
+    def publish_wake(self, worker, title, body, event="wake",
+                     task_id=""):
+        """ntfy publish to the worker's topic (fusion wake leg):
+        the worker's subscribe script holds a long connection and
+        wakes its agent on receipt -- zero polling, zero tokens
+        while idle. Payload carries ids/event only in tags; body
+        is a short hint, never a token/credential. Returns True
+        when published, False when ntfy is unconfigured or the
+        worker has no topic. Raises on delivery failure like the
+        other channels so callers can record it."""
+        topic=ntfy_topic(self.ntfy_topic_prefix, worker)
+        if not self.ntfy_server or not topic:
+            return False
+        headers={}
+        if self.ntfy_token:
+            headers["Authorization"]="Bearer "+self.ntfy_token
+        self._sender(self.ntfy_server+"/", {
+            "topic":topic,
+            "title":normalize_lone_surrogates(_js_string(title))[:200],
+            "message":normalize_lone_surrogates(_js_string(body))[:500],
+            "tags":[normalize_lone_surrogates(_js_string(event))],
+            "priority":4}, headers)
+        return True
     def notify_detailed(self, title, body, event="task", task_id="",
-                        skip_channels=()):
+                        skip_channels=(), worker=""):
         """Attempt every configured channel not in skip_channels.
 
         {"configured": [...], "sent": [...], "failed": [...],
@@ -104,21 +146,36 @@ class Notifier:
         if self.webhook_url:
             attempts.append(("webhook", self.webhook_url,
                 {"event":event,"task_id":task_id,"title":title,"body":body}))
+        # Fusion wake leg: same event also publishes to the target
+        # worker's ntfy topic so its subscribe script wakes the
+        # agent, while Bark above notifies the owner's phone.
+        _topic=ntfy_topic(self.ntfy_topic_prefix, worker)
+        if self.ntfy_server and _topic:
+            attempts.append(("ntfy", self.ntfy_server+"/",
+                {"topic":_topic,"title":title[:200],
+                 "message":body[:500],"tags":[event],"priority":4}))
         sent=[]; failed=[]; skipped=[]
         for name, url, payload in attempts:
             if name in skip:
                 skipped.append(name); continue
             try:
-                self._sender(url, payload); sent.append(name)
+                if name == "ntfy" and self.ntfy_token:
+                    self._sender(url, payload,
+                        {"Authorization":"Bearer "+self.ntfy_token})
+                else:
+                    self._sender(url, payload)
+                sent.append(name)
             except Exception:
                 failed.append(name)
         return {"configured":[name for name, _, _ in attempts],
                 "sent":sent, "failed":failed, "skipped":skipped}
-    def notify(self, title, body, event="task", task_id=""):
+    def notify(self, title, body, event="task", task_id="",
+               worker=""):
         """Sent channel names (compat); use notify_detailed to tell
         an all-failed empty list from a nothing-configured one."""
         return self.notify_detailed(title, body, event=event,
-                                     task_id=task_id)["sent"]
+                                     task_id=task_id,
+                                     worker=worker)["sent"]
     def task_finished_detailed(self, task):
         ok=task.status.value=="done"
         already=_channel_list(getattr(
