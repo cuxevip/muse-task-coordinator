@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.85
+
+- Inbox/tasks default limit 200→20 to slim wake packets (max still 200).
+
 ## v0.7.84
 
 - Worker Training: script-first rule for simple recurring tasks (renewals, check-ins, status checks) with the measured token-cost lesson; read email codes yourself.
