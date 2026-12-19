@@ -1296,9 +1296,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if since > 1e11:
                 since /= 1000
             try:
-                limit = int(float(qs.get("limit") or 200))
+                limit = int(float(qs.get("limit") or 20))
             except ValueError:
-                limit = 200
+                limit = 20
             limit = min(200, max(1, limit))
             my_threads = {t["id"] for t in chat.list_threads()
                           if self._thread_visible(t, me)}
@@ -1412,9 +1412,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if since > 1e11:
                 since /= 1000
             try:
-                limit = int(float(qs.get("limit") or 200))
+                limit = int(float(qs.get("limit") or 20))
             except ValueError:
-                limit = 200
+                limit = 20
             limit = min(200, max(1, limit))
             from .board import display_name as _dn
             _workers = {w["name"]: w for w in queue.workers()}
