@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.7.93
+- Version-consistency script `scripts/version-consistency.py` + systemd timer (hourly): ETag conditional request for GitHub VERSION (304, no body), compares the four workers' reported versions, dispatches one directed update task per mismatch (idempotency key + 24h dedupe), silent zero-token when consistent; offline/unknown never mis-dispatched.
+
 ## v0.7.92
 - Minimal-cost version check: ETag/If-None-Match conditional request (304 = no body, no rate-limit burn), default interval 1h -> 6h (min 3600), exponential failure backoff capped at 24h honoring Retry-After; on a new version the script updates locally itself (clean tree + expected remote + main only, ff pull, VERSION + compile verify, poller self-restart), waking the agent only on failure, once per target.
 - Tasks auto-claim by default: poll-hub claims before inbox and loops until pending is drained (server concurrency cap, client cap 32, failure backoff); no pending pile-up.

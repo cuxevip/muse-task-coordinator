@@ -1,5 +1,8 @@
 # 更新日志
 
+## v0.7.93
+- 版本一致性脚本 `scripts/version-consistency.py` + systemd timer（每小时）：ETag 条件请求查 GitHub VERSION（304 零字节），核四人上报版本，不一致自动派定向更新任务唤醒（幂等键+24h 去重），一致静默零 token；离线/未知版本不误派。
+
 ## v0.7.92
 - 版本检查最小代价：ETag/If-None-Match 条件请求（304 不下载不耗配额）、默认间隔 1h→6h（最小 3600）、失败指数退避封顶 24h 并尊重 Retry-After；有新版脚本直接本地更新（干净工作区+预期 remote+main 才 ff 拉取、校验 VERSION 与编译、自动重启 poller），成功不唤醒 agent，失败才唤醒一次。
 - 任务默认自动领取：poll-hub 每轮 claim 前置并循环领完待领取（服务端并发封顶、客户端上限 32、失败退避），不堆待领取。
