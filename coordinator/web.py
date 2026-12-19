@@ -159,6 +159,7 @@ from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
                     normalize_lone_surrogates, dumps_js_json,
                     normalize_js_number, designated_worker)
 from .summary import summarize, summary_dict
+from .disposition import classify as _classify_task
 from .extras import ExtrasStore
 from .chatstore import (ChatStore, CHAT_TEXT_MAX, FILE_MAX_BYTES,
                         FileQuotaExceeded, file_meta,
@@ -625,61 +626,32 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 + (f" 等共 {len(parked)} 个" if len(parked) > 10
                    else "")
                 + " 已转 input_required，不堵队列；确认后放行。")
-        # Empty-task zero-token (v0.7.84): expire stale member
-        # wakes (inbox keeps the message; a wake parked >2h is
-        # noise, not work) instead of piling up input_required.
-        for t in queue.all():
-            if t.status.value in ("pending", "input_required") and \
-                    str(t.context or "").startswith(
-                        "member_chat_wake") and \
-                    now - (getattr(t, "updated_at", 0) or
-                           t.created_at) >= 7200:
+        # Automatic disposition (v0.7.87, Gemini+GPT design):
+        # classify every parked task -- EXECUTE/BATCH leave,
+        # MERGE/CANCEL auto-clean, ESCALATE real tasks parked
+        # >24h into ONE digest (hard protection: real tasks are
+        # never auto-cancelled by age).
+        _seen_keys = set()
+        _escalate = []
+        for t in sorted(queue.all(), key=lambda x: x.created_at):
+            if t.status.value not in ("pending", "input_required"):
+                continue
+            action = _classify_task(t, now, _seen_keys, __version__)
+            if action in ("MERGE", "CANCEL"):
                 try:
                     queue.cancel_task(
-                        t.id, reason="成员唤醒过期自动消解（零token）")
+                        t.id, reason="自动处置:" + action)
                     changed = True
                 except Exception:
                     pass
-        # Board auto-clean junk tasks (v0.7.84, owner rule):
-        # superseded update tasks, owner wakes parked >72h,
-        # duplicate pending wakes, and terminal history beyond
-        # the newest 500 are removed automatically -- the board
-        # must not pile up dead tasks needing manual cleanup.
-        for t in queue.all():
-            ctx = str(t.context or "")
-            age = now - (getattr(t, "updated_at", 0) or t.created_at)
-            junk = (
-                (ctx.startswith("scheduled_update") and
-                 ctx != "scheduled_update v" + __version__ and
-                 t.status.value in ("pending", "input_required")) or
-                (ctx.startswith("owner_chat_wake") and
-                 t.status.value == "input_required" and age >= 259200) or
-                # Dead-task sweep (v0.7.86, owner rule): anything
-                # parked pending/input_required >24h is dead --
-                # cancel it instead of piling up the board.
-                (t.status.value in ("pending", "input_required")
-                 and age >= 86400))
-            if junk:
-                try:
-                    queue.cancel_task(t.id, reason="废任务自动清理")
-                    changed = True
-                except Exception:
-                    pass
-        _seen_wake = set()
-        for t in sorted(queue.all(), key=lambda x: x.created_at):
-            ctx = str(t.context or "")
-            if t.status.value != "pending" or not ctx.startswith(
-                    ("owner_chat_wake", "member_chat_wake")):
-                continue
-            key = (t.assigned_worker, ctx.split(" ")[0])
-            if key in _seen_wake:
-                try:
-                    queue.cancel_task(t.id, reason="重复唤醒自动清理")
-                    changed = True
-                except Exception:
-                    pass
-            else:
-                _seen_wake.add(key)
+            elif action == "ESCALATE":
+                _escalate.append(t)
+        if _escalate:
+            sys_msg("📌 真任务停放超24h待主人定夺（未自动取消）："
+                    + "、".join(
+                        f"{t.assigned_worker or '?'} "
+                        f"{str(t.title or '')[:24]} {t.id[:8]}"
+                        for t in _escalate[:10]))
         _terminal = sorted(
             (t for t in queue.all()
              if t.status.value in ("done", "canceled", "failed")),
