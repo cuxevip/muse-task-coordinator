@@ -177,6 +177,87 @@ def _proxy_handler():
     return urllib.request.ProxyHandler({"https": https_proxy})
 
 
+_PROXY_ENV_FILE = "proxy-env.json"
+_PROXY_ENV_KEYS = ("https_proxy", "HTTPS_PROXY")
+
+
+def _valid_proxy_value(value):
+    if not isinstance(value, str) or not value or len(value) > 512:
+        return False
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in value):
+        return False
+    parsed = urlparse(value)
+    return parsed.scheme in ("http", "https") \
+        and bool(parsed.hostname)
+
+
+def _proxy_env_from_environ(env=None):
+    """Opted-in https proxy env worth persisting (v0.7.95).
+
+    Cron/watchdog spawns start with a near-empty environment, so
+    a poller that only works through the proxy (muse-2) died with
+    SSL errors when ensure-running relaunched it without
+    MUSE_HUB_USE_ENV_PROXY + https_proxy. Persist just those keys
+    beside the token (600) instead of baking proxy credentials
+    into the crontab line."""
+    env = os.environ if env is None else env
+    if env.get("MUSE_HUB_USE_ENV_PROXY") != "1":
+        return {}
+    out = {"MUSE_HUB_USE_ENV_PROXY": "1"}
+    for key in _PROXY_ENV_KEYS:
+        if _valid_proxy_value(env.get(key)):
+            out[key] = env[key]
+    return out if len(out) > 1 else {}
+
+
+def _persist_proxy_env(base_dir, env=None):
+    data = _proxy_env_from_environ(env)
+    if not data or not base_dir:
+        return False
+    try:
+        os.makedirs(base_dir, mode=0o700, exist_ok=True)
+        path = os.path.join(base_dir, _PROXY_ENV_FILE)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                     0o600)
+        try:
+            os.write(fd, json.dumps(data).encode())
+        finally:
+            os.close(fd)
+        os.chmod(path, 0o600)
+        return True
+    except OSError:
+        return False
+
+
+def _load_proxy_env(base_dir):
+    try:
+        with open(os.path.join(base_dir, _PROXY_ENV_FILE),
+                  encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) \
+            or data.get("MUSE_HUB_USE_ENV_PROXY") != "1":
+        return {}
+    out = {"MUSE_HUB_USE_ENV_PROXY": "1"}
+    for key in _PROXY_ENV_KEYS:
+        if _valid_proxy_value(data.get(key)):
+            out[key] = data[key]
+    return out if len(out) > 1 else {}
+
+
+def _child_env(base_dir):
+    """Environment for a watchdog-spawned poller: inherit, refresh
+    the persisted proxy env when opted in, else restore it from
+    disk so cron-spawned ensure-running keeps the proxy."""
+    env = dict(os.environ)
+    if env.get("MUSE_HUB_USE_ENV_PROXY") == "1":
+        _persist_proxy_env(base_dir, env)
+    else:
+        env.update(_load_proxy_env(base_dir))
+    return env
+
+
 def _build_opener():
     # Explicit default TLS context: certificate verification is
     # never disabled, with or without the proxy opt-in.
@@ -2112,16 +2193,36 @@ def main(argv=None):
     if args.install_watchdog:
         import subprocess
         script = os.path.abspath(__file__)
+        # Persist the opted-in proxy env first: the cron line
+        # itself carries no proxy credentials, ensure-running
+        # restores them from ~/.muse-hub/proxy-env.json (600).
+        _persist_proxy_env(os.path.dirname(os.path.abspath(
+            os.path.expanduser(args.config))))
         line = (f"* * * * * /usr/bin/python3 {script} "
                 f"--ensure-running >> ~/.muse-hub/poll.log 2>&1"
                 f" # muse-hub-watchdog")
-        cur = subprocess.run(["crontab", "-l"], capture_output=True,
-                             text=True).stdout
-        lines = [l for l in cur.splitlines()
-                 if "muse-hub-watchdog" not in l]
-        lines.append(line)
-        r = subprocess.run(["crontab", "-"], input="\n".join(lines)
-                           + "\n", text=True)
+        try:
+            cur = subprocess.run(["crontab", "-l"],
+                                 capture_output=True,
+                                 text=True).stdout
+            lines = [l for l in cur.splitlines()
+                     if "muse-hub-watchdog" not in l]
+            lines.append(line)
+            r = subprocess.run(["crontab", "-"],
+                               input="\n".join(lines) + "\n",
+                               text=True)
+        except OSError as e:
+            # No crontab binary on this VM (muse-2): say so plainly
+            # and give the no-cron watchdog loop instead of a
+            # traceback. The loop needs no proxy env of its own --
+            # ensure-running restores the persisted one.
+            print(f"现象：--install-watchdog 装不了 crontab 看护（{e}）")
+            print("根因：本机没有 crontab 命令（或不可执行）")
+            print("下一步：改用后台看护循环（每 60 秒 ensure-running）：")
+            print(f"  nohup sh -c 'while true; do {sys.executable} "
+                  f"{script} --ensure-running; sleep 60; done' "
+                  f">> ~/.muse-hub/watchdog.log 2>&1 &")
+            return 2
         print("watchdog cron installed" if r.returncode == 0
               else "watchdog cron install failed")
         return r.returncode
@@ -2233,6 +2334,9 @@ def main(argv=None):
         print("下一步：执行一键切换包后重试")
         return 1
     config = read_json(config_path)
+    # Refresh persisted proxy env while we still have it, so a
+    # later cron/watchdog relaunch (empty env) keeps the proxy.
+    _persist_proxy_env(os.path.dirname(os.path.abspath(config_path)))
     _pid_path = os.path.join(os.path.dirname(os.path.abspath(config_path)),
                              "poll-hub.pid")
     if args.ensure_running:
@@ -2280,7 +2384,8 @@ def main(argv=None):
         _proc = subprocess.Popen(
             [sys.executable, os.path.abspath(__file__),
              "--config", config_path, "--token-file", token_path],
-            stdout=_log, stderr=_log, start_new_session=True)
+            stdout=_log, stderr=_log, start_new_session=True,
+            env=_child_env(os.path.dirname(_pid_path)))
         print(f"poller restarted pid={_proc.pid}")
         return 0
     if not args.once:

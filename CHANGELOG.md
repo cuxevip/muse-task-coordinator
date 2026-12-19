@@ -1,5 +1,8 @@
 # 更新日志
 
+## v0.7.95
+- 修 muse-2 实报两缺陷：`--install-watchdog` 在无 crontab 二进制的 VM 上不再抛 traceback，改中文说明 + 给出后台看护循环命令（退出码 2）；代理环境跨看护拉起不丢——`MUSE_HUB_USE_ENV_PROXY=1` 时 poller 把 https 代理持久化到 `~/.muse-hub/proxy-env.json`（600，令牌同目录），cron/watchdog 空环境拉起时 `--ensure-running` 自动恢复给子进程，代理凭据不进 crontab 行。
+
 ## v0.7.94
 - poller 离线自愈：`--install-watchdog` 幂等装每分钟 `--ensure-running` 看护（flock 防双拉、心跳文件超 180 秒挂死重启），`--print-cron` 改输出看护行；服务端 watchdog 后台线程每 60 秒 tick，离线告警不依赖打开看板。GPT/Gemini 三循环共识。
 

@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.7.95
+- Fix two muse-2 field reports: `--install-watchdog` on a VM without a crontab binary no longer tracebacks -- it prints a plain explanation plus a background watchdog-loop command (exit 2); the proxy env now survives watchdog relaunches -- with `MUSE_HUB_USE_ENV_PROXY=1` the poller persists the https proxy to `~/.muse-hub/proxy-env.json` (600, beside the token) and `--ensure-running` restores it for the child when cron/watchdog spawns it with an empty env, so proxy credentials never land in the crontab line.
+
 ## v0.7.94
 - Poller offline self-heal: `--install-watchdog` installs per-minute `--ensure-running` (flock, hung restart on heartbeat file >180s); server watchdog background thread ticks every 60s so offline alerts do not depend on board visits. GPT/Gemini 3-cycle consensus.
 
