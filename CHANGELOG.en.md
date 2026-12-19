@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.7.91
+- GPT/Gemini patch check: watchdog guards pid reuse via /proc cmdline.
+
 ## v0.7.90
 - Fix poll-hub hardcoded version (read VERSION), inbox full-fetch disconnects (smaller pages, GET retry backoff, server full-page cap 50, error detail), poller self-heal (round crash survives, --ensure-running watchdog).
 
