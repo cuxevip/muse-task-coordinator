@@ -105,7 +105,7 @@ test("concurrent same-key claims replay one lease", async () => {
   assert.equal(tasks.tasks.filter(t => t.status === "running").length, 1);
 });
 
-test("stale owner wake: pending requeues, input_required never (v0.7.83)", () => {
+test("stale owner wake: pending requeues, input_required never (v0.7.84)", () => {
   const h = envHub();
   const base = { id: "wake-1", context: "owner_chat_wake msg=abc",
     updated_at: Date.now() / 1000 - 181,

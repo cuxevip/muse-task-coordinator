@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.84
+
+- Worker Training: script-first rule for simple recurring tasks (renewals, check-ins, status checks) with the measured token-cost lesson; read email codes yourself.
+
 ## v0.7.83
 
 - Allow-sites list expanded: docs/allow-sites.txt now 777 deduplicated common domains, adding VPS/cloud providers, large enterprises (finance/telecom/auto/retail/logistics/airlines), AI/dev tools, domain infrastructure and forums. Members batch-open homepages and choose "always allow" so future visits skip approval cards.
