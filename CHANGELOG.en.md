@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.87
+
+- Automatic disposition classifier (Gemini+GPT design): execute/batch/merge/cancel/escalate/archive; real tasks hard-protected, parked >24h escalated as digest; member wake TTL 1h, mail wake 6h.
+
 ## v0.7.86
 
 - Dead-task sweep: pending/input_required parked over 24h auto-cancelled.
