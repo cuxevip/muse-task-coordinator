@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.7.94
+- Poller offline self-heal: `--install-watchdog` installs per-minute `--ensure-running` (flock, hung restart on heartbeat file >180s); server watchdog background thread ticks every 60s so offline alerts do not depend on board visits. GPT/Gemini 3-cycle consensus.
+
 ## v0.7.93
 - Version-consistency script `scripts/version-consistency.py` + systemd timer (hourly): ETag conditional request for GitHub VERSION (304, no body), compares the four workers' reported versions, dispatches one directed update task per mismatch (idempotency key + 24h dedupe), silent zero-token when consistent; offline/unknown never mis-dispatched.
 

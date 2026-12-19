@@ -1718,6 +1718,14 @@ def heartbeat(hub, token, worker, base_dir, left=None):
                         {"worker": worker, "meta": meta}, left)
     print(f"heartbeat HTTP {hs} busy={meta['busy']} "
           f"spool={meta['spool_pending']}", flush=True)
+    if hs in (200, 201):
+        try:
+            _hb = os.path.join(base_dir, "poll-heartbeat.ts")
+            with open(_hb, "w") as _f:
+                _f.write(str(time.time()))
+            os.chmod(_hb, 0o600)
+        except OSError:
+            pass
     return hs
 
 
@@ -2093,15 +2101,33 @@ def main(argv=None):
                     help="ACK 标记保留天数（默认 30，<=0 禁用清理）")
     ap.add_argument("--ack-compact-dry-run", action="store_true",
                     help="只统计可清理 ACK 数，不删除")
+    ap.add_argument("--install-watchdog", action="store_true",
+                    help="幂等安装每分钟 ensure-running crontab 看护")
     ap.add_argument("--ensure-running", action="store_true",
                     help="看护：常驻 poller 不在就拉起（cron 每分钟跑，零 token）")
     ap.add_argument("--allow-migration", action="store_true",
                     help="本地确认：允许下发配置把 poller 迁到"
                          "跨 origin 新地址（令牌会发往新地址）")
     args = ap.parse_args(argv)
+    if args.install_watchdog:
+        import subprocess
+        script = os.path.abspath(__file__)
+        line = (f"* * * * * /usr/bin/python3 {script} "
+                f"--ensure-running >> ~/.muse-hub/poll.log 2>&1"
+                f" # muse-hub-watchdog")
+        cur = subprocess.run(["crontab", "-l"], capture_output=True,
+                             text=True).stdout
+        lines = [l for l in cur.splitlines()
+                 if "muse-hub-watchdog" not in l]
+        lines.append(line)
+        r = subprocess.run(["crontab", "-"], input="\n".join(lines)
+                           + "\n", text=True)
+        print("watchdog cron installed" if r.returncode == 0
+              else "watchdog cron install failed")
+        return r.returncode
     if args.print_cron:
         script = os.path.abspath(__file__)
-        print(f"* * * * * /usr/bin/python3 {script} --once "
+        print(f"* * * * * /usr/bin/python3 {script} --ensure-running "
               f">> ~/.muse-hub/poll.log 2>&1")
         return 0
     if args.lease_seconds <= 0:
@@ -2210,13 +2236,41 @@ def main(argv=None):
     _pid_path = os.path.join(os.path.dirname(os.path.abspath(config_path)),
                              "poll-hub.pid")
     if args.ensure_running:
+        # Per-minute watchdog (zero token): flock prevents double
+        # start; heartbeat-file freshness catches hung poller /
+        # stalled hook that pid-existence alone misses.
+        import fcntl
+        _lock = open(_pid_path + ".lock", "a+")
+        try:
+            fcntl.flock(_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("ensure-running already in progress")
+            return 0
         try:
             _pid = int(open(_pid_path).read().strip())
             os.kill(_pid, 0)
             _cmd = open(f"/proc/{_pid}/cmdline", "rb").read()
             if b"poll-hub" not in _cmd:
                 raise RuntimeError("pid reused")
-            print(f"poller alive pid={_pid}")
+            _hb = os.path.join(os.path.dirname(_pid_path),
+                               "poll-heartbeat.ts")
+            _age = time.time() - os.path.getmtime(_hb) \
+                if os.path.exists(_hb) else \
+                time.time() - os.path.getmtime(_pid_path)
+            if _age > 180:
+                print(f"poller hung pid={_pid} heartbeat_age="
+                      f"{int(_age)}s, restarting")
+                os.kill(_pid, 15)
+                for _ in range(50):
+                    time.sleep(0.1)
+                    try:
+                        os.kill(_pid, 0)
+                    except OSError:
+                        break
+                else:
+                    os.kill(_pid, 9)
+                raise RuntimeError("hung poller killed")
+            print(f"poller alive pid={_pid} heartbeat_age={int(_age)}s")
             return 0
         except Exception:
             pass

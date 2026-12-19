@@ -569,7 +569,15 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
     # authenticated GETs (board/inbox polls), throttled to 60s;
     # state persists in hub_settings so restarts do not re-alert.
     _watchdog_tick = {"at": 0.0}
+    _watchdog_lock = threading.Lock()
     def tick_watchdog():
+        if not _watchdog_lock.acquire(blocking=False):
+            return
+        try:
+            _tick_watchdog_locked()
+        finally:
+            _watchdog_lock.release()
+    def _tick_watchdog_locked():
         now = time.time()
         if now - _watchdog_tick["at"] < 60:
             return
@@ -715,6 +723,21 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 "offline_alerted": offline_alerted,
                 "wake_escalated": wake_escalated}))
             persist()
+    # Background watchdog thread: offline alert must not depend
+    # on someone opening the board (lazy tick alone left members
+    # offline 67min unalerted). Once per process, 60s cadence.
+    if os.environ.get("COORDINATOR_WATCHDOG_THREAD", "1") != "0" \
+            and not globals().get("_watchdog_thread_started"):
+        globals()["_watchdog_thread_started"] = True
+        def _watchdog_loop():
+            while True:
+                time.sleep(60)
+                try:
+                    tick_watchdog()
+                except Exception:
+                    pass
+        threading.Thread(target=_watchdog_loop, daemon=True,
+                         name="hub-watchdog").start()
     # Redeem guard, per client IP: 10 attempts/min, and 5
     # consecutive failures lock the IP out for 10 minutes. The
     # 8-char code is 40 bits; this makes online guessing hopeless

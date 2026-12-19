@@ -1,5 +1,8 @@
 # 更新日志
 
+## v0.7.94
+- poller 离线自愈：`--install-watchdog` 幂等装每分钟 `--ensure-running` 看护（flock 防双拉、心跳文件超 180 秒挂死重启），`--print-cron` 改输出看护行；服务端 watchdog 后台线程每 60 秒 tick，离线告警不依赖打开看板。GPT/Gemini 三循环共识。
+
 ## v0.7.93
 - 版本一致性脚本 `scripts/version-consistency.py` + systemd timer（每小时）：ETag 条件请求查 GitHub VERSION（304 零字节），核四人上报版本，不一致自动派定向更新任务唤醒（幂等键+24h 去重），一致静默零 token；离线/未知版本不误派。
 
