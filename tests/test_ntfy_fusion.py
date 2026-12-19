@@ -9,7 +9,7 @@ class FusionTest(unittest.TestCase):
             bark_key="bark-key", bark_server="https://api.day.app",
             ntfy_server="https://ntfy.example.com",
             ntfy_token="tok",
-            sender=lambda u, p, h=None: sent.append((u, p, h)), **kw)
+            ntfy_hmac_key="k"*32, sender=lambda u, p, h=None: sent.append((u, p, h)), **kw)
 
     def test_topic_whitelist_rejects_injection(self):
         self.assertEqual(ntfy_topic("muse-wake-", "muse-2"),
@@ -50,7 +50,7 @@ class FusionTest(unittest.TestCase):
             if "ntfy" in url:
                 raise OSError("down")
         n = Notifier(bark_key="k",
-                     ntfy_server="https://ntfy.example.com",
+                     ntfy_server="https://ntfy.example.com", ntfy_hmac_key="k"*32,
                      sender=sender)
         out = n.notify_detailed("t", "b", worker="muse-2")
         self.assertEqual(out["sent"], ["bark"])
@@ -68,12 +68,12 @@ class FusionTest(unittest.TestCase):
 
     def test_hmac_payload(self):
         sent = []
-        n = self._notifier(sent, ntfy_hmac_key="k1")
+        n = self._notifier(sent)
         self.assertTrue(n.publish_wake("muse-5", "t", "hint",
                                        event="owner_chat_wake"))
         payload = json.loads(sent[0][1]["message"])
         self.assertIn("sig", payload)
-        self.assertNotIn("k1", sent[0][1]["message"])
+        self.assertEqual(payload["hint"], "")
 
 if __name__ == "__main__":
     unittest.main()

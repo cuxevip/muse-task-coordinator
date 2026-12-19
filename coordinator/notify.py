@@ -26,7 +26,7 @@ of re-sending to them, re-attempting only the channels still owed.
 `notified` settles only when every currently-configured channel is
 on the delivered record (a deconfigured channel is no longer owed).
 """
-import hashlib, hmac, inspect, re, time, urllib.request, uuid
+import hashlib, hmac, inspect, re, time, urllib.parse, urllib.request, uuid
 from .netguard import check_url, urlopen
 from .queue import (channel_identity, normalize_lone_surrogates,
                     dumps_js_json, sanitize_text_value, _js_string)
@@ -98,15 +98,17 @@ class Notifier:
         return channels
     def _wake_payload(self, worker, title, body, event, task_id):
         event = event if isinstance(event,str) and _EVENT_RE.match(event) else "wake"
-        hint = normalize_lone_surrogates(_js_string(body or title or ""))
-        hint = "".join(c for c in hint if c.isprintable())[:160]
+        hint = ""  # doorbell only: never ship body/title text (GPT V08)
         payload={"event_id":str(uuid.uuid4()),"ts":int(time.time()),
                  "worker":worker,"event":event,
                  "task_id":normalize_lone_surrogates(_js_string(task_id))[:128],
                  "hint":hint}
         if self.ntfy_hmac_key:
-            canonical="|".join([payload["event_id"],str(payload["ts"]),
-                worker,event,payload["task_id"],hint]).encode()
+            topic=ntfy_topic(self.ntfy_topic_prefix, worker)
+            canonical=dumps_js_json(["muse-wake-v1",topic,
+                payload["event_id"],payload["ts"],worker,event,
+                payload["task_id"],hint],
+                separators=(",",":")).encode()
             payload["sig"]=hmac.new(self.ntfy_hmac_key.encode(),
                 canonical,hashlib.sha256).hexdigest()
         return payload
@@ -119,6 +121,15 @@ class Notifier:
         topic=ntfy_topic(self.ntfy_topic_prefix, worker)
         if not self.ntfy_server or not topic:
             return False
+        if len(self.ntfy_hmac_key) < 32:
+            raise ValueError("ntfy wake HMAC key >=32 chars required")
+        parsed=urllib.parse.urlparse(self.ntfy_server)
+        host=(parsed.hostname or "").lower()
+        if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("","/"):
+            raise ValueError("invalid ntfy_server")
+        if not (parsed.scheme=="https" or (parsed.scheme=="http" and host in ("127.0.0.1","localhost","::1"))):
+            raise ValueError("ntfy_server must be https or loopback")
+        check_url(self.ntfy_server+"/")
         payload=self._wake_payload(worker,title,body,event,task_id)
         headers={}
         if self.ntfy_token:
@@ -180,7 +191,7 @@ class Notifier:
         # a delivered Bark, nor ntfy 200 claim delivery.
         wake_attempts=[]
         if worker and self.ntfy_server:
-            attempt={"channel":"ntfy_wake","worker":worker,
+            attempt={"channel":"ntfy_wake","worker":worker,"topic":ntfy_topic(self.ntfy_topic_prefix,worker),
                      "ok":False,"error":None}
             try:
                 attempt["ok"]=bool(self.publish_wake(
