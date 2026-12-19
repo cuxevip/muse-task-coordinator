@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.7.90
+- Fix poll-hub hardcoded version (read VERSION), inbox full-fetch disconnects (smaller pages, GET retry backoff, server full-page cap 50, error detail), poller self-heal (round crash survives, --ensure-running watchdog).
+
+## v0.7.89
+
+- Bark+ntfy fusion push: one event notifies the owner via Bark and publishes to the target worker's ntfy topic to wake its agent; chat wakes ring ntfy, subscriber long-connection means zero polling, zero idle tokens. See docs/ntfy-fusion-deploy.md.
+
 ## v0.7.88
 
 - Optimization rounds 4/6: budget circuit breaker, intent gate (pure-ack zero wake), Gemini patch guards.

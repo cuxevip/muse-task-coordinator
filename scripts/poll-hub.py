@@ -62,8 +62,23 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-LOCAL_VERSION = "0.7.84"
-UA = ("muse-task-coordinator/0.7.84 "
+def _local_version():
+    # Single source of truth: repo VERSION beside scripts/ (bug:
+    # hardcoded 0.7.84 made updated pollers report outdated).
+    for cand in (os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "..", "VERSION"),
+                 os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "VERSION")):
+        try:
+            v = open(cand, encoding="utf-8").read().strip()
+            if re.fullmatch(r"\d+\.\d+\.\d+", v):
+                return v
+        except OSError:
+            pass
+    return "0.0.0"
+
+LOCAL_VERSION = _local_version()
+UA = (f"muse-task-coordinator/{LOCAL_VERSION} "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
@@ -181,7 +196,7 @@ def _redact(text, cap=300):
 
 
 def http(hub, method, path, token=None, body=None, timeout=15,
-         _retry=True):
+         _retry=2):
     """-> (status_or_None, parsed_json_or_text). The hub URL is
     validated before anything is sent; redirects are refused and
     reported as their 3xx status, never followed."""
@@ -211,8 +226,9 @@ def http(hub, method, path, token=None, body=None, timeout=15,
         # Truncated read (big inbox through a proxy): one retry
         # for idempotent GETs only -- never replay a claim POST.
         if _retry and method == "GET":
+            time.sleep(0.5 * (3 - _retry))
             return http(hub, method, path, token=token, body=body,
-                        timeout=timeout, _retry=False)
+                        timeout=timeout, _retry=_retry - 1)
         return None, f"{type(e).__name__}: {e}"
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
@@ -1646,14 +1662,16 @@ def poll_once(config, config_path, token, allow_migration=False,
                       flush=True)
                 break
             page_cursor = cursor
-            path = "/api/chat/inbox?limit=50&summary=1"
+            path = "/api/chat/inbox?limit=20&summary=1"
             if cursor:
                 path += "&after=" + cursor
             status, inbox = http(hub, "GET", path, token=token,
                                  timeout=left(10))
             if status != 200 or not isinstance(inbox, dict):
-                print(f"inbox HTTP {status}", flush=True)
-                errors.append(f"inbox HTTP {status}")
+                detail = _redact(inbox) if status is None else ""
+                print(f"inbox HTTP {status} {detail}".rstrip(),
+                      flush=True)
+                errors.append(f"inbox HTTP {status} {detail}".rstrip())
                 break
             msgs = inbox.get("messages") or []
             if cursor and msgs:
@@ -1662,14 +1680,17 @@ def poll_once(config, config_path, token, allow_migration=False,
                     if all("text" in m for m in relevant):
                         full = relevant  # old hub ignored summary
                     else:
-                        fpath = "/api/chat/inbox?limit=50"
+                        fpath = "/api/chat/inbox?limit=20"
                         if page_cursor:
                             fpath += "&after=" + page_cursor
                         fs, finbox = http(hub, "GET", fpath, token=token,
                                           timeout=left(10))
                         if fs != 200 or not isinstance(finbox, dict):
-                            print(f"inbox full HTTP {fs}", flush=True)
-                            errors.append(f"inbox full HTTP {fs}")
+                            detail = _redact(finbox) if fs is None else ""
+                            print(f"inbox full HTTP {fs} {detail}".rstrip(),
+                                  flush=True)
+                            errors.append(
+                                f"inbox full HTTP {fs} {detail}".rstrip())
                             break
                         want = {m.get("id") for m in relevant}
                         full = [m for m in finbox.get("messages") or []
@@ -1788,6 +1809,8 @@ def main(argv=None):
                     help="ACK 标记保留天数（默认 30，<=0 禁用清理）")
     ap.add_argument("--ack-compact-dry-run", action="store_true",
                     help="只统计可清理 ACK 数，不删除")
+    ap.add_argument("--ensure-running", action="store_true",
+                    help="看护：常驻 poller 不在就拉起（cron 每分钟跑，零 token）")
     ap.add_argument("--allow-migration", action="store_true",
                     help="本地确认：允许下发配置把 poller 迁到"
                          "跨 origin 新地址（令牌会发往新地址）")
@@ -1900,7 +1923,32 @@ def main(argv=None):
         print("下一步：执行一键切换包后重试")
         return 1
     config = read_json(config_path)
+    _pid_path = os.path.join(os.path.dirname(os.path.abspath(config_path)),
+                             "poll-hub.pid")
+    if args.ensure_running:
+        try:
+            _pid = int(open(_pid_path).read().strip())
+            os.kill(_pid, 0)
+            print(f"poller alive pid={_pid}")
+            return 0
+        except Exception:
+            pass
+        import subprocess
+        _log = open(os.path.join(os.path.dirname(_pid_path),
+                                 "poll.log"), "ab")
+        _proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__),
+             "--config", config_path, "--token-file", token_path],
+            stdout=_log, stderr=_log, start_new_session=True)
+        print(f"poller restarted pid={_proc.pid}")
+        return 0
     if not args.once:
+        try:
+            with open(_pid_path, "w") as _f:
+                _f.write(str(os.getpid()))
+            os.chmod(_pid_path, 0o600)
+        except OSError:
+            pass
         # Independent heartbeat thread (v0.7.74): even if a poll
         # round hangs on network, presence keeps refreshing
         # every 30s; execution lives in the executor, not here.
@@ -1920,6 +1968,7 @@ def main(argv=None):
                          name="hub-heartbeat").start()
     idle_streak = 0
     while True:
+      try:
         config = poll_once(
             config, config_path, token, args.allow_migration,
             mode=("claim" if args.claim_only else
@@ -1940,6 +1989,12 @@ def main(argv=None):
             delay = 5  # owner: 5s script poll, zero LLM token
         print(f"next poll in {delay}s (auto, idle={idle_streak})", flush=True)
         time.sleep(delay)
+      except Exception as e:  # self-heal: a round crash never kills resident
+        if args.once:
+            raise
+        print(f"poll round crashed, self-healing in 5s: "
+              f"{type(e).__name__}: {_redact(e)}", flush=True)
+        time.sleep(5)
 
 
 if __name__ == "__main__":
