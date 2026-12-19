@@ -1286,6 +1286,11 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             except ValueError:
                 limit = 20
             limit = min(200, max(1, limit))
+            if qs.get("summary") not in ("1", "true"):
+                # Full-text pages disconnect through proxies when
+                # large (muse-2 report): bound payload, summary
+                # incremental path stays at 200.
+                limit = min(limit, 50)
             my_threads = {t["id"] for t in chat.list_threads()
                           if self._thread_visible(t, me)}
             # Visibility filtering happens after the store fetch, so
@@ -1402,6 +1407,11 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             except ValueError:
                 limit = 20
             limit = min(200, max(1, limit))
+            if qs.get("summary") not in ("1", "true"):
+                # Full-text pages disconnect through proxies when
+                # large (muse-2 report): bound payload, summary
+                # incremental path stays at 200.
+                limit = min(limit, 50)
             from .board import display_name as _dn
             _workers = {w["name"]: w for w in queue.workers()}
 
