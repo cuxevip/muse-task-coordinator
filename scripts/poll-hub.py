@@ -51,9 +51,12 @@ import json
 import os
 import re
 import secrets
+import shlex
 import ssl
+import stat
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import threading
@@ -100,7 +103,11 @@ def check_hub_url(hub):
         raise ValueError("hub 地址含空白/控制字符")
     if "?" in hub or "#" in hub:
         raise ValueError("hub 地址不许带 query/fragment")
-    parsed = urlparse(hub)
+    try:
+        parsed = urlparse(hub)
+        _host_probe = parsed.hostname
+    except ValueError:
+        raise ValueError("hub 地址解析失败（畸形 IPv6/authority）")
     if parsed.scheme not in ("http", "https"):
         raise ValueError("hub 地址只许 https（http 仅限本机回环）")
     if parsed.username or parsed.password or "@" in parsed.netloc:
@@ -172,7 +179,7 @@ def _proxy_handler():
     if os.environ.get("MUSE_HUB_USE_ENV_PROXY") != "1":
         return urllib.request.ProxyHandler({})
     https_proxy = urllib.request.getproxies().get("https")
-    if not https_proxy:
+    if not https_proxy or not _valid_proxy_value(https_proxy):
         return urllib.request.ProxyHandler({})
     return urllib.request.ProxyHandler({"https": https_proxy})
 
@@ -181,14 +188,28 @@ _PROXY_ENV_FILE = "proxy-env.json"
 _PROXY_ENV_KEYS = ("https_proxy", "HTTPS_PROXY")
 
 
+_FORBIDDEN_PROXY_CHARS = set(" \t\r\n\x00'\"`$;|&<>(){}\\!*?#")
+
+
 def _valid_proxy_value(value):
+    """A proxy value is a URL, never a shell fragment: reject
+    control/space and shell metacharacters, require http(s) with a
+    host and a sane port. Malformed IPv6/port input returns False
+    instead of raising ValueError into startup (PR #124 review)."""
     if not isinstance(value, str) or not value or len(value) > 512:
         return False
-    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in value):
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F
+           or c in _FORBIDDEN_PROXY_CHARS for c in value):
         return False
-    parsed = urlparse(value)
-    return parsed.scheme in ("http", "https") \
-        and bool(parsed.hostname)
+    try:
+        parsed = urlparse(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return False
+    return (parsed.scheme in ("http", "https")
+            and bool(hostname) and bool(parsed.netloc)
+            and (port is None or 1 <= port <= 65535))
 
 
 def _proxy_env_from_environ(env=None):
@@ -211,31 +232,101 @@ def _proxy_env_from_environ(env=None):
 
 
 def _persist_proxy_env(base_dir, env=None):
+    """Atomically persist the proxy cache: same-dir 0600 temp file,
+    full write loop (short-write safe), file fsync, os.replace,
+    parent-dir fsync. Any pre-replace failure cleans the temp file
+    and leaves the previous cache untouched (PR #124 review)."""
     data = _proxy_env_from_environ(env)
     if not data or not base_dir:
         return False
+    fd = None
+    tmp_path = None
+    replaced = False
     try:
         os.makedirs(base_dir, mode=0o700, exist_ok=True)
         path = os.path.join(base_dir, _PROXY_ENV_FILE)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                     0o600)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".proxy-env-", suffix=".tmp", dir=base_dir)
         try:
-            os.write(fd, json.dumps(data).encode())
-        finally:
-            os.close(fd)
-        os.chmod(path, 0o600)
+            os.fchmod(fd, 0o600)
+        except (OSError, NotImplementedError, AttributeError):
+            os.chmod(tmp_path, 0o600)
+        payload = json.dumps(
+            data, ensure_ascii=True,
+            separators=(",", ":")).encode("utf-8")
+        offset = 0
+        while offset < len(payload):
+            try:
+                written = os.write(fd, payload[offset:])
+            except InterruptedError:
+                continue
+            if written <= 0:
+                raise OSError("short write while saving proxy env")
+            offset += written
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp_path, path)
+        tmp_path = None
+        replaced = True
+        # Directory-entry durability; the replace already succeeded,
+        # so a dir-fsync failure must not report the write as lost.
+        try:
+            dir_fd = os.open(
+                base_dir,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except (OSError, NotImplementedError):
+            pass
         return True
-    except OSError:
-        return False
+    except (OSError, NotImplementedError):
+        return replaced
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _load_proxy_env(base_dir):
-    try:
-        with open(os.path.join(base_dir, _PROXY_ENV_FILE),
-                  encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
+    """Load only a private regular cache file owned by this user:
+    O_NOFOLLOW (no symlink swap), regular file, owner match, mode
+    exactly 0600; anything else is refused, never widened."""
+    if not base_dir:
         return {}
+    path = os.path.join(base_dir, _PROXY_ENV_FILE)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_CLOEXEC", 0)
+    fd = None
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {}
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return {}
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            return {}
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = None
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return {}
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if not isinstance(data, dict) \
             or data.get("MUSE_HUB_USE_ENV_PROXY") != "1":
         return {}
@@ -249,12 +340,31 @@ def _load_proxy_env(base_dir):
 def _child_env(base_dir):
     """Environment for a watchdog-spawned poller: inherit, refresh
     the persisted proxy env when opted in, else restore it from
-    disk so cron-spawned ensure-running keeps the proxy."""
+    disk so cron-spawned ensure-running keeps the proxy.
+
+    Explicit MUSE_HUB_USE_ENV_PROXY=0 is authoritative: the cache
+    is never read and inherited values are left untouched. With
+    =1 but no valid current proxy, fall back to the validated
+    cache; invalid spellings never survive into the child."""
     env = dict(os.environ)
-    if env.get("MUSE_HUB_USE_ENV_PROXY") == "1":
+    switch = env.get("MUSE_HUB_USE_ENV_PROXY")
+    if switch == "0":
+        return env
+    current = _proxy_env_from_environ(env) if switch == "1" else {}
+    if current:
+        for key in _PROXY_ENV_KEYS:
+            if key not in current:
+                env.pop(key, None)
         _persist_proxy_env(base_dir, env)
-    else:
-        env.update(_load_proxy_env(base_dir))
+        return env
+    for key in _PROXY_ENV_KEYS:
+        if not _valid_proxy_value(env.get(key)):
+            env.pop(key, None)
+    cached = _load_proxy_env(base_dir)
+    if cached:
+        for key in _PROXY_ENV_KEYS:
+            env.pop(key, None)
+        env.update(cached)
     return env
 
 
@@ -825,7 +935,11 @@ def _run_update_check(config, state, state_path, base_dir):
 
 
 def _origin(hub):
-    u = urlparse(hub)
+    try:
+        u = urlparse(hub)
+        _ = u.hostname
+    except (ValueError, TypeError):
+        return ""
     return f"{u.scheme}://{u.netloc}".lower()
 
 
@@ -2198,8 +2312,13 @@ def main(argv=None):
         # restores them from ~/.muse-hub/proxy-env.json (600).
         _persist_proxy_env(os.path.dirname(os.path.abspath(
             os.path.expanduser(args.config))))
-        line = (f"* * * * * /usr/bin/python3 {script} "
-                f"--ensure-running >> ~/.muse-hub/poll.log 2>&1"
+        cron_cmd = " ".join(shlex.quote(a) for a in [
+            "/usr/bin/python3", script, "--ensure-running",
+            "--config", args.config,
+            "--token-file", args.token_file])
+        cron_log = os.path.expanduser("~/.muse-hub/poll.log")
+        line = (f"* * * * * {cron_cmd} "
+                f">> {shlex.quote(cron_log)} 2>&1"
                 f" # muse-hub-watchdog")
         try:
             cur = subprocess.run(["crontab", "-l"],
@@ -2219,17 +2338,29 @@ def main(argv=None):
             print(f"现象：--install-watchdog 装不了 crontab 看护（{e}）")
             print("根因：本机没有 crontab 命令（或不可执行）")
             print("下一步：改用后台看护循环（每 60 秒 ensure-running）：")
-            print(f"  nohup sh -c 'while true; do {sys.executable} "
-                  f"{script} --ensure-running; sleep 60; done' "
-                  f">> ~/.muse-hub/watchdog.log 2>&1 &")
+            loop_args = [sys.executable, script, "--ensure-running",
+                         "--config", args.config,
+                         "--token-file", args.token_file]
+            loop_command = ("while true; do " + " ".join(
+                shlex.quote(str(a)) for a in loop_args)
+                + "; sleep 60; done")
+            log_path = os.path.expanduser(
+                "~/.muse-hub/watchdog.log")
+            print("  nohup sh -c " + shlex.quote(loop_command)
+                  + " >> " + shlex.quote(log_path) + " 2>&1 &")
             return 2
         print("watchdog cron installed" if r.returncode == 0
               else "watchdog cron install failed")
         return r.returncode
     if args.print_cron:
         script = os.path.abspath(__file__)
-        print(f"* * * * * /usr/bin/python3 {script} --ensure-running "
-              f">> ~/.muse-hub/poll.log 2>&1")
+        cron_cmd = " ".join(shlex.quote(a) for a in [
+            "/usr/bin/python3", script, "--ensure-running",
+            "--config", args.config,
+            "--token-file", args.token_file])
+        cron_log = os.path.expanduser("~/.muse-hub/poll.log")
+        print(f"* * * * * {cron_cmd} "
+              f">> {shlex.quote(cron_log)} 2>&1")
         return 0
     if args.lease_seconds <= 0:
         ap.error("--lease-seconds 必须为正数")
