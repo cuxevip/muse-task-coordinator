@@ -4801,7 +4801,7 @@ class TaskQueue:
             return t
     def requeue_owner_wake(self, tid, max_retries=3, now=None):
         """Re-dispatch a stale unclaimed owner-chat wake (pending
-        only, v0.7.82: input_required already reached the worker
+        only, v0.7.83: input_required already reached the worker
         and waits on owner confirmation; requeueing it is an empty
         agent wake loop). Returns (task, action).
         """

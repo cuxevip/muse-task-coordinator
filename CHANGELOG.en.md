@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.83
+
+- Allow-sites list expanded: docs/allow-sites.txt now 777 deduplicated common domains, adding VPS/cloud providers, large enterprises (finance/telecom/auto/retail/logistics/airlines), AI/dev tools, domain infrastructure and forums. Members batch-open homepages and choose "always allow" so future visits skip approval cards.
+
 ## v0.7.82
 
 - Wake coalescing: owner/urgent messages wake instantly, routine member reports batch in the script layer (10 min or 5 messages) into one wake; mail wakes dedup by idempotency key; anything a script can judge is judged by script first, agents wake only past thresholds. Documented in Worker Training.
