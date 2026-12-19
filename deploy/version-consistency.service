@@ -9,7 +9,7 @@ User=coordinator
 WorkingDirectory=/opt/muse-task-coordinator
 Environment=HUB_URL=http://127.0.0.1:9529
 Environment=VERSION_ALLOW_HTTP=1
-Environment=OWNER_TOKEN_FILE=/etc/muse-coordinator.env
+EnvironmentFile=/etc/muse-coordinator.env
 Environment=VERSION_CONSISTENCY_STATE=/opt/muse-task-coordinator/data/version-consistency-state.json
 ExecStart=/usr/bin/python3 /opt/muse-task-coordinator/scripts/version-consistency.py
 NoNewPrivileges=true

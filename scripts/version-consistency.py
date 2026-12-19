@@ -230,7 +230,9 @@ def save_state(path, state):
 
 
 def owner_token():
-    tok = os.environ.get("OWNER_TOKEN", "").strip()
+    tok = (os.environ.get("OWNER_TOKEN", "").strip()
+           or os.environ.get("COORDINATOR_OWNER_TOKEN",
+                             "").strip())
     if tok:
         return tok
     path = os.environ.get("OWNER_TOKEN_FILE", "").strip()
