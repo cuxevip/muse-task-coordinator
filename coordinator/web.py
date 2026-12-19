@@ -625,7 +625,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 + (f" 等共 {len(parked)} 个" if len(parked) > 10
                    else "")
                 + " 已转 input_required，不堵队列；确认后放行。")
-        # Empty-task zero-token (v0.7.81): expire stale member
+        # Empty-task zero-token (v0.7.82): expire stale member
         # wakes (inbox keeps the message; a wake parked >2h is
         # noise, not work) instead of piling up input_required.
         for t in queue.all():
@@ -640,7 +640,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     changed = True
                 except Exception:
                     pass
-        # Board auto-clean junk tasks (v0.7.81, owner rule):
+        # Board auto-clean junk tasks (v0.7.82, owner rule):
         # superseded update tasks, owner wakes parked >72h,
         # duplicate pending wakes, and terminal history beyond
         # the newest 500 are removed automatically -- the board
@@ -692,7 +692,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             # Only unclaimed pending owner wakes re-dispatch. An
             # input_required wake already reached the worker and
             # waits on owner confirmation; requeueing it re-wakes
-            # the agent into the same park (empty loop, v0.7.81).
+            # the agent into the same park (empty loop, v0.7.82).
             if t.status.value != "pending" or \
                     not str(t.context or "").startswith(
                         "owner_chat_wake") or not t.assigned_worker:
@@ -1666,7 +1666,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         [x for x in parts if x in registered]
                 else:
                     targets = [to] if to in registered else []
-                # Empty-task zero-token (v0.7.81): a worker's routine
+                # Empty-task zero-token (v0.7.82): a worker's routine
                 # broadcast report must not wake every other worker's
                 # agent (4 wakes per report, most no-action). Only
                 # muse-main reviews member broadcasts; direct member
@@ -1786,7 +1786,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 msg.setdefault("read_by", {})[me] = time.time()
                 chat.put_message(msg)
                 marked += 1
-                # Empty-task zero-token (v0.7.81): already read via
+                # Empty-task zero-token (v0.7.82): already read via
                 # inbox script poll -> cancel the pending wake so
                 # claiming it does not wake the agent for nothing.
                 for t in queue.all():

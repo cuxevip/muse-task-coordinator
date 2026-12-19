@@ -69,7 +69,7 @@ class TestSpoolIsolation(unittest.TestCase):
             self.assertEqual(state["spool_pending"], 2)
 
     def test_owner_wake_input_required_never_requeues(self):
-        # v0.7.81 empty-task zero-token: input_required already
+        # v0.7.82 empty-task zero-token: input_required already
         # reached the worker; requeueing re-wakes it into the
         # same park. Only unclaimed pending wakes re-dispatch.
         q = TaskQueue()

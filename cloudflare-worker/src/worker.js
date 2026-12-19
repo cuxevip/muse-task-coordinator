@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.81";
+const VERSION = "0.7.82";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -4549,7 +4549,7 @@ export class CoordinatorHub {
       this.record(events, "task_parked_stale", t.id, worker,
         { threshold: 1800 });
     }
-    // Board auto-clean junk tasks (v0.7.81): superseded update
+    // Board auto-clean junk tasks (v0.7.82): superseded update
     // tasks and owner wakes parked >72h are canceled; terminal
     // history beyond newest 500 is deleted below.
     for (const t of tasks) {
@@ -4601,7 +4601,7 @@ export class CoordinatorHub {
       }
     }
     for (const t of tasks) {
-      // Empty-task zero-token (v0.7.81): expire stale member wakes.
+      // Empty-task zero-token (v0.7.82): expire stale member wakes.
       if ((t.context || "").startsWith("member_chat_wake") &&
           ["pending", "input_required"].includes(t.status) &&
           now() - (t.updated_at || t.created_at) >= 7200) {
@@ -6911,7 +6911,7 @@ export class CoordinatorHub {
       // Never wake the sender (v0.7.56): the poster already knows;
       // self-wakes only pile up.
       recipients = [...new Set(recipients)].filter(x => x !== from);
-      // Empty-task zero-token (v0.7.81): worker routine broadcast
+      // Empty-task zero-token (v0.7.82): worker routine broadcast
       // wakes only muse-main, not every worker's agent. Direct
       // messages and muse-main dispatch broadcasts unchanged.
       if (!isOwner && from !== "muse-main" && wakeTo.includes("all"))
@@ -7503,7 +7503,7 @@ export class CoordinatorHub {
       marked++;
     }
     if (marked) {
-      // Empty-task zero-token (v0.7.81): read already -> cancel
+      // Empty-task zero-token (v0.7.82): read already -> cancel
       // the pending wake so claiming it wakes nobody for nothing.
       const tasks = await this.load();
       const events = await this.loadEvents();

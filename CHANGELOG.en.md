@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.82
+
+- Wake coalescing: owner/urgent messages wake instantly, routine member reports batch in the script layer (10 min or 5 messages) into one wake; mail wakes dedup by idempotency key; anything a script can judge is judged by script first, agents wake only past thresholds. Documented in Worker Training.
+
 ## v0.7.81
 
 - Wake only on email notification; with no notification, do not query at all (empty tasks burn zero tokens): no scheduled agent polling of inboxes/mail/notifications/deals/giveaways; external events arrive via mail-route Bark push + mail-wake tasks, and state watching is script-only prefiltering. Rule documented in README (zh/en) and Worker Training; this is the public default.
