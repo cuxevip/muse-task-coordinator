@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.86
+
+- Dead-task sweep: pending/input_required parked over 24h auto-cancelled.
+
 ## v0.7.85
 
 - Inbox/tasks default limit 200→20 to slim wake packets (max still 200).

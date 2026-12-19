@@ -653,7 +653,12 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                  ctx != "scheduled_update v" + __version__ and
                  t.status.value in ("pending", "input_required")) or
                 (ctx.startswith("owner_chat_wake") and
-                 t.status.value == "input_required" and age >= 259200))
+                 t.status.value == "input_required" and age >= 259200) or
+                # Dead-task sweep (v0.7.86, owner rule): anything
+                # parked pending/input_required >24h is dead --
+                # cancel it instead of piling up the board.
+                (t.status.value in ("pending", "input_required")
+                 and age >= 86400))
             if junk:
                 try:
                     queue.cancel_task(t.id, reason="废任务自动清理")
