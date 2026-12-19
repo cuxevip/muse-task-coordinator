@@ -1929,6 +1929,9 @@ def main(argv=None):
         try:
             _pid = int(open(_pid_path).read().strip())
             os.kill(_pid, 0)
+            _cmd = open(f"/proc/{_pid}/cmdline", "rb").read()
+            if b"poll-hub" not in _cmd:
+                raise RuntimeError("pid reused")
             print(f"poller alive pid={_pid}")
             return 0
         except Exception:
