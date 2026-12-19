@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.81
+
+- Wake only on email notification; with no notification, do not query at all (empty tasks burn zero tokens): no scheduled agent polling of inboxes/mail/notifications/deals/giveaways; external events arrive via mail-route Bark push + mail-wake tasks, and state watching is script-only prefiltering. Rule documented in README (zh/en) and Worker Training; this is the public default.
+
 ## v0.7.80
 
 - Empty tasks cost zero tokens: a worker routine broadcast wakes only muse-main for review instead of every member agent (direct messages, lead dispatch broadcasts, and owner broadcasts unchanged); an input_required owner wake is never re-dispatched (it already reached the worker and waits on owner confirmation; requeueing was an empty wake loop), only unclaimed pending wakes re-dispatch; marking a message read cancels its pending wake; member wakes parked over 2h expire automatically; wake prompts drop repeated rule boilerplate. Board auto-cleans junk tasks: expired member wakes, owner wakes parked over 72h, superseded update tasks and duplicate wakes are canceled automatically; terminal history keeps only the newest 500. Python/Worker parity.
