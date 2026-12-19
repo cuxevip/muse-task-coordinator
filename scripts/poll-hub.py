@@ -52,7 +52,10 @@ import os
 import re
 import secrets
 import ssl
+import subprocess
 import sys
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import threading
 import time
 import uuid
@@ -441,33 +444,303 @@ def _is_newer(target, local):
     return bool(t and l and t > l)
 
 
-def _github_version(config):
-    """Target version = GitHub public repo main VERSION
-    (v0.7.72; Release tag should match it -- mismatch is
-    reported by the agent, never auto-updated blindly).
-    Returns version string, '' if disabled, None on failure
-    (failure = no update notice, never a mis-dispatch)."""
+# --- Minimal-cost version check + local self-update (v0.7.92) ---
+# Adapted from Gemini patch (version-etag-gemini.md), wiring and
+# repo_dir/restart bugs fixed in review: ETag/304 (no body, no
+# rate-limit burn), 6h default interval, failure backoff, script
+# pulls ff-only + verifies + restarts itself; agent woken only
+# on failure, once per target version.
+_MAX_VERSION_BYTES = 64
+_MAX_BACKOFF_SECONDS = 86400
+_MIN_INTERVAL_SECONDS = 3600
+_DEFAULT_INTERVAL_SECONDS = 21600
+_CLAIM_HARD_CAP = 32
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_ETAG_RE = re.compile(r'^(?:W/)?"[^"\r\n\x00-\x1f\x7f]{1,120}"$')
+
+
+def _sanitize_error(msg, limit=200):
+    cleaned = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ",
+                     str(msg or "")).strip()
+    cleaned = re.sub(r"(https?://)[^/@\s]+@", r"\1***@", cleaned)
+    return cleaned[:limit]
+
+
+def _is_valid_etag(etag):
+    return isinstance(etag, str) and len(etag.strip()) <= 128 \
+        and bool(_ETAG_RE.match(etag.strip()))
+
+
+def _parse_retry_after(header_val, now):
+    if not header_val:
+        return None
+    raw = str(header_val).strip()
+    try:
+        seconds = float(raw)
+        if seconds != seconds or seconds < 0:
+            return None
+        return min(float(_MAX_BACKOFF_SECONDS), seconds)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.fromtimestamp(
+            now, tz=timezone.utc)).total_seconds()
+        return min(float(_MAX_BACKOFF_SECONDS), max(0.0, delta))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _parse_update_interval(config):
+    raw = config.get("update_check_seconds",
+                     _DEFAULT_INTERVAL_SECONDS)
+    if isinstance(raw, bool):
+        return _DEFAULT_INTERVAL_SECONDS
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_INTERVAL_SECONDS
+    if val <= 0:
+        return 0
+    return max(_MIN_INTERVAL_SECONDS, val)
+
+
+def _record_check_failure(state, interval, now, retry_after=None):
+    try:
+        failures = int(state.get("update_check_failures") or 0) + 1
+    except (TypeError, ValueError):
+        failures = 1
+    state["update_check_failures"] = failures
+    base = max(_MIN_INTERVAL_SECONDS, int(interval or 0))
+    delay = min(float(_MAX_BACKOFF_SECONDS),
+                float(base) * (2 ** min(failures - 1, 30)))
+    if retry_after is not None:
+        delay = max(delay, min(float(_MAX_BACKOFF_SECONDS),
+                               float(retry_after)))
+    state["next_update_check"] = now + delay
+    return delay
+
+
+def _clear_check_backoff(state):
+    state["update_check_failures"] = 0
+    state["next_update_check"] = 0.0
+
+
+def _github_version(config, state=None):
+    """Target version = GitHub public repo main VERSION.
+    Returns (version, status, retry_after): version '' = check
+    disabled, None = failure (never mis-dispatch). ETag cached
+    in state: unchanged VERSION answers 304 with no body."""
+    state_obj = state if isinstance(state, dict) else {}
     repo = config.get("github_repo",
                       "jimu2000/muse-task-coordinator")
     if not repo:
-        return ""
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
-                        str(repo)):
-        return None
-    # Prefer api.github.com over raw.githubusercontent.com:
-    # fewer new-domain authorization cards (owner hit a card on
-    # raw.* 2026-12-18; allow-sites now lists both, pick
-    # "always allow this site" if a card appears).
+        return "", None, None
+    if not _REPO_SLUG_RE.fullmatch(str(repo)):
+        return None, None, None
+    cached = state_obj.get("github_version_cached")
+    cached = cached.strip() if isinstance(cached, str) else ""
+    valid_cached = cached if _version_tuple(cached) else None
+    etag = state_obj.get("github_version_etag")
+    headers = {"User-Agent": UA,
+               "Accept": "application/vnd.github.raw+json"}
+    if _is_valid_etag(etag):
+        headers["If-None-Match"] = etag.strip()
     url = f"https://api.github.com/repos/{repo}/contents/VERSION"
-    req = urllib.request.Request(
-        url, headers={"User-Agent": UA,
-                      "Accept": "application/vnd.github.raw+json"})
+    req = urllib.request.Request(url, headers=headers)
     try:
         with _OPENER.open(req, timeout=10) as r:
-            text = r.read().decode().strip()
+            status = int(getattr(r, "status", None)
+                         or r.getcode() or 200)
+            if status == 304:
+                return valid_cached, 304, None
+            raw = r.read(_MAX_VERSION_BYTES + 1)
+            if len(raw) > _MAX_VERSION_BYTES:
+                return None, status, None
+            text = raw.decode("utf-8").strip()
+            if not _version_tuple(text):
+                return None, status, None
+            state_obj["github_version_cached"] = text
+            resp_etag = r.headers.get("ETag") \
+                if getattr(r, "headers", None) else None
+            if _is_valid_etag(resp_etag):
+                state_obj["github_version_etag"] = resp_etag.strip()
+            elif resp_etag is not None:
+                state_obj.pop("github_version_etag", None)
+            return text, status, None
+    except urllib.error.HTTPError as exc:
+        code = int(getattr(exc, "code", 0) or 0)
+        retry_after = None
+        if code in (403, 429) and getattr(exc, "headers", None):
+            retry_after = _parse_retry_after(
+                exc.headers.get("Retry-After"), time.time())
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if code == 304:
+            return valid_cached, 304, None
+        return None, code or None, retry_after
     except Exception:
-        return None
-    return text if _version_tuple(text) else None
+        return None, None, None
+
+
+def _resolve_repo_dir(config):
+    override = config.get("repo_dir")
+    if override:
+        repo_path = os.path.abspath(
+            os.path.expanduser(str(override)))
+    else:
+        repo_path = os.path.abspath(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), ".."))
+    if not os.path.isdir(repo_path) or not os.path.exists(
+            os.path.join(repo_path, ".git")):
+        return None, "missing .git directory"
+    return repo_path, None
+
+
+def _expected_remote_urls(github_repo):
+    slug = str(github_repo or "").strip()
+    if not _REPO_SLUG_RE.fullmatch(slug):
+        return set()
+    return {f"https://github.com/{slug}.git",
+            f"https://github.com/{slug}",
+            f"git@github.com:{slug}.git",
+            f"git@github.com:{slug}",
+            f"ssh://git@github.com/{slug}.git",
+            f"ssh://git@github.com/{slug}"}
+
+
+def _normalize_remote_url(url):
+    u = re.sub(r"^(https?://)[^/@\s]+@", r"\1",
+               str(url or "").strip())
+    return u[:-1] if u.endswith("/") else u
+
+
+def _run_git(args, cwd, timeout):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0",
+               GCM_INTERACTIVE="never")
+    proc = subprocess.run(["git", "-C", cwd, *args],
+                          capture_output=True, text=True,
+                          shell=False, timeout=timeout, env=env)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout
+                  or f"exit {proc.returncode}").strip()
+        raise RuntimeError(
+            f"git {' '.join(args)} failed: "
+            f"{_sanitize_error(detail, 140)}")
+    return proc.stdout
+
+
+def _attempt_local_update(config, target_version):
+    """Script-side update: clean tree + expected remote + main
+    branch only, fetch + pull --ff-only, verify VERSION and
+    that the new poll-hub compiles; roll back to previous HEAD
+    on verify failure. Returns (ok, reason)."""
+    repo_dir, err = _resolve_repo_dir(config)
+    if not repo_dir:
+        return False, err or "invalid repo directory"
+    expected = _expected_remote_urls(
+        config.get("github_repo",
+                   "jimu2000/muse-task-coordinator"))
+    if not expected:
+        return False, "invalid github_repo for remote check"
+    prev_head = ""
+    try:
+        if _run_git(["status", "--porcelain"], repo_dir,
+                    15).strip():
+            return False, "dirty working tree"
+        origin = _run_git(["remote", "get-url", "origin"],
+                          repo_dir, 15).strip()
+        if _normalize_remote_url(origin) not in expected:
+            return False, "remote origin mismatch"
+        branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"],
+                          repo_dir, 15).strip()
+        if branch != "main":
+            return False, f"branch is {branch or 'unknown'}"
+        prev_head = _run_git(["rev-parse", "HEAD"],
+                             repo_dir, 15).strip()
+        _run_git(["fetch", "origin", "main"], repo_dir, 60)
+        _run_git(["pull", "--ff-only", "origin", "main"],
+                 repo_dir, 30)
+        with open(os.path.join(repo_dir, "VERSION"),
+                  encoding="utf-8") as vf:
+            local_ver = vf.read().strip()
+        if _version_tuple(local_ver) != \
+                _version_tuple(target_version):
+            raise RuntimeError(
+                f"VERSION mismatch got {local_ver} "
+                f"expected {target_version}")
+        import py_compile
+        py_compile.compile(
+            os.path.join(repo_dir, "scripts", "poll-hub.py"),
+            doraise=True)
+    except Exception as exc:
+        if prev_head:
+            try:
+                _run_git(["reset", "--hard", prev_head],
+                         repo_dir, 15)
+            except Exception:
+                pass
+        return False, _sanitize_error(exc, 180)
+    return True, ""
+
+
+def _run_update_check(config, state, state_path, base_dir):
+    """ETag check on interval/backoff gate; newer version is
+    pulled locally by the script (no agent wake on success,
+    config flag asks main loop to exec-restart); failure
+    spools ONE update.jsonl notice per target + backoff."""
+    uinterval = _parse_update_interval(config)
+    if uinterval <= 0:
+        return
+    now = time.time()
+    try:
+        last = float(state.get("last_update_check") or 0)
+        nxt = float(state.get("next_update_check") or 0)
+    except (TypeError, ValueError):
+        last, nxt = 0.0, 0.0
+    if now - last < uinterval or now < nxt:
+        return
+    state["last_update_check"] = now
+    gh, _status, retry_after = _github_version(config, state)
+    if gh is None:
+        delay = _record_check_failure(state, uinterval, now,
+                                      retry_after)
+        write_json600(state_path, state)
+        print(f"github version check failed; backoff {delay:.0f}s "
+              "(no mis-dispatch)", flush=True)
+        return
+    _clear_check_backoff(state)
+    write_json600(state_path, state)
+    target = gh or config.get("_hub_version")
+    if not (target and _is_newer(target, LOCAL_VERSION)):
+        return
+    ok, reason = _attempt_local_update(config, target)
+    state["last_auto_update_target"] = target
+    state["last_auto_update_ts"] = int(time.time())
+    if ok:
+        write_json600(state_path, state)
+        config["_restart_for_update"] = target
+        print(f"auto-updated to {target}; restarting poller "
+              "(no agent wake)", flush=True)
+        return
+    _record_check_failure(state, uinterval, time.time())
+    if state.get("last_update_notice") != target:
+        _append_spool(os.path.join(base_dir, "update.jsonl"),
+                      {"target_version": target,
+                       "hub_version": config.get("_hub_version"),
+                       "local_version": LOCAL_VERSION,
+                       "auto_update_error":
+                           _sanitize_error(reason, 200),
+                       "ts": int(time.time())})
+        state["last_update_notice"] = target
+        config["_update_notice"] = target
+    write_json600(state_path, state)
+    print(f"auto-update to {target} failed: {reason}; "
+          "agent woken once", flush=True)
 
 
 def _origin(hub):
@@ -1574,6 +1847,62 @@ def sync_approved_sites_from_client_config(config, state, state_path, script_pat
     write_json600(state_path, state)
     return True
 
+def _claim_loop(hub, token, worker, state, state_path, base_dir,
+                deadline, left, errors):
+    """Default auto-claim (v0.7.92): drain pending in ONE round
+    until 204/no task, server max_concurrency caps, client hard
+    cap 32; runs before inbox so pagination cannot starve it.
+    Failure backs off (state next_claim_after) instead of
+    retry-storming every 5s round."""
+    now = time.time()
+    try:
+        if now < float(state.get("next_claim_after") or 0):
+            print("claim skipped: backoff active", flush=True)
+            return 0
+    except (TypeError, ValueError):
+        pass
+    claimed = 0
+    while claimed < _CLAIM_HARD_CAP:
+        if time.monotonic() >= deadline:
+            print("claim skipped: round deadline hit", flush=True)
+            break
+        status, claim = _post_retry(
+            hub, "/api/claim", token,
+            {"worker": worker, "capabilities": [],
+             "claim_idempotency_key":
+                 "poll-" + secrets.token_hex(16)}, left)
+        task = claim.get("task") if isinstance(claim, dict) else None
+        if status not in (200, 204):
+            errors.append(f"claim HTTP {status}")
+            try:
+                fails = int(state.get("claim_failures") or 0) + 1
+            except (TypeError, ValueError):
+                fails = 1
+            state["claim_failures"] = fails
+            state["next_claim_after"] = time.time() + min(
+                300.0, 5.0 * (2 ** min(fails - 1, 10)))
+            write_json600(state_path, state)
+            print(f"claim HTTP {status} backoff", flush=True)
+            break
+        state["claim_failures"] = 0
+        state["next_claim_after"] = 0.0
+        if not task:
+            print(f"claim HTTP {status} task=none", flush=True)
+            break
+        _append_spool(os.path.join(base_dir, "claimed.jsonl"),
+                      {"claimed_at": int(time.time()),
+                       "task": task})
+        state["last_claim_id"] = task.get("id", "")
+        write_json600(state_path, state)
+        claimed += 1
+        print(f"claim HTTP {status} "
+              f"task={str(task.get('id', ''))[:8]} "
+              "spooled for executor", flush=True)
+    if claimed:
+        print(f"claim round claimed={claimed}", flush=True)
+    return claimed
+
+
 def poll_once(config, config_path, token, allow_migration=False,
               mode="all", state_path=None, spool_dir=None,
               round_timeout=25):
@@ -1608,42 +1937,14 @@ def poll_once(config, config_path, token, allow_migration=False,
     state = read_json(state_path)
     if sync_approved_sites_from_client_config(config, state, state_path):
         print("approved sites synchronized", flush=True)
-    # Scheduled update check (v0.7.72): hourly by default
-    # (config update_check_seconds, 0=off), zero LLM token.
-    # Hub version rides client-config; mismatch spools ONE
-    # update.jsonl notice per version and wakes the agent via
-    # _activity. Never auto-executes remote code / git pull.
+    # Minimal-cost update check (v0.7.92): ETag/304, 6h
+    # default, failure backoff; script pulls ff-only and
+    # restarts itself, agent woken only on failure.
     try:
-        uinterval = int(config.get("update_check_seconds", 3600))
-    except (TypeError, ValueError):
-        uinterval = 3600
-    hub_version = config.get("_hub_version")
-    if uinterval > 0 and \
-            time.time() - float(state.get("last_update_check")
-                                or 0) >= uinterval:
-        state["last_update_check"] = time.time()
-        write_json600(state_path, state)
-        gh = _github_version(config)
-        if gh is None:
-            print("github version check failed; no update "
-                  "notice this round (no mis-dispatch)",
-                  flush=True)
-            gh = ""
-            target = None
-        else:
-            target = gh or hub_version
-        if target and _is_newer(target, LOCAL_VERSION) and \
-                state.get("last_update_notice") != target:
-            _append_spool(os.path.join(base_dir, "update.jsonl"),
-                          {"target_version": target,
-                           "hub_version": hub_version,
-                           "local_version": LOCAL_VERSION,
-                           "ts": int(time.time())})
-            state["last_update_notice"] = target
-            write_json600(state_path, state)
-            config["_update_notice"] = target
-            print(f"update available target={target} "
-                  f"local={LOCAL_VERSION} spooled", flush=True)
+        _run_update_check(config, state, state_path, base_dir)
+    except Exception as e:  # never starve claim/inbox
+        print(f"update check error: {type(e).__name__}: "
+              f"{_sanitize_error(e, 120)}", flush=True)
     # Approved-sites sync (v0.7.76): low-frequency, merge-only,
     # failure keeps the local list; never blocks inbox/claim.
     try:
@@ -1653,6 +1954,12 @@ def poll_once(config, config_path, token, allow_migration=False,
         print(f"allow-sites sync error: {type(e).__name__}: {e}",
               flush=True)
     # Presence already refreshed at round start (above).
+    # Auto-claim BEFORE inbox pagination (v0.7.92).
+    claimed_count = 0
+    if mode in ("all", "claim"):
+        claimed_count = _claim_loop(
+            hub, token, worker, state, state_path, base_dir,
+            deadline, left, errors)
     if mode in ("all", "inbox"):
         cursor = state.get("inbox_cursor") or ""
         new_count = 0
@@ -1714,33 +2021,10 @@ def poll_once(config, config_path, token, allow_migration=False,
                 break
         print(f"inbox new={new_count} cursor={'set' if cursor else 'none'}",
               flush=True)
-    if mode in ("all", "claim"):
-        if time.monotonic() >= deadline:
-            print("claim skipped: round deadline hit", flush=True)
-        else:
-            status, claim = _post_retry(
-                hub, "/api/claim", token,
-                {"worker": worker, "capabilities": [],
-                 "claim_idempotency_key":
-                     "poll-" + secrets.token_hex(16)}, left)
-            task = claim.get("task") if isinstance(claim, dict) \
-                else None
-            if task:
-                _append_spool(
-                    os.path.join(base_dir, "claimed.jsonl"),
-                    {"claimed_at": int(time.time()), "task": task})
-                state["last_claim_id"] = task.get("id", "")
-                write_json600(state_path, state)
-            if status not in (200, 204):
-                errors.append(f"claim HTTP {status}")
-            print(f"claim HTTP {status} "
-                  f"task={(task or {}).get('id', '')[:8] or 'none'}"
-                  + (" spooled for executor" if task else ""),
-                  flush=True)
     config["_poll_ok"] = not errors
     if errors:
         print("poll round FAILED: " + "; ".join(errors), flush=True)
-    config["_activity"] = bool(locals().get("new_count") or locals().get("task") or config.get("_update_notice"))
+    config["_activity"] = bool(locals().get("new_count") or locals().get("claimed_count") or config.get("_update_notice"))
     print(f"round {time.monotonic() - started:.1f}s "
           f"(cap {round_timeout}s)", flush=True)
     return config
@@ -1983,6 +2267,14 @@ def main(argv=None):
             round_timeout=args.round_timeout)
         if args.once:
             return 0 if config.pop("_poll_ok", False) else 1
+        if config.pop("_restart_for_update", None):
+            # Self-update landed: exec fresh code in place,
+            # same argv; new LOCAL_VERSION stops re-trigger.
+            print("restarting poller after auto-update",
+                  flush=True)
+            os.execv(sys.executable,
+                     [sys.executable,
+                      os.path.abspath(__file__)] + sys.argv[1:])
         base = _clean_poll_seconds(config.get("poll_seconds"))
         if config.pop("_activity", False):
             idle_streak = 0

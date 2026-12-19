@@ -567,7 +567,7 @@ class TestHubUrlAndRedirectSafety(unittest.TestCase):
                 "hub_url": evil.base.replace(
                     "http://", "http://user:pass@")}),
             ("POST", "/api/workers"): (201, {"ok": True}),
-            ("GET", "/api/chat/inbox?limit=50&summary=1"):
+            ("GET", "/api/chat/inbox?limit=20&summary=1"):
             (200, {"messages": []}),
             ("POST", "/api/claim"): (200, {"task": None})})
         try:
@@ -660,7 +660,7 @@ class PollCrossOriginMigration(unittest.TestCase):
                 "version": 9, "poll_seconds": 60, "migrate": True,
                 "hub_url": evil.base}),
             ("POST", "/api/workers"): (201, {"ok": True}),
-            ("GET", "/api/chat/inbox?limit=50&summary=1"):
+            ("GET", "/api/chat/inbox?limit=20&summary=1"):
             (200, {"messages": []}),
             ("POST", "/api/claim"): (200, {"task": None})})
         try:
@@ -679,7 +679,7 @@ class PollCrossOriginMigration(unittest.TestCase):
                        ("GET", "/api/whoami"):
                        (200, {"name": "muse-2"}),
                        ("POST", "/api/workers"): (201, {"ok": True}),
-                       ("GET", "/api/chat/inbox?limit=50&summary=1"):
+                       ("GET", "/api/chat/inbox?limit=20&summary=1"):
                        (200, {"messages": []}),
                        ("POST", "/api/claim"): (200, {"task": None})})
         old = StubHub({
@@ -725,7 +725,7 @@ class PollAlternateEntryAndRetry(unittest.TestCase):
                 "version": 1, "poll_seconds": 60,
                 "hub_url": other.base}),
             ("POST", "/api/workers"): (201, {"ok": True}),
-            ("GET", "/api/chat/inbox?limit=50&summary=1"):
+            ("GET", "/api/chat/inbox?limit=20&summary=1"):
                 (200, {"messages": []}),
             ("POST", "/api/claim"): (200, {"task": None})})
         try:
@@ -745,7 +745,7 @@ class PollAlternateEntryAndRetry(unittest.TestCase):
                 "version": 0, "poll_seconds": 60, "hub_url": ""}),
             ("POST", "/api/workers"):
                 [(503, {}), (201, {"ok": True})],
-            ("GET", "/api/chat/inbox?limit=50&summary=1"):
+            ("GET", "/api/chat/inbox?limit=20&summary=1"):
                 (200, {"messages": []}),
             ("POST", "/api/claim"):
                 [(503, {}), (503, {}), (200, {"task": None})]})

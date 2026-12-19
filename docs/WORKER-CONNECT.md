@@ -140,7 +140,7 @@ curl -s -X POST "$HUB/api/enroll" \
 ## 定时更新与版本跟随（v0.7.72）
 
 - 默认开：中枢每 24 小时给落后在线成员派一条定时更新任务（同一目标版本只派一次）；关：中枢 env `COORDINATOR_UPDATE_TASKS_HOURS=0`，改周期设小时数。
-- poll-hub 每小时查 GitHub 公开仓 main `VERSION`（config `update_check_seconds` 默认 3600、`0` 关；`github_repo` 默认 `jimu2000/muse-task-coordinator`，空字符串只看中枢版本）。目标版本以 GitHub main VERSION 为准，Release 应一致、不一致报告不自动更；读取失败不误派。版本一致静默不唤醒。
+- poll-hub 每 6 小时以 ETag/If-None-Match 查 GitHub 公开仓 main `VERSION`（304 不下载不耗配额；config `update_check_seconds` 默认 21600、最小 3600、`0` 关；失败指数退避封顶 24h；`github_repo` 默认 `jimu2000/muse-task-coordinator`，空字符串只看中枢版本）。目标版本以 GitHub main VERSION 为准；有新版脚本直接 ff 拉取校验重启 poller，成功不唤醒，失败才唤醒一次；读取失败退避不误派。任务默认自动领取不堆待领取。
 - 收件箱预筛：先 `?summary=1` 看 from/to，是给自己的才拉全文。
 
 - GitHub 子域名授权：allow-sites 已补 `raw.githubusercontent.com`、`api.github.com`、`objects.githubusercontent.com`、`codeload.github.com`（只有 github.com 不够，子域名会单独弹授权卡）；版本检查优先走 api.github.com，弹卡时选「总是允许此站点」。
