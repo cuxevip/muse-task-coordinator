@@ -42,18 +42,29 @@ def classify(task, now: float, seen_keys: set,
     ``seen_keys`` accumulates merge keys in created order; the
     caller iterates oldest-first so the oldest survives.
     """
-    status = task.status.value
+    status = getattr(task.status, "value", task.status)
     if status in ("done", "canceled", "failed"):
         return "ARCHIVE"
     if status == "running":
+        # Budget circuit breaker (round 4): over time/retry budget
+        # escalates instead of burning tokens in a loop.
+        raw_budget = getattr(task, "budget", None)
+        budget = raw_budget if isinstance(raw_budget, dict) else {}
+        run_age = now - (getattr(task, "updated_at", 0)
+                         or task.created_at)
+        if budget.get("seconds") and run_age > budget["seconds"]:
+            return "ESCALATE"
+        if budget.get("max_retries") is not None and \
+                (getattr(task, "retries", 0) or 0) >= budget["max_retries"]:
+            return "ESCALATE"
         return "EXECUTE"
-    ctx = str(task.context or "")
+    ctx = str(getattr(task, "context", "") or "")
     ctype = context_type(ctx)
     age = now - (getattr(task, "updated_at", 0) or task.created_at)
 
     # MERGE: duplicate wake/real with same worker+title+type.
     title = " ".join(str(task.title or "").split()).lower()
-    key = (task.assigned_worker, ctype, title)
+    key = (getattr(task, "assigned_worker", None), ctype, title)
     if title and key in seen_keys:
         return "MERGE"
     seen_keys.add(key)
@@ -73,3 +84,26 @@ def classify(task, now: float, seen_keys: set,
     if age >= REAL_PARK_ESCALATE:
         return "ESCALATE"
     return "EXECUTE"
+
+
+ROUTINE_ACK = ("收到", "已阅", "好的", "ok", "OK", "了解", "明白",
+               "谢谢", "👍", "🫡")
+
+
+def intent_gate(sender: str, text: str) -> str:
+    """Round 6: classify chat intent without a model.
+
+    Returns "archive" (zero wake), "batch", or "immediate".
+    Owner/main always immediate; short pure-ack member messages
+    archive; urgent keywords immediate; rest batch.
+    """
+    if sender in ("owner", "muse-main", "system"):
+        return "immediate"
+    body = str(text or "").strip()
+    if "bug" in body.lower() or any(k in body for k in
+                                     ("失败", "卡住", "授权", "报错", "紧急")):
+        return "immediate"
+    if len(body) <= 12 and any(body.startswith(k) or body == k
+                               for k in ROUTINE_ACK):
+        return "archive"
+    return "batch"

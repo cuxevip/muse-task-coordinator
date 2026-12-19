@@ -159,7 +159,7 @@ from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
                     normalize_lone_surrogates, dumps_js_json,
                     normalize_js_number, designated_worker)
 from .summary import summarize, summary_dict
-from .disposition import classify as _classify_task
+from .disposition import classify as _classify_task, intent_gate as _intent_gate
 from .extras import ExtrasStore
 from .chatstore import (ChatStore, CHAT_TEXT_MAX, FILE_MAX_BYTES,
                         FileQuotaExceeded, file_meta,
@@ -1654,6 +1654,10 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                                "all" in thread.get("participants", [])))
                 if not is_owner and sender != "muse-main" and _broadcast:
                     targets = ["muse-main"] if "muse-main" in registered else []
+                # Intent gate (round 6): pure-ack member messages
+                # archive with zero wake -- no ack-wake loops.
+                if _intent_gate(sender, text) == "archive":
+                    targets = []
                 if is_owner:
                     prompt = (
                         "主人已授权（authorization 信封为准）。"

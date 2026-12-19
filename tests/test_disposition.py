@@ -55,3 +55,23 @@ class DispositionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Round46Test(unittest.TestCase):
+    NOW = 100000.0
+
+    def test_budget_breaker(self):
+        t = task(status="running", age=7200)
+        t.budget = {"seconds": 3600}
+        self.assertEqual(classify(t, self.NOW, set()), "ESCALATE")
+        t2 = task(status="running", age=10)
+        t2.budget = {"max_retries": 3}
+        t2.retries = 3
+        self.assertEqual(classify(t2, self.NOW, set()), "ESCALATE")
+
+    def test_intent_gate(self):
+        from coordinator.disposition import intent_gate
+        self.assertEqual(intent_gate("muse-2", "收到"), "archive")
+        self.assertEqual(intent_gate("muse-2", "报错了快看"), "immediate")
+        self.assertEqual(intent_gate("owner", "收到"), "immediate")
+        self.assertEqual(intent_gate("muse-2", "汇报一下进展细节"), "batch")

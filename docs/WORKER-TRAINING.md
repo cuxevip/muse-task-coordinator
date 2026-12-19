@@ -137,3 +137,5 @@ Train each worker to finish tasks independently: a task assigned by the coordina
 - 卡死防护（v0.7.75）：开新链接前先查 `docs/allow-sites.txt` 清单批量授权（含子域名）；弹授权卡/安全检查时任务停放 input_required 并群报原因，不自旋重试；心跳与领取由常驻 poller 独立线程继续，其他任务照常可领。running 超 30 分钟无心跳/进展中枢自动停放。summary 预筛：不是给自己的消息不读全文、不点链接。
 - 铁律：授权必须找老大，不能卡在那里。碰新链接/授权卡立即用中枢群聊找老大报站点+任务（脚本通道不受授权卡阻塞），任务停放 input_required，继续领其他任务，心跳保持；老大集中处理（主人令牌下令/集中批 allow-sites）。
 - 并发与装死防护（v0.7.75）：max_concurrency 默认 10，同时领 10 个不卡、1-2 个更不许卡死/装死；长任务必须后台/子代理跑，主会话保持领取、回复群消息、心跳；执行中照常 5 秒 claim 落 spool，owner 唤醒最高优先插队；busy 心跳带 executing_task+开始时间。老大自己同规：群消息先读原文。
+
+- **优化循环十轮（v0.7.88）**：预算熔断（budget.seconds/max_retries 超限升级不空转）、意图门控（纯确认成员消息零唤醒）、上下文瘦身（常驻目标≤20KB、唤醒包≤2.5KB）、工具输出瘦身、脚本定时全覆盖。GPT/Gemini 审核必须带回补丁（diff/完整文件），老大逐条核实再合。详见 muse-token-saver docs/optimization-loop.md。
