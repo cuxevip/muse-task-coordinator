@@ -254,7 +254,7 @@ class TestSummaryAndPoll5AndUpdate(unittest.TestCase):
     def test_client_config_default5_floor5(self):
         code, cfg = self.hub.call("GET", "/api/client-config", tok=W2)
         self.assertEqual(cfg["poll_seconds"], 5)
-        self.assertEqual(cfg["hub_version"], "0.7.91")
+        self.assertEqual(cfg["hub_version"], "0.7.92")
         code, _ = self.hub.call(
             "POST", "/api/client-config",
             {"hub_url": "https://hub.example.com/muse",
@@ -298,7 +298,7 @@ class TestSummaryAndPoll5AndUpdate(unittest.TestCase):
                if str(t.context or "").startswith("scheduled_update")]
         self.assertEqual(len(ups), 1, [t.context for t in ups])
         self.assertEqual(ups[0].assigned_worker, "muse-2")
-        self.assertIn("目标版本 v0.7.91", ups[0].prompt)
+        self.assertIn("目标版本 v0.7.92", ups[0].prompt)
         self.assertNotIn("git pull", ups[0].prompt)
 
 
@@ -314,16 +314,16 @@ class TestVersionFollow(unittest.TestCase):
         self.assertFalse(mod._is_newer("0.7.72", "0.7.72"))
         self.assertFalse(mod._is_newer("0.7.71", "0.7.72"))
         self.assertIsNone(mod._github_version(
-            {"github_repo": "bad repo!!"}))
+            {"github_repo": "bad repo!!"})[0])
         self.assertEqual(mod._github_version(
-            {"github_repo": ""}), "")
+            {"github_repo": ""})[0], "")
 
     def test_same_version_no_dispatch_old_dispatches(self):
         hub = Hub()
         try:
             hub.call("POST", "/api/workers",
                      {"worker": "muse-2",
-                      "meta": {"version": "0.7.91"}}, W2)
+                      "meta": {"version": "0.7.92"}}, W2)
             hub.call("GET", "/api/client-config", tok=W2)
             ups = [t for t in hub.q.all() if str(
                 t.context or "").startswith("scheduled_update")]
@@ -331,7 +331,7 @@ class TestVersionFollow(unittest.TestCase):
             code, ws = hub.call("GET", "/api/workers", tok=OWNER)
             w = [x for x in ws["workers"]
                  if x["name"] == "muse-2"][0]
-            self.assertEqual(w["version"], "0.7.91")
+            self.assertEqual(w["version"], "0.7.92")
             self.assertFalse(w["outdated"])
         finally:
             hub.close()
@@ -344,7 +344,7 @@ class TestVersionFollow(unittest.TestCase):
             ups = [t for t in hub.q.all() if str(
                 t.context or "").startswith("scheduled_update")]
             self.assertEqual(len(ups), 1)
-            self.assertIn("目标版本 v0.7.91", ups[0].prompt)
+            self.assertIn("目标版本 v0.7.92", ups[0].prompt)
             self.assertIn("群报", ups[0].prompt)
         finally:
             hub.close()

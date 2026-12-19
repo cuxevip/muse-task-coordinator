@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.92
+- Minimal-cost version check: ETag/If-None-Match conditional request (304 = no body, no rate-limit burn), default interval 1h -> 6h (min 3600), exponential failure backoff capped at 24h honoring Retry-After; on a new version the script updates locally itself (clean tree + expected remote + main only, ff pull, VERSION + compile verify, poller self-restart), waking the agent only on failure, once per target.
+- Tasks auto-claim by default: poll-hub claims before inbox and loops until pending is drained (server concurrency cap, client cap 32, failure backoff); no pending pile-up.
+- Board select-all/invert/clear (visible filtered rows only, header indeterminate state, selected count); event trace Chinese labels + readable detail summary, compact rows, no mobile overflow; global img/video/pre overflow guard. Python + Worker boards in sync, per-page mobile/desktop overflow measured.
+
 ## v0.7.91
 - GPT/Gemini patch check: watchdog guards pid reuse via /proc cmdline.
 
