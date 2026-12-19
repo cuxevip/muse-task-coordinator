@@ -20,7 +20,7 @@
 
 **多 Muse 任务自动化分发与共同协作——任务队列 + 并行子代理 + 协作协议 + Web 看板，几个 Muse 连同一个中枢一起干活。**
 
-简体中文 | [English](README.en.md) · 当前版本 **v0.7.92** · [更新记录](CHANGELOG.md)
+简体中文 | [English](README.en.md) · 当前版本 **v0.7.93** · [更新记录](CHANGELOG.md)
 
 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
