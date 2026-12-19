@@ -368,7 +368,7 @@ class TestChatRecipients(unittest.TestCase):
             self.assertEqual(len(pending_wakes("muse-2")), 1)
             self.assertEqual(len(pending_wakes("muse-3")), 1)
             # sender never woken; member broadcast wakes only
-            # muse-main (v0.7.81 empty-task zero-token; none
+            # muse-main (v0.7.82 empty-task zero-token; none
             # registered here -> no wake); direct still wakes
             self.assertEqual(pending_wakes("owner"), [])
             out = call("/api/chat", {"to": "all", "text": "老三报到"},

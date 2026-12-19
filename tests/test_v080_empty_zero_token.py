@@ -1,4 +1,4 @@
-"""v0.7.81: empty tasks must not waste tokens.
+"""v0.7.82: empty tasks must not waste tokens.
 
 Worker routine broadcasts wake only muse-main; input_required
 owner wakes are never requeued into the same park; already-read
