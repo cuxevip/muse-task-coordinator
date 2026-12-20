@@ -1,5 +1,8 @@
 # 更新日志
 
+## v0.7.98
+- poller 挂死检测修复（GPT/Gemini 三循环补丁核实适配）：心跳线程每 30 秒刷新心跳文件掩盖主循环挂死（成员表面在线实际不领取），改主循环 progress 文件 `poll-progress.ts`（每轮及 heartbeat/self_update/inbox/claim/sync/update 各阶段 touch，心跳线程不 touch）；ensure-running 阈值 180→50 秒（单轮上限 25+sleep 5），自动更新段（git fetch/pull）阶段感知阈值 180 秒；防重启风暴：启动宽限 50 秒、重启冷却 60 秒、崩溃重拉冷却 30 秒、spawn 后 flock 内立即写 pid+重启戳防重复拉起、alive 静默不刷日志；prescreen 水位读改写加文件锁串行化（并发 tick 同批只唤醒一次），hook 模板全程 `flock -n` 去重（拿不到锁输出 silent 且不推进水位）。
+
 ## v0.7.97
 - 回复延迟修复（GPT/Gemini 三循环补丁核实适配）：poll 轮次重排 heartbeat→inbox→claim→低频同步，主人消息先落 spool；claim 到 owner wake 立即结束本轮让 5 秒 hook 马上唤醒；服务端唤醒跨 context 去重（主人唤醒取代 pending 成员唤醒、广播成员消息有 pending 主人唤醒不双唤醒，直发仍唤醒）；spool drain 优先级 owner>真实任务>member wake、同级 FIFO；新增 `--prescreen` 零 token 预筛（spool 水位去重、同批不重复唤醒、owner_first、同长重写保守唤醒、pending 120 秒提醒），hook 模板改调用它且禁 API claim；主人唤醒 prompt 要求先回复「收到」再执行。
 
