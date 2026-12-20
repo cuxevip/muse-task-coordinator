@@ -1,5 +1,10 @@
 # Changelog
 
+
+## v0.8.1
+- Wake rethink (owner order): email wake retired (failed in practice); mbark topic SSE long-connection doorbell instead (ntfy fallback). Hub env `MBARK_SERVER/MBARK_TOPIC_SECRET/MBARK_WAKE_HMAC_KEY` publishes per-worker topics (pub token=HMAC(secret,"pub:"+topic); the secret never leaves the hub, members hold only their own sub token); member script `scripts/mbark-wake-subscribe.py` holds the long connection at idle zero tokens, persists the generation:id cursor (Last-Event-ID, advanced only after wake success, 410 auto-resync), dedups, backs off exponentially, verifies HMAC. Watchdog heartbeat-timeout and stale tasks now ring the doorbell (once per episode, 300s cooldown); no channel means one chat alert, never an email task.
+- Persistent-queue cursor replay: new `GET /api/wake-cursor?worker=&since=` (members read only their own) returns event replay (first-limit, next_cursor, gap flag) plus the pending backlog; events persist in SQLite across restarts so a woken member misses nothing.
+- Lease reclaim in the watchdog heavy sweep: expired running leases return to pending for re-claim (executing-this-task protection unchanged), announced as one merged chat notice.
 ## v0.8.0
 - Heartbeat-timeout email wake: watchdog tick 60s→15s (heavy sweeps stay on a 60s gate); a member silent past `COORDINATOR_OFFLINE_WAKE_SEC` (default 60s) gets exactly one wake email per offline episode to its muse.ai mailbox (registered email or `WORKER_EMAILS` seed, sent via SMTP env, never carrying a token); no SMTP / 3 SMTP failures / no mailbox dispatches an urgent task waking muse-main to send the mail or alert the owner; 5-minute cross-episode cooldown against flap spam, state persisted across restarts, recovery announced in chat. A platform-paused local hook or replaced VM is rescued by the external mail trigger instead of the owner pinging each session.
 - Immediate laoda wake: member messages addressed to muse-main or naming 老大 / offline / wake are intent-immediate at owner-level priority 950, never left in the 10-minute routine batch; only pure routine broadcast reports batch.
