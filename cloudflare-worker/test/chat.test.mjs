@@ -308,7 +308,7 @@ test("v0.7.25 member seq names, custom at join, rename unique",async()=>{
  const board=await(await get(h,"/","owner-token-0123456789abcdef0123456789")).text();
  assert.ok(board.includes("小红")&&board.includes("muse02")&&board.includes("老二"));
  assert.ok(/logo-version>v\d+\.\d+\.\d+</.test(board)); // version beside logo
- assert.ok(board.includes("logo-version>v0.7.84<")); // v0.7.53 topbar version
+ assert.ok(board.includes("logo-version>v0.8.0<")); // v0.7.53 topbar version
  assert.ok(!board.includes(".logo-version{display:none}")); // visible on mobile
  assert.ok(board.includes(".logo-version{display:inline-flex"));
  assert.ok(board.includes("maximum-scale=1,user-scalable=no")); // zoom locked
