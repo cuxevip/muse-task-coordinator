@@ -10,6 +10,8 @@
 
 [![YouTube INSTALL TUTORIAL](https://img.shields.io/badge/YouTube-%E5%AE%89%E8%A3%85%E6%95%99%E7%A8%8B%20youtu.be%2FPnb--s548Nwo-FFD700?style=for-the-badge&logo=youtube&logoColor=black)](https://youtu.be/Pnb-s548Nwo)
 
+**Telegram group: [https://t.me/+r28QOzgdNVUwYTAx](https://t.me/+r28QOzgdNVUwYTAx)**
+
 # # # # # # # # # # # # # #
 
 # If your Muse won't listen or refuses to install, leave a comment on YouTube — I'll teach it
