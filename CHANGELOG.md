@@ -1,5 +1,8 @@
 # 更新日志
 
+## v0.8.2
+- poller 代理 407 自动刷新：VM 重启后 environ 里代理凭据已轮换、但 `~/.muse-hub/proxy-env.json` 还是旧的，watchdog 拉起的 poller 只恢复旧缓存、CONNECT 全 407，直到人工带 `MUSE_HUB_USE_ENV_PROXY=1` 重启才刷新。现缓存本身即 opt-in 记录——已有缓存时，当前 environ 有有效 `https_proxy` 就自动刷新持久化（600）并立即用新代理（启动、ensure-running 拉子进程、`--install-watchdog` 三处一致）；显式 `MUSE_HUB_USE_ENV_PROXY=0` 仍权威、绝不读缓存；无缓存且无 `=1` 时杂散 `https_proxy` 不擅自 opt-in。`http()` 遇代理 407 尝试用当前 environ 代理刷新、重建 opener、持久化后重试一次——CONNECT tunnel 407（`URLError`）是代理拒绝 CONNECT、请求未达中枢，claim POST 重放不会双领；HTTPError 407 是穿过隧道回来的、可能源站生成，只重放幂等 GET、绝不重放 POST；同代理、`=0`、无 opt-in 证据则不重放。
+
 ## v0.8.1
 - 唤醒换思路（主人令）：停邮件唤醒（实测失败），改 mbark topic SSE 长连门铃（ntfy 兜底）。中枢配 `MBARK_SERVER/MBARK_TOPIC_SECRET/MBARK_WAKE_HMAC_KEY` 后按 per-worker topic 发布（pub token=HMAC(secret,"pub:"+topic)，secret 不出中枢，成员只持自己 sub token）；成员脚本 `scripts/mbark-wake-subscribe.py` 持长连空闲零 token，持久化 generation:id 游标（Last-Event-ID，唤醒成功才推进，410 自动 resync）、去重、指数退避、HMAC 校验。watchdog 心跳超时与 stale 任务都改发长连门铃（每 episode 一次、300 秒冷却），无通道只群报不派邮件任务。
 - 持久队列游标补领：新增 `GET /api/wake-cursor?worker=&since=`（成员只能读自己），返回事件游标重放（首 limit 条、next_cursor、gap 标记）+ 待领取积压，事件落 SQLite 重启不丢，醒来补领不漏任务。

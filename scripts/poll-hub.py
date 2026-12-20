@@ -29,7 +29,20 @@ pollers follow.
 
 Security: every request uses an opener that never follows
 redirects and ignores proxy env unless MUSE_HUB_USE_ENV_PROXY=1
-(https proxy only, certificate verification stays on), and the hub URL (local or
+(https proxy only, certificate verification stays on). A
+persisted proxy-env.json cache is itself the opt-in record
+(v0.8.2): with a cache present, a fresh valid https_proxy in the
+current environ refreshes the cache and is used at once (VM
+restart rotates proxy credentials; the stale cache alone would
+407 forever), and http() retries once after a proxy 407 when the
+environ proxy differs from the one in use. A CONNECT tunnel 407
+(URLError) means the proxy refused CONNECT and the request never
+reached the hub, so even a claim POST may be replayed; an
+HTTPError 407 arrived through the tunnel (or direct), so it may
+be origin-generated after the hub saw the request and only
+idempotent GETs are replayed on it. Explicit MUSE_HUB_USE_ENV_PROXY=0
+is authoritative and never reads the cache; with no cache and no
+=1, a stray https_proxy never opts in. The hub URL (local or
 pushed) is validated before the token is sent anywhere, so a
 compromised old hub cannot repoint pollers at a fake hub or
 harvest their tokens via a 302. A pushed address on a DIFFERENT
@@ -183,21 +196,41 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise _RedirectRefused(code)
 
 
+_PROXY_ENV_FILE = "proxy-env.json"
+_PROXY_ENV_KEYS = ("https_proxy", "HTTPS_PROXY")
+# Directory holding proxy-env.json for this process (config dir,
+# set by main()/poll_once); http() needs it to persist a 407
+# refresh. None = documented default ~/.muse-hub.
+_PROXY_ENV_BASE_DIR = None
+_OPENER_LOCK = threading.RLock()
+_OPENER_PROXY = None  # https proxy value baked into _OPENER
+
+
+def _effective_proxy_value(env):
+    """The https proxy an env dict selects: lowercase wins (same
+    precedence as urllib getproxies), but an invalid spelling
+    never shadows a valid one."""
+    for key in _PROXY_ENV_KEYS:
+        if _valid_proxy_value(env.get(key)):
+            return env[key]
+    return None
+
+
+def _opener_proxy_value():
+    if os.environ.get("MUSE_HUB_USE_ENV_PROXY") != "1":
+        return None
+    return _effective_proxy_value(os.environ)
+
+
 def _proxy_handler():
     """Proxy env is opt-in only (MUSE_HUB_USE_ENV_PROXY=1) and
     https-only: a stray http_proxy must not see the token, and
     http loopback traffic is never proxied. The https proxy is a
     CONNECT tunnel; TLS to the hub is still verified end to end."""
-    if os.environ.get("MUSE_HUB_USE_ENV_PROXY") != "1":
-        return urllib.request.ProxyHandler({})
-    https_proxy = urllib.request.getproxies().get("https")
-    if not https_proxy or not _valid_proxy_value(https_proxy):
+    https_proxy = _opener_proxy_value()
+    if not https_proxy:
         return urllib.request.ProxyHandler({})
     return urllib.request.ProxyHandler({"https": https_proxy})
-
-
-_PROXY_ENV_FILE = "proxy-env.json"
-_PROXY_ENV_KEYS = ("https_proxy", "HTTPS_PROXY")
 
 
 _FORBIDDEN_PROXY_CHARS = set(" \t\r\n\x00'\"`$;|&<>(){}\\!*?#")
@@ -237,10 +270,13 @@ def _proxy_env_from_environ(env=None):
     if env.get("MUSE_HUB_USE_ENV_PROXY") != "1":
         return {}
     out = {"MUSE_HUB_USE_ENV_PROXY": "1"}
-    for key in _PROXY_ENV_KEYS:
-        if _valid_proxy_value(env.get(key)):
-            out[key] = env[key]
+    out.update(_valid_proxy_env_values(env))
     return out if len(out) > 1 else {}
+
+
+def _valid_proxy_env_values(env):
+    return {key: env[key] for key in _PROXY_ENV_KEYS
+            if _valid_proxy_value(env.get(key))}
 
 
 def _persist_proxy_env(base_dir, env=None):
@@ -349,25 +385,96 @@ def _load_proxy_env(base_dir):
     return out if len(out) > 1 else {}
 
 
+def _refresh_proxy_env(base_dir, env=None):
+    """Fresh environ proxy -> persisted opt-in env (v0.8.2).
+
+    A VM restart rotates the proxy credentials in the process
+    environ while ~/.muse-hub/proxy-env.json still holds the old
+    ones; a watchdog relaunch that only restored the cache then
+    407s forever until someone restarts it by hand with
+    MUSE_HUB_USE_ENV_PROXY=1. The cache file is itself the opt-in
+    record, so when it exists a valid https_proxy in the current
+    environ refreshes (and re-persists) it even without the
+    switch. Explicit =0 is authoritative and never reads the
+    cache; with no cache and no =1 a stray https_proxy must not
+    opt in by itself. Returns the refreshed env dict, or {} when
+    there is nothing legitimate to refresh from. Persistence is
+    best-effort: on a disk failure the caller still uses the new
+    proxy in memory and the next spawn retries the write."""
+    env = os.environ if env is None else env
+    if env.get("MUSE_HUB_USE_ENV_PROXY") == "0":
+        return {}
+    values = _valid_proxy_env_values(env)
+    if not values:
+        return {}
+    cached = _load_proxy_env(base_dir) if base_dir else {}
+    if env.get("MUSE_HUB_USE_ENV_PROXY") != "1" and not cached:
+        return {}
+    data = {"MUSE_HUB_USE_ENV_PROXY": "1"}
+    data.update(values)
+    if base_dir and data != cached:
+        synthetic = dict(env)
+        synthetic["MUSE_HUB_USE_ENV_PROXY"] = "1"
+        for key in _PROXY_ENV_KEYS:
+            if key not in data:
+                synthetic.pop(key, None)
+        _persist_proxy_env(base_dir, synthetic)
+    return data
+
+
+def _set_environ_proxy(data):
+    """Make os.environ carry exactly the opted-in proxy env."""
+    os.environ["MUSE_HUB_USE_ENV_PROXY"] = "1"
+    for key in _PROXY_ENV_KEYS:
+        if key in data:
+            os.environ[key] = data[key]
+        else:
+            os.environ.pop(key, None)
+
+
+def _apply_proxy_env(base_dir):
+    """Startup proxy resolution for this process: refresh the
+    cache from a fresh environ proxy when opted in (switch=1 or
+    cache present), else restore the cache into the environ, then
+    rebuild the opener so the resolved proxy is the one in use.
+    Explicit =0 leaves environ and opener untouched; no cache and
+    no =1 never opts in. Returns the applied env dict or {}."""
+    global _PROXY_ENV_BASE_DIR
+    if base_dir:
+        _PROXY_ENV_BASE_DIR = base_dir
+    if os.environ.get("MUSE_HUB_USE_ENV_PROXY") == "0":
+        return {}
+    data = _refresh_proxy_env(base_dir)
+    if not data and base_dir:
+        data = _load_proxy_env(base_dir)
+    if not data:
+        return {}
+    with _OPENER_LOCK:
+        _set_environ_proxy(data)
+        _rebuild_opener()
+    return data
+
+
 def _child_env(base_dir):
     """Environment for a watchdog-spawned poller: inherit, refresh
-    the persisted proxy env when opted in, else restore it from
-    disk so cron-spawned ensure-running keeps the proxy.
+    the persisted proxy env from a fresh environ proxy when opted
+    in (switch=1, or a cache from an earlier opt-in), else restore
+    it from disk so cron-spawned ensure-running keeps the proxy.
 
     Explicit MUSE_HUB_USE_ENV_PROXY=0 is authoritative: the cache
     is never read and inherited values are left untouched. With
-    =1 but no valid current proxy, fall back to the validated
-    cache; invalid spellings never survive into the child."""
+    no valid current proxy, fall back to the validated cache;
+    invalid spellings never survive into the child. With no cache
+    and no =1, an inherited https_proxy stays inert (no switch is
+    added), so a stray proxy never opts the child in."""
     env = dict(os.environ)
-    switch = env.get("MUSE_HUB_USE_ENV_PROXY")
-    if switch == "0":
+    if env.get("MUSE_HUB_USE_ENV_PROXY") == "0":
         return env
-    current = _proxy_env_from_environ(env) if switch == "1" else {}
-    if current:
+    refreshed = _refresh_proxy_env(base_dir, env)
+    if refreshed:
         for key in _PROXY_ENV_KEYS:
-            if key not in current:
-                env.pop(key, None)
-        _persist_proxy_env(base_dir, env)
+            env.pop(key, None)
+        env.update(refreshed)
         return env
     for key in _PROXY_ENV_KEYS:
         if not _valid_proxy_value(env.get(key)):
@@ -389,7 +496,65 @@ def _build_opener():
             context=ssl.create_default_context()))
 
 
+def _rebuild_opener():
+    global _OPENER, _OPENER_PROXY
+    with _OPENER_LOCK:
+        _OPENER_PROXY = _opener_proxy_value()
+        _OPENER = _build_opener()
+        return _OPENER
+
+
+_OPENER_PROXY = _opener_proxy_value()
 _OPENER = _build_opener()
+
+
+def _is_proxy_407(exc):
+    """True only for a proxy refusing the request itself: an
+    HTTPError 407, or urllib's CONNECT tunnel failure
+    (URLError wrapping OSError "Tunnel connection failed: 407
+    ..."). Either way the request never reached the hub."""
+    seen = set()
+    current = exc
+    while isinstance(current, BaseException) \
+            and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, urllib.error.HTTPError) \
+                and current.code == 407:
+            return True
+        if re.search(r"Tunnel connection failed:\s*407\b",
+                     str(current)):
+            return True
+        # URLError.reason is the wrapped OSError for tunnel
+        # failures but a plain string elsewhere (HTTPError.msg);
+        # only follow exception objects down the chain.
+        reason = getattr(current, "reason", None)
+        current = reason if isinstance(reason, BaseException) \
+            else current.__cause__ or current.__context__
+    return False
+
+
+def _refresh_opener_after_407():
+    """407 self-heal (v0.8.2): if the current environ carries a
+    valid proxy different from the one the opener is using, and
+    using it is legitimate (switch=1, or a proxy-env cache from
+    an earlier opt-in), persist it, adopt it into the environ,
+    rebuild the opener and report True so http() retries once.
+    Same proxy, explicit =0, or no opt-in evidence: False, the
+    407 stands and nothing is replayed."""
+    with _OPENER_LOCK:
+        if os.environ.get("MUSE_HUB_USE_ENV_PROXY") == "0":
+            return False
+        base_dir = _PROXY_ENV_BASE_DIR or os.path.expanduser(
+            "~/.muse-hub")
+        data = _refresh_proxy_env(base_dir)
+        if not data:
+            return False
+        new_proxy = _effective_proxy_value(data)
+        if not new_proxy or new_proxy == _OPENER_PROXY:
+            return False
+        _set_environ_proxy(data)
+        _rebuild_opener()
+        return True
 
 
 def _redact(text, cap=300):
@@ -402,10 +567,16 @@ def _redact(text, cap=300):
 
 
 def http(hub, method, path, token=None, body=None, timeout=15,
-         _retry=2):
+         _retry=2, _proxy_retry=True):
     """-> (status_or_None, parsed_json_or_text). The hub URL is
     validated before anything is sent; redirects are refused and
-    reported as their 3xx status, never followed."""
+    reported as their 3xx status, never followed. A proxy 407
+    (stale cached credentials after a VM restart) refreshes the
+    proxy from the current environ and retries exactly once.
+    CONNECT tunnel 407 (URLError): the proxy refused CONNECT, the
+    request never reached the hub, replaying even a claim POST
+    cannot double-claim. HTTPError 407 came through the tunnel,
+    so it may be origin-generated; only GETs replay on it."""
     try:
         hub = check_hub_url(hub)
     except ValueError as e:
@@ -427,6 +598,14 @@ def http(hub, method, path, token=None, body=None, timeout=15,
         return e.code, "重定向被拒绝（不跟随，避免令牌外送第二跳）"
     except urllib.error.HTTPError as e:
         raw, status = e.read(), e.code
+        # HTTPError 407 arrived through the tunnel (or direct):
+        # possibly origin-generated after the hub processed the
+        # request, so replay idempotent GETs only, never a POST.
+        if status == 407 and method == "GET" and _proxy_retry \
+                and _refresh_opener_after_407():
+            return http(hub, method, path, token=token, body=body,
+                        timeout=timeout, _retry=_retry,
+                        _proxy_retry=False)
     except (http_client.IncompleteRead, ConnectionError,
             TimeoutError) as e:
         # Truncated read (big inbox through a proxy): one retry
@@ -434,9 +613,17 @@ def http(hub, method, path, token=None, body=None, timeout=15,
         if _retry and method == "GET":
             time.sleep(0.5 * (3 - _retry))
             return http(hub, method, path, token=token, body=body,
-                        timeout=timeout, _retry=_retry - 1)
+                        timeout=timeout, _retry=_retry - 1,
+                        _proxy_retry=_proxy_retry)
         return None, f"{type(e).__name__}: {e}"
     except Exception as e:
+        # CONNECT tunnel 407 surfaces as URLError(OSError), not
+        # HTTPError; same refresh-and-retry-once as above.
+        if _proxy_retry and _is_proxy_407(e) \
+                and _refresh_opener_after_407():
+            return http(hub, method, path, token=token, body=body,
+                        timeout=timeout, _retry=_retry,
+                        _proxy_retry=False)
         return None, f"{type(e).__name__}: {e}"
     try:
         return status, json.loads(raw or b"{}")
@@ -2440,6 +2627,11 @@ def poll_once(config, config_path, token, allow_migration=False,
     worker = config.get("worker") or ""
     base_dir = spool_dir or os.path.dirname(
         os.path.abspath(config_path))
+    # proxy-env.json lives beside the config; http()'s 407
+    # refresh persists there even for programmatic poll_once.
+    global _PROXY_ENV_BASE_DIR
+    _PROXY_ENV_BASE_DIR = os.path.dirname(
+        os.path.abspath(config_path))
 
     def _prog(stage):
         # Resident main loop only (progress=True from main):
@@ -2659,7 +2851,9 @@ def main(argv=None):
         # Persist the opted-in proxy env first: the cron line
         # itself carries no proxy credentials, ensure-running
         # restores them from ~/.muse-hub/proxy-env.json (600).
-        _persist_proxy_env(os.path.dirname(os.path.abspath(
+        # With a cache present this also refreshes stale cached
+        # credentials from the current environ (v0.8.2).
+        _apply_proxy_env(os.path.dirname(os.path.abspath(
             os.path.expanduser(args.config))))
         cron_cmd = " ".join(shlex.quote(a) for a in [
             "/usr/bin/python3", script, "--ensure-running",
@@ -2853,9 +3047,13 @@ def main(argv=None):
         print("下一步：执行一键切换包后重试")
         return 1
     config = read_json(config_path)
-    # Refresh persisted proxy env while we still have it, so a
-    # later cron/watchdog relaunch (empty env) keeps the proxy.
-    _persist_proxy_env(os.path.dirname(os.path.abspath(config_path)))
+    # Resolve the proxy before any request (and before
+    # ensure-running spawns the child): refresh the persisted
+    # cache from a fresh environ proxy when opted in, else
+    # restore the cache, and rebuild the opener to match -- a
+    # watchdog relaunch after a VM restart must not 407 on stale
+    # cached credentials (v0.8.2). Explicit =0 stays authoritative.
+    _apply_proxy_env(os.path.dirname(os.path.abspath(config_path)))
     _pid_path = os.path.join(os.path.dirname(os.path.abspath(config_path)),
                              "poll-hub.pid")
     if args.ensure_running:
