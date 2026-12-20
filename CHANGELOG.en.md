@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.7.98
+- Poller hang-detection fix (GPT/Gemini 3-cycle patches verified & adapted): the 30s heartbeat thread masked a wedged main loop (member looked online but never claimed); hang detection now uses a main-loop progress file `poll-progress.ts` (touched each round and at heartbeat/self_update/inbox/claim/sync/update stages, never by the heartbeat thread); ensure-running threshold 180s→50s (round cap 25s + 5s sleep), stage-aware 180s during auto-update (git fetch/pull); anti restart-storm: 50s startup grace, 60s restart cooldown, 30s crash-respawn cooldown, pid+restart stamp written inside the flock right after spawn (no duplicate spawns), silent when alive; prescreen watermark read-modify-write serialized with a file lock (concurrent ticks wake once per batch), hook template holds `flock -n` for the whole tick (locked-out tick outputs silent without advancing the watermark).
+
 ## v0.7.97
 - Reply-latency fix (GPT/Gemini 3-cycle patches verified & adapted): poll round reordered heartbeat→inbox→claim→low-frequency syncs so owner messages spool first; claiming an owner wake ends the round so the 5s hook wakes the agent at once; server wake dedup across contexts (owner wake supersedes pending member wake; broadcast member message with pending owner wake does not double-wake, direct messages still wake); spool drain priority owner > real tasks > member wake, FIFO within tier; new zero-token `--prescreen` (spool watermark dedup, no repeat wake per batch, owner_first, same-size rewrite conservative wake, 120s pending reminder), hook template calls it and forbids API claim; owner wake prompt says reply receipt first, then execute.
 

@@ -85,6 +85,17 @@ def _local_version():
     return "0.0.0"
 
 LOCAL_VERSION = _local_version()
+# Hang detection (v0.7.98): the independent heartbeat thread
+# refreshes poll-heartbeat.ts every 30s even when the MAIN loop
+# is wedged, so ensure-running must judge the main loop's own
+# progress file, not heartbeat freshness. One round is capped
+# at 25s + 5s sleep, so 50s without progress = hung; the
+# auto-update stage (git fetch 60s + pull 30s) gets 180s.
+HANG_THRESHOLD_SECONDS = 50
+HANG_THRESHOLD_UPDATE_SECONDS = 180
+STARTUP_GRACE_SECONDS = 50
+RESTART_COOLDOWN_SECONDS = 60
+RESPAWN_COOLDOWN_SECONDS = 30
 UA = (f"muse-task-coordinator/{LOCAL_VERSION} "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
@@ -456,6 +467,73 @@ def write_json600(path, obj):
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
     os.chmod(path, 0o600)
+
+
+def touch_progress(base_dir, stage=""):
+    """Main-loop progress stamp (v0.7.98 hang detection).
+
+    Only the resident main loop touches poll-progress.ts (round
+    start/end + each poll_once stage); the heartbeat thread
+    deliberately does NOT, so a wedged main loop goes stale
+    even while presence heartbeats keep succeeding. Content is
+    "<epoch> <stage>"; ensure-running reads stage for the
+    update-stage threshold. Best-effort: never break polling.
+    """
+    try:
+        os.makedirs(base_dir, exist_ok=True)
+        path = os.path.join(base_dir, "poll-progress.ts")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"{time.time():.3f} {stage}\n")
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _file_age(path, now=None):
+    try:
+        return (time.time() if now is None else now) \
+            - os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+def _progress_stage(base_dir):
+    try:
+        with open(os.path.join(base_dir, "poll-progress.ts"),
+                  encoding="utf-8") as f:
+            parts = f.read().split()
+        return parts[1] if len(parts) > 1 else ""
+    except OSError:
+        return ""
+
+
+def _poller_hung(progress_age, heartbeat_age, pid_age,
+                 restart_age, stage=""):
+    """Pure hang decision for ensure-running (v0.7.98).
+
+    Returns (hung, reason). Anti-storm: startup grace (fresh
+    pid file) and restart cooldown never kill; the 5s hook tick
+    therefore cannot kill/respawn in a loop -- a truly wedged
+    poller is killed at most once per cooldown window, and a
+    slow-starting one is left alone. Progress age is primary;
+    heartbeat/pid ages are only the pre-v0.7.98 upgrade fallback
+    (no progress file yet).
+    """
+    if pid_age is not None and pid_age < STARTUP_GRACE_SECONDS:
+        return False, "startup_grace"
+    threshold = HANG_THRESHOLD_UPDATE_SECONDS \
+        if stage == "update" else HANG_THRESHOLD_SECONDS
+    age = progress_age
+    if age is None:
+        age = heartbeat_age
+    if age is None:
+        age = pid_age
+    if age is None or age <= threshold:
+        return False, "alive"
+    if restart_age is not None \
+            and restart_age < RESTART_COOLDOWN_SECONDS:
+        return False, "restart_cooldown"
+    return True, f"progress_age={int(age)}s>{threshold}s"
 
 
 _SITE_RE = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}$")
@@ -1246,6 +1324,28 @@ def spool_check(base_dir):
 
 def prescreen(base_dir, state_path=None, now=None,
               reminder_seconds=120):
+    """Locked wrapper: concurrent 5s hook ticks must not race
+    the watermark read-modify-write (duplicate wake / lost
+    watermark). Serialized on prescreen-state.json.lock; the
+    loser waits, then sees the advanced watermark and stays
+    silent -- same batch wakes exactly once."""
+    state_path = state_path or os.path.join(
+        base_dir, "prescreen-state.json")
+    try:
+        os.makedirs(base_dir, exist_ok=True)
+        import fcntl
+        lock = open(state_path + ".lock", "a+")
+    except (OSError, ImportError):
+        return _prescreen_locked(base_dir, state_path, now,
+                                 reminder_seconds)
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _prescreen_locked(base_dir, state_path, now,
+                                 reminder_seconds)
+
+
+def _prescreen_locked(base_dir, state_path=None, now=None,
+                      reminder_seconds=120):
     """Zero-token hook prescreen (v0.7.97 latency).
 
     Stat the spool files and wake ONLY on new bytes since the
@@ -2190,7 +2290,7 @@ def sync_approved_sites_from_client_config(config, state, state_path, script_pat
     return True
 
 def _claim_loop(hub, token, worker, state, state_path, base_dir,
-                deadline, left, errors):
+                deadline, left, errors, progress=False):
     """Default auto-claim (v0.7.92): drain pending in ONE round
     until 204/no task, server max_concurrency caps, client hard
     cap 32; runs before inbox so pagination cannot starve it.
@@ -2205,6 +2305,8 @@ def _claim_loop(hub, token, worker, state, state_path, base_dir,
         pass
     claimed = 0
     while claimed < _CLAIM_HARD_CAP:
+        if progress:
+            touch_progress(base_dir, "claim")
         if time.monotonic() >= deadline:
             print("claim skipped: round deadline hit", flush=True)
             break
@@ -2256,7 +2358,7 @@ def _claim_loop(hub, token, worker, state, state_path, base_dir,
 
 def poll_once(config, config_path, token, allow_migration=False,
               mode="all", state_path=None, spool_dir=None,
-              round_timeout=25):
+              round_timeout=25, progress=False):
     """One bounded round: heartbeat -> incremental inbox -> claim.
 
     Claim/execution split: claimed tasks and new messages go to
@@ -2271,13 +2373,23 @@ def poll_once(config, config_path, token, allow_migration=False,
     worker = config.get("worker") or ""
     base_dir = spool_dir or os.path.dirname(
         os.path.abspath(config_path))
+
+    def _prog(stage):
+        # Resident main loop only (progress=True from main):
+        # --once runs must not mask a wedged resident poller.
+        if progress:
+            touch_progress(base_dir, stage)
+
+    _prog("round_start")
     # Heartbeat FIRST (v0.7.74): config fetch / version check /
     # inbox / claim must never starve presence -- muse-2 lost
     # ~82 min of heartbeat behind a long serial round.
     errors = []
+    _prog("heartbeat")
     _hs = heartbeat(hub, token, worker, base_dir, left)
     if _hs not in (200, 201, 204):
         errors.append(f'heartbeat HTTP {_hs}')
+    _prog("self_update")
     config, note = self_update(config, config_path, token,
                                allow_migration)
     print(note, flush=True)
@@ -2290,10 +2402,12 @@ def poll_once(config, config_path, token, allow_migration=False,
     # low-frequency syncs. Owner message reaches spool in the
     # first seconds of the round; version/allow-sites syncs run
     # last and can never delay a wake.
+    _prog("inbox")
     if mode in ("all", "inbox"):
         cursor = state.get("inbox_cursor") or ""
         new_count = 0
         for _page in range(4):  # bounded pages per round
+            _prog("inbox")
             if time.monotonic() >= deadline:
                 print("inbox round deadline hit, rest next round",
                       flush=True)
@@ -2355,16 +2469,19 @@ def poll_once(config, config_path, token, allow_migration=False,
     # Claim AFTER inbox (v0.7.97 latency): owner message spools
     # first; claim loop breaks on owner wake. Inbox is bounded
     # (4 pages) so claim cannot starve.
+    _prog("claim")
     claimed_count = 0
     if mode in ("all", "claim"):
         claimed_count = _claim_loop(
             hub, token, worker, state, state_path, base_dir,
-            deadline, left, errors)
+            deadline, left, errors, progress=progress)
+    _prog("sync")
     if sync_approved_sites_from_client_config(config, state, state_path):
         print("approved sites synchronized", flush=True)
     # Minimal-cost update check (v0.7.92): ETag/304, 6h
     # default, failure backoff; script pulls ff-only and
     # restarts itself, agent woken only on failure.
+    _prog("update")
     try:
         _run_update_check(config, state, state_path, base_dir)
     except Exception as e:  # never starve claim/inbox
@@ -2372,12 +2489,14 @@ def poll_once(config, config_path, token, allow_migration=False,
               f"{_sanitize_error(e, 120)}", flush=True)
     # Approved-sites sync (v0.7.76): low-frequency, merge-only,
     # failure keeps the local list; never blocks inbox/claim.
+    _prog("sync")
     try:
         sync_approved_sites(config, hub, token, base_dir, state,
                             state_path, left)
     except Exception as e:  # sync must never starve claiming
         print(f"allow-sites sync error: {type(e).__name__}: {e}",
               flush=True)
+    _prog("round_done")
     config["_poll_ok"] = not errors
     if errors:
         print("poll round FAILED: " + "; ".join(errors), flush=True)
@@ -2676,6 +2795,8 @@ def main(argv=None):
             except OSError:
                 print("ensure-running already in progress")
                 return 0
+            _base = os.path.dirname(_pid_path)
+            _restart_path = os.path.join(_base, "poll-restart.ts")
             try:
                 with open(_pid_path) as _pf:
                     _pid = int(_pf.read().strip())
@@ -2684,39 +2805,68 @@ def main(argv=None):
                     _cmd = _cf.read()
                 if b"poll-hub" not in _cmd:
                     raise RuntimeError("pid reused")
-                _hb = os.path.join(os.path.dirname(_pid_path),
-                                   "poll-heartbeat.ts")
-                _age = time.time() - os.path.getmtime(_hb) \
-                    if os.path.exists(_hb) else \
-                    time.time() - os.path.getmtime(_pid_path)
-                if _age > 180:
-                    print(f"poller hung pid={_pid} heartbeat_age="
-                          f"{int(_age)}s, restarting")
-                    os.kill(_pid, 15)
-                    for _ in range(50):
-                        time.sleep(0.1)
-                        try:
-                            os.kill(_pid, 0)
-                        except OSError:
-                            break
-                    else:
-                        os.kill(_pid, 9)
-                    raise RuntimeError("hung poller killed")
-                print(f"poller alive pid={_pid} "
-                      f"heartbeat_age={int(_age)}s")
-                return 0
+                # v0.7.98: judge MAIN-loop progress, not the
+                # heartbeat thread (it stays fresh while the
+                # main loop is wedged = member silently
+                # offline). 50s threshold + startup grace +
+                # restart cooldown: the 5s hook tick can never
+                # kill/respawn in a storm.
+                _hung, _reason = _poller_hung(
+                    _file_age(os.path.join(
+                        _base, "poll-progress.ts")),
+                    _file_age(os.path.join(
+                        _base, "poll-heartbeat.ts")),
+                    _file_age(_pid_path),
+                    _file_age(_restart_path),
+                    _progress_stage(_base))
+                if not _hung:
+                    return 0  # alive: silent, no 5s log spam
+                print(f"poller hung pid={_pid} {_reason}, "
+                      "restarting")
+                os.kill(_pid, 15)
+                for _ in range(50):
+                    time.sleep(0.1)
+                    try:
+                        os.kill(_pid, 0)
+                    except OSError:
+                        break
+                else:
+                    os.kill(_pid, 9)
+                raise RuntimeError("hung poller killed")
             except Exception:
                 pass
+            # Crash-loop anti-storm: a poller that dies at once
+            # is respawned at most once per cooldown window
+            # (first death after a long run respawns instantly:
+            # restart stamp is old/absent then).
+            _rage = _file_age(_restart_path)
+            if _rage is not None \
+                    and _rage < RESPAWN_COOLDOWN_SECONDS:
+                print(f"poller respawn cooldown "
+                      f"{int(_rage)}s, waiting")
+                return 0
             import subprocess
-            with open(os.path.join(os.path.dirname(_pid_path),
-                                   "poll.log"), "ab") as _log:
+            with open(os.path.join(_base, "poll.log"),
+                      "ab") as _log:
                 _proc = subprocess.Popen(
                     [sys.executable, os.path.abspath(__file__),
                      "--config", config_path,
                      "--token-file", token_path],
                     stdout=_log, stderr=_log,
                     start_new_session=True,
-                    env=_child_env(os.path.dirname(_pid_path)))
+                    env=_child_env(_base))
+            # Record pid+restart stamp NOW, inside the flock:
+            # the next 5s tick must see the new pid (startup
+            # grace), not the dead one (duplicate spawn storm).
+            try:
+                with open(_pid_path, "w") as _pf:
+                    _pf.write(str(_proc.pid))
+                os.chmod(_pid_path, 0o600)
+                with open(_restart_path, "w") as _rf:
+                    _rf.write(str(time.time()))
+                os.chmod(_restart_path, 0o600)
+            except OSError:
+                pass
             print(f"poller restarted pid={_proc.pid}")
             return 0
     if not args.once:
@@ -2726,6 +2876,8 @@ def main(argv=None):
             os.chmod(_pid_path, 0o600)
         except OSError:
             pass
+        touch_progress(os.path.dirname(
+            os.path.abspath(config_path)), "start")
         # Independent heartbeat thread (v0.7.74): even if a poll
         # round hangs on network, presence keeps refreshing
         # every 30s; execution lives in the executor, not here.
@@ -2754,7 +2906,8 @@ def main(argv=None):
             if args.state_file else None,
             spool_dir=os.path.expanduser(args.spool_dir)
             if args.spool_dir else None,
-            round_timeout=args.round_timeout)
+            round_timeout=args.round_timeout,
+            progress=not args.once)
         if args.once:
             return 0 if config.pop("_poll_ok", False) else 1
         if config.pop("_restart_for_update", None):
@@ -2777,6 +2930,8 @@ def main(argv=None):
       except Exception as e:  # self-heal: a round crash never kills resident
         if args.once:
             raise
+        touch_progress(os.path.dirname(
+            os.path.abspath(config_path)), "round_crash")
         print(f"poll round crashed, self-healing in 5s: "
               f"{type(e).__name__}: {_redact(e)}", flush=True)
         time.sleep(5)
