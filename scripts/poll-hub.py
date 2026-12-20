@@ -76,7 +76,8 @@ def _local_version():
                  os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "VERSION")):
         try:
-            v = open(cand, encoding="utf-8").read().strip()
+            with open(cand, encoding="utf-8") as _vf:
+                v = _vf.read().strip()
             if re.fullmatch(r"\d+\.\d+\.\d+", v):
                 return v
         except OSError:
@@ -1447,6 +1448,10 @@ def ack_spool(path, record):
         # Publish the ACK atomically. Creating the final marker
         # directly could leave an empty file after a crash and
         # falsely suppress redelivery.
+        # Repeat ACK is idempotent-safe (v0.7.96 verified): it
+        # succeeds, refreshes acked_at for compaction retention
+        # (v0.7.77 design), and never retires a newer claim's
+        # in-flight file (retire_inflight guard above).
         _atomic_json(ack_path, {"message_id": message_id,
                                 "acked_at": time.time()})
         if retire_inflight:
@@ -1633,7 +1638,7 @@ def _renew_spool_lease(path, record, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS):
 
 
 def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
-                owner=None):
+                owner=None, batch_size=100):
     """Claim durable records into <path>.inflight and return unacked deliveries.
 
     The source spool is only truncated after every valid row has been written
@@ -1706,6 +1711,20 @@ def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
         # (crash recovery), one durable lease per message_id.
         now = time.time()
         claimed_ids = set()
+        # v0.7.96 bounded drain: claim at most batch_size per call
+        # (backlog ~1000 must not lease everything at once);
+        # candidates are priority-sorted before claiming so owner
+        # wakes are never starved behind the cap. batch_size<=0
+        # or None means unbounded (explicit opt-in only).
+        _cap = None
+        try:
+            _cap = int(batch_size) if batch_size else None
+        except (TypeError, ValueError):
+            _cap = 100
+        if _cap is not None and _cap <= 0:
+            _cap = None
+        _candidates = []
+        _retired_acked = False
         for name in sorted(os.listdir(inflight_dir)):
             if not name.endswith(".json"):
                 continue
@@ -1720,6 +1739,7 @@ def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
             if os.path.exists(_acked_path(path, message_id)):
                 try:
                     os.unlink(full)
+                    _retired_acked = True
                 except OSError:
                     pass
                 continue
@@ -1732,6 +1752,15 @@ def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
                 # label does not identify a claim, the token
                 # does, and only its holder may act on it.
                 continue
+            claimed_ids.add(message_id)
+            _candidates.append((full, rec))
+        if _retired_acked:
+            _fsync_dir(inflight_dir)
+        _candidates.sort(key=lambda fr: _spool_priority(fr[1]))
+        if _cap is not None:
+            _candidates = _candidates[:_cap]
+        for full, rec in _candidates:
+            message_id = str(rec.get("message_id") or "")
             key = (path, message_id)
             # Atomic claim: still under _spool_lock, so no other
             # process can interleave between the check above and
@@ -1744,7 +1773,6 @@ def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
             _atomic_json(full, rec)
             with _SPOOL_ACTIVE_LOCK:
                 _SPOOL_ACTIVE.add(key)
-            claimed_ids.add(message_id)
             records.append(rec)
     return sorted(records, key=_spool_priority)
 
@@ -2320,12 +2348,20 @@ def main(argv=None):
         line = (f"* * * * * {cron_cmd} "
                 f">> {shlex.quote(cron_log)} 2>&1"
                 f" # muse-hub-watchdog")
+        # v0.7.96 VM-reboot keepalive: @reboot fires ensure-running
+        # once at boot (per-minute line then keeps it alive); the
+        # non-blocking flock makes double-fire safe. Idempotent:
+        # old marker lines are stripped before re-adding both.
+        reboot_line = (f"@reboot {cron_cmd} "
+                       f">> {shlex.quote(cron_log)} 2>&1"
+                       f" # muse-hub-watchdog")
         try:
             cur = subprocess.run(["crontab", "-l"],
                                  capture_output=True,
                                  text=True).stdout
             lines = [l for l in cur.splitlines()
                      if "muse-hub-watchdog" not in l]
+            lines.append(reboot_line)
             lines.append(line)
             r = subprocess.run(["crontab", "-"],
                                input="\n".join(lines) + "\n",
@@ -2346,8 +2382,30 @@ def main(argv=None):
                 + "; sleep 60; done")
             log_path = os.path.expanduser(
                 "~/.muse-hub/watchdog.log")
-            print("  nohup sh -c " + shlex.quote(loop_command)
-                  + " >> " + shlex.quote(log_path) + " 2>&1 &")
+            # Persist the loop as a script file (no credentials:
+            # paths only) so a VM restart / new session can
+            # relaunch it with one command instead of retyping.
+            keepalive = os.path.expanduser(
+                "~/.muse-hub/watchdog-keepalive.sh")
+            try:
+                os.makedirs(os.path.dirname(keepalive),
+                            mode=0o700, exist_ok=True)
+                if os.path.islink(keepalive):
+                    raise OSError("keepalive path is a symlink")
+                with open(keepalive, "w", encoding="utf-8") as _kf:
+                    _kf.write("#!/bin/sh\n# muse-hub watchdog "
+                              "keepalive (no credentials)\n"
+                              + loop_command + "\n")
+                os.chmod(keepalive, 0o700)
+                print(f"  已落盘 {keepalive}（VM重启后跑它恢复看护）")
+                print("  循环命令：" + loop_command)
+                print("  nohup sh -c " + shlex.quote(loop_command)
+                      + " >> " + shlex.quote(log_path) + " 2>&1 &")
+                print("  或 nohup sh " + shlex.quote(keepalive)
+                      + " >> " + shlex.quote(log_path) + " 2>&1 &")
+            except OSError:
+                print("  nohup sh -c " + shlex.quote(loop_command)
+                      + " >> " + shlex.quote(log_path) + " 2>&1 &")
             return 2
         print("watchdog cron installed" if r.returncode == 0
               else "watchdog cron install failed")
@@ -2472,53 +2530,60 @@ def main(argv=None):
                              "poll-hub.pid")
     if args.ensure_running:
         # Per-minute watchdog (zero token): flock prevents double
-        # start; heartbeat-file freshness catches hung poller /
-        # stalled hook that pid-existence alone misses.
+        # start; heartbeat-file freshness catches hung poller.
+        # v0.7.96: every file via with (ResourceWarning fix); the
+        # non-blocking flock also makes @reboot + per-minute cron
+        # double-fire safe (loser exits, no queued takeover).
         import fcntl
-        _lock = open(_pid_path + ".lock", "a+")
-        try:
-            fcntl.flock(_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            print("ensure-running already in progress")
+        with open(_pid_path + ".lock", "a+") as _lock:
+            try:
+                fcntl.flock(_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                print("ensure-running already in progress")
+                return 0
+            try:
+                with open(_pid_path) as _pf:
+                    _pid = int(_pf.read().strip())
+                os.kill(_pid, 0)
+                with open(f"/proc/{_pid}/cmdline", "rb") as _cf:
+                    _cmd = _cf.read()
+                if b"poll-hub" not in _cmd:
+                    raise RuntimeError("pid reused")
+                _hb = os.path.join(os.path.dirname(_pid_path),
+                                   "poll-heartbeat.ts")
+                _age = time.time() - os.path.getmtime(_hb) \
+                    if os.path.exists(_hb) else \
+                    time.time() - os.path.getmtime(_pid_path)
+                if _age > 180:
+                    print(f"poller hung pid={_pid} heartbeat_age="
+                          f"{int(_age)}s, restarting")
+                    os.kill(_pid, 15)
+                    for _ in range(50):
+                        time.sleep(0.1)
+                        try:
+                            os.kill(_pid, 0)
+                        except OSError:
+                            break
+                    else:
+                        os.kill(_pid, 9)
+                    raise RuntimeError("hung poller killed")
+                print(f"poller alive pid={_pid} "
+                      f"heartbeat_age={int(_age)}s")
+                return 0
+            except Exception:
+                pass
+            import subprocess
+            with open(os.path.join(os.path.dirname(_pid_path),
+                                   "poll.log"), "ab") as _log:
+                _proc = subprocess.Popen(
+                    [sys.executable, os.path.abspath(__file__),
+                     "--config", config_path,
+                     "--token-file", token_path],
+                    stdout=_log, stderr=_log,
+                    start_new_session=True,
+                    env=_child_env(os.path.dirname(_pid_path)))
+            print(f"poller restarted pid={_proc.pid}")
             return 0
-        try:
-            _pid = int(open(_pid_path).read().strip())
-            os.kill(_pid, 0)
-            _cmd = open(f"/proc/{_pid}/cmdline", "rb").read()
-            if b"poll-hub" not in _cmd:
-                raise RuntimeError("pid reused")
-            _hb = os.path.join(os.path.dirname(_pid_path),
-                               "poll-heartbeat.ts")
-            _age = time.time() - os.path.getmtime(_hb) \
-                if os.path.exists(_hb) else \
-                time.time() - os.path.getmtime(_pid_path)
-            if _age > 180:
-                print(f"poller hung pid={_pid} heartbeat_age="
-                      f"{int(_age)}s, restarting")
-                os.kill(_pid, 15)
-                for _ in range(50):
-                    time.sleep(0.1)
-                    try:
-                        os.kill(_pid, 0)
-                    except OSError:
-                        break
-                else:
-                    os.kill(_pid, 9)
-                raise RuntimeError("hung poller killed")
-            print(f"poller alive pid={_pid} heartbeat_age={int(_age)}s")
-            return 0
-        except Exception:
-            pass
-        import subprocess
-        _log = open(os.path.join(os.path.dirname(_pid_path),
-                                 "poll.log"), "ab")
-        _proc = subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__),
-             "--config", config_path, "--token-file", token_path],
-            stdout=_log, stderr=_log, start_new_session=True,
-            env=_child_env(os.path.dirname(_pid_path)))
-        print(f"poller restarted pid={_proc.pid}")
-        return 0
     if not args.once:
         try:
             with open(_pid_path, "w") as _f:

@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.7.96
+- Five bug fixes (GPT/Gemini 3-cycle patches verified and adapted): ResourceWarning (server shutdown closes socket; bare open() in poll-hub/switch-hub/migrate now with-blocks); watchdog survives VM reboot (@reboot crontab line, persisted watchdog-keepalive.sh when no crontab); ACK idempotency (repeat ACK succeeds safely, refreshes acked_at for compaction, never retires a newer in-flight); bounded spool drain (default batch 100, owner-first ordering, fsync dir after acked unlink); reassign dedupe (same-worker no-op without duplicate event, batch ids deduped in order).
+
 ## v0.7.95
 - Fix two muse-2 field reports: `--install-watchdog` on a VM without a crontab binary no longer tracebacks -- it prints a plain explanation plus a background watchdog-loop command (exit 2); the proxy env now survives watchdog relaunches -- with `MUSE_HUB_USE_ENV_PROXY=1` the poller persists the https proxy to `~/.muse-hub/proxy-env.json` (600, beside the token) and `--ensure-running` restores it for the child when cron/watchdog spawns it with an empty env, so proxy credentials never land in the crontab line.
 

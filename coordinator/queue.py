@@ -4912,6 +4912,13 @@ class TaskQueue:
                 self.record_event("task_retried", tid, detail={})
                 return t
             if action=="reassign":
+                # v0.7.96 dedup: reassigning to the same worker
+                # while not running is a no-op (no duplicate
+                # event, no updated_at churn). RUNNING still
+                # resets to PENDING below even for same target.
+                if (t.assigned_worker or "") == (assigned_worker or "") \
+                        and t.status != TaskStatus.RUNNING:
+                    return t
                 t.assigned_worker=assigned_worker or ""
                 if t.status==TaskStatus.RUNNING:
                     t.status=TaskStatus.PENDING; t.claimed_by=""

@@ -4070,7 +4070,10 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 if action not in ("cancel","approve","retry","delete",
                                   "reassign","cleanup_terminal"):
                     return self._send(400, '{"error":"bad batch action"}')
-                ids = [str(x) for x in body.get("ids") or []]
+                # v0.7.96: dedup batch ids preserving order so a
+                # repeated id cannot execute the action twice.
+                ids = list(dict.fromkeys(
+                    str(x) for x in body.get("ids") or []))
                 if action == "cleanup_terminal":
                     ids = [t.id for t in queue.all()
                            if t.status.value in ("done","canceled")]
@@ -4163,6 +4166,12 @@ def make_server(queue, host="127.0.0.1", port=9529, store=None,
         _per_ip = {}
         _per_ip_lock = threading.Lock()
         _sem_by_id = {}
+        def shutdown(self):
+            # ResourceWarning fix (v0.7.96): shutdown() alone leaves
+            # the listening socket open; always close it too.
+            # server_close() is idempotent, so repeat calls are safe.
+            super().shutdown()
+            self.server_close()
         def _is_health(self, request):
             try:
                 import select as _select

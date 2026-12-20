@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import pathlib
 import tempfile
 import unittest
 
@@ -107,10 +108,10 @@ class TestValidate(unittest.TestCase):
     def test_corrupt_state_fails_closed(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "s.json")
-            open(p, "w").write("{bad")
+            pathlib.Path(p).write_text("{bad")
             with self.assertRaises(vc.Fail):
                 vc.load_state(p)
-            self.assertEqual(open(p).read(), "{bad")
+            self.assertEqual(pathlib.Path(p).read_text(), "{bad")
 
 
 class TestMain(unittest.TestCase):

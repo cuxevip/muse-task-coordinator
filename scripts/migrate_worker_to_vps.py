@@ -388,7 +388,8 @@ def main():
     else:
         token = os.environ.get("HUB_OWNER_TOKEN", "")
         if not token and os.path.exists(args.token_file):
-            token = open(args.token_file).read().strip()
+            with open(args.token_file) as _tf:
+                token = _tf.read().strip()
         if not token:
             raise SystemExit("no owner token: set HUB_OWNER_TOKEN or "
                              "--token-file")

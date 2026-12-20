@@ -1,5 +1,8 @@
 # 更新日志
 
+## v0.7.96
+- 五项 bug 修复（GPT/Gemini 三循环补丁核实适配）：ResourceWarning（服务端 shutdown 关 socket、poll-hub/switch-hub/migrate 裸 open 改 with）；watchdog VM 重启保活（crontab 加 @reboot 行、无 crontab 落盘 watchdog-keepalive.sh）；ack 幂等（重复 ACK 安全成功、刷新 acked_at 保 compaction、不误退新一代 inflight）；spool drain 有界批量（默认 100、owner 优先排序、acked unlink 后 fsync 目录）；重派去重（同 worker noop 不记事件、batch ids 保序去重）。
+
 ## v0.7.95
 - 修 muse-2 实报两缺陷：`--install-watchdog` 在无 crontab 二进制的 VM 上不再抛 traceback，改中文说明 + 给出后台看护循环命令（退出码 2）；代理环境跨看护拉起不丢——`MUSE_HUB_USE_ENV_PROXY=1` 时 poller 把 https 代理持久化到 `~/.muse-hub/proxy-env.json`（600，令牌同目录），cron/watchdog 空环境拉起时 `--ensure-running` 自动恢复给子进程，代理凭据不进 crontab 行。
 
