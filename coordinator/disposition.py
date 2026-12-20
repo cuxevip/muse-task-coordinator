@@ -90,18 +90,33 @@ ROUTINE_ACK = ("收到", "已阅", "好的", "ok", "OK", "了解", "明白",
                "谢谢", "👍", "🫡")
 
 
-def intent_gate(sender: str, text: str) -> str:
+IMMEDIATE_KEYWORDS = ("失败", "卡住", "授权", "报错", "紧急",
+                      "掉线", "离线", "唤醒", "input_required",
+                      "@老大", "老大，", "老大:", "老大：",
+                      "请老大看", "请老大处理", "请老大确认",
+                      "请老大介入", "请老大拍板", "请老大排查",
+                      "老大定", "老大拍板", "老大确认", "老大处理",
+                      "老大修", "老大看")
+
+
+def intent_gate(sender: str, text: str, to: str = "") -> str:
     """Round 6: classify chat intent without a model.
 
     Returns "archive" (zero wake), "batch", or "immediate".
-    Owner/main always immediate; short pure-ack member messages
+    Owner/main always immediate; a member message addressed to
+    muse-main directly, or naming 老大 for a decision/fix, is
+    immediate -- v0.8.0: those used to sit in the 10-minute
+    routine batch, so 老大 never saw member asks in time
+    (owner report 2026-12-20). Short pure-ack member messages
     archive; urgent keywords immediate; rest batch.
     """
     if sender in ("owner", "muse-main", "system"):
         return "immediate"
     body = str(text or "").strip()
-    if "bug" in body.lower() or any(k in body for k in
-                                     ("失败", "卡住", "授权", "报错", "紧急")):
+    if str(to or "") == "muse-main":
+        return "immediate"
+    if "bug" in body.lower() or any(k in body
+                                    for k in IMMEDIATE_KEYWORDS):
         return "immediate"
     if len(body) <= 12 and any(body.startswith(k) or body == k
                                for k in ROUTINE_ACK):

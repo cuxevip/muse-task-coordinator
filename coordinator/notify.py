@@ -497,6 +497,77 @@ def deliver_task_finished(notifier, task):
     (see deliver_task_finished_detailed for the channel record)."""
     return deliver_task_finished_detailed(notifier, task)["settled"]
 
+def _worker_email(worker, env, to=None):
+    """Resolve a worker wake mailbox: explicit/registered `to`
+    wins, else WORKER_EMAILS JSON seed. Returns "" when unknown
+    or malformed (header-injection shaped values never reach
+    smtplib)."""
+    import json
+    addr = str(to or "").strip()
+    if not addr:
+        try:
+            book = json.loads(env.get("WORKER_EMAILS", "") or "{}")
+        except Exception:
+            book = {}
+        if isinstance(book, dict):
+            addr = str(book.get(worker, "") or "").strip()
+    if len(addr) > 254 or not re.fullmatch(
+            r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+            r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", addr):
+        return ""
+    return addr
+
+def _smtp_send(msg, env, sender=None):
+    """Send one EmailMessage via env SMTP. Returns "sent",
+    "no_smtp" (unconfigured: caller falls back), or raises on a
+    configured-but-failing server (caller bounded-retries)."""
+    if sender is not None:
+        sender(msg)
+        return "sent"
+    host = env.get("SMTP_HOST", "")
+    if not host:
+        return "no_smtp"
+    import smtplib
+    port = int(env.get("SMTP_PORT", "587"))
+    with smtplib.SMTP(host, port, timeout=10) as s:
+        if env.get("SMTP_TLS", "1") == "1":
+            s.starttls()
+        if env.get("SMTP_USER"):
+            s.login(env["SMTP_USER"], env.get("SMTP_PASS", ""))
+        s.send_message(msg)
+    return "sent"
+
+def send_offline_wake_email(worker, offline_seconds, sender=None,
+                            env=None, to=None, hub_url="",
+                            busy=False):
+    """Heartbeat-timeout wake email to a member's muse.ai
+    mailbox (v0.8.0): the hub watchdog calls this once per
+    offline episode so a member whose hook tick was paused by
+    the platform / VM replaced gets woken by mail instead of
+    waiting for the owner to ping each session by hand.
+    Returns "sent" / "no_address" / "no_smtp"; raises only when
+    SMTP is configured but delivery failed. Carries worker name,
+    offline seconds and hub address -- never a token/IP/OCID."""
+    import os
+    from email.message import EmailMessage
+    env = os.environ if env is None else env
+    addr = _worker_email(worker, env, to)
+    if not addr:
+        return "no_address"
+    name = re.sub(r"[\r\n]", "", str(worker or ""))[:64]
+    msg = EmailMessage()
+    msg["Subject"] = f"[muse-coordinator] wake up {name}: heartbeat timeout"[:200]
+    msg["From"] = env.get("SMTP_FROM", "muse-coordinator@localhost")
+    msg["To"] = addr
+    hub = hub_url or env.get("COORDINATOR_HUB_URL", "")
+    msg.set_content(
+        f"{name} 醒醒：中枢检测到你心跳超时 "
+        f"{int(offline_seconds)} 秒"
+        + ("（有执行中工作，poll-hub 可能已死）" if busy else "")
+        + f"。请立即恢复 poll-hub/watchdog/hook，读中枢收件箱"
+        f" {hub} 处理积压并群报心跳与版本。")
+    return _smtp_send(msg, env, sender)
+
 def send_stale_email(task, sender=None, env=None, to=None, hub_url=""):
     """Wake-up email to a worker for a stale task (v0.7.6):
     SMTP from environment only (SMTP_HOST/PORT/USER/PASS/FROM).
@@ -505,19 +576,14 @@ def send_stale_email(task, sender=None, env=None, to=None, hub_url=""):
     ({"muse-4":"rrp@muse.ai"}; muse-2 has no muse.ai mailbox
     yet and is skipped). Carries title + hub address, never a
     token/IP/OCID/credential. Returns True when sent."""
-    import json, os, smtplib
+    import os
     from email.message import EmailMessage
     env = os.environ if env is None else env
-    if not to:
-        try:
-            book = json.loads(env.get("WORKER_EMAILS", "") or "{}")
-        except Exception:
-            book = {}
-        to = book.get(getattr(task, "assigned_worker", "") or "", "")
+    to = _worker_email(getattr(task, "assigned_worker", "") or "",
+                       env, to)
     if not to:
         return False
-    host = env.get("SMTP_HOST", "")
-    if not host and sender is None:
+    if not env.get("SMTP_HOST", "") and sender is None:
         return False
     msg = EmailMessage()
     msg["Subject"] = f"[muse-coordinator] wake up, claim task: {task.title}"[:200]
@@ -531,13 +597,4 @@ def send_stale_email(task, sender=None, env=None, to=None, hub_url=""):
         f"(long-poll wait supported). After claiming, report "
         f"back via supplement/result: claimed or not, progress, "
         f"and where you are blocked if stuck.")
-    if sender is not None:
-        sender(msg); return True
-    port = int(env.get("SMTP_PORT", "587"))
-    with smtplib.SMTP(host, port, timeout=10) as s:
-        if env.get("SMTP_TLS", "1") == "1":
-            s.starttls()
-        if env.get("SMTP_USER"):
-            s.login(env["SMTP_USER"], env.get("SMTP_PASS", ""))
-        s.send_message(msg)
-    return True
+    return _smtp_send(msg, env, sender) == "sent"

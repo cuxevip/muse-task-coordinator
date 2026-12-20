@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.98";
+const VERSION = "0.8.0";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -6922,6 +6922,12 @@ export class CoordinatorHub {
       // messages and muse-main dispatch broadcasts unchanged.
       if (!isOwner && from !== "muse-main" && wakeTo.includes("all"))
         recipients = recipients.filter(x => x === "muse-main");
+      // v0.8.0 immediate laoda wake (Python parity): direct to
+      // muse-main or naming 老大 for a decision/fix is
+      // owner-level priority, never routine batch.
+      const _immediate = isOwner || wakeTo.includes("muse-main") ||
+        /bug|失败|卡住|授权|报错|紧急|掉线|离线|唤醒|input_required|@老大|老大，|老大:|老大：|请老大(看|处理|确认|介入|拍板|排查)|老大(定|拍板|确认|处理|修|看)/i
+          .test(String(text || ""));
       if (recipients.length) {
         const tasks = await this.load();
         const events = await this.loadEvents();
@@ -6974,6 +6980,8 @@ export class CoordinatorHub {
             keep.context = wakeCtx + " msg=" + msg.id;
             keep.deadline_at = ts + 300;
             keep.updated_at = ts;
+            if (_immediate)
+              keep.priority = Math.max(keep.priority || 0, 950);
             wakeTasks.push(keep.id);
             this.record(events, "wake_merged", keep.id, worker,
               { msg_id: msg.id });
@@ -6995,7 +7003,7 @@ export class CoordinatorHub {
             notified: false, cascade_failed: false,
             context: wakeCtx + " msg=" + msg.id,
             claimed_by: "", heartbeat_at: 0,
-            priority: isOwner ? 950 : 900,
+            priority: _immediate ? 950 : 900,
             role: "general",
             expected_output: isOwner ? "群聊回复" : "已读确认或群聊回复",
             acceptance: isOwner ? "已读主人消息并在群聊回复"
