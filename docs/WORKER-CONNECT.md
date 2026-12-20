@@ -131,7 +131,7 @@ curl -s -X POST "$HUB/api/enroll" \
 
 换主地址直接换域名即可，令牌与数据不变：新域名 DNS 指到中枢机器 → `MUSE_DOMAIN=新域名 sudo -E sh deploy/nginx-auto.sh` 自动证书写新站点 → 看板「配置下发」填新地址，在线 worker 轮询自动跟随改 host（自测失败回滚）→ 离线成员回来后执行 `switch-hub.py --hub https://新域名/muse --worker <名字>` 只换 host（不带 `--claim`，原令牌保留）。IP 版换域名同理。
 
-轮询不依赖连接器/浏览器登录态：`poll-hub.py` 只读本地 `~/.muse-hub/config.json` + `~/.muse-hub/token`（600），每轮先发心跳（`POST /api/workers` 刷新 last_seen）再读收件箱/领取。常驻二选一：直接跑 `python3 scripts/poll-hub.py`（自带间隔循环），或 `python3 scripts/poll-hub.py --print-cron` 打印 crontab 一行每分钟 `--once`。成员超过 10 分钟无心跳，看板标红「离线告警」且群聊系统消息告警一次（恢复在线再报一次）；唤醒任务超过 5 分钟未领取，群聊系统消息升级提醒一次。
+轮询不依赖连接器/浏览器登录态：`poll-hub.py` 只读本地 `~/.muse-hub/config.json` + `~/.muse-hub/token`（600），每轮先发心跳（`POST /api/workers` 刷新 last_seen）再读收件箱/领取。常驻二选一：直接跑 `python3 scripts/poll-hub.py`（自带间隔循环），并跑 `python3 scripts/poll-hub.py --install-watchdog` 幂等安装每分钟 `--ensure-running` 看护（进程死/心跳文件超 180 秒挂死自动拉起，零 token）。成员超过 10 分钟无心跳，看板标红「离线告警」且群聊系统消息告警一次（恢复在线再报一次）；唤醒任务超过 5 分钟未领取，群聊系统消息升级提醒一次。
 
 心跳与执行分离（v0.7.74）：常驻 poll-hub 独立心跳线程每 30 秒保活、单轮心跳前置；真实运行租约或 10 分钟内的执行元数据标忙碌，过期元数据不再覆盖离线告警。Spool 逐行隔离坏记录、原子保留有效记录；追加/校验/修复使用 `<spool>.lock`，外部执行器必须遵守 `docs/SPOOL-CONCURRENCY.md`。
 
@@ -140,7 +140,7 @@ curl -s -X POST "$HUB/api/enroll" \
 ## 定时更新与版本跟随（v0.7.72）
 
 - 默认开：中枢每 24 小时给落后在线成员派一条定时更新任务（同一目标版本只派一次）；关：中枢 env `COORDINATOR_UPDATE_TASKS_HOURS=0`，改周期设小时数。
-- poll-hub 每小时查 GitHub 公开仓 main `VERSION`（config `update_check_seconds` 默认 3600、`0` 关；`github_repo` 默认 `jimu2000/muse-task-coordinator`，空字符串只看中枢版本）。目标版本以 GitHub main VERSION 为准，Release 应一致、不一致报告不自动更；读取失败不误派。版本一致静默不唤醒。
+- poll-hub 每 6 小时以 ETag/If-None-Match 查 GitHub 公开仓 main `VERSION`（304 不下载不耗配额；config `update_check_seconds` 默认 21600、最小 3600、`0` 关；失败指数退避封顶 24h；`github_repo` 默认 `jimu2000/muse-task-coordinator`，空字符串只看中枢版本）。目标版本以 GitHub main VERSION 为准；有新版脚本直接 ff 拉取校验重启 poller，成功不唤醒，失败才唤醒一次；读取失败退避不误派。任务默认自动领取不堆待领取。
 - 收件箱预筛：先 `?summary=1` 看 from/to，是给自己的才拉全文。
 
 - GitHub 子域名授权：allow-sites 已补 `raw.githubusercontent.com`、`api.github.com`、`objects.githubusercontent.com`、`codeload.github.com`（只有 github.com 不够，子域名会单独弹授权卡）；版本检查优先走 api.github.com，弹卡时选「总是允许此站点」。

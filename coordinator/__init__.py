@@ -27,4 +27,4 @@ __all__ = ["Task", "TaskQueue", "TaskStatus", "Dispatcher", "summarize", "summar
            "apply_message_outcome", "InvalidTransition",
            "ResultRejected", "UpstreamTooLarge",
            "MAX_UPSTREAM_ENVELOPE_BYTES"]
-__version__ = "0.7.78"
+__version__ = "0.8.0"

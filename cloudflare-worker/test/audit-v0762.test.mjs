@@ -105,14 +105,18 @@ test("concurrent same-key claims replay one lease", async () => {
   assert.equal(tasks.tasks.filter(t => t.status === "running").length, 1);
 });
 
-test("stale owner wake input_required is requeued with bounded retries", () => {
+test("stale owner wake: pending requeues, input_required never (v0.7.84)", () => {
   const h = envHub();
-  const t = { id: "wake-1", context: "owner_chat_wake msg=abc",
-    status: "input_required", updated_at: Date.now() / 1000 - 181,
+  const base = { id: "wake-1", context: "owner_chat_wake msg=abc",
+    updated_at: Date.now() / 1000 - 181,
     created_at: Date.now() / 1000 - 300, retries: 0,
     assigned_worker: "muse-2", claimed_by: "muse-2",
     claim_id: "old", input_request: { question: "need input" } };
+  const parked = { ...base, status: "input_required" };
   const events = [];
+  assert.equal(h.requeueStaleWakes([parked], events), false);
+  assert.equal(parked.status, "input_required");
+  const t = { ...base, status: "pending" };
   assert.equal(h.requeueStaleWakes([t], events), true);
   assert.equal(t.status, "pending"); assert.equal(t.retries, 1);
   assert.equal(t.claim_id, ""); assert.equal(t.input_request, null);

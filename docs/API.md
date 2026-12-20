@@ -172,4 +172,5 @@ Both hubs (Python stdlib `coordinator/server.py` and Cloudflare Worker) expose t
 - 建任务 `deadline_at`(epoch)/`deadline_seconds`，`deadline_action:"fail"` 超时自动失败；列表字段 `overdue`/`urgent_offline`。
 - Bark：env `BARK_KEY`/`BARK_URL`（默认 https://api.day.app），急事事件推送，脱敏。
 - stale 邮件唤醒：worker 注册带 `email`；定向超时发该 worker、无定向发全部注册 worker；SMTP env `SMTP_HOST/PORT/USER/PASS/FROM`，`WORKER_EMAILS` JSON 通讯录种子（如 {"muse-4":"rrp@muse.ai"}，老二暂无 muse.ai 信箱跳过），同任务只发一次，带标题与中枢地址不带令牌。Worker 端发 `task_stale_wake` webhook 事件供邮件中继。
+- 心跳超时邮件唤醒（v0.8.0）：watchdog 15 秒 tick，成员心跳超 `COORDINATOR_OFFLINE_WAKE_SEC`（默认 60）每 episode 发一封唤醒邮件到注册 email/`WORKER_EMAILS` 种子邮箱；SMTP 未配、连败 3 次或无邮箱时派 urgent 任务唤醒 muse-main 发邮件/报主人；跨 episode 冷却 300 秒，状态持久化。
 - 超时规则：5 分钟轮询、10 分钟未领即 stale（`STALE_AFTER_SECONDS` 默认 600 可配）；超时邮件唤醒小弟并要求回报领取/进度/卡点（supplement/result 回报）。

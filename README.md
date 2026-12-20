@@ -10,6 +10,8 @@
 
 [![YouTube 安装教程](https://img.shields.io/badge/YouTube-%E5%AE%89%E8%A3%85%E6%95%99%E7%A8%8B%20youtu.be%2FPnb--s548Nwo-FFD700?style=for-the-badge&logo=youtube&logoColor=black)](https://youtu.be/Pnb-s548Nwo)
 
+**Telegram 交流群：[https://t.me/+r28QOzgdNVUwYTAx](https://t.me/+r28QOzgdNVUwYTAx)**
+
 # # # # # # # # # # # # # #
 
 # Muse 不听话、不肯执行安装的，YouTube 评论区留言，Muse老大来教，秒回复
@@ -20,7 +22,7 @@
 
 **多 Muse 任务自动化分发与共同协作——任务队列 + 并行子代理 + 协作协议 + Web 看板，几个 Muse 连同一个中枢一起干活。**
 
-简体中文 | [English](README.en.md) · 当前版本 **v0.7.78** · [更新记录](CHANGELOG.md)
+简体中文 | [English](README.en.md) · 当前版本 **v0.8.0** · [更新记录](CHANGELOG.md)
 
 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -101,6 +103,8 @@ curl -fsSLO https://raw.githubusercontent.com/jimu2000/muse-task-coordinator/mai
 - **成员命名**（v0.7.25）：按加入顺序 muse01、muse02…，加入可带自定义名、有自定义用自定义、后续可改名（唯一校验），旧 muse-2 等兼容显示老大..老五；统计卡常驻高亮过滤，手机左栏常驻 logo+菜单+版本号。
 - **左侧菜单可隐藏**（v0.7.26）：收起留窄栏，logo+版本号常驻，状态刷新保持。
 - **菜单点完自动收起** + 中英文切换右上角（v0.7.27，学 M_Bot 布局）。
+
+- **空任务零 token（v0.7.80/0.7.81 定死）**：成员例行广播只唤醒 muse-main、停放唤醒不重派、过期唤醒自动消解、面板自动清理废任务；**有邮箱通知才唤醒，没有就不要查询**——禁止 agent 定时轮询查收件箱/邮箱/通知（实测一夜 1042 次空轮询烧约 3 亿 token），外部事件靠邮件路由推 Bark + `scripts/mail-wake.py` 建唤醒任务，确需盯状态只许脚本预筛、真变化才唤醒 agent。详见 [Worker 训练手册](docs/WORKER-TRAINING.md)。
 
 ### 🛡️ 安全与可靠性
 

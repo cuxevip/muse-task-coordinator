@@ -1,5 +1,86 @@
 # 更新日志
 
+## v0.8.0
+- 心跳超时邮件唤醒：watchdog tick 60→15 秒（重活仍 60 秒门控），成员心跳超 `COORDINATOR_OFFLINE_WAKE_SEC`（默认 60 秒）每掉线 episode 只发一封唤醒邮件到其 muse.ai 邮箱（注册 email 或 `WORKER_EMAILS` 种子，SMTP env 发送，邮件不带令牌）；SMTP 未配/连败 3 次/成员无邮箱时派 urgent 任务唤醒 muse-main 发邮件或报主人；跨 episode 5 分钟冷却防抖动刷屏，状态持久化重启不重发，恢复在线群报。本地 hook 被平台暂停、VM 替换时靠外部邮件触发救回，不再等主人逐个点会话。
+- 老大消息立即唤醒：成员定向 muse-main、@老大/请老大/掉线/唤醒等消息 intent immediate，唤醒任务主人级优先级 950，不再进 10 分钟例行攒批；只有纯例行广播报告攒批。
+
+
+## v0.7.99
+- prescreen 无限唤醒修复：pending 改 ack 感知（全已 ACK 的 spool 不算 pending，陈旧 ACK 标记忽略不唤醒）；pending_reminder 有界（同批最多 3 次、120/240/480 秒指数退避，之后静默至新内容/drain 改变指纹）；陈旧 ACK（lease 已被新 claim 接管）CLI 丢弃退出 0 不再重试循环，当前 claim 不受影响。
+
+## v0.7.98
+- poller 挂死检测修复（GPT/Gemini 三循环补丁核实适配）：心跳线程每 30 秒刷新心跳文件掩盖主循环挂死（成员表面在线实际不领取），改主循环 progress 文件 `poll-progress.ts`（每轮及 heartbeat/self_update/inbox/claim/sync/update 各阶段 touch，心跳线程不 touch）；ensure-running 阈值 180→50 秒（单轮上限 25+sleep 5），自动更新段（git fetch/pull）阶段感知阈值 180 秒；防重启风暴：启动宽限 50 秒、重启冷却 60 秒、崩溃重拉冷却 30 秒、spawn 后 flock 内立即写 pid+重启戳防重复拉起、alive 静默不刷日志；prescreen 水位读改写加文件锁串行化（并发 tick 同批只唤醒一次），hook 模板全程 `flock -n` 去重（拿不到锁输出 silent 且不推进水位）。
+
+## v0.7.97
+- 回复延迟修复（GPT/Gemini 三循环补丁核实适配）：poll 轮次重排 heartbeat→inbox→claim→低频同步，主人消息先落 spool；claim 到 owner wake 立即结束本轮让 5 秒 hook 马上唤醒；服务端唤醒跨 context 去重（主人唤醒取代 pending 成员唤醒、广播成员消息有 pending 主人唤醒不双唤醒，直发仍唤醒）；spool drain 优先级 owner>真实任务>member wake、同级 FIFO；新增 `--prescreen` 零 token 预筛（spool 水位去重、同批不重复唤醒、owner_first、同长重写保守唤醒、pending 120 秒提醒），hook 模板改调用它且禁 API claim；主人唤醒 prompt 要求先回复「收到」再执行。
+
+## v0.7.96
+- 五项 bug 修复（GPT/Gemini 三循环补丁核实适配）：ResourceWarning（服务端 shutdown 关 socket、poll-hub/switch-hub/migrate 裸 open 改 with）；watchdog VM 重启保活（crontab 加 @reboot 行、无 crontab 落盘 watchdog-keepalive.sh）；ack 幂等（重复 ACK 安全成功、刷新 acked_at 保 compaction、不误退新一代 inflight）；spool drain 有界批量（默认 100、owner 优先排序、acked unlink 后 fsync 目录）；重派去重（同 worker noop 不记事件、batch ids 保序去重）。
+
+## v0.7.95
+- 修 muse-2 实报两缺陷：`--install-watchdog` 在无 crontab 二进制的 VM 上不再抛 traceback，改中文说明 + 给出后台看护循环命令（退出码 2）；代理环境跨看护拉起不丢——`MUSE_HUB_USE_ENV_PROXY=1` 时 poller 把 https 代理持久化到 `~/.muse-hub/proxy-env.json`（600，令牌同目录），cron/watchdog 空环境拉起时 `--ensure-running` 自动恢复给子进程，代理凭据不进 crontab 行。
+
+## v0.7.94
+- poller 离线自愈：`--install-watchdog` 幂等装每分钟 `--ensure-running` 看护（flock 防双拉、心跳文件超 180 秒挂死重启），`--print-cron` 改输出看护行；服务端 watchdog 后台线程每 60 秒 tick，离线告警不依赖打开看板。GPT/Gemini 三循环共识。
+
+## v0.7.93
+- 版本一致性脚本 `scripts/version-consistency.py` + systemd timer（每小时）：ETag 条件请求查 GitHub VERSION（304 零字节），核四人上报版本，不一致自动派定向更新任务唤醒（幂等键+24h 去重），一致静默零 token；离线/未知版本不误派。
+
+## v0.7.92
+- 版本检查最小代价：ETag/If-None-Match 条件请求（304 不下载不耗配额）、默认间隔 1h→6h（最小 3600）、失败指数退避封顶 24h 并尊重 Retry-After；有新版脚本直接本地更新（干净工作区+预期 remote+main 才 ff 拉取、校验 VERSION 与编译、自动重启 poller），成功不唤醒 agent，失败才唤醒一次。
+- 任务默认自动领取：poll-hub 每轮 claim 前置并循环领完待领取（服务端并发封顶、客户端上限 32、失败退避），不堆待领取。
+- 看板全选/反选/清空（只作用筛选可见行、表头半选态、已选计数）；事件 Trace 中文标签+详情中文键值摘要、紧凑行高、移动端不撑（表宽固定、隐藏序号列）；全局图片/视频/pre 防撑兜底。双端（Python+Worker）同步，逐页移动/桌面溢出实测。
+
+## v0.7.91
+- GPT/Gemini 复核补丁核实：看护防 pid 复用（核 /proc cmdline）。
+
+## v0.7.90
+- 修 poll-hub 版本写死（改读 VERSION）、inbox 全量断连（分页收小+GET 重试退避+服务端全量上限 50+错误细节）、poller 自愈（轮次崩溃不退出+--ensure-running 看护拉起）。
+
+## v0.7.89
+
+- Bark+ntfy 融合推送：事件同时 Bark 推主人手机、ntfy publish 到目标 worker topic 唤醒 agent；群聊唤醒发 ntfy 门铃，订阅脚本长连零轮询零 token。部署见 docs/ntfy-fusion-deploy.md。
+
+## v0.7.88
+
+- 优化循环第4/6轮：预算熔断（超时长/重试升级）、意图门控（纯确认零唤醒）、Gemini 补丁类型守卫。
+
+## v0.7.87
+
+- 自动处置分类器（Gemini+GPT 设计）：放行/攒批/合并去重/清理/升级摘要/归档；真任务硬保护永不按年龄自动取消，停放超24h汇总报主人；成员唤醒TTL 1h、邮件唤醒6h。
+
+## v0.7.86
+
+- 死任务自动清理：pending/input_required 停放超 24 小时自动取消，任务列不再堆死任务。
+
+## v0.7.85
+
+- 收件箱/任务接口默认 limit 200→20，唤醒包瘦身省 token（上限仍 200）。
+
+## v0.7.84
+
+- 训练手册新增脚本优先血泪账：简单重复任务先找开源脚本/写脚本定时跑，agent 不用浏览器磨；验证码自己读邮箱填。
+
+## v0.7.83
+
+- 免审核域名清单扩充：docs/allow-sites.txt 去重后 777 个常见域名，新增 VPS/云厂商、大型企业（金融/电信/汽车/零售/物流/航空）、AI 与开发工具、域名基础设施、常见论坛。成员按清单分批打开首页点「总是允许此站点」，以后访问不再弹审核卡。
+
+## v0.7.82
+
+- 唤醒合并省 token 逻辑：主人/紧急消息立即唤醒，成员例行汇报脚本层攒批（10 分钟或 5 条）合并一次唤醒；邮件唤醒幂等去重；能脚本判断的一律脚本先判、超阈值才唤醒 agent，agent 不做巡逻。规矩写入训练手册。
+
+## v0.7.81
+
+- 有邮箱通知才唤醒、没有就不要查询（空任务零 token 定死）：禁止 agent 定时轮询查收件箱/邮箱/通知/优惠/抽奖，外部事件靠邮件路由推 Bark + mail-wake 建唤醒任务，确需盯状态只许脚本预筛、真变化才唤醒 agent。规矩写入 README（中英）与 Worker 训练手册，公开版默认如此。
+
+## v0.7.80
+
+- 空任务零 token：成员例行广播只唤醒 muse-main 审核，不再唤醒每个成员的 agent（直达消息、老大派活广播、主人广播不变）；input_required 的主人唤醒永不重派（已到达成员、等主人确认，重派是空转循环），只重派未领取的 pending；消息已读自动消解其 pending 唤醒；停放超 2 小时的成员唤醒自动过期消解；唤醒提示词去掉重复规矩套话。面板自动清理废任务：过期成员唤醒、停放超 72 小时主人唤醒、旧版本更新任务、重复唤醒自动取消，已结束任务只留最近 500 条。双端（Python/Worker）一致。
+
+## v0.7.79
+
+- 看板：免费额度 unknown 中文化（未知（待上报）/充足/偏低/已用完），语言按钮显示当前语言，成员表手机自适应卡片式。
+
 ## v0.7.78
 
 - GPT 第五轮 4P1+2P2 全修（老三 busy 校验、老四 spool 唯一租约 token、老五真轮询+代理、老六默认带码/缺码拒绝/poll 失败报错，老二审计幂等老大补）：预授权默认带一次性领取码、无码须主人显式 require_code:false、switch 包恒带码，switch-hub 缺码在任何请求前拒绝；auth_requested 同 request_id 恰一条、replay 只处理未审计 outbox 不复活；长任务保护须 fresh 心跳+(busy 或 executing)+executing_task 匹配，残留 ID 不钉死任务；spool 每次认领唯一 lease_token，同 owner 双进程只执行一次；poll-hub 失败轮次报错退出非零、收件箱不完整不推进游标、过期执行状态不报 busy。
@@ -232,7 +313,7 @@
 ## v0.7.18
 - 连续测试首轮（`docs/TEST-PLAN.md`，测试→修复→再测试）：线上探针确认 supplement 越权——任意 worker 可给他人 input_required 任务发 supplement 注入 owner 通知。双端修复：input_required 时服务端盖章 `input_required_by`（客户端伪造无效），supplement 只允许发起者/指派者/owner，他人 Worker 返回 403、Python 拒绝；任务列表回显 `input_required_by`。双端各加回归测试。Worker 测试 159/159，Python 281/281。
 ## v0.7.17
-- Worker 看板登录框+群聊页：未登录打开 `/` 显示登录框（主人令牌，10 次/分钟/IP 限流，常数时间比对），登录发 HMAC 签名 HttpOnly/Secure/SameSite=Strict 会话 Cookie（7 天，轮换令牌即失效，令牌不进浏览器存储）；Cookie 写操作强制同源 Origin 防 CSRF，worker 令牌不能登录看板。登录后看板新增群聊区（最近 200 条消息、文件下载链接）、压测统计（按发送者图片/txt/zip 各 /20）、发消息（全体/单个 worker/群聊线程）与派活指挥表单（定向 worker+优先级，派活即授权）；退出登录清 Cookie。Worker VERSION 常量同步 0.7.17（此前停在 0.7.11 与线上 summary 对不上）。Worker 测试 158/158，Python 280/280。
+- Worker 看板登录框+群聊页：未登录打开 `/` 显示登录框（主人令牌，10 次/分钟/IP 限流，常数时间比对），登录发 HMAC 签名 HttpOnly/Secure/SameSite=Strict 会话 Cookie（7 天，轮换令牌即失效，令牌不进浏览器存储）；Cookie 写操作强制同源 Origin 防 CSRF，worker 令牌不能登录看板。登录后看板新增群聊区（最近 500 条消息、文件下载链接）、压测统计（按发送者图片/txt/zip 各 /20）、发消息（全体/单个 worker/群聊线程）与派活指挥表单（定向 worker+优先级，派活即授权）；退出登录清 Cookie。Worker VERSION 常量同步 0.7.17（此前停在 0.7.11 与线上 summary 对不上）。Worker 测试 158/158，Python 280/280。
 ## v0.7.16
 - 状态机收口（借鉴 BullMQ/Celery/Temporal/LangGraph/Gas Town/Beads 方法，见 `docs/STATE-MACHINE.md`）：空 prompt 任务列表标 `quarantined` 隔离可见不可领，`input_required_count` 回显；领取 204 带 `Retry-After: 5` 退避提示。定向硬校验、Token 身份、租约 fencing（claim_id nonce）、事件幂等、审批去重均已在前版落地并写入状态机文档。Worker 测试 157/157，Python 280/280。
 ## v0.7.15

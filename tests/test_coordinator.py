@@ -101,7 +101,7 @@ class TestCollaboration(unittest.TestCase):
         self.assertLess(board.index("id=menu-toggle"),
                         board.index("class=logo-mark"))
         # v0.7.53: topbar version stays visible on mobile too
-        self.assertIn("logo-version>v0.7.78<", board)
+        self.assertIn("logo-version>v0.8.0<", board)
         self.assertNotIn(".logo-version{display:none}", board)
         self.assertIn(".logo-version{display:inline-flex", board)
         # v0.7.53: zoom locked, layout still adaptive, no x-overflow
@@ -135,7 +135,7 @@ class TestCollaboration(unittest.TestCase):
             self.assertEqual(e.code, 302)
             self.assertEqual(e.headers["Location"], "/login")
             self.assertIn("hub_session=;", e.headers["Set-Cookie"])
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
 
 class TestHubDeployment(unittest.TestCase):
@@ -156,7 +156,7 @@ class TestHubDeployment(unittest.TestCase):
         req = urllib.request.Request(base + "/api/tasks",
             headers={"Authorization": "Bearer secret-token-0123456789abcdef0123"})
         with urllib.request.urlopen(req) as r: self.assertEqual(r.status, 200)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
     def test_board_login_session(self):
         import urllib.request, urllib.error, urllib.parse
         tok = "x" * 40
@@ -199,7 +199,7 @@ class TestHubDeployment(unittest.TestCase):
                                      headers={"Cookie": cookie})
         with urllib.request.urlopen(req) as r:
             self.assertEqual(r.status, 200)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
     def test_chat_threads_files_parity(self):
         import urllib.request, urllib.error, json
         from http.server import ThreadingHTTPServer
@@ -279,7 +279,7 @@ class TestHubDeployment(unittest.TestCase):
         self.assertEqual(code, 403)
         code, out = call("DELETE", f"/api/files/{fid}?worker=muse-2", w2)
         self.assertEqual(code, 200)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
     def test_worker_client_roundtrip(self):
         import sys
         sys.path.insert(0, ".")
@@ -291,7 +291,7 @@ class TestHubDeployment(unittest.TestCase):
         self.assertEqual(q.all()[0].status, TaskStatus.DONE)
         self.assertEqual(q.all()[0].result, "got:A")
         self.assertFalse(run_once(base, "", "muse-2", "true"))  # queue empty
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
 class TestV040(unittest.TestCase):
     def test_priority_order(self):
@@ -328,7 +328,7 @@ class TestV040(unittest.TestCase):
         self.assertEqual(env["task"]["title"],"high")
         with urllib.request.urlopen(base+"/api/workers") as r:
             self.assertEqual(json.loads(r.read())["workers"][0]["name"],"muse-2")
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
 class TestV077Remediation(unittest.TestCase):
     def test_email_card_validation(self):
@@ -363,7 +363,7 @@ class TestV077Remediation(unittest.TestCase):
                 body = json.loads(r.read() or b"{}")
             self.assertEqual(body["counts"]["pending"], 1)
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
     def test_parallel_stale_list_requests_send_one_wake_per_task(self):
         import json, threading, urllib.request
         from http.server import ThreadingHTTPServer
@@ -385,7 +385,7 @@ class TestV077Remediation(unittest.TestCase):
         for t in threads: t.join()
         time.sleep(0.15)
         self.assertLessEqual(calls["webhook"], 1)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
 class TestV050(unittest.TestCase):
     def _srv(self, q, token=""):
@@ -410,7 +410,7 @@ class TestV050(unittest.TestCase):
         self.assertEqual((code1,env1["deduplicated"]),(201,False))
         self.assertEqual((code2,env2["deduplicated"]),(200,True))
         self.assertEqual(env1["task"]["id"],env2["task"]["id"]); self.assertEqual(len(q.all()),2)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
     def test_event_trace_and_artifacts(self):
         from coordinator import claim_msg, result_msg, apply_message
         q=TaskQueue(); q.register_worker("muse-2",["code"])
@@ -450,7 +450,7 @@ class TestV050(unittest.TestCase):
                 base+f"/api/events?task_id={a.id}&type=task_created",headers=auth)) as r:
             evs=json.loads(r.read())["events"]
         self.assertEqual(len(evs),1); self.assertEqual(evs[0]["detail"]["title"],"A")
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
     def test_store_persists_trace_artifacts_dedup(self):
         import os, tempfile
         from coordinator import SQLiteStore, claim_msg, result_msg, apply_message
@@ -496,7 +496,7 @@ class TestV050(unittest.TestCase):
         t=q.all()[0]
         self.assertEqual(t.result,"done")
         self.assertEqual(t.artifacts,[{"name":"r","url":"https://example.com/r"}])
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
 class TestCapsStateExportDemo(unittest.TestCase):
     def _srv(self, q, token=""):
@@ -544,7 +544,7 @@ class TestCapsStateExportDemo(unittest.TestCase):
         # omitting max_concurrency uses the registered card limit
         code,env=post("/api/claim",{"worker":"scholar"})
         self.assertEqual(env["task"]["title"],"research-2")
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
     def test_state_export_upstream(self):
         import json, urllib.request
         from coordinator import claim_msg, result_msg, apply_message
@@ -577,7 +577,7 @@ class TestCapsStateExportDemo(unittest.TestCase):
         with urllib.request.urlopen(base+"/") as r:
             board=r.read().decode()
         self.assertIn("导出汇总报告",board); self.assertIn("exportMarkdown",board)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
     def test_orchestrator_demo_dedup(self):
         import os, subprocess, sys
         q=TaskQueue(); srv,base=self._srv(q)
@@ -592,7 +592,7 @@ class TestCapsStateExportDemo(unittest.TestCase):
         self.assertEqual(len(integ.depends_on),2)
         self.assertEqual([t.title for t in q.ready(capabilities=["research"])],
                          ["设计 API 协议与数据表结构"])
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
     def test_store_caps_persist(self):
         import os, tempfile
         from coordinator import SQLiteStore
@@ -802,7 +802,7 @@ class TestFullMerge(unittest.TestCase):
         self.assertEqual(code,200); self.assertEqual(q.get(tid).status,TaskStatus.DONE)
         code,_=self._post(base,"/api/tasks",{"title":"bad","prompt":"p","budget":[1]})
         self.assertEqual(code,400)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
     def test_web_approve_cancel_ledger(self):
         q=TaskQueue(); a=q.add("A","p",context="bg")
@@ -836,7 +836,7 @@ class TestFullMerge(unittest.TestCase):
         self.assertEqual(code,409)  # already terminal
         code,_=self._post(base,"/api/tasks/nope/cancel",{})
         self.assertEqual(code,404)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
     def test_web_stalls_maintenance(self):
         import time as _t
@@ -852,7 +852,7 @@ class TestFullMerge(unittest.TestCase):
         self.assertIn("stall_detected",[e["type"] for e in q.events(task_id=a.id)])
         code,out=self._post(base,"/api/maintenance/stalls",{})  # not re-counted
         self.assertEqual(out["detected"],[]); self.assertEqual(a.stall_count,1)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
     def test_web_claim_max_concurrency(self):
         q=TaskQueue()
@@ -879,7 +879,7 @@ class TestFullMerge(unittest.TestCase):
                                         "worker":"w","ok":True,"result":"ok","claim_id":first_claim})
         code,env=self._post(base,"/api/claim",{"worker":"w"})
         self.assertEqual(code,200); self.assertNotEqual(env["task"]["id"],first)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
     def test_store_persists_new_fields_and_card(self):
         import os, tempfile
@@ -953,7 +953,7 @@ class TestFullMerge(unittest.TestCase):
                                  attest_acceptance=True))
         t=q.all()[0]
         self.assertEqual(t.status,TaskStatus.DONE); self.assertEqual(t.result,"done-ok")
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
 class TestCodeRabbitPR1(unittest.TestCase):
     """Regressions for PR #1 review: credential-scan escaping, claim
@@ -1075,7 +1075,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
         self.assertEqual([r[0] for r in results],[200]*6)
         self.assertEqual(sum(1 for _,b in results if not b["deduplicated"]),1)
         self.assertEqual(notified,[a.id])  # exactly one notification
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
     def test_depends_on_validated_before_task_or_key_stored(self):
         q=TaskQueue()
@@ -1097,7 +1097,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
         code,env=self._post(base,"/api/tasks",{"title":"C","prompt":"p",
             "depends_on":[],"idempotency_key":"k-web"})
         self.assertEqual(code,201); self.assertFalse(env["deduplicated"])
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
     def test_concurrency_floor_and_owner_override(self):
         # owner rule: stored/requested/identity 1-4 raise to 5;
@@ -1128,7 +1128,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
             code,_=self._post(base,"/api/workers",
                               {"worker":"x","max_concurrency":bad})
             self.assertEqual(code,400,msg=repr(bad))
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
     def test_concurrent_approve_exactly_one_wins(self):
         from coordinator import claim_msg, apply_message
@@ -1197,7 +1197,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
         self.assertEqual(codes.count(200),5)  # floor 5, never 1
         self.assertEqual(codes.count(204),3)
         self.assertEqual(q.get_worker("w")["active_count"],5)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
     def test_direct_claim_message_respects_max_concurrency(self):
         from coordinator import claim_msg, result_msg, apply_message
@@ -1235,7 +1235,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
             {"type":"result","task_id":a.id,"worker":"w","ok":True,
              "result":"late"})
         self.assertEqual(code,409); self.assertIn("claim_id",err["error"])
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
     def test_result_and_input_require_current_claim(self):
         from coordinator import claim_msg, result_msg, apply_message
@@ -1277,7 +1277,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
             out,err=proc.communicate(timeout=30)
         finally:
             if proc.poll() is None: proc.kill()
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
         self.assertEqual(proc.returncode,1,err)  # not 2 (timeout)
         self.assertIn("任务汇总",out)  # final summary printed
         self.assertIn("canceled=2",out)
@@ -1299,7 +1299,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
         # sanitized failure was posted: retry counted, no raw output stored
         self.assertEqual((t.status,t.retries),(TaskStatus.PENDING,1))
         self.assertNotIn(marker,t.error); self.assertIn("422",t.error)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
     def test_worker_client_once_exit_nonzero_on_rejection(self):
         import subprocess, sys
@@ -1310,7 +1310,7 @@ class TestCodeRabbitPR1(unittest.TestCase):
             "--worker","muse-2","--once","--command",
             f"python3 -c \"print('{marker}'*4000)\""],
             capture_output=True,text=True,timeout=60)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
         self.assertNotEqual(out.returncode,0)
         self.assertIn("422",out.stderr)
         self.assertNotIn(marker,out.stdout+out.stderr)
@@ -1472,7 +1472,7 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
         self.assertEqual(notified,[(a.id,"done")])
         self._post(base,"/api/message",replay)
         self.assertEqual(len(notified),1)  # second replay: no resend
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
     def test_stale_claim_id_cannot_move_reclaimed_task(self):
         from coordinator import claim_msg, heartbeat_msg, result_msg, apply_message
@@ -1509,7 +1509,7 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
         code,_=self._post(base,"/api/tasks",
                           {"title":"x"*(1024*1024),"prompt":"p"},token="owner-token-0123456789abcdef01234")
         self.assertEqual(code,413)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
     def test_worker_client_oversized_posts_sanitized_failure(self):
         import sys; sys.path.insert(0,".")
@@ -1527,7 +1527,7 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
         self.assertEqual((t.status,t.retries),(TaskStatus.PENDING,1))
         self.assertIn("exceeded the output cap",t.error)
         self.assertNotIn(marker,t.error); self.assertNotIn(marker,t.result)
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
     def test_worker_client_compensation_rejection_is_reported(self):
         import worker_client
@@ -1561,7 +1561,7 @@ class TestCodeRabbitPR1Round2(unittest.TestCase):
              "{'result':'verified','acceptance_passed':True}))\"")
         self.assertTrue(run_once(base,"","muse-2",cmd))
         self.assertEqual((a.status,a.result),(TaskStatus.DONE,"verified"))
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
 
 class TestNoAuthDeniedByDefault(unittest.TestCase):
@@ -1579,7 +1579,7 @@ class TestNoAuthDeniedByDefault(unittest.TestCase):
             self.assertEqual(cm.exception.code,401)
             self.assertEqual(urllib.request.urlopen(base+"/health",timeout=5).status,200)
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
 
 
 class TestSecurityAudit(unittest.TestCase):
@@ -1645,7 +1645,7 @@ class TestSecurityAudit(unittest.TestCase):
                  "ok": True, "result": "real", "claim_id": cid}, shared)
             self.assertEqual(code, 200)
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
     def test_plaintext_hub_and_db_permissions(self):
         import os, stat, tempfile
         from worker_client import check_hub_url
@@ -1747,7 +1747,7 @@ class TestV070Identity(unittest.TestCase):
                 {"capabilities": ["coding"]}, self.W3)
             self.assertEqual((code, env["task"]["id"]), (200, b.id))
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
     def test_identity_config_fail_closed(self):
         from coordinator.identity import parse_worker_tokens
         from coordinator.web import make_handler
@@ -1814,7 +1814,7 @@ class TestV070Identity(unittest.TestCase):
             self.assertEqual(self._req(base, "/api/maintenance/stalls",
                 {"timeout_sec": -5}, self.OWNER)[0], 400)
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
     def test_child_env_has_no_hub_credentials(self):
         import os
         from coordinator.procutil import run_capped
@@ -9585,7 +9585,7 @@ class TestCodeRabbitPR5Round1(unittest.TestCase):
                 {"worker": "other", "capabilities": caps},
                 self.OWNER)[0], 400)
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
     def test_rate_limit_role_name_isolation(self):
         import coordinator.web as web
         q = TaskQueue()
@@ -9611,7 +9611,7 @@ class TestCodeRabbitPR5Round1(unittest.TestCase):
                 "unauth-token-0123456789abcdef012")[0], 201)
         finally:
             web.RATE_LIMIT_PER_MIN = old
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
 
 class TestCodeRabbitPR5Round2(unittest.TestCase):
     OWNER = "owner-token-0123456789abcdef01234"
@@ -9664,7 +9664,7 @@ class TestCodeRabbitPR5Round2(unittest.TestCase):
             self.assertEqual(self._req(base, "/api/claim",
                 {"model_tier": "high"}, self.W2)[0], 204)
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
     def test_archived_unsettled_inventory_retry_and_confirm(self):
         from coordinator import Notifier
         sent = []
@@ -9725,7 +9725,7 @@ class TestCodeRabbitPR5Round2(unittest.TestCase):
                 {"task_ids": [owed.id]}, self.OWNER)
             self.assertEqual(out["archived"], [owed.id])
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
     def test_settled_no_channel_distinct_and_resendable(self):
         import os, tempfile
         from coordinator import Notifier, SQLiteStore
@@ -9752,7 +9752,7 @@ class TestCodeRabbitPR5Round2(unittest.TestCase):
                 {"task_ids": [done.id]}, self.OWNER)
             self.assertEqual(out["archived"], [done.id])
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
         path = tempfile.mktemp(suffix=".db")
         store = SQLiteStore(path); store.save(q); store.close()
         q2 = SQLiteStore(path).load()
@@ -9779,7 +9779,7 @@ class TestCodeRabbitPR5Round2(unittest.TestCase):
                 q.rollback_create_key_report()
                 ["pending_notification_task_ids"], [])
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
 
 class TestCodeRabbitPR5Round3(unittest.TestCase):
     OWNER = "owner-token-0123456789abcdef01234"
@@ -9885,7 +9885,7 @@ class TestCodeRabbitPR5Round3(unittest.TestCase):
                 {"task_ids": [delivered.id]}, self.OWNER)
             self.assertEqual(out["pending_count"], 0)
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
     def test_keyless_replay_settled_no_channel_parity(self):
         from coordinator import Notifier
         q = TaskQueue()
@@ -9903,7 +9903,7 @@ class TestCodeRabbitPR5Round3(unittest.TestCase):
             self.assertEqual(code, 409)
             self.assertTrue(done.notification_settled_no_channel)
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
         # channel configured: keyless executor replay recovers
         # delivery only -- payload never re-applied (Worker
         # parity)
@@ -9928,7 +9928,7 @@ class TestCodeRabbitPR5Round3(unittest.TestCase):
             self.assertEqual(code, 409)
             self.assertEqual(len(sent), 1)
         finally:
-            srv.shutdown()
+            srv.shutdown(); srv.server_close()
 
 class TestAssignedWorker(unittest.TestCase):
     def test_only_assignee_claims_next(self):
@@ -10060,7 +10060,7 @@ class V076Test(unittest.TestCase):
             self.assertEqual((code, one["task"]["status"]), (200, "done"))
             _, evs = self._req(base, f"/api/events?task_id={a.id}")
             self.assertTrue(any(e["type"] == "task_done" for e in evs["events"]))
-        finally: srv.shutdown()
+        finally: srv.shutdown(); srv.server_close()
     def test_webhook_events_and_long_poll(self):
         import threading, time
         sent = []
@@ -10095,7 +10095,7 @@ class V076Test(unittest.TestCase):
             th.join(5)
             self.assertEqual(out["r"][0], 200)
             self.assertLess(time.time() - t0, 5)
-        finally: srv.shutdown()
+        finally: srv.shutdown(); srv.server_close()
 
 class V076DeadlineBarkMailTest(unittest.TestCase):
     def test_deadline_overdue_and_auto_fail(self):
@@ -10109,7 +10109,7 @@ class V076DeadlineBarkMailTest(unittest.TestCase):
             by = {t["id"]: t for t in lst["tasks"]}
             self.assertTrue(by[a.id]["overdue"]); self.assertTrue(by[a.id]["stale"])
             self.assertEqual(by[b.id]["status"], "failed")
-        finally: srv.shutdown()
+        finally: srv.shutdown(); srv.server_close()
     def test_stale_email_once_and_urgent_bark(self):
         import os, time
         from unittest import mock
@@ -10137,7 +10137,7 @@ class V076DeadlineBarkMailTest(unittest.TestCase):
             _, lst = V076Test()._req(base, "/api/tasks?stale=1")
             self.assertEqual([x["id"] for x in lst["tasks"]], [t.id])
             self.assertTrue(lst["tasks"][0]["urgent_offline"])
-        finally: srv.shutdown()
+        finally: srv.shutdown(); srv.server_close()
 
 class V076StaleRuleTest(unittest.TestCase):
     def test_stale_default_600_and_email_report_requirement(self):
@@ -10180,7 +10180,7 @@ class V077StaleRetryTest(unittest.TestCase):
                 self.assertTrue(t.stale_notified)
                 self.assertEqual(events.count("task_stale_urgent"), 1)
             finally: srv2.shutdown()
-        finally: srv.shutdown()
+        finally: srv.shutdown(); srv.server_close()
 
 class V0710LowFixTest(unittest.TestCase):
     def test_attachment_private_host_rejected(self):

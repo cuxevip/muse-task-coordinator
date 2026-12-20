@@ -51,8 +51,14 @@ import json
 import os
 import re
 import secrets
+import shlex
 import ssl
+import stat
+import subprocess
 import sys
+import tempfile
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import threading
 import time
 import uuid
@@ -62,8 +68,35 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-LOCAL_VERSION = "0.7.78"
-UA = ("muse-task-coordinator/0.7.78 "
+def _local_version():
+    # Single source of truth: repo VERSION beside scripts/ (bug:
+    # hardcoded 0.7.84 made updated pollers report outdated).
+    for cand in (os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "..", "VERSION"),
+                 os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "VERSION")):
+        try:
+            with open(cand, encoding="utf-8") as _vf:
+                v = _vf.read().strip()
+            if re.fullmatch(r"\d+\.\d+\.\d+", v):
+                return v
+        except OSError:
+            pass
+    return "0.0.0"
+
+LOCAL_VERSION = _local_version()
+# Hang detection (v0.7.98): the independent heartbeat thread
+# refreshes poll-heartbeat.ts every 30s even when the MAIN loop
+# is wedged, so ensure-running must judge the main loop's own
+# progress file, not heartbeat freshness. One round is capped
+# at 25s + 5s sleep, so 50s without progress = hung; the
+# auto-update stage (git fetch 60s + pull 30s) gets 180s.
+HANG_THRESHOLD_SECONDS = 50
+HANG_THRESHOLD_UPDATE_SECONDS = 180
+STARTUP_GRACE_SECONDS = 50
+RESTART_COOLDOWN_SECONDS = 60
+RESPAWN_COOLDOWN_SECONDS = 30
+UA = (f"muse-task-coordinator/{LOCAL_VERSION} "
       "(+https://github.com/jimu2000/muse-task-coordinator)")
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
@@ -82,7 +115,11 @@ def check_hub_url(hub):
         raise ValueError("hub 地址含空白/控制字符")
     if "?" in hub or "#" in hub:
         raise ValueError("hub 地址不许带 query/fragment")
-    parsed = urlparse(hub)
+    try:
+        parsed = urlparse(hub)
+        _host_probe = parsed.hostname
+    except ValueError:
+        raise ValueError("hub 地址解析失败（畸形 IPv6/authority）")
     if parsed.scheme not in ("http", "https"):
         raise ValueError("hub 地址只许 https（http 仅限本机回环）")
     if parsed.username or parsed.password or "@" in parsed.netloc:
@@ -154,9 +191,193 @@ def _proxy_handler():
     if os.environ.get("MUSE_HUB_USE_ENV_PROXY") != "1":
         return urllib.request.ProxyHandler({})
     https_proxy = urllib.request.getproxies().get("https")
-    if not https_proxy:
+    if not https_proxy or not _valid_proxy_value(https_proxy):
         return urllib.request.ProxyHandler({})
     return urllib.request.ProxyHandler({"https": https_proxy})
+
+
+_PROXY_ENV_FILE = "proxy-env.json"
+_PROXY_ENV_KEYS = ("https_proxy", "HTTPS_PROXY")
+
+
+_FORBIDDEN_PROXY_CHARS = set(" \t\r\n\x00'\"`$;|&<>(){}\\!*?#")
+
+
+def _valid_proxy_value(value):
+    """A proxy value is a URL, never a shell fragment: reject
+    control/space and shell metacharacters, require http(s) with a
+    host and a sane port. Malformed IPv6/port input returns False
+    instead of raising ValueError into startup (PR #124 review)."""
+    if not isinstance(value, str) or not value or len(value) > 512:
+        return False
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F
+           or c in _FORBIDDEN_PROXY_CHARS for c in value):
+        return False
+    try:
+        parsed = urlparse(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return False
+    return (parsed.scheme in ("http", "https")
+            and bool(hostname) and bool(parsed.netloc)
+            and (port is None or 1 <= port <= 65535))
+
+
+def _proxy_env_from_environ(env=None):
+    """Opted-in https proxy env worth persisting (v0.7.95).
+
+    Cron/watchdog spawns start with a near-empty environment, so
+    a poller that only works through the proxy (muse-2) died with
+    SSL errors when ensure-running relaunched it without
+    MUSE_HUB_USE_ENV_PROXY + https_proxy. Persist just those keys
+    beside the token (600) instead of baking proxy credentials
+    into the crontab line."""
+    env = os.environ if env is None else env
+    if env.get("MUSE_HUB_USE_ENV_PROXY") != "1":
+        return {}
+    out = {"MUSE_HUB_USE_ENV_PROXY": "1"}
+    for key in _PROXY_ENV_KEYS:
+        if _valid_proxy_value(env.get(key)):
+            out[key] = env[key]
+    return out if len(out) > 1 else {}
+
+
+def _persist_proxy_env(base_dir, env=None):
+    """Atomically persist the proxy cache: same-dir 0600 temp file,
+    full write loop (short-write safe), file fsync, os.replace,
+    parent-dir fsync. Any pre-replace failure cleans the temp file
+    and leaves the previous cache untouched (PR #124 review)."""
+    data = _proxy_env_from_environ(env)
+    if not data or not base_dir:
+        return False
+    fd = None
+    tmp_path = None
+    replaced = False
+    try:
+        os.makedirs(base_dir, mode=0o700, exist_ok=True)
+        path = os.path.join(base_dir, _PROXY_ENV_FILE)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".proxy-env-", suffix=".tmp", dir=base_dir)
+        try:
+            os.fchmod(fd, 0o600)
+        except (OSError, NotImplementedError, AttributeError):
+            os.chmod(tmp_path, 0o600)
+        payload = json.dumps(
+            data, ensure_ascii=True,
+            separators=(",", ":")).encode("utf-8")
+        offset = 0
+        while offset < len(payload):
+            try:
+                written = os.write(fd, payload[offset:])
+            except InterruptedError:
+                continue
+            if written <= 0:
+                raise OSError("short write while saving proxy env")
+            offset += written
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp_path, path)
+        tmp_path = None
+        replaced = True
+        # Directory-entry durability; the replace already succeeded,
+        # so a dir-fsync failure must not report the write as lost.
+        try:
+            dir_fd = os.open(
+                base_dir,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except (OSError, NotImplementedError):
+            pass
+        return True
+    except (OSError, NotImplementedError):
+        return replaced
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _load_proxy_env(base_dir):
+    """Load only a private regular cache file owned by this user:
+    O_NOFOLLOW (no symlink swap), regular file, owner match, mode
+    exactly 0600; anything else is refused, never widened."""
+    if not base_dir:
+        return {}
+    path = os.path.join(base_dir, _PROXY_ENV_FILE)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_CLOEXEC", 0)
+    fd = None
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {}
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return {}
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            return {}
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = None
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return {}
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if not isinstance(data, dict) \
+            or data.get("MUSE_HUB_USE_ENV_PROXY") != "1":
+        return {}
+    out = {"MUSE_HUB_USE_ENV_PROXY": "1"}
+    for key in _PROXY_ENV_KEYS:
+        if _valid_proxy_value(data.get(key)):
+            out[key] = data[key]
+    return out if len(out) > 1 else {}
+
+
+def _child_env(base_dir):
+    """Environment for a watchdog-spawned poller: inherit, refresh
+    the persisted proxy env when opted in, else restore it from
+    disk so cron-spawned ensure-running keeps the proxy.
+
+    Explicit MUSE_HUB_USE_ENV_PROXY=0 is authoritative: the cache
+    is never read and inherited values are left untouched. With
+    =1 but no valid current proxy, fall back to the validated
+    cache; invalid spellings never survive into the child."""
+    env = dict(os.environ)
+    switch = env.get("MUSE_HUB_USE_ENV_PROXY")
+    if switch == "0":
+        return env
+    current = _proxy_env_from_environ(env) if switch == "1" else {}
+    if current:
+        for key in _PROXY_ENV_KEYS:
+            if key not in current:
+                env.pop(key, None)
+        _persist_proxy_env(base_dir, env)
+        return env
+    for key in _PROXY_ENV_KEYS:
+        if not _valid_proxy_value(env.get(key)):
+            env.pop(key, None)
+    cached = _load_proxy_env(base_dir)
+    if cached:
+        for key in _PROXY_ENV_KEYS:
+            env.pop(key, None)
+        env.update(cached)
+    return env
 
 
 def _build_opener():
@@ -181,7 +402,7 @@ def _redact(text, cap=300):
 
 
 def http(hub, method, path, token=None, body=None, timeout=15,
-         _retry=True):
+         _retry=2):
     """-> (status_or_None, parsed_json_or_text). The hub URL is
     validated before anything is sent; redirects are refused and
     reported as their 3xx status, never followed."""
@@ -211,8 +432,9 @@ def http(hub, method, path, token=None, body=None, timeout=15,
         # Truncated read (big inbox through a proxy): one retry
         # for idempotent GETs only -- never replay a claim POST.
         if _retry and method == "GET":
+            time.sleep(0.5 * (3 - _retry))
             return http(hub, method, path, token=token, body=body,
-                        timeout=timeout, _retry=False)
+                        timeout=timeout, _retry=_retry - 1)
         return None, f"{type(e).__name__}: {e}"
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
@@ -245,6 +467,73 @@ def write_json600(path, obj):
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
     os.chmod(path, 0o600)
+
+
+def touch_progress(base_dir, stage=""):
+    """Main-loop progress stamp (v0.7.98 hang detection).
+
+    Only the resident main loop touches poll-progress.ts (round
+    start/end + each poll_once stage); the heartbeat thread
+    deliberately does NOT, so a wedged main loop goes stale
+    even while presence heartbeats keep succeeding. Content is
+    "<epoch> <stage>"; ensure-running reads stage for the
+    update-stage threshold. Best-effort: never break polling.
+    """
+    try:
+        os.makedirs(base_dir, exist_ok=True)
+        path = os.path.join(base_dir, "poll-progress.ts")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"{time.time():.3f} {stage}\n")
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _file_age(path, now=None):
+    try:
+        return (time.time() if now is None else now) \
+            - os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+def _progress_stage(base_dir):
+    try:
+        with open(os.path.join(base_dir, "poll-progress.ts"),
+                  encoding="utf-8") as f:
+            parts = f.read().split()
+        return parts[1] if len(parts) > 1 else ""
+    except OSError:
+        return ""
+
+
+def _poller_hung(progress_age, heartbeat_age, pid_age,
+                 restart_age, stage=""):
+    """Pure hang decision for ensure-running (v0.7.98).
+
+    Returns (hung, reason). Anti-storm: startup grace (fresh
+    pid file) and restart cooldown never kill; the 5s hook tick
+    therefore cannot kill/respawn in a loop -- a truly wedged
+    poller is killed at most once per cooldown window, and a
+    slow-starting one is left alone. Progress age is primary;
+    heartbeat/pid ages are only the pre-v0.7.98 upgrade fallback
+    (no progress file yet).
+    """
+    if pid_age is not None and pid_age < STARTUP_GRACE_SECONDS:
+        return False, "startup_grace"
+    threshold = HANG_THRESHOLD_UPDATE_SECONDS \
+        if stage == "update" else HANG_THRESHOLD_SECONDS
+    age = progress_age
+    if age is None:
+        age = heartbeat_age
+    if age is None:
+        age = pid_age
+    if age is None or age <= threshold:
+        return False, "alive"
+    if restart_age is not None \
+            and restart_age < RESTART_COOLDOWN_SECONDS:
+        return False, "restart_cooldown"
+    return True, f"progress_age={int(age)}s>{threshold}s"
 
 
 _SITE_RE = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}$")
@@ -425,37 +714,311 @@ def _is_newer(target, local):
     return bool(t and l and t > l)
 
 
-def _github_version(config):
-    """Target version = GitHub public repo main VERSION
-    (v0.7.72; Release tag should match it -- mismatch is
-    reported by the agent, never auto-updated blindly).
-    Returns version string, '' if disabled, None on failure
-    (failure = no update notice, never a mis-dispatch)."""
+# --- Minimal-cost version check + local self-update (v0.7.92) ---
+# Adapted from Gemini patch (version-etag-gemini.md), wiring and
+# repo_dir/restart bugs fixed in review: ETag/304 (no body, no
+# rate-limit burn), 6h default interval, failure backoff, script
+# pulls ff-only + verifies + restarts itself; agent woken only
+# on failure, once per target version.
+_MAX_VERSION_BYTES = 64
+_MAX_BACKOFF_SECONDS = 86400
+_MIN_INTERVAL_SECONDS = 3600
+_DEFAULT_INTERVAL_SECONDS = 21600
+_CLAIM_HARD_CAP = 32
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_ETAG_RE = re.compile(r'^(?:W/)?"[^"\r\n\x00-\x1f\x7f]{1,120}"$')
+
+
+def _sanitize_error(msg, limit=200):
+    cleaned = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ",
+                     str(msg or "")).strip()
+    cleaned = re.sub(r"(https?://)[^/@\s]+@", r"\1***@", cleaned)
+    return cleaned[:limit]
+
+
+def _is_valid_etag(etag):
+    return isinstance(etag, str) and len(etag.strip()) <= 128 \
+        and bool(_ETAG_RE.match(etag.strip()))
+
+
+def _parse_retry_after(header_val, now):
+    if not header_val:
+        return None
+    raw = str(header_val).strip()
+    try:
+        seconds = float(raw)
+        if seconds != seconds or seconds < 0:
+            return None
+        return min(float(_MAX_BACKOFF_SECONDS), seconds)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.fromtimestamp(
+            now, tz=timezone.utc)).total_seconds()
+        return min(float(_MAX_BACKOFF_SECONDS), max(0.0, delta))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _parse_update_interval(config):
+    raw = config.get("update_check_seconds",
+                     _DEFAULT_INTERVAL_SECONDS)
+    if isinstance(raw, bool):
+        return _DEFAULT_INTERVAL_SECONDS
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_INTERVAL_SECONDS
+    if val <= 0:
+        return 0
+    return max(_MIN_INTERVAL_SECONDS, val)
+
+
+def _record_check_failure(state, interval, now, retry_after=None):
+    try:
+        failures = int(state.get("update_check_failures") or 0) + 1
+    except (TypeError, ValueError):
+        failures = 1
+    state["update_check_failures"] = failures
+    base = max(_MIN_INTERVAL_SECONDS, int(interval or 0))
+    delay = min(float(_MAX_BACKOFF_SECONDS),
+                float(base) * (2 ** min(failures - 1, 30)))
+    if retry_after is not None:
+        delay = max(delay, min(float(_MAX_BACKOFF_SECONDS),
+                               float(retry_after)))
+    state["next_update_check"] = now + delay
+    return delay
+
+
+def _clear_check_backoff(state):
+    state["update_check_failures"] = 0
+    state["next_update_check"] = 0.0
+
+
+def _github_version(config, state=None):
+    """Target version = GitHub public repo main VERSION.
+    Returns (version, status, retry_after): version '' = check
+    disabled, None = failure (never mis-dispatch). ETag cached
+    in state: unchanged VERSION answers 304 with no body."""
+    state_obj = state if isinstance(state, dict) else {}
     repo = config.get("github_repo",
                       "jimu2000/muse-task-coordinator")
     if not repo:
-        return ""
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
-                        str(repo)):
-        return None
-    # Prefer api.github.com over raw.githubusercontent.com:
-    # fewer new-domain authorization cards (owner hit a card on
-    # raw.* 2026-12-18; allow-sites now lists both, pick
-    # "always allow this site" if a card appears).
+        return "", None, None
+    if not _REPO_SLUG_RE.fullmatch(str(repo)):
+        return None, None, None
+    cached = state_obj.get("github_version_cached")
+    cached = cached.strip() if isinstance(cached, str) else ""
+    valid_cached = cached if _version_tuple(cached) else None
+    etag = state_obj.get("github_version_etag")
+    headers = {"User-Agent": UA,
+               "Accept": "application/vnd.github.raw+json"}
+    if _is_valid_etag(etag):
+        headers["If-None-Match"] = etag.strip()
     url = f"https://api.github.com/repos/{repo}/contents/VERSION"
-    req = urllib.request.Request(
-        url, headers={"User-Agent": UA,
-                      "Accept": "application/vnd.github.raw+json"})
+    req = urllib.request.Request(url, headers=headers)
     try:
         with _OPENER.open(req, timeout=10) as r:
-            text = r.read().decode().strip()
+            status = int(getattr(r, "status", None)
+                         or r.getcode() or 200)
+            if status == 304:
+                return valid_cached, 304, None
+            raw = r.read(_MAX_VERSION_BYTES + 1)
+            if len(raw) > _MAX_VERSION_BYTES:
+                return None, status, None
+            text = raw.decode("utf-8").strip()
+            if not _version_tuple(text):
+                return None, status, None
+            state_obj["github_version_cached"] = text
+            resp_etag = r.headers.get("ETag") \
+                if getattr(r, "headers", None) else None
+            if _is_valid_etag(resp_etag):
+                state_obj["github_version_etag"] = resp_etag.strip()
+            elif resp_etag is not None:
+                state_obj.pop("github_version_etag", None)
+            return text, status, None
+    except urllib.error.HTTPError as exc:
+        code = int(getattr(exc, "code", 0) or 0)
+        retry_after = None
+        if code in (403, 429) and getattr(exc, "headers", None):
+            retry_after = _parse_retry_after(
+                exc.headers.get("Retry-After"), time.time())
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if code == 304:
+            return valid_cached, 304, None
+        return None, code or None, retry_after
     except Exception:
-        return None
-    return text if _version_tuple(text) else None
+        return None, None, None
+
+
+def _resolve_repo_dir(config):
+    override = config.get("repo_dir")
+    if override:
+        repo_path = os.path.abspath(
+            os.path.expanduser(str(override)))
+    else:
+        repo_path = os.path.abspath(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), ".."))
+    if not os.path.isdir(repo_path) or not os.path.exists(
+            os.path.join(repo_path, ".git")):
+        return None, "missing .git directory"
+    return repo_path, None
+
+
+def _expected_remote_urls(github_repo):
+    slug = str(github_repo or "").strip()
+    if not _REPO_SLUG_RE.fullmatch(slug):
+        return set()
+    return {f"https://github.com/{slug}.git",
+            f"https://github.com/{slug}",
+            f"git@github.com:{slug}.git",
+            f"git@github.com:{slug}",
+            f"ssh://git@github.com/{slug}.git",
+            f"ssh://git@github.com/{slug}"}
+
+
+def _normalize_remote_url(url):
+    u = re.sub(r"^(https?://)[^/@\s]+@", r"\1",
+               str(url or "").strip())
+    return u[:-1] if u.endswith("/") else u
+
+
+def _run_git(args, cwd, timeout):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0",
+               GCM_INTERACTIVE="never")
+    proc = subprocess.run(["git", "-C", cwd, *args],
+                          capture_output=True, text=True,
+                          shell=False, timeout=timeout, env=env)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout
+                  or f"exit {proc.returncode}").strip()
+        raise RuntimeError(
+            f"git {' '.join(args)} failed: "
+            f"{_sanitize_error(detail, 140)}")
+    return proc.stdout
+
+
+def _attempt_local_update(config, target_version):
+    """Script-side update: clean tree + expected remote + main
+    branch only, fetch + pull --ff-only, verify VERSION and
+    that the new poll-hub compiles; roll back to previous HEAD
+    on verify failure. Returns (ok, reason)."""
+    repo_dir, err = _resolve_repo_dir(config)
+    if not repo_dir:
+        return False, err or "invalid repo directory"
+    expected = _expected_remote_urls(
+        config.get("github_repo",
+                   "jimu2000/muse-task-coordinator"))
+    if not expected:
+        return False, "invalid github_repo for remote check"
+    prev_head = ""
+    try:
+        if _run_git(["status", "--porcelain"], repo_dir,
+                    15).strip():
+            return False, "dirty working tree"
+        origin = _run_git(["remote", "get-url", "origin"],
+                          repo_dir, 15).strip()
+        if _normalize_remote_url(origin) not in expected:
+            return False, "remote origin mismatch"
+        branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"],
+                          repo_dir, 15).strip()
+        if branch != "main":
+            return False, f"branch is {branch or 'unknown'}"
+        prev_head = _run_git(["rev-parse", "HEAD"],
+                             repo_dir, 15).strip()
+        _run_git(["fetch", "origin", "main"], repo_dir, 60)
+        _run_git(["pull", "--ff-only", "origin", "main"],
+                 repo_dir, 30)
+        with open(os.path.join(repo_dir, "VERSION"),
+                  encoding="utf-8") as vf:
+            local_ver = vf.read().strip()
+        if _version_tuple(local_ver) != \
+                _version_tuple(target_version):
+            raise RuntimeError(
+                f"VERSION mismatch got {local_ver} "
+                f"expected {target_version}")
+        import py_compile
+        py_compile.compile(
+            os.path.join(repo_dir, "scripts", "poll-hub.py"),
+            doraise=True)
+    except Exception as exc:
+        if prev_head:
+            try:
+                _run_git(["reset", "--hard", prev_head],
+                         repo_dir, 15)
+            except Exception:
+                pass
+        return False, _sanitize_error(exc, 180)
+    return True, ""
+
+
+def _run_update_check(config, state, state_path, base_dir):
+    """ETag check on interval/backoff gate; newer version is
+    pulled locally by the script (no agent wake on success,
+    config flag asks main loop to exec-restart); failure
+    spools ONE update.jsonl notice per target + backoff."""
+    uinterval = _parse_update_interval(config)
+    if uinterval <= 0:
+        return
+    now = time.time()
+    try:
+        last = float(state.get("last_update_check") or 0)
+        nxt = float(state.get("next_update_check") or 0)
+    except (TypeError, ValueError):
+        last, nxt = 0.0, 0.0
+    if now - last < uinterval or now < nxt:
+        return
+    state["last_update_check"] = now
+    gh, _status, retry_after = _github_version(config, state)
+    if gh is None:
+        delay = _record_check_failure(state, uinterval, now,
+                                      retry_after)
+        write_json600(state_path, state)
+        print(f"github version check failed; backoff {delay:.0f}s "
+              "(no mis-dispatch)", flush=True)
+        return
+    _clear_check_backoff(state)
+    write_json600(state_path, state)
+    target = gh or config.get("_hub_version")
+    if not (target and _is_newer(target, LOCAL_VERSION)):
+        return
+    ok, reason = _attempt_local_update(config, target)
+    state["last_auto_update_target"] = target
+    state["last_auto_update_ts"] = int(time.time())
+    if ok:
+        write_json600(state_path, state)
+        config["_restart_for_update"] = target
+        print(f"auto-updated to {target}; restarting poller "
+              "(no agent wake)", flush=True)
+        return
+    _record_check_failure(state, uinterval, time.time())
+    if state.get("last_update_notice") != target:
+        _append_spool(os.path.join(base_dir, "update.jsonl"),
+                      {"target_version": target,
+                       "hub_version": config.get("_hub_version"),
+                       "local_version": LOCAL_VERSION,
+                       "auto_update_error":
+                           _sanitize_error(reason, 200),
+                       "ts": int(time.time())})
+        state["last_update_notice"] = target
+        config["_update_notice"] = target
+    write_json600(state_path, state)
+    print(f"auto-update to {target} failed: {reason}; "
+          "agent woken once", flush=True)
 
 
 def _origin(hub):
-    u = urlparse(hub)
+    try:
+        u = urlparse(hub)
+        _ = u.hostname
+    except (ValueError, TypeError):
+        return ""
     return f"{u.scheme}://{u.netloc}".lower()
 
 
@@ -760,6 +1323,192 @@ def spool_check(base_dir):
     return counts
 
 
+def prescreen(base_dir, state_path=None, now=None,
+              reminder_seconds=120):
+    """Locked wrapper: concurrent 5s hook ticks must not race
+    the watermark read-modify-write (duplicate wake / lost
+    watermark). Serialized on prescreen-state.json.lock; the
+    loser waits, then sees the advanced watermark and stays
+    silent -- same batch wakes exactly once."""
+    state_path = state_path or os.path.join(
+        base_dir, "prescreen-state.json")
+    try:
+        os.makedirs(base_dir, exist_ok=True)
+        import fcntl
+        lock = open(state_path + ".lock", "a+")
+    except (OSError, ImportError):
+        return _prescreen_locked(base_dir, state_path, now,
+                                 reminder_seconds)
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _prescreen_locked(base_dir, state_path, now,
+                                 reminder_seconds)
+
+
+def _prescreen_locked(base_dir, state_path=None, now=None,
+                      reminder_seconds=120):
+    """Zero-token hook prescreen (v0.7.97 latency).
+
+    Stat the spool files and wake ONLY on new bytes since the
+    watermark (inode+offset per file), so the same batch never
+    re-wakes every 5s tick (the duplicate-wake pileup behind
+    46s-2min replies) and an empty tick stays silent. New lines
+    are scanned (bounded) for owner content so the hook can put
+    owner_first in the wake payload: agent replies receipt first.
+    Drain truncates the spool (size < offset / new inode): the
+    watermark resets to the new size without waking -- drained
+    work was already woken when appended. Safety net: pending
+    spool content with no wake for reminder_seconds re-wakes
+    once per window (agent died after wake, before drain).
+    Never does API claim: poll-hub owns claiming, hook only stats
+    (dual-claim competition starved the spool, muse-3 report).
+    """
+    now = time.time() if now is None else float(now)
+    state_path = state_path or os.path.join(
+        base_dir, "prescreen-state.json")
+    state = read_json(state_path)
+    marks = state.get("marks") if isinstance(
+        state.get("marks"), dict) else {}
+    new_total = 0
+    owner_first = False
+    pending = 0
+    pending_sig = []
+    for name in SPOOL_FILES:
+        path = os.path.join(base_dir, name)
+        try:
+            st = os.stat(path)
+        except OSError:
+            marks.pop(name, None)
+            continue
+        if st.st_size > 0:
+            # Ack-aware pending (v0.7.99): a spool whose rows are
+            # all ACKed is drained work, not pending -- counting
+            # raw size re-woke the agent forever (pending_reminder
+            # loop) when acked rows lingered before truncation.
+            sig = _spool_unacked_sig(path)
+            if sig is not None:
+                pending += 1
+                pending_sig.append(name + ':' + sig)
+        mark = marks.get(name) or {}
+        offset = mark.get("offset")
+        if mark.get("ino") != st.st_ino or not isinstance(
+                offset, int) or offset < 0 or offset > st.st_size:
+            # First sight / truncation by drain / replaced file:
+            # baseline at current size, wake only if this is a
+            # shrink-free first sight with content the agent has
+            # never been woken for (no prior mark at all).
+            offset = 0 if name not in marks else st.st_size
+        if st.st_size > offset:
+            try:
+                with open(path, "rb") as f:
+                    f.seek(offset)
+                    chunk = f.read(min(st.st_size - offset,
+                                       262144))
+            except OSError:
+                chunk = b""
+            for raw in chunk.splitlines():
+                if not raw.strip():
+                    continue
+                new_total += 1
+                try:
+                    rec = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(rec, dict):
+                    task = rec.get("task") or {}
+                    ctx = str(task.get("context")
+                              or rec.get("context") or "")
+                    if rec.get("from") == "owner" or ctx.startswith(
+                            "owner_chat_wake"):
+                        owner_first = True
+        # Same-size rewrite guard (Gemini round 1): drain+append
+        # back to exactly the watermark size between ticks would
+        # look unchanged by offset; mtime change at equal size
+        # wakes conservatively (rare false wake beats a miss).
+        if name in marks and st.st_size == offset and st.st_size > 0 \
+                and mark.get("mtime_ns") not in (
+                    None, getattr(st, "st_mtime_ns", None)):
+            new_total += 1
+        marks[name] = {"ino": st.st_ino, "offset": st.st_size,
+                       "mtime_ns": getattr(st, "st_mtime_ns", None)}
+    wake = new_total > 0
+    reason = "new_spool" if wake else "silent"
+    last_wake = state.get("last_wake_at") or 0
+    try:
+        last_wake = float(last_wake)
+    except (TypeError, ValueError):
+        last_wake = 0.0
+    # Bounded reminders (v0.7.99): the same pending batch re-wakes
+    # at most MAX_REMINDERS times with exponential backoff
+    # (120s, 240s, 480s), then stays silent until new content or
+    # a drain changes the fingerprint. An agent that died after
+    # wake still gets reminded; a stuck/acked batch can no
+    # longer burn tokens every reminder window forever.
+    # Fingerprint = unacked-ID digest (Gemini audit): unrelated
+    # mtime/offset churn must not reset the reminder cap.
+    fingerprint = hashlib.sha256(
+        "\n".join(sorted(pending_sig)).encode()).hexdigest()
+    rc = state.get("reminder_count")
+    reminders = rc if isinstance(rc, int) and not isinstance(rc, bool) \
+        else 0
+    reminders = max(0, min(MAX_PENDING_REMINDERS, reminders))
+    if wake or fingerprint != state.get("reminder_fingerprint"):
+        reminders = 0
+    if not wake and pending and reminders < MAX_PENDING_REMINDERS:
+        interval = reminder_seconds * (2 ** reminders)
+        if now - last_wake >= interval:
+            wake = True
+            reason = "pending_reminder"
+            reminders += 1
+    if wake:
+        last_wake = now
+    write_json600(state_path, {"marks": marks,
+                               "last_wake_at": last_wake,
+                               "reminder_count": reminders,
+                               "reminder_fingerprint": fingerprint})
+    return {"wake": wake, "owner_first": owner_first,
+            "new": new_total, "pending_files": pending,
+            "reminders": reminders, "reason": reason}
+
+
+MAX_PENDING_REMINDERS = 3
+
+
+def _spool_unacked_sig(path, max_rows=20000):
+    """Digest of unacked row IDs, or None if none (v0.7.99).
+
+    Corrupt/oversized/unreadable spools return a conservative
+    size+mtime signature (pending, never miss); reminder cap
+    still bounds re-wakes. Stale ACK markers for absent rows are
+    ignored (discarded, never wake)."""
+    try:
+        st = os.stat(path)
+        if st.st_size > 8 * 1024 * 1024:
+            return f"big:{st.st_size}:{st.st_mtime_ns}"
+        ids = []
+        with open(path, "rb") as f:
+            for i, raw in enumerate(f):
+                if i >= max_rows:
+                    return f"many:{st.st_size}:{st.st_mtime_ns}"
+                if not raw.strip():
+                    continue
+                try:
+                    rec = json.loads(raw)
+                    if not isinstance(rec, dict):
+                        return f"bad:{st.st_size}:{st.st_mtime_ns}"
+                    mid = _spool_message_id(rec)
+                except Exception:
+                    return f"bad:{st.st_size}:{st.st_mtime_ns}"
+                if not os.path.exists(_acked_path(path, mid)):
+                    ids.append(mid)
+    except OSError:
+        return "unreadable"  # GPT audit: read failure = pending
+    if not ids:
+        return None
+    return hashlib.sha256(
+        "\n".join(sorted(ids)).encode()).hexdigest()
+
+
 _SPOOL_ACTIVE = set()  # diagnostic, process-local active IDs
 _SPOOL_ACTIVE_LOCK = threading.RLock()
 _SPOOL_LEASE_FDS = {}  # (absolute path, message_id) -> flock-held fd
@@ -964,6 +1713,10 @@ def ack_spool(path, record):
         # Publish the ACK atomically. Creating the final marker
         # directly could leave an empty file after a crash and
         # falsely suppress redelivery.
+        # Repeat ACK is idempotent-safe (v0.7.96 verified): it
+        # succeeds, refreshes acked_at for compaction retention
+        # (v0.7.77 design), and never retires a newer claim's
+        # in-flight file (retire_inflight guard above).
         _atomic_json(ack_path, {"message_id": message_id,
                                 "acked_at": time.time()})
         if retire_inflight:
@@ -1150,7 +1903,7 @@ def _renew_spool_lease(path, record, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS):
 
 
 def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
-                owner=None):
+                owner=None, batch_size=100):
     """Claim durable records into <path>.inflight and return unacked deliveries.
 
     The source spool is only truncated after every valid row has been written
@@ -1223,6 +1976,20 @@ def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
         # (crash recovery), one durable lease per message_id.
         now = time.time()
         claimed_ids = set()
+        # v0.7.96 bounded drain: claim at most batch_size per call
+        # (backlog ~1000 must not lease everything at once);
+        # candidates are priority-sorted before claiming so owner
+        # wakes are never starved behind the cap. batch_size<=0
+        # or None means unbounded (explicit opt-in only).
+        _cap = None
+        try:
+            _cap = int(batch_size) if batch_size else None
+        except (TypeError, ValueError):
+            _cap = 100
+        if _cap is not None and _cap <= 0:
+            _cap = None
+        _candidates = []
+        _retired_acked = False
         for name in sorted(os.listdir(inflight_dir)):
             if not name.endswith(".json"):
                 continue
@@ -1237,6 +2004,7 @@ def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
             if os.path.exists(_acked_path(path, message_id)):
                 try:
                     os.unlink(full)
+                    _retired_acked = True
                 except OSError:
                     pass
                 continue
@@ -1249,6 +2017,15 @@ def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
                 # label does not identify a claim, the token
                 # does, and only its holder may act on it.
                 continue
+            claimed_ids.add(message_id)
+            _candidates.append((full, rec))
+        if _retired_acked:
+            _fsync_dir(inflight_dir)
+        _candidates.sort(key=lambda fr: _spool_priority(fr[1]))
+        if _cap is not None:
+            _candidates = _candidates[:_cap]
+        for full, rec in _candidates:
+            message_id = str(rec.get("message_id") or "")
             key = (path, message_id)
             # Atomic claim: still under _spool_lock, so no other
             # process can interleave between the check above and
@@ -1261,19 +2038,32 @@ def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
             _atomic_json(full, rec)
             with _SPOOL_ACTIVE_LOCK:
                 _SPOOL_ACTIVE.add(key)
-            claimed_ids.add(message_id)
             records.append(rec)
     return sorted(records, key=_spool_priority)
 
 
 def _spool_priority(rec):
-    """Owner wake first, then priority desc (v0.7.75)."""
+    """Owner wake first, real tasks next, member wake last
+    (v0.7.97 latency: member_chat_wake priority 900 used to jump
+    ahead of real work and delay owner replies). Same tier FIFO
+    by created/claimed time so old work never starves."""
     task = rec.get("task") or rec
     ctx = str(task.get("context") or rec.get("context") or "")
     owner = ctx.startswith("owner_chat_wake") or \
         rec.get("from") == "owner"
-    return (0 if owner else 1,
-            -(task.get("priority") or rec.get("priority") or 0))
+    member_wake = ctx.startswith("member_chat_wake")
+    tier = 0 if owner else (2 if member_wake else 1)
+    try:
+        prio = float(task.get("priority") or rec.get("priority") or 0)
+    except (TypeError, ValueError):
+        prio = 0.0
+    ts = task.get("created_at") or rec.get("claimed_at") or \
+        rec.get("ts") or 0
+    try:
+        ts = float(ts)
+    except (TypeError, ValueError):
+        ts = 0.0
+    return (tier, -prio, ts)
 
 def _spool_executor(path, max_workers):
     from concurrent.futures import ThreadPoolExecutor
@@ -1430,6 +2220,14 @@ def heartbeat(hub, token, worker, base_dir, left=None):
                         {"worker": worker, "meta": meta}, left)
     print(f"heartbeat HTTP {hs} busy={meta['busy']} "
           f"spool={meta['spool_pending']}", flush=True)
+    if hs in (200, 201):
+        try:
+            _hb = os.path.join(base_dir, "poll-heartbeat.ts")
+            with open(_hb, "w") as _f:
+                _f.write(str(time.time()))
+            os.chmod(_hb, 0o600)
+        except OSError:
+            pass
     return hs
 
 
@@ -1559,9 +2357,76 @@ def sync_approved_sites_from_client_config(config, state, state_path, script_pat
     write_json600(state_path, state)
     return True
 
+def _claim_loop(hub, token, worker, state, state_path, base_dir,
+                deadline, left, errors, progress=False):
+    """Default auto-claim (v0.7.92): drain pending in ONE round
+    until 204/no task, server max_concurrency caps, client hard
+    cap 32; runs before inbox so pagination cannot starve it.
+    Failure backs off (state next_claim_after) instead of
+    retry-storming every 5s round."""
+    now = time.time()
+    try:
+        if now < float(state.get("next_claim_after") or 0):
+            print("claim skipped: backoff active", flush=True)
+            return 0
+    except (TypeError, ValueError):
+        pass
+    claimed = 0
+    while claimed < _CLAIM_HARD_CAP:
+        if progress:
+            touch_progress(base_dir, "claim")
+        if time.monotonic() >= deadline:
+            print("claim skipped: round deadline hit", flush=True)
+            break
+        status, claim = _post_retry(
+            hub, "/api/claim", token,
+            {"worker": worker, "capabilities": [],
+             "claim_idempotency_key":
+                 "poll-" + secrets.token_hex(16)}, left)
+        task = claim.get("task") if isinstance(claim, dict) else None
+        if status not in (200, 204):
+            errors.append(f"claim HTTP {status}")
+            try:
+                fails = int(state.get("claim_failures") or 0) + 1
+            except (TypeError, ValueError):
+                fails = 1
+            state["claim_failures"] = fails
+            state["next_claim_after"] = time.time() + min(
+                300.0, 5.0 * (2 ** min(fails - 1, 10)))
+            write_json600(state_path, state)
+            print(f"claim HTTP {status} backoff", flush=True)
+            break
+        state["claim_failures"] = 0
+        state["next_claim_after"] = 0.0
+        if not task:
+            print(f"claim HTTP {status} task=none", flush=True)
+            break
+        _append_spool(os.path.join(base_dir, "claimed.jsonl"),
+                      {"claimed_at": int(time.time()),
+                       "task": task})
+        state["last_claim_id"] = task.get("id", "")
+        write_json600(state_path, state)
+        claimed += 1
+        print(f"claim HTTP {status} "
+              f"task={str(task.get('id', ''))[:8]} "
+              "spooled for executor", flush=True)
+        # Latency (v0.7.97): owner wake spooled -> end round now
+        # so the 5s hook wakes the agent at once instead of after
+        # up to 31 more sequential claims. Rest claims next round;
+        # nothing is lost (server keeps pending tasks).
+        if str(task.get("context") or "").startswith(
+                "owner_chat_wake"):
+            print("owner wake spooled; round ends for fast wake",
+                  flush=True)
+            break
+    if claimed:
+        print(f"claim round claimed={claimed}", flush=True)
+    return claimed
+
+
 def poll_once(config, config_path, token, allow_migration=False,
               mode="all", state_path=None, spool_dir=None,
-              round_timeout=25):
+              round_timeout=25, progress=False):
     """One bounded round: heartbeat -> incremental inbox -> claim.
 
     Claim/execution split: claimed tasks and new messages go to
@@ -1576,13 +2441,23 @@ def poll_once(config, config_path, token, allow_migration=False,
     worker = config.get("worker") or ""
     base_dir = spool_dir or os.path.dirname(
         os.path.abspath(config_path))
+
+    def _prog(stage):
+        # Resident main loop only (progress=True from main):
+        # --once runs must not mask a wedged resident poller.
+        if progress:
+            touch_progress(base_dir, stage)
+
+    _prog("round_start")
     # Heartbeat FIRST (v0.7.74): config fetch / version check /
     # inbox / claim must never starve presence -- muse-2 lost
     # ~82 min of heartbeat behind a long serial round.
     errors = []
+    _prog("heartbeat")
     _hs = heartbeat(hub, token, worker, base_dir, left)
     if _hs not in (200, 201, 204):
         errors.append(f'heartbeat HTTP {_hs}')
+    _prog("self_update")
     config, note = self_update(config, config_path, token,
                                allow_migration)
     print(note, flush=True)
@@ -1591,70 +2466,31 @@ def poll_once(config, config_path, token, allow_migration=False,
     state_path = state_path or os.path.join(base_dir,
                                             "poll-state.json")
     state = read_json(state_path)
-    if sync_approved_sites_from_client_config(config, state, state_path):
-        print("approved sites synchronized", flush=True)
-    # Scheduled update check (v0.7.72): hourly by default
-    # (config update_check_seconds, 0=off), zero LLM token.
-    # Hub version rides client-config; mismatch spools ONE
-    # update.jsonl notice per version and wakes the agent via
-    # _activity. Never auto-executes remote code / git pull.
-    try:
-        uinterval = int(config.get("update_check_seconds", 3600))
-    except (TypeError, ValueError):
-        uinterval = 3600
-    hub_version = config.get("_hub_version")
-    if uinterval > 0 and \
-            time.time() - float(state.get("last_update_check")
-                                or 0) >= uinterval:
-        state["last_update_check"] = time.time()
-        write_json600(state_path, state)
-        gh = _github_version(config)
-        if gh is None:
-            print("github version check failed; no update "
-                  "notice this round (no mis-dispatch)",
-                  flush=True)
-            gh = ""
-            target = None
-        else:
-            target = gh or hub_version
-        if target and _is_newer(target, LOCAL_VERSION) and \
-                state.get("last_update_notice") != target:
-            _append_spool(os.path.join(base_dir, "update.jsonl"),
-                          {"target_version": target,
-                           "hub_version": hub_version,
-                           "local_version": LOCAL_VERSION,
-                           "ts": int(time.time())})
-            state["last_update_notice"] = target
-            write_json600(state_path, state)
-            config["_update_notice"] = target
-            print(f"update available target={target} "
-                  f"local={LOCAL_VERSION} spooled", flush=True)
-    # Approved-sites sync (v0.7.76): low-frequency, merge-only,
-    # failure keeps the local list; never blocks inbox/claim.
-    try:
-        sync_approved_sites(config, hub, token, base_dir, state,
-                            state_path, left)
-    except Exception as e:  # sync must never starve claiming
-        print(f"allow-sites sync error: {type(e).__name__}: {e}",
-              flush=True)
-    # Presence already refreshed at round start (above).
+    # Latency order (v0.7.97): heartbeat -> inbox -> claim ->
+    # low-frequency syncs. Owner message reaches spool in the
+    # first seconds of the round; version/allow-sites syncs run
+    # last and can never delay a wake.
+    _prog("inbox")
     if mode in ("all", "inbox"):
         cursor = state.get("inbox_cursor") or ""
         new_count = 0
         for _page in range(4):  # bounded pages per round
+            _prog("inbox")
             if time.monotonic() >= deadline:
                 print("inbox round deadline hit, rest next round",
                       flush=True)
                 break
             page_cursor = cursor
-            path = "/api/chat/inbox?limit=50&summary=1"
+            path = "/api/chat/inbox?limit=20&summary=1"
             if cursor:
                 path += "&after=" + cursor
             status, inbox = http(hub, "GET", path, token=token,
                                  timeout=left(10))
             if status != 200 or not isinstance(inbox, dict):
-                print(f"inbox HTTP {status}", flush=True)
-                errors.append(f"inbox HTTP {status}")
+                detail = _redact(inbox) if status is None else ""
+                print(f"inbox HTTP {status} {detail}".rstrip(),
+                      flush=True)
+                errors.append(f"inbox HTTP {status} {detail}".rstrip())
                 break
             msgs = inbox.get("messages") or []
             if cursor and msgs:
@@ -1663,14 +2499,17 @@ def poll_once(config, config_path, token, allow_migration=False,
                     if all("text" in m for m in relevant):
                         full = relevant  # old hub ignored summary
                     else:
-                        fpath = "/api/chat/inbox?limit=50"
+                        fpath = "/api/chat/inbox?limit=20"
                         if page_cursor:
                             fpath += "&after=" + page_cursor
                         fs, finbox = http(hub, "GET", fpath, token=token,
                                           timeout=left(10))
                         if fs != 200 or not isinstance(finbox, dict):
-                            print(f"inbox full HTTP {fs}", flush=True)
-                            errors.append(f"inbox full HTTP {fs}")
+                            detail = _redact(finbox) if fs is None else ""
+                            print(f"inbox full HTTP {fs} {detail}".rstrip(),
+                                  flush=True)
+                            errors.append(
+                                f"inbox full HTTP {fs} {detail}".rstrip())
                             break
                         want = {m.get("id") for m in relevant}
                         full = [m for m in finbox.get("messages") or []
@@ -1694,33 +2533,42 @@ def poll_once(config, config_path, token, allow_migration=False,
                 break
         print(f"inbox new={new_count} cursor={'set' if cursor else 'none'}",
               flush=True)
+    # Presence already refreshed at round start (above).
+    # Claim AFTER inbox (v0.7.97 latency): owner message spools
+    # first; claim loop breaks on owner wake. Inbox is bounded
+    # (4 pages) so claim cannot starve.
+    _prog("claim")
+    claimed_count = 0
     if mode in ("all", "claim"):
-        if time.monotonic() >= deadline:
-            print("claim skipped: round deadline hit", flush=True)
-        else:
-            status, claim = _post_retry(
-                hub, "/api/claim", token,
-                {"worker": worker, "capabilities": [],
-                 "claim_idempotency_key":
-                     "poll-" + secrets.token_hex(16)}, left)
-            task = claim.get("task") if isinstance(claim, dict) \
-                else None
-            if task:
-                _append_spool(
-                    os.path.join(base_dir, "claimed.jsonl"),
-                    {"claimed_at": int(time.time()), "task": task})
-                state["last_claim_id"] = task.get("id", "")
-                write_json600(state_path, state)
-            if status not in (200, 204):
-                errors.append(f"claim HTTP {status}")
-            print(f"claim HTTP {status} "
-                  f"task={(task or {}).get('id', '')[:8] or 'none'}"
-                  + (" spooled for executor" if task else ""),
-                  flush=True)
+        claimed_count = _claim_loop(
+            hub, token, worker, state, state_path, base_dir,
+            deadline, left, errors, progress=progress)
+    _prog("sync")
+    if sync_approved_sites_from_client_config(config, state, state_path):
+        print("approved sites synchronized", flush=True)
+    # Minimal-cost update check (v0.7.92): ETag/304, 6h
+    # default, failure backoff; script pulls ff-only and
+    # restarts itself, agent woken only on failure.
+    _prog("update")
+    try:
+        _run_update_check(config, state, state_path, base_dir)
+    except Exception as e:  # never starve claim/inbox
+        print(f"update check error: {type(e).__name__}: "
+              f"{_sanitize_error(e, 120)}", flush=True)
+    # Approved-sites sync (v0.7.76): low-frequency, merge-only,
+    # failure keeps the local list; never blocks inbox/claim.
+    _prog("sync")
+    try:
+        sync_approved_sites(config, hub, token, base_dir, state,
+                            state_path, left)
+    except Exception as e:  # sync must never starve claiming
+        print(f"allow-sites sync error: {type(e).__name__}: {e}",
+              flush=True)
+    _prog("round_done")
     config["_poll_ok"] = not errors
     if errors:
         print("poll round FAILED: " + "; ".join(errors), flush=True)
-    config["_activity"] = bool(locals().get("new_count") or locals().get("task") or config.get("_update_notice"))
+    config["_activity"] = bool(locals().get("new_count") or locals().get("claimed_count") or config.get("_update_notice"))
     print(f"round {time.monotonic() - started:.1f}s "
           f"(cap {round_timeout}s)", flush=True)
     return config
@@ -1819,14 +2667,110 @@ def main(argv=None):
                     help="ACK 标记保留天数（默认 30，<=0 禁用清理）")
     ap.add_argument("--ack-compact-dry-run", action="store_true",
                     help="只统计可清理 ACK 数，不删除")
+    ap.add_argument("--install-watchdog", action="store_true",
+                    help="幂等安装每分钟 ensure-running crontab 看护")
+    ap.add_argument("--prescreen", action="store_true",
+                    help="零 token 预筛：stat spool 水位去重，"
+                         "有新内容才 wake（JSON 输出），"
+                         "空 tick silent；hook 每 5 秒跑")
+    ap.add_argument("--ensure-running", action="store_true",
+                    help="看护：常驻 poller 不在就拉起（cron 每分钟跑，零 token）")
     ap.add_argument("--allow-migration", action="store_true",
                     help="本地确认：允许下发配置把 poller 迁到"
                          "跨 origin 新地址（令牌会发往新地址）")
     args = ap.parse_args(argv)
+    if args.prescreen:
+        base = args.spool_dir or os.path.dirname(os.path.abspath(
+            os.path.expanduser(args.config)))
+        print(json.dumps(prescreen(base), ensure_ascii=False))
+        return 0
+    if args.install_watchdog:
+        import subprocess
+        script = os.path.abspath(__file__)
+        # Persist the opted-in proxy env first: the cron line
+        # itself carries no proxy credentials, ensure-running
+        # restores them from ~/.muse-hub/proxy-env.json (600).
+        _persist_proxy_env(os.path.dirname(os.path.abspath(
+            os.path.expanduser(args.config))))
+        cron_cmd = " ".join(shlex.quote(a) for a in [
+            "/usr/bin/python3", script, "--ensure-running",
+            "--config", args.config,
+            "--token-file", args.token_file])
+        cron_log = os.path.expanduser("~/.muse-hub/poll.log")
+        line = (f"* * * * * {cron_cmd} "
+                f">> {shlex.quote(cron_log)} 2>&1"
+                f" # muse-hub-watchdog")
+        # v0.7.96 VM-reboot keepalive: @reboot fires ensure-running
+        # once at boot (per-minute line then keeps it alive); the
+        # non-blocking flock makes double-fire safe. Idempotent:
+        # old marker lines are stripped before re-adding both.
+        reboot_line = (f"@reboot {cron_cmd} "
+                       f">> {shlex.quote(cron_log)} 2>&1"
+                       f" # muse-hub-watchdog")
+        try:
+            cur = subprocess.run(["crontab", "-l"],
+                                 capture_output=True,
+                                 text=True).stdout
+            lines = [l for l in cur.splitlines()
+                     if "muse-hub-watchdog" not in l]
+            lines.append(reboot_line)
+            lines.append(line)
+            r = subprocess.run(["crontab", "-"],
+                               input="\n".join(lines) + "\n",
+                               text=True)
+        except OSError as e:
+            # No crontab binary on this VM (muse-2): say so plainly
+            # and give the no-cron watchdog loop instead of a
+            # traceback. The loop needs no proxy env of its own --
+            # ensure-running restores the persisted one.
+            print(f"现象：--install-watchdog 装不了 crontab 看护（{e}）")
+            print("根因：本机没有 crontab 命令（或不可执行）")
+            print("下一步：改用后台看护循环（每 60 秒 ensure-running）：")
+            loop_args = [sys.executable, script, "--ensure-running",
+                         "--config", args.config,
+                         "--token-file", args.token_file]
+            loop_command = ("while true; do " + " ".join(
+                shlex.quote(str(a)) for a in loop_args)
+                + "; sleep 60; done")
+            log_path = os.path.expanduser(
+                "~/.muse-hub/watchdog.log")
+            # Persist the loop as a script file (no credentials:
+            # paths only) so a VM restart / new session can
+            # relaunch it with one command instead of retyping.
+            keepalive = os.path.expanduser(
+                "~/.muse-hub/watchdog-keepalive.sh")
+            try:
+                os.makedirs(os.path.dirname(keepalive),
+                            mode=0o700, exist_ok=True)
+                if os.path.islink(keepalive):
+                    raise OSError("keepalive path is a symlink")
+                with open(keepalive, "w", encoding="utf-8") as _kf:
+                    _kf.write("#!/bin/sh\n# muse-hub watchdog "
+                              "keepalive (no credentials)\n"
+                              + loop_command + "\n")
+                os.chmod(keepalive, 0o700)
+                print(f"  已落盘 {keepalive}（VM重启后跑它恢复看护）")
+                print("  循环命令：" + loop_command)
+                print("  nohup sh -c " + shlex.quote(loop_command)
+                      + " >> " + shlex.quote(log_path) + " 2>&1 &")
+                print("  或 nohup sh " + shlex.quote(keepalive)
+                      + " >> " + shlex.quote(log_path) + " 2>&1 &")
+            except OSError:
+                print("  nohup sh -c " + shlex.quote(loop_command)
+                      + " >> " + shlex.quote(log_path) + " 2>&1 &")
+            return 2
+        print("watchdog cron installed" if r.returncode == 0
+              else "watchdog cron install failed")
+        return r.returncode
     if args.print_cron:
         script = os.path.abspath(__file__)
-        print(f"* * * * * /usr/bin/python3 {script} --once "
-              f">> ~/.muse-hub/poll.log 2>&1")
+        cron_cmd = " ".join(shlex.quote(a) for a in [
+            "/usr/bin/python3", script, "--ensure-running",
+            "--config", args.config,
+            "--token-file", args.token_file])
+        cron_log = os.path.expanduser("~/.muse-hub/poll.log")
+        print(f"* * * * * {cron_cmd} "
+              f">> {shlex.quote(cron_log)} 2>&1")
         return 0
     if args.lease_seconds <= 0:
         ap.error("--lease-seconds 必须为正数")
@@ -1847,6 +2791,15 @@ def main(argv=None):
         try:
             acked = ack_spool(os.path.expanduser(args.ack_spool), record)
         except RuntimeError as e:
+            if str(e).startswith("stale spool lease"):
+                # Stale ACK discarded (v0.7.99): a newer claim owns
+                # the record; retrying this ACK can never succeed
+                # and looped member scripts. Discard quietly,
+                # exit 0, current claim untouched.
+                print(json.dumps({"acked": None,
+                                  "stale_discarded": True},
+                                 ensure_ascii=False))
+                return 0
             print(json.dumps({"acked": None, "error": str(e)},
                              ensure_ascii=False), file=sys.stderr)
             return 1
@@ -1931,6 +2884,98 @@ def main(argv=None):
         print("下一步：执行一键切换包后重试")
         return 1
     config = read_json(config_path)
+    # Refresh persisted proxy env while we still have it, so a
+    # later cron/watchdog relaunch (empty env) keeps the proxy.
+    _persist_proxy_env(os.path.dirname(os.path.abspath(config_path)))
+    _pid_path = os.path.join(os.path.dirname(os.path.abspath(config_path)),
+                             "poll-hub.pid")
+    if args.ensure_running:
+        # Per-minute watchdog (zero token): flock prevents double
+        # start; heartbeat-file freshness catches hung poller.
+        # v0.7.96: every file via with (ResourceWarning fix); the
+        # non-blocking flock also makes @reboot + per-minute cron
+        # double-fire safe (loser exits, no queued takeover).
+        import fcntl
+        with open(_pid_path + ".lock", "a+") as _lock:
+            try:
+                fcntl.flock(_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                print("ensure-running already in progress")
+                return 0
+            _base = os.path.dirname(_pid_path)
+            _restart_path = os.path.join(_base, "poll-restart.ts")
+            try:
+                with open(_pid_path) as _pf:
+                    _pid = int(_pf.read().strip())
+                os.kill(_pid, 0)
+                with open(f"/proc/{_pid}/cmdline", "rb") as _cf:
+                    _cmd = _cf.read()
+                if b"poll-hub" not in _cmd:
+                    raise RuntimeError("pid reused")
+                # v0.7.98: judge MAIN-loop progress, not the
+                # heartbeat thread (it stays fresh while the
+                # main loop is wedged = member silently
+                # offline). 50s threshold + startup grace +
+                # restart cooldown: the 5s hook tick can never
+                # kill/respawn in a storm.
+                _hung, _reason = _poller_hung(
+                    _file_age(os.path.join(
+                        _base, "poll-progress.ts")),
+                    _file_age(os.path.join(
+                        _base, "poll-heartbeat.ts")),
+                    _file_age(_pid_path),
+                    _file_age(_restart_path),
+                    _progress_stage(_base))
+                if not _hung:
+                    return 0  # alive: silent, no 5s log spam
+                print(f"poller hung pid={_pid} {_reason}, "
+                      "restarting")
+                os.kill(_pid, 15)
+                for _ in range(50):
+                    time.sleep(0.1)
+                    try:
+                        os.kill(_pid, 0)
+                    except OSError:
+                        break
+                else:
+                    os.kill(_pid, 9)
+                raise RuntimeError("hung poller killed")
+            except Exception:
+                pass
+            # Crash-loop anti-storm: a poller that dies at once
+            # is respawned at most once per cooldown window
+            # (first death after a long run respawns instantly:
+            # restart stamp is old/absent then).
+            _rage = _file_age(_restart_path)
+            if _rage is not None \
+                    and _rage < RESPAWN_COOLDOWN_SECONDS:
+                print(f"poller respawn cooldown "
+                      f"{int(_rage)}s, waiting")
+                return 0
+            import subprocess
+            with open(os.path.join(_base, "poll.log"),
+                      "ab") as _log:
+                _proc = subprocess.Popen(
+                    [sys.executable, os.path.abspath(__file__),
+                     "--config", config_path,
+                     "--token-file", token_path],
+                    stdout=_log, stderr=_log,
+                    start_new_session=True,
+                    env=_child_env(_base))
+            # Record pid+restart stamp NOW, inside the flock:
+            # the next 5s tick must see the new pid (startup
+            # grace), not the dead one (duplicate spawn storm).
+            try:
+                with open(_pid_path, "w") as _pf:
+                    _pf.write(str(_proc.pid))
+                os.chmod(_pid_path, 0o600)
+                with open(_restart_path, "w") as _rf:
+                    _rf.write(str(time.time()))
+                os.chmod(_restart_path, 0o600)
+            except OSError:
+                pass
+            print(f"poller restarted pid={_proc.pid}")
+            return 0
     if args.stream_wait:
         state_path = os.path.expanduser(args.state_file) \
             if args.state_file else os.path.join(
@@ -1941,6 +2986,14 @@ def main(argv=None):
         print(f"stream {outcome}: {detail}", flush=True)
         return {"event": 0, "timeout": 2}.get(outcome, 1)
     if not args.once:
+        try:
+            with open(_pid_path, "w") as _f:
+                _f.write(str(os.getpid()))
+            os.chmod(_pid_path, 0o600)
+        except OSError:
+            pass
+        touch_progress(os.path.dirname(
+            os.path.abspath(config_path)), "start")
         # Independent heartbeat thread (v0.7.74): even if a poll
         # round hangs on network, presence keeps refreshing
         # every 30s; execution lives in the executor, not here.
@@ -1960,6 +3013,7 @@ def main(argv=None):
                          name="hub-heartbeat").start()
     idle_streak = 0
     while True:
+      try:
         config = poll_once(
             config, config_path, token, args.allow_migration,
             mode=("claim" if args.claim_only else
@@ -1968,9 +3022,18 @@ def main(argv=None):
             if args.state_file else None,
             spool_dir=os.path.expanduser(args.spool_dir)
             if args.spool_dir else None,
-            round_timeout=args.round_timeout)
+            round_timeout=args.round_timeout,
+            progress=not args.once)
         if args.once:
             return 0 if config.pop("_poll_ok", False) else 1
+        if config.pop("_restart_for_update", None):
+            # Self-update landed: exec fresh code in place,
+            # same argv; new LOCAL_VERSION stops re-trigger.
+            print("restarting poller after auto-update",
+                  flush=True)
+            os.execv(sys.executable,
+                     [sys.executable,
+                      os.path.abspath(__file__)] + sys.argv[1:])
         base = _clean_poll_seconds(config.get("poll_seconds"))
         if config.pop("_activity", False):
             idle_streak = 0
@@ -1994,6 +3057,14 @@ def main(argv=None):
                 continue
         print(f"next poll in {delay}s (auto, idle={idle_streak})", flush=True)
         time.sleep(delay)
+      except Exception as e:  # self-heal: a round crash never kills resident
+        if args.once:
+            raise
+        touch_progress(os.path.dirname(
+            os.path.abspath(config_path)), "round_crash")
+        print(f"poll round crashed, self-healing in 5s: "
+              f"{type(e).__name__}: {_redact(e)}", flush=True)
+        time.sleep(5)
 
 
 if __name__ == "__main__":

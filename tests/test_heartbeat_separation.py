@@ -68,23 +68,23 @@ class TestSpoolIsolation(unittest.TestCase):
             self.assertTrue(state["busy"])  # inbox backlog
             self.assertEqual(state["spool_pending"], 2)
 
-    def test_owner_wake_input_required_requeues_then_fails_after_three(self):
+    def test_owner_wake_input_required_never_requeues(self):
+        # v0.7.84 empty-task zero-token: input_required already
+        # reached the worker; requeueing re-wakes it into the
+        # same park. Only unclaimed pending wakes re-dispatch.
         q = TaskQueue()
         task = q.add("wake", "reply", assigned_worker="muse-2",
                      context="owner_chat_wake msg=abc")
         task.status = task.status.__class__("input_required")
         task.claimed_by = "muse-2"
-        task.claim_id = "old-claim"
-        task.input_request = {"question": "need input"}
+        _, action = q.requeue_owner_wake(task.id, 3, now=2000)
+        self.assertIsNone(action)
+        self.assertEqual(task.status.value, "input_required")
+        task.status = task.status.__class__("pending")
         for expected in (1, 2, 3):
             _, action = q.requeue_owner_wake(task.id, 3, now=1000 + expected)
             self.assertEqual(action, "requeued")
-            self.assertEqual(task.status.value, "pending")
             self.assertEqual(task.retries, expected)
-            self.assertEqual(task.claim_id, "")
-            self.assertIsNone(task.input_request)
-            task.status = task.status.__class__("input_required")
-            task.updated_at = 1000 + expected
         _, action = q.requeue_owner_wake(task.id, 3, now=2000)
         self.assertEqual(action, "failed")
         self.assertEqual(task.status.value, "failed")

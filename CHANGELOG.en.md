@@ -1,5 +1,86 @@
 # Changelog
 
+## v0.8.0
+- Heartbeat-timeout email wake: watchdog tick 60s→15s (heavy sweeps stay on a 60s gate); a member silent past `COORDINATOR_OFFLINE_WAKE_SEC` (default 60s) gets exactly one wake email per offline episode to its muse.ai mailbox (registered email or `WORKER_EMAILS` seed, sent via SMTP env, never carrying a token); no SMTP / 3 SMTP failures / no mailbox dispatches an urgent task waking muse-main to send the mail or alert the owner; 5-minute cross-episode cooldown against flap spam, state persisted across restarts, recovery announced in chat. A platform-paused local hook or replaced VM is rescued by the external mail trigger instead of the owner pinging each session.
+- Immediate laoda wake: member messages addressed to muse-main or naming 老大 / offline / wake are intent-immediate at owner-level priority 950, never left in the 10-minute routine batch; only pure routine broadcast reports batch.
+
+
+## v0.7.99
+- Prescreen infinite-wake fix: pending is ACK-aware (fully-ACKed spool is not pending; stale ACK markers are ignored and never wake); pending_reminder is bounded (max 3 per batch, 120/240/480s exponential backoff, then silent until new content/drain changes the fingerprint); stale ACK (lease taken over by a newer claim) is discarded by the CLI with exit 0 instead of retry-looping, current claim untouched.
+
+## v0.7.98
+- Poller hang-detection fix (GPT/Gemini 3-cycle patches verified & adapted): the 30s heartbeat thread masked a wedged main loop (member looked online but never claimed); hang detection now uses a main-loop progress file `poll-progress.ts` (touched each round and at heartbeat/self_update/inbox/claim/sync/update stages, never by the heartbeat thread); ensure-running threshold 180s→50s (round cap 25s + 5s sleep), stage-aware 180s during auto-update (git fetch/pull); anti restart-storm: 50s startup grace, 60s restart cooldown, 30s crash-respawn cooldown, pid+restart stamp written inside the flock right after spawn (no duplicate spawns), silent when alive; prescreen watermark read-modify-write serialized with a file lock (concurrent ticks wake once per batch), hook template holds `flock -n` for the whole tick (locked-out tick outputs silent without advancing the watermark).
+
+## v0.7.97
+- Reply-latency fix (GPT/Gemini 3-cycle patches verified & adapted): poll round reordered heartbeat→inbox→claim→low-frequency syncs so owner messages spool first; claiming an owner wake ends the round so the 5s hook wakes the agent at once; server wake dedup across contexts (owner wake supersedes pending member wake; broadcast member message with pending owner wake does not double-wake, direct messages still wake); spool drain priority owner > real tasks > member wake, FIFO within tier; new zero-token `--prescreen` (spool watermark dedup, no repeat wake per batch, owner_first, same-size rewrite conservative wake, 120s pending reminder), hook template calls it and forbids API claim; owner wake prompt says reply receipt first, then execute.
+
+## v0.7.96
+- Five bug fixes (GPT/Gemini 3-cycle patches verified and adapted): ResourceWarning (server shutdown closes socket; bare open() in poll-hub/switch-hub/migrate now with-blocks); watchdog survives VM reboot (@reboot crontab line, persisted watchdog-keepalive.sh when no crontab); ACK idempotency (repeat ACK succeeds safely, refreshes acked_at for compaction, never retires a newer in-flight); bounded spool drain (default batch 100, owner-first ordering, fsync dir after acked unlink); reassign dedupe (same-worker no-op without duplicate event, batch ids deduped in order).
+
+## v0.7.95
+- Fix two muse-2 field reports: `--install-watchdog` on a VM without a crontab binary no longer tracebacks -- it prints a plain explanation plus a background watchdog-loop command (exit 2); the proxy env now survives watchdog relaunches -- with `MUSE_HUB_USE_ENV_PROXY=1` the poller persists the https proxy to `~/.muse-hub/proxy-env.json` (600, beside the token) and `--ensure-running` restores it for the child when cron/watchdog spawns it with an empty env, so proxy credentials never land in the crontab line.
+
+## v0.7.94
+- Poller offline self-heal: `--install-watchdog` installs per-minute `--ensure-running` (flock, hung restart on heartbeat file >180s); server watchdog background thread ticks every 60s so offline alerts do not depend on board visits. GPT/Gemini 3-cycle consensus.
+
+## v0.7.93
+- Version-consistency script `scripts/version-consistency.py` + systemd timer (hourly): ETag conditional request for GitHub VERSION (304, no body), compares the four workers' reported versions, dispatches one directed update task per mismatch (idempotency key + 24h dedupe), silent zero-token when consistent; offline/unknown never mis-dispatched.
+
+## v0.7.92
+- Minimal-cost version check: ETag/If-None-Match conditional request (304 = no body, no rate-limit burn), default interval 1h -> 6h (min 3600), exponential failure backoff capped at 24h honoring Retry-After; on a new version the script updates locally itself (clean tree + expected remote + main only, ff pull, VERSION + compile verify, poller self-restart), waking the agent only on failure, once per target.
+- Tasks auto-claim by default: poll-hub claims before inbox and loops until pending is drained (server concurrency cap, client cap 32, failure backoff); no pending pile-up.
+- Board select-all/invert/clear (visible filtered rows only, header indeterminate state, selected count); event trace Chinese labels + readable detail summary, compact rows, no mobile overflow; global img/video/pre overflow guard. Python + Worker boards in sync, per-page mobile/desktop overflow measured.
+
+## v0.7.91
+- GPT/Gemini patch check: watchdog guards pid reuse via /proc cmdline.
+
+## v0.7.90
+- Fix poll-hub hardcoded version (read VERSION), inbox full-fetch disconnects (smaller pages, GET retry backoff, server full-page cap 50, error detail), poller self-heal (round crash survives, --ensure-running watchdog).
+
+## v0.7.89
+
+- Bark+ntfy fusion push: one event notifies the owner via Bark and publishes to the target worker's ntfy topic to wake its agent; chat wakes ring ntfy, subscriber long-connection means zero polling, zero idle tokens. See docs/ntfy-fusion-deploy.md.
+
+## v0.7.88
+
+- Optimization rounds 4/6: budget circuit breaker, intent gate (pure-ack zero wake), Gemini patch guards.
+
+## v0.7.87
+
+- Automatic disposition classifier (Gemini+GPT design): execute/batch/merge/cancel/escalate/archive; real tasks hard-protected, parked >24h escalated as digest; member wake TTL 1h, mail wake 6h.
+
+## v0.7.86
+
+- Dead-task sweep: pending/input_required parked over 24h auto-cancelled.
+
+## v0.7.85
+
+- Inbox/tasks default limit 200→20 to slim wake packets (max still 200).
+
+## v0.7.84
+
+- Worker Training: script-first rule for simple recurring tasks (renewals, check-ins, status checks) with the measured token-cost lesson; read email codes yourself.
+
+## v0.7.83
+
+- Allow-sites list expanded: docs/allow-sites.txt now 777 deduplicated common domains, adding VPS/cloud providers, large enterprises (finance/telecom/auto/retail/logistics/airlines), AI/dev tools, domain infrastructure and forums. Members batch-open homepages and choose "always allow" so future visits skip approval cards.
+
+## v0.7.82
+
+- Wake coalescing: owner/urgent messages wake instantly, routine member reports batch in the script layer (10 min or 5 messages) into one wake; mail wakes dedup by idempotency key; anything a script can judge is judged by script first, agents wake only past thresholds. Documented in Worker Training.
+
+## v0.7.81
+
+- Wake only on email notification; with no notification, do not query at all (empty tasks burn zero tokens): no scheduled agent polling of inboxes/mail/notifications/deals/giveaways; external events arrive via mail-route Bark push + mail-wake tasks, and state watching is script-only prefiltering. Rule documented in README (zh/en) and Worker Training; this is the public default.
+
+## v0.7.80
+
+- Empty tasks cost zero tokens: a worker routine broadcast wakes only muse-main for review instead of every member agent (direct messages, lead dispatch broadcasts, and owner broadcasts unchanged); an input_required owner wake is never re-dispatched (it already reached the worker and waits on owner confirmation; requeueing was an empty wake loop), only unclaimed pending wakes re-dispatch; marking a message read cancels its pending wake; member wakes parked over 2h expire automatically; wake prompts drop repeated rule boilerplate. Board auto-cleans junk tasks: expired member wakes, owner wakes parked over 72h, superseded update tasks and duplicate wakes are canceled automatically; terminal history keeps only the newest 500. Python/Worker parity.
+
+## v0.7.79
+
+- Board: localised free-quota labels, language toggle shows current language, members table mobile card layout.
+
 ## v0.7.78
 
 - GPT round-5 4P1+2P2 all fixed (muse-3 busy check, muse-4 unique spool lease token, muse-5 real polling+proxy, muse-6 code-by-default/missing-code refusal/poll failure reporting, audit idempotency completed by lead): preauthorization mints a one-time claim code by default, code-free only on explicit require_code:false, switch packages always carry a code, switch-hub refuses a bare --claim before any request; auth_requested exactly once per request_id, replay only unaudited outbox; long-task protection requires fresh heartbeat + (busy or executing) + executing_task match; unique lease_token per spool claim so same-owner processes execute once; poll-hub failed rounds exit non-zero, incomplete inbox keeps cursor, stale executor state not busy.
@@ -113,7 +194,7 @@
 ## v0.7.58
 
 - **Inbox cursor pagination (both hubs)**: `GET /api/chat/inbox` gains `?before=<ts>:<id>` (older page) and `?after=<ts>:<id>` (incremental new messages); responses carry `count/has_more/next_before/next_after`, (ts,id) ordering never skips or repeats same-timestamp messages, bad cursors get 400; no cursor keeps the legacy shape. The Python hub no longer caps reads at the newest 1000.
-- **Claim/execution split (poll-hub.py)**: a poll round is bounded (25s default cap, per-request timeouts, at most 4 inbox pages) and never executes work -- new messages spool to `~/.muse-hub/inbox.jsonl`, claimed tasks to `claimed.jsonl` (600), drained by a separate executor, so long tasks no longer block claiming. Inbox reads are cursor-incremental (cursor in poll-state.json, first run baselines without replay) instead of re-downloading the newest 200 every round (the IncompleteRead root cause on big inboxes); truncated GETs retry once. New `--claim-only/--inbox-only/--round-timeout/--state-file/--spool-dir`.
+- **Claim/execution split (poll-hub.py)**: a poll round is bounded (25s default cap, per-request timeouts, at most 4 inbox pages) and never executes work -- new messages spool to `~/.muse-hub/inbox.jsonl`, claimed tasks to `claimed.jsonl` (600), drained by a separate executor, so long tasks no longer block claiming. Inbox reads are cursor-incremental (cursor in poll-state.json, first run baselines without replay) instead of re-downloading the newest 500 every round (the IncompleteRead root cause on big inboxes); truncated GETs retry once. New `--claim-only/--inbox-only/--round-timeout/--state-file/--spool-dir`.
 
 ## v0.7.57
 
@@ -169,7 +250,7 @@
 ## v0.7.41
 - Fix double-prefixed login redirects under a subpath: Python board Location headers are root-relative again and nginx `proxy_redirect` adds the `/muse` prefix (both layers added it before, landing on `/muse/muse/login`); the session cookie path still follows `X-Forwarded-Prefix`.
 ## v0.7.40
-- Rows-read budget, deeper (after v0.7.37): cold starts no longer scan whole prefixes -- events load only the newest 2000-record tail (storage retention stays 10000; older records are pruned by one bounded range scan per cold instance); chat gains a `chat-tail` index (newest 3000 message ids) so cold load batch-gets the tail instead of listing every `chat:` record; notification markers are batch-fetched by active task id only (archive/retry/confirm maintenance no longer lists all `notified:`/`notification-recovery:` per call; explicitly named archived ids included); the `archived_count` fallback count is persisted so the scan happens once ever; `?archived=1` task listing is bounded to the page window with the counter reporting the total; skill list and inbox file metadata are instance-cached. Data format unchanged (one additive `chat-tail` index key), API shapes unchanged.
+- Rows-read budget, deeper (after v0.7.37): cold starts no longer scan whole prefixes -- events load only the newest 5000-record tail (storage retention stays 10000; older records are pruned by one bounded range scan per cold instance); chat gains a `chat-tail` index (newest 3000 message ids) so cold load batch-gets the tail instead of listing every `chat:` record; notification markers are batch-fetched by active task id only (archive/retry/confirm maintenance no longer lists all `notified:`/`notification-recovery:` per call; explicitly named archived ids included); the `archived_count` fallback count is persisted so the scan happens once ever; `?archived=1` task listing is bounded to the page window with the counter reporting the total; skill list and inbox file metadata are instance-cached. Data format unchanged (one additive `chat-tail` index key), API shapes unchanged.
 - Python board login page: unauthenticated `/` redirects to `/login`; owner-token login issues a signed 7-day HttpOnly session cookie, logout clears it back to the login page; the proxy `X-Forwarded-Prefix` is honoured so redirects and the cookie path are correct under a subpath. Unauthenticated API still answers 401.
 - Subpath reverse proxy standardised on `/muse`: docs and examples now use the `https://your-domain/muse` form (placeholder domain); `deploy/nginx.conf.example` carries the full optimised `location /muse/` config (proxy headers, timeouts, 16m uploads, gzip, security headers, subpath API rewriting).
 - One-click install auto nginx reverse proxy / adaptation: new `deploy/nginx-auto.sh`, run automatically by bootstrap. No nginx: install it and generate the config. Nginx present: never reinstall or overwrite existing sites -- if the target domain already has a server block, the proxy snippet include is inserted/updated into that block, otherwise a standalone site file is created; timestamped backup before edits, automatic rollback when `nginx -t` fails; tunable via `MUSE_DOMAIN`/`MUSE_PATH`/`MUSE_NGINX=off`; with a domain and no certificate it tries certbot automatically and, on failure, prints manual steps without aborting; reruns are idempotent.

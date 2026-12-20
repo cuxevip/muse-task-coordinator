@@ -1,0 +1,19 @@
+# ===== 配置区（部署时改路径/用户）=====
+[Unit]
+Description=Check worker versions against GitHub VERSION (ETag, zero token)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=coordinator
+WorkingDirectory=/opt/muse-task-coordinator
+Environment=HUB_URL=http://127.0.0.1:9529
+Environment=VERSION_ALLOW_HTTP=1
+EnvironmentFile=/etc/muse-coordinator.env
+Environment=VERSION_CONSISTENCY_STATE=/opt/muse-task-coordinator/data/version-consistency-state.json
+ExecStart=/usr/bin/python3 /opt/muse-task-coordinator/scripts/version-consistency.py
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/muse-task-coordinator/data
+PrivateTmp=true
+ProtectHome=true

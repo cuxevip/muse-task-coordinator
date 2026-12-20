@@ -9,7 +9,7 @@ class T(unittest.TestCase):
   self.q=TaskQueue(); self.srv=ThreadingHTTPServer(("127.0.0.1",0),make_handler(self.q,token="owner-token-0123456789abcdef0123456789"))
   threading.Thread(target=self.srv.serve_forever,daemon=True).start()
   self.base=f"http://127.0.0.1:{self.srv.server_address[1]}"
- def tearDown(self): self.srv.shutdown()
+ def tearDown(self): self.srv.shutdown(); self.srv.server_close()
  def post(self,body,sig=None):
   raw=json.dumps(body).encode()
   s=sig or hmac.new(b"test-secret-0123456789",raw,hashlib.sha256).hexdigest()

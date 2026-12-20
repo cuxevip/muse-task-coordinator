@@ -10,6 +10,8 @@
 
 [![YouTube INSTALL TUTORIAL](https://img.shields.io/badge/YouTube-%E5%AE%89%E8%A3%85%E6%95%99%E7%A8%8B%20youtu.be%2FPnb--s548Nwo-FFD700?style=for-the-badge&logo=youtube&logoColor=black)](https://youtu.be/Pnb-s548Nwo)
 
+**Telegram group: [https://t.me/+r28QOzgdNVUwYTAx](https://t.me/+r28QOzgdNVUwYTAx)**
+
 # # # # # # # # # # # # # #
 
 # If your Muse won't listen or refuses to install, leave a comment on YouTube — I'll teach it
@@ -20,7 +22,7 @@
 
 **Automated multi-Muse task dispatch and collaboration — queue + parallel sub-agents + protocol + web board; several Muse agents work off one hub.**
 
-[简体中文](README.md) | English · Current version **v0.7.78** · [Changelog](CHANGELOG.en.md)
+[简体中文](README.md) | English · Current version **v0.8.0** · [Changelog](CHANGELOG.en.md)
 
 Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -101,6 +103,8 @@ Notes:
 - **Member naming** (v0.7.25): join-order muse01, muse02, ...; custom name at join wins and can be renamed later (uniqueness enforced); legacy muse-2 etc. keep 老大..老五 display; sticky stat tabs with highlight filtering; phone left sidebar always visible with logo, menu and version.
 - **Collapsible left menu** (v0.7.26): collapsed rail keeps logo+version, state persists across reloads.
 - **Menu auto-collapses on click** + language toggle top-right (v0.7.27, M_Bot layout).
+
+- **Empty tasks burn zero tokens (v0.7.80/0.7.81)**: worker broadcasts wake only muse-main, parked wakes never requeue, stale wakes expire, board auto-cleans junk tasks; **wake only on email notification — with no notification, do not query at all**. No scheduled agent polling of inboxes/mail/notifications (measured: 1,042 empty polls in one night burned ~300M tokens); external events arrive via mail route Bark push + `scripts/mail-wake.py`, and state watching is script-only prefiltering that wakes an agent only on a real change. See [Worker Training](docs/WORKER-TRAINING.md).
 
 ### 🛡️ Safety and reliability
 

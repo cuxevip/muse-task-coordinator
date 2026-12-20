@@ -395,18 +395,17 @@ def start_poller(explicit, config_path, token_path, wait_seconds):
             with open(source, encoding="utf-8") as f:
                 atomic_write_text(installed, f.read(), mode=0o600)
         log_path = os.path.join(config_dir, "poll-hub.log")
-        log = open(log_path, "a", encoding="utf-8")
-        try:
-            os.chmod(log_path, 0o600)
-        except OSError:
-            pass
-        proc = subprocess.Popen(
-            [sys.executable, installed, "--config", config_path,
-             "--token-file", token_path],
-            stdin=subprocess.DEVNULL, stdout=log,
-            stderr=subprocess.STDOUT, start_new_session=True,
-            close_fds=True)
-        log.close()
+        with open(log_path, "a", encoding="utf-8") as log:
+            try:
+                os.chmod(log_path, 0o600)
+            except OSError:
+                pass
+            proc = subprocess.Popen(
+                [sys.executable, installed, "--config", config_path,
+                 "--token-file", token_path],
+                stdin=subprocess.DEVNULL, stdout=log,
+                stderr=subprocess.STDOUT, start_new_session=True,
+                close_fds=True)
     except Exception as e:
         return {"state": "waiting", "pid": None,
                 "script": installed, "command": command,

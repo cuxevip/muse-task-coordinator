@@ -254,11 +254,14 @@ class SpoolLeaseTests(unittest.TestCase):
         wrong = self.run_cli("--ack-spool", self.path,
                              "--ack-message-id", "cli-1",
                              "--ack-lease-owner", "not-the-owner")
-        self.assertEqual(wrong.returncode, 1)
+        # v0.7.99: stale ACK discarded, exit 0, no marker written
+        self.assertEqual(wrong.returncode, 0, wrong.stderr)
+        self.assertTrue(json.loads(wrong.stdout)["stale_discarded"])
         owner_only = self.run_cli("--ack-spool", self.path,
                                   "--ack-message-id", "cli-1",
                                   "--ack-lease-owner", owner)
-        self.assertEqual(owner_only.returncode, 1)
+        self.assertEqual(owner_only.returncode, 0, owner_only.stderr)
+        self.assertTrue(json.loads(owner_only.stdout)["stale_discarded"])
         self.assertFalse(os.path.exists(
             POLL._acked_path(self.path, "cli-1")))
         acked = self.run_cli("--ack-spool", self.path,
