@@ -1371,6 +1371,7 @@ def _prescreen_locked(base_dir, state_path=None, now=None,
     new_total = 0
     owner_first = False
     pending = 0
+    pending_sig = []
     for name in SPOOL_FILES:
         path = os.path.join(base_dir, name)
         try:
@@ -1379,7 +1380,14 @@ def _prescreen_locked(base_dir, state_path=None, now=None,
             marks.pop(name, None)
             continue
         if st.st_size > 0:
-            pending += 1
+            # Ack-aware pending (v0.7.99): a spool whose rows are
+            # all ACKed is drained work, not pending -- counting
+            # raw size re-woke the agent forever (pending_reminder
+            # loop) when acked rows lingered before truncation.
+            sig = _spool_unacked_sig(path)
+            if sig is not None:
+                pending += 1
+                pending_sig.append(name + ':' + sig)
         mark = marks.get(name) or {}
         offset = mark.get("offset")
         if mark.get("ino") != st.st_ino or not isinstance(
@@ -1429,16 +1437,75 @@ def _prescreen_locked(base_dir, state_path=None, now=None,
         last_wake = float(last_wake)
     except (TypeError, ValueError):
         last_wake = 0.0
-    if not wake and pending and now - last_wake >= reminder_seconds:
-        wake = True
-        reason = "pending_reminder"
+    # Bounded reminders (v0.7.99): the same pending batch re-wakes
+    # at most MAX_REMINDERS times with exponential backoff
+    # (120s, 240s, 480s), then stays silent until new content or
+    # a drain changes the fingerprint. An agent that died after
+    # wake still gets reminded; a stuck/acked batch can no
+    # longer burn tokens every reminder window forever.
+    # Fingerprint = unacked-ID digest (Gemini audit): unrelated
+    # mtime/offset churn must not reset the reminder cap.
+    fingerprint = hashlib.sha256(
+        "\n".join(sorted(pending_sig)).encode()).hexdigest()
+    rc = state.get("reminder_count")
+    reminders = rc if isinstance(rc, int) and not isinstance(rc, bool) \
+        else 0
+    reminders = max(0, min(MAX_PENDING_REMINDERS, reminders))
+    if wake or fingerprint != state.get("reminder_fingerprint"):
+        reminders = 0
+    if not wake and pending and reminders < MAX_PENDING_REMINDERS:
+        interval = reminder_seconds * (2 ** reminders)
+        if now - last_wake >= interval:
+            wake = True
+            reason = "pending_reminder"
+            reminders += 1
     if wake:
         last_wake = now
     write_json600(state_path, {"marks": marks,
-                               "last_wake_at": last_wake})
+                               "last_wake_at": last_wake,
+                               "reminder_count": reminders,
+                               "reminder_fingerprint": fingerprint})
     return {"wake": wake, "owner_first": owner_first,
             "new": new_total, "pending_files": pending,
-            "reason": reason}
+            "reminders": reminders, "reason": reason}
+
+
+MAX_PENDING_REMINDERS = 3
+
+
+def _spool_unacked_sig(path, max_rows=20000):
+    """Digest of unacked row IDs, or None if none (v0.7.99).
+
+    Corrupt/oversized/unreadable spools return a conservative
+    size+mtime signature (pending, never miss); reminder cap
+    still bounds re-wakes. Stale ACK markers for absent rows are
+    ignored (discarded, never wake)."""
+    try:
+        st = os.stat(path)
+        if st.st_size > 8 * 1024 * 1024:
+            return f"big:{st.st_size}:{st.st_mtime_ns}"
+        ids = []
+        with open(path, "rb") as f:
+            for i, raw in enumerate(f):
+                if i >= max_rows:
+                    return f"many:{st.st_size}:{st.st_mtime_ns}"
+                if not raw.strip():
+                    continue
+                try:
+                    rec = json.loads(raw)
+                    if not isinstance(rec, dict):
+                        return f"bad:{st.st_size}:{st.st_mtime_ns}"
+                    mid = _spool_message_id(rec)
+                except Exception:
+                    return f"bad:{st.st_size}:{st.st_mtime_ns}"
+                if not os.path.exists(_acked_path(path, mid)):
+                    ids.append(mid)
+    except OSError:
+        return "unreadable"  # GPT audit: read failure = pending
+    if not ids:
+        return None
+    return hashlib.sha256(
+        "\n".join(sorted(ids)).encode()).hexdigest()
 
 
 _SPOOL_ACTIVE = set()  # diagnostic, process-local active IDs
@@ -2693,6 +2760,15 @@ def main(argv=None):
         try:
             acked = ack_spool(os.path.expanduser(args.ack_spool), record)
         except RuntimeError as e:
+            if str(e).startswith("stale spool lease"):
+                # Stale ACK discarded (v0.7.99): a newer claim owns
+                # the record; retrying this ACK can never succeed
+                # and looped member scripts. Discard quietly,
+                # exit 0, current claim untouched.
+                print(json.dumps({"acked": None,
+                                  "stale_discarded": True},
+                                 ensure_ascii=False))
+                return 0
             print(json.dumps({"acked": None, "error": str(e)},
                              ensure_ascii=False), file=sys.stderr)
             return 1

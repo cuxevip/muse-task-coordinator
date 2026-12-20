@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.7.99
+- Prescreen infinite-wake fix: pending is ACK-aware (fully-ACKed spool is not pending; stale ACK markers are ignored and never wake); pending_reminder is bounded (max 3 per batch, 120/240/480s exponential backoff, then silent until new content/drain changes the fingerprint); stale ACK (lease taken over by a newer claim) is discarded by the CLI with exit 0 instead of retry-looping, current claim untouched.
+
 ## v0.7.98
 - Poller hang-detection fix (GPT/Gemini 3-cycle patches verified & adapted): the 30s heartbeat thread masked a wedged main loop (member looked online but never claimed); hang detection now uses a main-loop progress file `poll-progress.ts` (touched each round and at heartbeat/self_update/inbox/claim/sync/update stages, never by the heartbeat thread); ensure-running threshold 180s→50s (round cap 25s + 5s sleep), stage-aware 180s during auto-update (git fetch/pull); anti restart-storm: 50s startup grace, 60s restart cooldown, 30s crash-respawn cooldown, pid+restart stamp written inside the flock right after spawn (no duplicate spawns), silent when alive; prescreen watermark read-modify-write serialized with a file lock (concurrent ticks wake once per batch), hook template holds `flock -n` for the whole tick (locked-out tick outputs silent without advancing the watermark).
 

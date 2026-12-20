@@ -1,5 +1,8 @@
 # 更新日志
 
+## v0.7.99
+- prescreen 无限唤醒修复：pending 改 ack 感知（全已 ACK 的 spool 不算 pending，陈旧 ACK 标记忽略不唤醒）；pending_reminder 有界（同批最多 3 次、120/240/480 秒指数退避，之后静默至新内容/drain 改变指纹）；陈旧 ACK（lease 已被新 claim 接管）CLI 丢弃退出 0 不再重试循环，当前 claim 不受影响。
+
 ## v0.7.98
 - poller 挂死检测修复（GPT/Gemini 三循环补丁核实适配）：心跳线程每 30 秒刷新心跳文件掩盖主循环挂死（成员表面在线实际不领取），改主循环 progress 文件 `poll-progress.ts`（每轮及 heartbeat/self_update/inbox/claim/sync/update 各阶段 touch，心跳线程不 touch）；ensure-running 阈值 180→50 秒（单轮上限 25+sleep 5），自动更新段（git fetch/pull）阶段感知阈值 180 秒；防重启风暴：启动宽限 50 秒、重启冷却 60 秒、崩溃重拉冷却 30 秒、spawn 后 flock 内立即写 pid+重启戳防重复拉起、alive 静默不刷日志；prescreen 水位读改写加文件锁串行化（并发 tick 同批只唤醒一次），hook 模板全程 `flock -n` 去重（拿不到锁输出 silent 且不推进水位）。
 
