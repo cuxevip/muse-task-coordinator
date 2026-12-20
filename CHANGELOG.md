@@ -1,5 +1,10 @@
 # 更新日志
 
+## v0.8.0
+- 心跳超时邮件唤醒：watchdog tick 60→15 秒（重活仍 60 秒门控），成员心跳超 `COORDINATOR_OFFLINE_WAKE_SEC`（默认 60 秒）每掉线 episode 只发一封唤醒邮件到其 muse.ai 邮箱（注册 email 或 `WORKER_EMAILS` 种子，SMTP env 发送，邮件不带令牌）；SMTP 未配/连败 3 次/成员无邮箱时派 urgent 任务唤醒 muse-main 发邮件或报主人；跨 episode 5 分钟冷却防抖动刷屏，状态持久化重启不重发，恢复在线群报。本地 hook 被平台暂停、VM 替换时靠外部邮件触发救回，不再等主人逐个点会话。
+- 老大消息立即唤醒：成员定向 muse-main、@老大/请老大/掉线/唤醒等消息 intent immediate，唤醒任务主人级优先级 950，不再进 10 分钟例行攒批；只有纯例行广播报告攒批。
+
+
 ## v0.7.99
 - prescreen 无限唤醒修复：pending 改 ack 感知（全已 ACK 的 spool 不算 pending，陈旧 ACK 标记忽略不唤醒）；pending_reminder 有界（同批最多 3 次、120/240/480 秒指数退避，之后静默至新内容/drain 改变指纹）；陈旧 ACK（lease 已被新 claim 接管）CLI 丢弃退出 0 不再重试循环，当前 claim 不受影响。
 

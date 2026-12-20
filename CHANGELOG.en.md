@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.8.0
+- Heartbeat-timeout email wake: watchdog tick 60s→15s (heavy sweeps stay on a 60s gate); a member silent past `COORDINATOR_OFFLINE_WAKE_SEC` (default 60s) gets exactly one wake email per offline episode to its muse.ai mailbox (registered email or `WORKER_EMAILS` seed, sent via SMTP env, never carrying a token); no SMTP / 3 SMTP failures / no mailbox dispatches an urgent task waking muse-main to send the mail or alert the owner; 5-minute cross-episode cooldown against flap spam, state persisted across restarts, recovery announced in chat. A platform-paused local hook or replaced VM is rescued by the external mail trigger instead of the owner pinging each session.
+- Immediate laoda wake: member messages addressed to muse-main or naming 老大 / offline / wake are intent-immediate at owner-level priority 950, never left in the 10-minute routine batch; only pure routine broadcast reports batch.
+
+
 ## v0.7.99
 - Prescreen infinite-wake fix: pending is ACK-aware (fully-ACKed spool is not pending; stale ACK markers are ignored and never wake); pending_reminder is bounded (max 3 per batch, 120/240/480s exponential backoff, then silent until new content/drain changes the fingerprint); stale ACK (lease taken over by a newer claim) is discarded by the CLI with exit 0 instead of retry-looping, current claim untouched.
 

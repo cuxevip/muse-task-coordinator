@@ -566,9 +566,15 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
     # Presence watchdog (v0.7.52, muse-2 request): member offline
     # >10 min and wake tasks unclaimed >5 min escalate once per
     # episode into group chat as system messages. Lazy tick on
-    # authenticated GETs (board/inbox polls), throttled to 60s;
+    # authenticated GETs (board/inbox polls) + background thread;
     # state persists in hub_settings so restarts do not re-alert.
-    _watchdog_tick = {"at": 0.0}
+    # v0.8.0 heartbeat-timeout email wake: tick every 15s, a
+    # member silent > COORDINATOR_OFFLINE_WAKE_SEC (default 60)
+    # gets ONE wake email to its muse.ai mailbox per offline
+    # episode (SMTP env; no SMTP -> urgent wake task for
+    # muse-main to send the mail; no mailbox -> wake muse-main
+    # to alert the owner). Heavy sweeps stay on a 60s gate.
+    _watchdog_tick = {"at": 0.0, "heavy_at": 0.0}
     _watchdog_lock = threading.Lock()
     def tick_watchdog():
         if not _watchdog_lock.acquire(blocking=False):
@@ -577,18 +583,31 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             _tick_watchdog_locked()
         finally:
             _watchdog_lock.release()
+    def _offline_wake_sec():
+        try:
+            return min(3600, max(30, int(os.environ.get(
+                "COORDINATOR_OFFLINE_WAKE_SEC", "60"))))
+        except Exception:
+            return 60
     def _tick_watchdog_locked():
         now = time.time()
-        if now - _watchdog_tick["at"] < 60:
+        if now - _watchdog_tick["at"] < 15:
             return
         _watchdog_tick["at"] = now
+        heavy = now - _watchdog_tick["heavy_at"] >= 60
+        if heavy:
+            _watchdog_tick["heavy_at"] = now
         try:
             state = json.loads(
                 extras.get_setting("watchdog_state") or "{}")
         except Exception:
             state = {}
+        if not isinstance(state, dict):
+            state = {}
         offline_alerted = state.get("offline_alerted") or {}
         wake_escalated = state.get("wake_escalated") or {}
+        offline_wake = state.get("offline_wake") or {}
+        offline_wake_last = state.get("offline_wake_last") or {}
         changed = False
 
         def sys_msg(text):
@@ -598,11 +617,107 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 "file_ids": [], "links": [], "reply_to": "",
                 "ts": time.time(), "read_by": {}})
 
+        def _offline_wake_fallback(w, age, addr, why):
+            """No SMTP / no mailbox / SMTP failed 3x: wake
+            muse-main at once to send the mail (or alert the
+            owner for a member with no mailbox). Once per
+            episode -- caller marks the episode done."""
+            name = w["name"]
+            if name == "muse-main":
+                sys_msg(f"🚨 muse-main 心跳超时 {int(age)} 秒，"
+                        "无邮件通道可唤醒，请主人点开老大会话。")
+                return
+            try:
+                queue.add(
+                    "成员离线邮件唤醒：" + name,
+                    f"{name} 心跳超时 {int(age)} 秒（{why}）。"
+                    + (f"立即发邮件到 {addr} 唤醒他恢复 "
+                       "poll-hub/watchdog/hook 并群报心跳。"
+                       if addr else
+                       "他没有 muse.ai 邮箱，立即报主人并群里"
+                       "催他上线。")
+                    + "邮件不带令牌。处理完回传结果。",
+                    context="offline_email_wake worker=" + name,
+                    idempotency_key="offline-wake:" + name + ":"
+                    + str(int(w["last_seen"])),
+                    created_by="system",
+                    assigned_worker="muse-main", priority=960)
+            except Exception:
+                pass
+            sys_msg(f"📧 {name} 心跳超时 {int(age)} 秒，已派老大"
+                    + (f"发邮件唤醒（{addr}）。" if addr
+                       else "处理（无邮箱）。"))
+
+        _wake_sec = _offline_wake_sec()
         for w in queue.workers():
             name = w["name"]
             if name.startswith("verify-") or not w.get("last_seen"):
                 continue
             age = now - w["last_seen"]
+            # v0.8.0 heartbeat-timeout email wake, once per
+            # episode (episode = last_seen stamp), 5-min
+            # cross-episode cooldown against flap spam, SMTP
+            # failure bounded to 3 attempts then fallback task.
+            _ep = offline_wake.get(name)
+            if age <= _wake_sec:
+                if _ep:
+                    del offline_wake[name]
+                    changed = True
+                    if _ep.get("done"):
+                        sys_msg(f"✅ {name} 已恢复在线"
+                                "（邮件唤醒后）。")
+                        queue.record_event(
+                            "member_back_online",
+                            detail={"worker": name,
+                                    "via": "offline_wake"})
+            elif age <= 86400 and not (
+                    isinstance(_ep, dict)
+                    and _ep.get("episode") == w["last_seen"]
+                    and _ep.get("done")):
+                if not (isinstance(_ep, dict)
+                        and _ep.get("episode") == w["last_seen"]):
+                    _ep = {"episode": w["last_seen"],
+                           "attempts": 0, "done": False}
+                    offline_wake[name] = _ep
+                    changed = True
+                if now - float(offline_wake_last.get(name)
+                               or 0) >= 300:
+                    from .notify import (send_offline_wake_email,
+                                         _worker_email)
+                    _addr = _worker_email(name, os.environ,
+                                          w.get("email"))
+                    _result = None
+                    try:
+                        _result = send_offline_wake_email(
+                            name, age, to=w.get("email"),
+                            busy=bool(w.get("busy")))
+                    except Exception:
+                        _ep["attempts"] = int(
+                            _ep.get("attempts") or 0) + 1
+                        changed = True
+                        if _ep["attempts"] >= 3:
+                            _offline_wake_fallback(
+                                w, age, _addr, "SMTP 连败3次")
+                            _ep["done"] = True
+                            offline_wake_last[name] = now
+                    if _result == "sent":
+                        _ep["done"] = True
+                        offline_wake_last[name] = now
+                        changed = True
+                        sys_msg(f"📧 {name} 心跳超时 {int(age)} "
+                                f"秒，已发邮件唤醒（{_addr}）。")
+                        queue.record_event(
+                            "member_offline_email_wake",
+                            detail={"worker": name,
+                                    "offline_seconds": int(age)})
+                    elif _result in ("no_smtp", "no_address"):
+                        _offline_wake_fallback(
+                            w, age, _addr,
+                            "中枢未配 SMTP" if _result == "no_smtp"
+                            else "无 muse.ai 邮箱")
+                        _ep["done"] = True
+                        offline_wake_last[name] = now
+                        changed = True
             if 600 < age <= 86400 and \
                     offline_alerted.get(name) != w["last_seen"]:
                 offline_alerted[name] = w["last_seen"]
@@ -630,108 +745,112 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 sys_msg(f"✅ {name} 已恢复在线。")
                 queue.record_event("member_back_online",
                                    detail={"worker": name})
-        # v0.7.75 anti-stuck: park stale running (suspected
-        # authorization card) and aggregate wake re-dispatch
-        # notices into ONE system message per watchdog run
-        # (no per-task spam storm).
-        parked = queue.park_stale_running(now)
-        if parked:
-            changed = True
-            sys_msg("🅿️ 任务自动停放（疑似卡授权）：" + "、".join(
-                f"{t.assigned_worker or '?'} 任务 {t.id[:8]}"
-                for t in parked[:10])
-                + (f" 等共 {len(parked)} 个" if len(parked) > 10
-                   else "")
-                + " 已转 input_required，不堵队列；确认后放行。")
-        # Automatic disposition (v0.7.87, Gemini+GPT design):
-        # classify every parked task -- EXECUTE/BATCH leave,
-        # MERGE/CANCEL auto-clean, ESCALATE real tasks parked
-        # >24h into ONE digest (hard protection: real tasks are
-        # never auto-cancelled by age).
-        _seen_keys = set()
-        _escalate = []
-        for t in sorted(queue.all(), key=lambda x: x.created_at):
-            if t.status.value not in ("pending", "input_required"):
-                continue
-            action = _classify_task(t, now, _seen_keys, __version__)
-            if action in ("MERGE", "CANCEL"):
+        if heavy:
+            # v0.7.75 anti-stuck: park stale running (suspected
+            # authorization card) and aggregate wake re-dispatch
+            # notices into ONE system message per watchdog run
+            # (no per-task spam storm).
+            parked = queue.park_stale_running(now)
+            if parked:
+                changed = True
+                sys_msg("🅿️ 任务自动停放（疑似卡授权）：" + "、".join(
+                    f"{t.assigned_worker or '?'} 任务 {t.id[:8]}"
+                    for t in parked[:10])
+                    + (f" 等共 {len(parked)} 个" if len(parked) > 10
+                       else "")
+                    + " 已转 input_required，不堵队列；确认后放行。")
+            # Automatic disposition (v0.7.87, Gemini+GPT design):
+            # classify every parked task -- EXECUTE/BATCH leave,
+            # MERGE/CANCEL auto-clean, ESCALATE real tasks parked
+            # >24h into ONE digest (hard protection: real tasks are
+            # never auto-cancelled by age).
+            _seen_keys = set()
+            _escalate = []
+            for t in sorted(queue.all(), key=lambda x: x.created_at):
+                if t.status.value not in ("pending", "input_required"):
+                    continue
+                action = _classify_task(t, now, _seen_keys, __version__)
+                if action in ("MERGE", "CANCEL"):
+                    try:
+                        queue.cancel_task(
+                            t.id, reason="自动处置:" + action)
+                        changed = True
+                    except Exception:
+                        pass
+                elif action == "ESCALATE":
+                    _escalate.append(t)
+            if _escalate:
+                sys_msg("📌 真任务停放超24h待主人定夺（未自动取消）："
+                        + "、".join(
+                            f"{t.assigned_worker or '?'} "
+                            f"{str(t.title or '')[:24]} {t.id[:8]}"
+                            for t in _escalate[:10]))
+            _terminal = sorted(
+                (t for t in queue.all()
+                 if t.status.value in ("done", "canceled", "failed")),
+                key=lambda x: getattr(x, "finished_at", 0) or
+                getattr(x, "updated_at", 0) or x.created_at,
+                reverse=True)
+            for t in _terminal[500:]:
                 try:
-                    queue.cancel_task(
-                        t.id, reason="自动处置:" + action)
+                    queue.manage_task(t.id, "delete")
                     changed = True
                 except Exception:
                     pass
-            elif action == "ESCALATE":
-                _escalate.append(t)
-        if _escalate:
-            sys_msg("📌 真任务停放超24h待主人定夺（未自动取消）："
-                    + "、".join(
-                        f"{t.assigned_worker or '?'} "
-                        f"{str(t.title or '')[:24]} {t.id[:8]}"
-                        for t in _escalate[:10]))
-        _terminal = sorted(
-            (t for t in queue.all()
-             if t.status.value in ("done", "canceled", "failed")),
-            key=lambda x: getattr(x, "finished_at", 0) or
-            getattr(x, "updated_at", 0) or x.created_at,
-            reverse=True)
-        for t in _terminal[500:]:
-            try:
-                queue.manage_task(t.id, "delete")
-                changed = True
-            except Exception:
-                pass
-        _requeued, _failed = [], []
-        for t in queue.all():
-            # Only unclaimed pending owner wakes re-dispatch. An
-            # input_required wake already reached the worker and
-            # waits on owner confirmation; requeueing it re-wakes
-            # the agent into the same park (empty loop, v0.7.84).
-            if t.status.value != "pending" or \
-                    not str(t.context or "").startswith(
-                        "owner_chat_wake") or not t.assigned_worker:
-                continue
-            age = now - (getattr(t, "updated_at", 0) or t.created_at)
-            if age >= 180:
-                _wake, action = queue.requeue_owner_wake(t.id, 3, now)
-                if action:
+            _requeued, _failed = [], []
+            for t in queue.all():
+                # Only unclaimed pending owner wakes re-dispatch. An
+                # input_required wake already reached the worker and
+                # waits on owner confirmation; requeueing it re-wakes
+                # the agent into the same park (empty loop, v0.7.84).
+                if t.status.value != "pending" or \
+                        not str(t.context or "").startswith(
+                            "owner_chat_wake") or not t.assigned_worker:
+                    continue
+                age = now - (getattr(t, "updated_at", 0) or t.created_at)
+                if age >= 180:
+                    _wake, action = queue.requeue_owner_wake(t.id, 3, now)
+                    if action:
+                        changed = True
+                        wake_escalated.pop(t.id, None)
+                        (_failed if action == "failed"
+                         else _requeued).append(
+                            f"{t.assigned_worker} {t.id[:8]}"
+                            + ("" if action == "failed"
+                               else f" 第{_wake.retries}次"))
+            if _requeued:
+                sys_msg("🔄 唤醒任务重新派发（合并通知）："
+                        + "、".join(_requeued[:10])
+                        + (f" 等共 {len(_requeued)} 个"
+                           if len(_requeued) > 10 else ""))
+            if _failed:
+                sys_msg("🚨 唤醒任务失败（合并通知）："
+                        + "、".join(_failed[:10])
+                        + " 已重派 3 次仍未执行。")
+            # prune escalations for tasks no longer pending
+            pending_ids = {t.id for t in queue.all()
+                           if t.status.value == "pending"}
+            for tid in list(wake_escalated):
+                if tid not in pending_ids:
+                    del wake_escalated[tid]
                     changed = True
-                    wake_escalated.pop(t.id, None)
-                    (_failed if action == "failed"
-                     else _requeued).append(
-                        f"{t.assigned_worker} {t.id[:8]}"
-                        + ("" if action == "failed"
-                           else f" 第{_wake.retries}次"))
-        if _requeued:
-            sys_msg("🔄 唤醒任务重新派发（合并通知）："
-                    + "、".join(_requeued[:10])
-                    + (f" 等共 {len(_requeued)} 个"
-                       if len(_requeued) > 10 else ""))
-        if _failed:
-            sys_msg("🚨 唤醒任务失败（合并通知）："
-                    + "、".join(_failed[:10])
-                    + " 已重派 3 次仍未执行。")
-        # prune escalations for tasks no longer pending
-        pending_ids = {t.id for t in queue.all()
-                       if t.status.value == "pending"}
-        for tid in list(wake_escalated):
-            if tid not in pending_ids:
-                del wake_escalated[tid]
-                changed = True
         if changed:
             extras.set_setting("watchdog_state", json.dumps({
                 "offline_alerted": offline_alerted,
-                "wake_escalated": wake_escalated}))
+                "wake_escalated": wake_escalated,
+                "offline_wake": offline_wake,
+                "offline_wake_last": offline_wake_last}))
             persist()
     # Background watchdog thread: offline alert must not depend
     # on someone opening the board (lazy tick alone left members
-    # offline 67min unalerted). Once per process, 60s cadence.
+    # offline 67min unalerted). Once per process, 15s cadence so
+    # the 60s heartbeat-timeout email wake fires within ~75s.
     if os.environ.get("COORDINATOR_WATCHDOG_THREAD", "1") != "0" \
             and not globals().get("_watchdog_thread_started"):
         globals()["_watchdog_thread_started"] = True
         def _watchdog_loop():
             while True:
-                time.sleep(60)
+                time.sleep(15)
                 try:
                     tick_watchdog()
                 except Exception:
@@ -1699,7 +1818,11 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     targets = ["muse-main"] if "muse-main" in registered else []
                 # Intent gate (round 6): pure-ack member messages
                 # archive with zero wake -- no ack-wake loops.
-                if _intent_gate(sender, text) == "archive":
+                # v0.8.0: direct-to-muse-main / @老大 asks are
+                # immediate (owner-level priority below), never
+                # left in the routine batch.
+                _intent = _intent_gate(sender, text, to)
+                if _intent == "archive":
                     targets = []
                 if is_owner:
                     prompt = (
@@ -1790,6 +1913,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                                             + msg["id"])
                             keep.deadline_at = time.time() + 300
                             keep.updated_at = time.time()
+                            if is_owner or _intent == "immediate":
+                                keep.priority = max(
+                                    keep.priority or 0, 950)
                             queue.record_event(
                                 "wake_merged", keep.id,
                                 worker=worker,
@@ -1800,7 +1926,10 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         t = queue.add(
                             "主人群聊消息：请查看并回复" if is_owner
                             else "成员群聊消息：请查看", prompt,
-                            priority=950 if is_owner else 900,
+                            priority=950 if (is_owner
+                                             or _intent
+                                             == "immediate")
+                            else 900,
                             created_by=sender,
                             assigned_worker=worker,
                             idempotency_key="chatwake:" + msg["id"]
