@@ -1,5 +1,8 @@
 # 更新日志
 
+## v0.7.97
+- 回复延迟修复（GPT/Gemini 三循环补丁核实适配）：poll 轮次重排 heartbeat→inbox→claim→低频同步，主人消息先落 spool；claim 到 owner wake 立即结束本轮让 5 秒 hook 马上唤醒；服务端唤醒跨 context 去重（主人唤醒取代 pending 成员唤醒、广播成员消息有 pending 主人唤醒不双唤醒，直发仍唤醒）；spool drain 优先级 owner>真实任务>member wake、同级 FIFO；新增 `--prescreen` 零 token 预筛（spool 水位去重、同批不重复唤醒、owner_first、同长重写保守唤醒、pending 120 秒提醒），hook 模板改调用它且禁 API claim；主人唤醒 prompt 要求先回复「收到」再执行。
+
 ## v0.7.96
 - 五项 bug 修复（GPT/Gemini 三循环补丁核实适配）：ResourceWarning（服务端 shutdown 关 socket、poll-hub/switch-hub/migrate 裸 open 改 with）；watchdog VM 重启保活（crontab 加 @reboot 行、无 crontab 落盘 watchdog-keepalive.sh）；ack 幂等（重复 ACK 安全成功、刷新 acked_at 保 compaction、不误退新一代 inflight）；spool drain 有界批量（默认 100、owner 优先排序、acked unlink 后 fsync 目录）；重派去重（同 worker noop 不记事件、batch ids 保序去重）。
 

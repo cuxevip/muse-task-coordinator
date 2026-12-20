@@ -1244,6 +1244,103 @@ def spool_check(base_dir):
     return counts
 
 
+def prescreen(base_dir, state_path=None, now=None,
+              reminder_seconds=120):
+    """Zero-token hook prescreen (v0.7.97 latency).
+
+    Stat the spool files and wake ONLY on new bytes since the
+    watermark (inode+offset per file), so the same batch never
+    re-wakes every 5s tick (the duplicate-wake pileup behind
+    46s-2min replies) and an empty tick stays silent. New lines
+    are scanned (bounded) for owner content so the hook can put
+    owner_first in the wake payload: agent replies receipt first.
+    Drain truncates the spool (size < offset / new inode): the
+    watermark resets to the new size without waking -- drained
+    work was already woken when appended. Safety net: pending
+    spool content with no wake for reminder_seconds re-wakes
+    once per window (agent died after wake, before drain).
+    Never does API claim: poll-hub owns claiming, hook only stats
+    (dual-claim competition starved the spool, muse-3 report).
+    """
+    now = time.time() if now is None else float(now)
+    state_path = state_path or os.path.join(
+        base_dir, "prescreen-state.json")
+    state = read_json(state_path)
+    marks = state.get("marks") if isinstance(
+        state.get("marks"), dict) else {}
+    new_total = 0
+    owner_first = False
+    pending = 0
+    for name in SPOOL_FILES:
+        path = os.path.join(base_dir, name)
+        try:
+            st = os.stat(path)
+        except OSError:
+            marks.pop(name, None)
+            continue
+        if st.st_size > 0:
+            pending += 1
+        mark = marks.get(name) or {}
+        offset = mark.get("offset")
+        if mark.get("ino") != st.st_ino or not isinstance(
+                offset, int) or offset < 0 or offset > st.st_size:
+            # First sight / truncation by drain / replaced file:
+            # baseline at current size, wake only if this is a
+            # shrink-free first sight with content the agent has
+            # never been woken for (no prior mark at all).
+            offset = 0 if name not in marks else st.st_size
+        if st.st_size > offset:
+            try:
+                with open(path, "rb") as f:
+                    f.seek(offset)
+                    chunk = f.read(min(st.st_size - offset,
+                                       262144))
+            except OSError:
+                chunk = b""
+            for raw in chunk.splitlines():
+                if not raw.strip():
+                    continue
+                new_total += 1
+                try:
+                    rec = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(rec, dict):
+                    task = rec.get("task") or {}
+                    ctx = str(task.get("context")
+                              or rec.get("context") or "")
+                    if rec.get("from") == "owner" or ctx.startswith(
+                            "owner_chat_wake"):
+                        owner_first = True
+        # Same-size rewrite guard (Gemini round 1): drain+append
+        # back to exactly the watermark size between ticks would
+        # look unchanged by offset; mtime change at equal size
+        # wakes conservatively (rare false wake beats a miss).
+        if name in marks and st.st_size == offset and st.st_size > 0 \
+                and mark.get("mtime_ns") not in (
+                    None, getattr(st, "st_mtime_ns", None)):
+            new_total += 1
+        marks[name] = {"ino": st.st_ino, "offset": st.st_size,
+                       "mtime_ns": getattr(st, "st_mtime_ns", None)}
+    wake = new_total > 0
+    reason = "new_spool" if wake else "silent"
+    last_wake = state.get("last_wake_at") or 0
+    try:
+        last_wake = float(last_wake)
+    except (TypeError, ValueError):
+        last_wake = 0.0
+    if not wake and pending and now - last_wake >= reminder_seconds:
+        wake = True
+        reason = "pending_reminder"
+    if wake:
+        last_wake = now
+    write_json600(state_path, {"marks": marks,
+                               "last_wake_at": last_wake})
+    return {"wake": wake, "owner_first": owner_first,
+            "new": new_total, "pending_files": pending,
+            "reason": reason}
+
+
 _SPOOL_ACTIVE = set()  # diagnostic, process-local active IDs
 _SPOOL_ACTIVE_LOCK = threading.RLock()
 _SPOOL_LEASE_FDS = {}  # (absolute path, message_id) -> flock-held fd
@@ -1778,13 +1875,27 @@ def drain_spool(path, lease_seconds=DEFAULT_SPOOL_LEASE_SECONDS,
 
 
 def _spool_priority(rec):
-    """Owner wake first, then priority desc (v0.7.75)."""
+    """Owner wake first, real tasks next, member wake last
+    (v0.7.97 latency: member_chat_wake priority 900 used to jump
+    ahead of real work and delay owner replies). Same tier FIFO
+    by created/claimed time so old work never starves."""
     task = rec.get("task") or rec
     ctx = str(task.get("context") or rec.get("context") or "")
     owner = ctx.startswith("owner_chat_wake") or \
         rec.get("from") == "owner"
-    return (0 if owner else 1,
-            -(task.get("priority") or rec.get("priority") or 0))
+    member_wake = ctx.startswith("member_chat_wake")
+    tier = 0 if owner else (2 if member_wake else 1)
+    try:
+        prio = float(task.get("priority") or rec.get("priority") or 0)
+    except (TypeError, ValueError):
+        prio = 0.0
+    ts = task.get("created_at") or rec.get("claimed_at") or \
+        rec.get("ts") or 0
+    try:
+        ts = float(ts)
+    except (TypeError, ValueError):
+        ts = 0.0
+    return (tier, -prio, ts)
 
 def _spool_executor(path, max_workers):
     from concurrent.futures import ThreadPoolExecutor
@@ -2129,6 +2240,15 @@ def _claim_loop(hub, token, worker, state, state_path, base_dir,
         print(f"claim HTTP {status} "
               f"task={str(task.get('id', ''))[:8]} "
               "spooled for executor", flush=True)
+        # Latency (v0.7.97): owner wake spooled -> end round now
+        # so the 5s hook wakes the agent at once instead of after
+        # up to 31 more sequential claims. Rest claims next round;
+        # nothing is lost (server keeps pending tasks).
+        if str(task.get("context") or "").startswith(
+                "owner_chat_wake"):
+            print("owner wake spooled; round ends for fast wake",
+                  flush=True)
+            break
     if claimed:
         print(f"claim round claimed={claimed}", flush=True)
     return claimed
@@ -2166,31 +2286,10 @@ def poll_once(config, config_path, token, allow_migration=False,
     state_path = state_path or os.path.join(base_dir,
                                             "poll-state.json")
     state = read_json(state_path)
-    if sync_approved_sites_from_client_config(config, state, state_path):
-        print("approved sites synchronized", flush=True)
-    # Minimal-cost update check (v0.7.92): ETag/304, 6h
-    # default, failure backoff; script pulls ff-only and
-    # restarts itself, agent woken only on failure.
-    try:
-        _run_update_check(config, state, state_path, base_dir)
-    except Exception as e:  # never starve claim/inbox
-        print(f"update check error: {type(e).__name__}: "
-              f"{_sanitize_error(e, 120)}", flush=True)
-    # Approved-sites sync (v0.7.76): low-frequency, merge-only,
-    # failure keeps the local list; never blocks inbox/claim.
-    try:
-        sync_approved_sites(config, hub, token, base_dir, state,
-                            state_path, left)
-    except Exception as e:  # sync must never starve claiming
-        print(f"allow-sites sync error: {type(e).__name__}: {e}",
-              flush=True)
-    # Presence already refreshed at round start (above).
-    # Auto-claim BEFORE inbox pagination (v0.7.92).
-    claimed_count = 0
-    if mode in ("all", "claim"):
-        claimed_count = _claim_loop(
-            hub, token, worker, state, state_path, base_dir,
-            deadline, left, errors)
+    # Latency order (v0.7.97): heartbeat -> inbox -> claim ->
+    # low-frequency syncs. Owner message reaches spool in the
+    # first seconds of the round; version/allow-sites syncs run
+    # last and can never delay a wake.
     if mode in ("all", "inbox"):
         cursor = state.get("inbox_cursor") or ""
         new_count = 0
@@ -2251,6 +2350,33 @@ def poll_once(config, config_path, token, allow_migration=False,
             if not inbox.get("has_more") or (not msgs and not nxt):
                 break
         print(f"inbox new={new_count} cursor={'set' if cursor else 'none'}",
+              flush=True)
+    # Presence already refreshed at round start (above).
+    # Claim AFTER inbox (v0.7.97 latency): owner message spools
+    # first; claim loop breaks on owner wake. Inbox is bounded
+    # (4 pages) so claim cannot starve.
+    claimed_count = 0
+    if mode in ("all", "claim"):
+        claimed_count = _claim_loop(
+            hub, token, worker, state, state_path, base_dir,
+            deadline, left, errors)
+    if sync_approved_sites_from_client_config(config, state, state_path):
+        print("approved sites synchronized", flush=True)
+    # Minimal-cost update check (v0.7.92): ETag/304, 6h
+    # default, failure backoff; script pulls ff-only and
+    # restarts itself, agent woken only on failure.
+    try:
+        _run_update_check(config, state, state_path, base_dir)
+    except Exception as e:  # never starve claim/inbox
+        print(f"update check error: {type(e).__name__}: "
+              f"{_sanitize_error(e, 120)}", flush=True)
+    # Approved-sites sync (v0.7.76): low-frequency, merge-only,
+    # failure keeps the local list; never blocks inbox/claim.
+    try:
+        sync_approved_sites(config, hub, token, base_dir, state,
+                            state_path, left)
+    except Exception as e:  # sync must never starve claiming
+        print(f"allow-sites sync error: {type(e).__name__}: {e}",
               flush=True)
     config["_poll_ok"] = not errors
     if errors:
@@ -2326,12 +2452,21 @@ def main(argv=None):
                     help="只统计可清理 ACK 数，不删除")
     ap.add_argument("--install-watchdog", action="store_true",
                     help="幂等安装每分钟 ensure-running crontab 看护")
+    ap.add_argument("--prescreen", action="store_true",
+                    help="零 token 预筛：stat spool 水位去重，"
+                         "有新内容才 wake（JSON 输出），"
+                         "空 tick silent；hook 每 5 秒跑")
     ap.add_argument("--ensure-running", action="store_true",
                     help="看护：常驻 poller 不在就拉起（cron 每分钟跑，零 token）")
     ap.add_argument("--allow-migration", action="store_true",
                     help="本地确认：允许下发配置把 poller 迁到"
                          "跨 origin 新地址（令牌会发往新地址）")
     args = ap.parse_args(argv)
+    if args.prescreen:
+        base = args.spool_dir or os.path.dirname(os.path.abspath(
+            os.path.expanduser(args.config)))
+        print(json.dumps(prescreen(base), ensure_ascii=False))
+        return 0
     if args.install_watchdog:
         import subprocess
         script = os.path.abspath(__file__)

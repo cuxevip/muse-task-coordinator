@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.7.97
+- Reply-latency fix (GPT/Gemini 3-cycle patches verified & adapted): poll round reordered heartbeat→inbox→claim→low-frequency syncs so owner messages spool first; claiming an owner wake ends the round so the 5s hook wakes the agent at once; server wake dedup across contexts (owner wake supersedes pending member wake; broadcast member message with pending owner wake does not double-wake, direct messages still wake); spool drain priority owner > real tasks > member wake, FIFO within tier; new zero-token `--prescreen` (spool watermark dedup, no repeat wake per batch, owner_first, same-size rewrite conservative wake, 120s pending reminder), hook template calls it and forbids API claim; owner wake prompt says reply receipt first, then execute.
+
 ## v0.7.96
 - Five bug fixes (GPT/Gemini 3-cycle patches verified and adapted): ResourceWarning (server shutdown closes socket; bare open() in poll-hub/switch-hub/migrate now with-blocks); watchdog survives VM reboot (@reboot crontab line, persisted watchdog-keepalive.sh when no crontab); ACK idempotency (repeat ACK succeeds safely, refreshes acked_at for compaction, never retires a newer in-flight); bounded spool drain (default batch 100, owner-first ordering, fsync dir after acked unlink); reassign dedupe (same-worker no-op without duplicate event, batch ids deduped in order).
 
