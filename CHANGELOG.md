@@ -1,5 +1,10 @@
 # 更新日志
 
+## v0.8.1
+- 唤醒换思路（主人令）：停邮件唤醒（实测失败），改 mbark topic SSE 长连门铃（ntfy 兜底）。中枢配 `MBARK_SERVER/MBARK_TOPIC_SECRET/MBARK_WAKE_HMAC_KEY` 后按 per-worker topic 发布（pub token=HMAC(secret,"pub:"+topic)，secret 不出中枢，成员只持自己 sub token）；成员脚本 `scripts/mbark-wake-subscribe.py` 持长连空闲零 token，持久化 generation:id 游标（Last-Event-ID，唤醒成功才推进，410 自动 resync）、去重、指数退避、HMAC 校验。watchdog 心跳超时与 stale 任务都改发长连门铃（每 episode 一次、300 秒冷却），无通道只群报不派邮件任务。
+- 持久队列游标补领：新增 `GET /api/wake-cursor?worker=&since=`（成员只能读自己），返回事件游标重放（首 limit 条、next_cursor、gap 标记）+ 待领取积压，事件落 SQLite 重启不丢，醒来补领不漏任务。
+- 租约回收进 watchdog 重活：过期 running 租约自动回 pending 待重领（executing-this-task 保护不变），群报合并通知。
+
 ## v0.8.0
 - 心跳超时邮件唤醒：watchdog tick 60→15 秒（重活仍 60 秒门控），成员心跳超 `COORDINATOR_OFFLINE_WAKE_SEC`（默认 60 秒）每掉线 episode 只发一封唤醒邮件到其 muse.ai 邮箱（注册 email 或 `WORKER_EMAILS` 种子，SMTP env 发送，邮件不带令牌）；SMTP 未配/连败 3 次/成员无邮箱时派 urgent 任务唤醒 muse-main 发邮件或报主人；跨 episode 5 分钟冷却防抖动刷屏，状态持久化重启不重发，恢复在线群报。本地 hook 被平台暂停、VM 替换时靠外部邮件触发救回，不再等主人逐个点会话。
 - 老大消息立即唤醒：成员定向 muse-main、@老大/请老大/掉线/唤醒等消息 intent immediate，唤醒任务主人级优先级 950，不再进 10 分钟例行攒批；只有纯例行广播报告攒批。

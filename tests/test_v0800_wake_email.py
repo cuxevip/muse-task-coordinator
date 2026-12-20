@@ -1,21 +1,15 @@
-"""v0.8.0: heartbeat-timeout email wake + immediate laoda wake."""
+"""v0.8.0 intent gate; email wake retired in v0.8.1
+(doorbell covered by test_v081_mbark_wake)."""
 import json
 import os
 import sys
-import threading
-import time
 import unittest
-import urllib.request
-from http.server import ThreadingHTTPServer
-from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from coordinator.disposition import intent_gate
 from coordinator.notify import send_offline_wake_email
-from coordinator.queue import TaskQueue
-from coordinator.web import make_handler
 
 
 class OfflineWakeEmailTest(unittest.TestCase):
@@ -62,53 +56,6 @@ class IntentGateTest(unittest.TestCase):
         self.assertEqual(
             intent_gate("muse-4", "在线 v0.8.0 心跳正常", "all"),
             "batch")
-
-
-class WatchdogOfflineWakeTest(unittest.TestCase):
-    def _server(self, q):
-        srv = ThreadingHTTPServer(
-            ("127.0.0.1", 0), make_handler(q, allow_no_auth=True))
-        threading.Thread(target=srv.serve_forever,
-                         daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        return f"http://127.0.0.1:{srv.server_address[1]}"
-
-    def _get(self, base, path="/api/tasks"):
-        with urllib.request.urlopen(base + path) as r:
-            return json.loads(r.read() or b"{}")
-
-    def test_offline_episode_wakes_main_once(self):
-        q = TaskQueue()
-        q.register_worker("muse-3", email="rrw@muse.ai")
-        q.register_worker("muse-main")
-        q._workers["muse-3"]["last_seen"] = time.time() - 90
-        base = self._server(q)
-        with mock.patch.dict(os.environ, {"SMTP_HOST": ""}):
-            self._get(base)
-            wakes = [t for t in q.all()
-                     if str(t.context).startswith(
-                         "offline_email_wake")]
-            self.assertEqual(len(wakes), 1)
-            self.assertEqual(wakes[0].assigned_worker, "muse-main")
-            self.assertIn("rrw@muse.ai", wakes[0].prompt)
-            # second tick (throttle bypassed by time travel on
-            # the episode stamp): still one wake per episode
-            self._get(base)
-            wakes = [t for t in q.all()
-                     if str(t.context).startswith(
-                         "offline_email_wake")]
-            self.assertEqual(len(wakes), 1)
-
-    def test_online_worker_no_wake(self):
-        q = TaskQueue()
-        q.register_worker("muse-3", email="rrw@muse.ai")
-        base = self._server(q)
-        with mock.patch.dict(os.environ, {"SMTP_HOST": ""}):
-            self._get(base)
-        self.assertEqual([t for t in q.all()
-                          if str(t.context).startswith(
-                              "offline_email_wake")], [])
 
 
 if __name__ == "__main__":
