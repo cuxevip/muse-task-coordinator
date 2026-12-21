@@ -613,6 +613,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         wake_escalated = state.get("wake_escalated") or {}
         offline_wake = state.get("offline_wake") or {}
         offline_wake_last = state.get("offline_wake_last") or {}
+        escalate_digest_ids = state.get("escalate_digest_ids") or []
         changed = False
 
         def sys_msg(text):
@@ -795,12 +796,22 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         pass
                 elif action == "ESCALATE":
                     _escalate.append(t)
-            if _escalate:
-                sys_msg("📌 真任务停放超24h待主人定夺（未自动取消）："
-                        + "、".join(
-                            f"{t.assigned_worker or '?'} "
-                            f"{str(t.title or '')[:24]} {t.id[:8]}"
-                            for t in _escalate[:10]))
+            # v0.8.4 dedup: the digest used to re-fire every heavy
+            # tick (60s) with identical content. Send once per
+            # task-id set; only a newly escalated id re-sends.
+            # Deleted/state-changed ids drop out silently.
+            _esc_ids = sorted(t.id for t in _escalate)
+            if _esc_ids != sorted(escalate_digest_ids):
+                _new_esc = [t for t in _escalate
+                            if t.id not in escalate_digest_ids]
+                escalate_digest_ids = _esc_ids
+                changed = True
+                if _new_esc:
+                    sys_msg("📌 真任务停放超24h待主人定夺（未自动取消）："
+                            + "、".join(
+                                f"{t.assigned_worker or '?'} "
+                                f"{str(t.title or '')[:24]} {t.id[:8]}"
+                                for t in _new_esc[:10]))
             _terminal = sorted(
                 (t for t in queue.all()
                  if t.status.value in ("done", "canceled", "failed")),
@@ -855,7 +866,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 "offline_alerted": offline_alerted,
                 "wake_escalated": wake_escalated,
                 "offline_wake": offline_wake,
-                "offline_wake_last": offline_wake_last}))
+                "offline_wake_last": offline_wake_last,
+                "escalate_digest_ids": escalate_digest_ids}))
             persist()
     # Background watchdog thread: offline alert must not depend
     # on someone opening the board (lazy tick alone left members
@@ -1141,8 +1153,28 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     # logout form posts to /logout on this origin.
                     "frame-ancestors 'none'; form-action 'self'")
             for k, v in (headers or {}).items(): self.send_header(k, v)
+            # v0.8.4: large JSON (task list) truncated through the
+            # reverse proxy (urllib IncompleteRead; local CL was
+            # exact, no gzip was sent). Compress big JSON when the
+            # client accepts gzip -- smaller body, proxy does not
+            # re-gzip -- with correct Content-Encoding/CL, and
+            # flush explicitly so no tail sits in the buffer.
+            _ae = (self.headers.get("Accept-Encoding") or "").lower()
+            _gzip_ok = any(
+                p.split(";")[0].strip() == "gzip"
+                and "q=0" not in p.replace(" ", "")
+                for p in _ae.split(","))
+            if (_gzip_ok and len(data) >= 1024
+                    and code not in (204, 304)
+                    and getattr(self, "command", "") != "HEAD"
+                    and ctype.startswith("application/json")
+                    and not (headers and "Content-Encoding" in headers)):
+                import gzip as _gzip
+                data = _gzip.compress(data)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(data))); self.end_headers()
-            self.wfile.write(data)
+            self.wfile.write(data); self.wfile.flush()
         def _json(self):
             n = int(self.headers.get("Content-Length", 0))
             return json.loads(self.rfile.read(n) or b"{}")
@@ -4277,8 +4309,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     str(x) for x in body.get("ids") or []))
                 if action == "cleanup_terminal":
                     ids = [t.id for t in queue.all()
-                           if t.status.value in ("done","canceled")]
-                done, skipped = [], []
+                           if t.status.value in ("done","failed",
+                                                 "canceled")]
+                done, skipped, skipped_reasons = [], [], []
                 batch_ids = ids if action == "cleanup_terminal" \
                     else ids[:500]
                 remaining = ids[len(batch_ids):]
@@ -4290,13 +4323,24 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         else: r = queue.manage_task(tid,
                             "delete" if action=="cleanup_terminal" else action,
                             str(body.get("assigned_worker") or ""))
-                    except ValueError:
+                    except ValueError as e:
                         r = None
-                    (done if r is not None else skipped).append(tid)
+                        skipped_reasons.append(
+                            {"id": tid, "reason": str(e)})
+                    if r is not None:
+                        done.append(tid)
+                    else:
+                        skipped.append(tid)
+                        if not any(x["id"] == tid
+                                   for x in skipped_reasons):
+                            skipped_reasons.append(
+                                {"id": tid,
+                                 "reason": "task not found"})
                 persist()
                 self._send(200, dumps_js_json(
                     {"ok": True, "action": action,
                      "done": done, "skipped": skipped,
+                     "skipped_reasons": skipped_reasons,
                      "remaining": remaining,
                      "remaining_count": len(remaining)}))
             elif path.startswith("/api/tasks/") and path.rsplit("/", 1)[-1] in \

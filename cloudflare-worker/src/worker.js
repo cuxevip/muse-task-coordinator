@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.8.3";
+const VERSION = "0.8.4";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -638,7 +638,7 @@ const statusLabel = (st) =>
 // 原补丁基于古版整体文件，不盲替换）：头像/昵称/@别名/指令解析。
 const DISPLAY_NAMES = { owner: "主人", "muse-main": "老大",
   "muse-2": "老二", "muse-3": "老三", "muse-4": "老四",
-  "muse-5": "老五", system: "系统" };
+  "muse-5": "老五", system: "系统", all: "全体" };
 const displayName = (n) => DISPLAY_NAMES[n] || String(n || "?");
 // Member naming (owner rule v0.7.25, public build): members are
 // named by join order -- muse01, muse02, ... -- unless they set a
@@ -8923,7 +8923,7 @@ export class CoordinatorHub {
         const mention = esc(m.text || "").replace(
           /@(老大|老二|老三|老四|老五|muse-main|muse-[2-5])/g,
           '<b>@$1</b>');
-        return html + `<div class="wx-row${me ? " me" : ""}" data-mid="${esc(m.id || "")}">` +
+        return html + `<div class="wx-row${me ? " me" : ""}" data-mid="${esc(m.id || "")}" data-from="${esc(m.from || "")}" title="点此回复${esc(nameOf(m.from))}">` +
           `<div class="wx-av ${avatarClass(m.from)}">${esc(avatarChar(m.from))}</div>` +
           `<div class=wx-main><div class=wx-name>${esc(nameOf(m.from))}` +
           ` <span class=muted>→ ${esc(dest)}</span></div>` +
@@ -9059,7 +9059,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `<span data-zh="结果/产物" data-en="Results / artifacts">结果/产物</span>` +
         `（最近 ${terminal.length} 条已结束任务，点标题看详情、展开看全文）</h2>` +
         `<div class=card-body>${resultRows || '<p class=muted>暂无已结束任务</p>'}</div></section>`;
-      const recipOpts = `<option value="all">全体（all）</option>` +
+      const recipOpts = `<option value="all">全体</option>` +
         workerNames.map(w => `<option value="${esc(w)}">${esc(nameOf(w))}（${esc(w)}）</option>`).join("") +
         (inbox?.threads || []).map(t =>
           `<option value="thread:${esc(t.id)}">群聊「${esc(t.title || t.id.slice(0, 8))}」</option>`).join("");
@@ -9096,14 +9096,18 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `async function loadSettings(){const st=document.getElementById("settings-status");if(!st)return;try{const r=await fetch("/api/settings");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const src={stored:"看板设置（哈希存储）",env:"环境变量/Secret（改后转看板存储）",shared:"共享令牌（改后设主人令牌）",none:"未设置"}[d.owner_token_source]||d.owner_token_source;st.textContent="版本 v"+d.version+" · 主人令牌来源："+src;}catch(e){st.textContent="读取设置失败："+e.message;}}` +
         `function genOwnerToken(){const b=new Uint8Array(32);crypto.getRandomValues(b);const v=[...b].map(x=>x.toString(16).padStart(2,"0")).join("");document.getElementById("set-new-token").value=v;document.getElementById("set-new-token2").value=v;document.getElementById("settings-status").textContent="已生成新令牌，先复制保存到密码管理器，再点修改。";}` +
         `async function changeOwnerToken(){const cur=document.getElementById("set-cur-token").value.trim();const nw=document.getElementById("set-new-token").value.trim();const nw2=document.getElementById("set-new-token2").value.trim();const st=document.getElementById("settings-status");if(!cur||!nw){st.textContent="当前令牌和新令牌都要填";return;}if(nw!==nw2){st.textContent="两次新令牌不一致";return;}if(nw.length<32){st.textContent="新令牌至少 32 位随机字符";return;}if(!confirm("改完旧主人令牌和旧登录会话立即失效，用旧令牌的脚本/API 也要换新。确定修改？"))return;try{await postJson("/api/settings/owner-token",{current_token:cur,new_token:nw});document.getElementById("set-cur-token").value="";st.textContent="主人令牌已修改：旧令牌已失效，本浏览器已续登录。记得更新脚本/API 里的令牌。";loadSettings();}catch(e){st.textContent="修改失败："+e.message;}}` +
-        `function toggleChip(el){if(el.dataset.to==="all"){document.querySelectorAll(".chip").forEach(c=>c.classList.remove("on"));el.classList.add("on");}else{document.querySelector('.chip[data-to="all"]')?.classList.remove("on");el.classList.toggle("on");if(!document.querySelector(".chip.on"))document.querySelector('.chip[data-to="all"]').classList.add("on");}}` +
+        `function saveChatTo(){try{localStorage.setItem("hub-chat-to",JSON.stringify([...document.querySelectorAll(".chip.on")].map(c=>c.dataset.to)));}catch(e){}}` +
+        `function selectChatTo(list){const chips=[...document.querySelectorAll(".chip")];let want=(list||[]).filter(x=>chips.some(c=>c.dataset.to===x));if(!want.length)want=[chips.some(c=>c.dataset.to==="muse-main")?"muse-main":(chips.find(c=>c.dataset.to!=="all")||chips[0])?.dataset.to].filter(Boolean);if(want.includes("all"))want=["all"];chips.forEach(c=>c.classList.toggle("on",want.includes(c.dataset.to)));saveChatTo();}` +
+        `function initChatTo(){let saved=null;try{saved=JSON.parse(localStorage.getItem("hub-chat-to")||"null");}catch(e){}selectChatTo(Array.isArray(saved)&&saved.length?saved:["muse-main"]);}` +
+        `function toggleChip(el){if(el.dataset.to==="all"){document.querySelectorAll(".chip").forEach(c=>c.classList.remove("on"));el.classList.add("on");}else{document.querySelector('.chip[data-to="all"]')?.classList.remove("on");el.classList.toggle("on");if(!document.querySelector(".chip.on")){selectChatTo(["muse-main"]);return;}}saveChatTo();}` +
+        `document.addEventListener("click",e=>{const row=e.target.closest?e.target.closest(".wx-row[data-from]"):null;if(!row)return;const from=row.dataset.from;if(!from||from==="owner"||from==="system"||from==="all")return;if(document.querySelector('.chip[data-to="'+from+'"]')){selectChatTo([from]);document.getElementById("chat-text")?.focus();}});` +
         `let chatPending=[];` +
         `function chatIsImage(f){return (f.type||"").startsWith("image/")||/\\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name||"");}` +
         `function renderChatPending(){const box=document.getElementById("chat-pending");if(!box)return;box.innerHTML=chatPending.map((f,i)=>'<span class=chat-pending-item>'+(f._url?'<img class=chat-pending-img src="'+f._url+'" alt="">':"📎 ")+escHtml(f.name)+' ('+Math.max(1,Math.round(f.size/1024))+'KB)<button type=button class=chat-pending-x onclick="removeChatPending('+i+')" title="移除">×</button></span>').join("");}` +
         `function chatAddFiles(list){for(const f of list){if(chatPending.length>=20){document.getElementById("chat-status").textContent="一次最多带 20 个文件";break;}if(chatIsImage(f)){try{f._url=URL.createObjectURL(f);}catch(e){}}chatPending.push(f);}renderChatPending();if(chatPending.length)document.getElementById("chat-status").textContent="已选 "+chatPending.length+" 个文件，点发送上传到群聊";}` +
         `function removeChatPending(i){const f=chatPending.splice(i,1)[0];if(f&&f._url)URL.revokeObjectURL(f._url);renderChatPending();}` +
         `document.getElementById("chat-text").addEventListener("paste",e=>{const items=[...(e.clipboardData?.items||[])].filter(i=>i.kind==="file");if(!items.length)return;e.preventDefault();chatAddFiles(items.map(i=>i.getAsFile()).filter(Boolean).map(f=>{if(f.name&&f.name!=="image.png")return f;try{return new File([f],"paste-"+Date.now()+".png",{type:f.type||"image/png"});}catch(err){return f;}}));});` +
-        `async function sendChatBar(){const text=document.getElementById("chat-text").value.trim();if(!text&&!chatPending.length)return;const selEls=[...document.querySelectorAll(".chip.on")];const sel=selEls.map(c=>c.dataset.to);const selNames=selEls.map(c=>c.textContent.trim()).join("、");const body=sel.includes("all")||!sel.length?{to:"all",text}:{recipients:sel,text};const st=document.getElementById("chat-status");try{if(chatPending.length){const to=sel.length===1&&sel[0]!=="all"?sel[0]:"all";body.file_ids=[];for(const f of chatPending){st.textContent="上传中："+f.name;const up=await fetch("/api/files?name="+encodeURIComponent(f.name)+"&to="+encodeURIComponent(to),{method:"POST",headers:{"content-type":f.type||"application/octet-stream"},body:f});const uj=await up.json().catch(()=>({}));if(!up.ok)throw new Error("上传 "+f.name+" 失败："+(uj.error||up.status));body.file_ids.push((uj.file&&uj.file.id)||uj.id);}}const d=await postJson("/api/chat",body);const inp=document.getElementById("chat-text");inp.value="";inp.focus();chatPending.forEach(f=>{if(f._url)URL.revokeObjectURL(f._url);});chatPending=[];renderChatPending();const cf=document.getElementById("chat-file");if(cf)cf.value="";st.textContent="已发送给"+(selNames||"全体")+"，唤醒 "+(d.wake_tasks||[]).length+" 人";pollChat();}catch(e){st.textContent="发送失败："+e.message;}}` +
+        `async function sendChatBar(){const text=document.getElementById("chat-text").value.trim();if(!text&&!chatPending.length)return;const selEls=[...document.querySelectorAll(".chip.on")];const sel=selEls.map(c=>c.dataset.to);const selNames=selEls.map(c=>c.textContent.trim()).join("、");const body=sel.includes("all")?{to:"all",text}:{recipients:sel.length?sel:["muse-main"],text};const st=document.getElementById("chat-status");try{if(chatPending.length){const to=sel.length===1&&sel[0]!=="all"?sel[0]:"all";body.file_ids=[];for(const f of chatPending){st.textContent="上传中："+f.name;const up=await fetch("/api/files?name="+encodeURIComponent(f.name)+"&to="+encodeURIComponent(to),{method:"POST",headers:{"content-type":f.type||"application/octet-stream"},body:f});const uj=await up.json().catch(()=>({}));if(!up.ok)throw new Error("上传 "+f.name+" 失败："+(uj.error||up.status));body.file_ids.push((uj.file&&uj.file.id)||uj.id);}}const d=await postJson("/api/chat",body);const inp=document.getElementById("chat-text");inp.value="";inp.focus();chatPending.forEach(f=>{if(f._url)URL.revokeObjectURL(f._url);});chatPending=[];renderChatPending();const cf=document.getElementById("chat-file");if(cf)cf.value="";st.textContent="已发送给"+(selNames||"全体")+"，唤醒 "+(d.wake_tasks||[]).length+" 人";pollChat();}catch(e){st.textContent="发送失败："+e.message;}}` +
         `function visibleTaskCheckboxes(){return [...document.querySelectorAll("tr[data-search]")].filter(r=>r.style.display!=="none").flatMap(r=>[...r.querySelectorAll(".task-check")]);}` +
         `function syncTaskSelection(){const n=document.querySelectorAll(".task-check:checked").length;const c=document.getElementById("task-selected-count");if(c)c.textContent="已选 "+n;const h=document.getElementById("task-select-all");if(!h)return;const v=visibleTaskCheckboxes();const vc=v.filter(x=>x.checked).length;h.checked=v.length>0&&vc===v.length;h.indeterminate=vc>0&&vc<v.length;}` +
         `function selectAllTasks(){visibleTaskCheckboxes().forEach(x=>x.checked=true);syncTaskSelection();}` +
@@ -9113,7 +9117,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `document.addEventListener("change",e=>{if(e.target&&e.target.classList&&e.target.classList.contains("task-check"))syncTaskSelection();});` +
         `function filterTasks(){const q=document.getElementById("task-search").value.toLowerCase();document.querySelectorAll("tr[data-search]").forEach(r=>r.style.display=r.dataset.search.includes(q)?"":"none");syncTaskSelection();}` +
         `async function manageTask(id,action){const body=action==="reassign"?{assigned_worker:document.getElementById("batch-target").value}:{};try{await postJson("/api/tasks/"+id+"/"+action,body);document.getElementById("manage-status").textContent="已"+action+"（刷新看最新）";}catch(e){document.getElementById("manage-status").textContent="失败："+e.message;}}` +
-        `async function batchManage(action){const ids=[...document.querySelectorAll(".task-check:checked")].map(c=>c.value);if(action!=="cleanup_terminal"&&!ids.length){document.getElementById("manage-status").textContent="先勾选任务";return;}try{const d=await postJson("/api/tasks/batch",{action,ids,assigned_worker:document.getElementById("batch-target").value});document.getElementById("manage-status").textContent="完成 "+d.done.length+"，跳过 "+d.skipped.length+"（刷新看最新）";}catch(e){document.getElementById("manage-status").textContent="失败："+e.message;}}` +
+        `async function batchManage(action){const ids=[...document.querySelectorAll(".task-check:checked")].map(c=>c.value);const st=document.getElementById("manage-status");if(action!=="cleanup_terminal"&&!ids.length){st.textContent="先勾选任务";return;}if(action==="delete"&&!confirm("确定删除选中的 "+ids.length+" 个任务？非终态会先取消再删除，不可恢复。"))return;if(action==="cleanup_terminal"&&!confirm("确定清理全部已完成/失败/已取消任务？不可恢复。"))return;try{const d=await postJson("/api/tasks/batch",{action,ids,assigned_worker:document.getElementById("batch-target").value});const reasons=(d.skipped_reasons||[]).map(x=>x.id.slice(0,8)+": "+x.reason).join("；");st.textContent="完成 "+d.done.length+"，跳过 "+d.skipped.length+((d.remaining_count||0)?"，剩余未处理 "+d.remaining_count+"（再点一次继续）":"")+(reasons?"（"+reasons+"）":"")+"，刷新中…";setTimeout(()=>location.reload(),d.skipped.length?2500:600);}catch(e){st.textContent="失败："+e.message;}}` +
         `let pastedArtifacts=[];document.getElementById("task-prompt").addEventListener("paste",async e=>{` +
         `const items=[...(e.clipboardData?.items||[])].filter(i=>i.type.startsWith("image/"));if(!items.length)return;e.preventDefault();` +
         `const target=document.getElementById("task-target").value;` +
@@ -9151,8 +9155,8 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `<div class=card-body><div class=wx id=chat-wx data-last-ts="${Math.max(0, ...(inbox?.messages || []).map(m => m.ts || 0))}">${chatRows || '<div class=wx-sys id=chat-empty>暂无消息</div>'}</div>` +
         `<button type=button id=chat-new-tip class="btn btn-sm" style="display:none" onclick="chatScrollBottom()">新消息 ↓</button>` +
         `<p class=muted>@老二 打开网页 https://example.com —— 自动派任务给老二打开并回传要点</p>` + `<div class=chat-bar><div class=chip-row>` +
-        `<button type=button class="chip on" data-to=all onclick="toggleChip(this)">全体</button>` +
-        workerNames.map(w => `<button type=button class=chip data-to="${esc(w)}" onclick="toggleChip(this)">${boardWorkers[w] && now() - boardWorkers[w].last_seen > 600 ? "🔴 " : ""}${esc(nameOf(w))}</button>`).join("") +
+        `<button type=button class=chip data-to=all title="发给全体成员（须主动点选）" onclick="toggleChip(this)">全体</button>` +
+        workerNames.map(w => { const bw = boardWorkers[w]; const age = bw ? now() - bw.last_seen : 1e9; const pres = age <= 120 ? ["🟢", "在线"] : bw && bw.busy ? ["🟡", "忙碌"] : ["🔴", "离线"]; return `<button type=button class=chip data-to="${esc(w)}" title="${esc(nameOf(w))}：${pres[1]}" onclick="toggleChip(this)">${pres[0]} ${esc(nameOf(w))} <small class=muted>${pres[1]}</small></button>`; }).join("") +
         `</div><div id=chat-pending class=chat-pending></div><div class=chat-input-row><button type=button class="btn chat-attach-btn" title="上传图片/文件（也可直接粘贴图片）" onclick="document.getElementById('chat-file').click()">📎</button><input type=file id=chat-file multiple hidden onchange="chatAddFiles(this.files)"><input id=chat-text placeholder="发消息…（可选全体/多选/单选成员，可粘贴图片）" onkeydown="if(event.key==='Enter')sendChatBar()">` +
         `<button class="btn btn-primary" onclick="sendChatBar()">发送</button></div>` +
         `<span class=status id=chat-status></span></div>` + `</div></section>`;
@@ -9201,7 +9205,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `<button class="btn btn-sm" onclick="batchManage('retry')">批量重试</button>` +
         `<button class="btn btn-sm" onclick="batchManage('reassign')">批量改派</button>` +
         `<button class="btn btn-sm" onclick="batchManage('delete')">批量删除</button>` +
-        `<button class="btn btn-sm btn-wide" onclick="batchManage('cleanup_terminal')">清理已完成/已取消</button>` +
+        `<button class="btn btn-sm btn-wide" onclick="batchManage('cleanup_terminal')"><span data-zh="清理已完成/失败/已取消" data-en="Clean done/failed/canceled">清理已完成/失败/已取消</span></button>` +
         `<span class=status id=manage-status></span></div>` +
         `<div class=table-wrap><table class="data tasks-table"><thead><tr><th class=task-check-cell><input type=checkbox id=task-select-all onchange="toggleSelectAllTasks()" aria-label="全选"><th>任务/管理<th>状态<th>执行者<th>结果/产物</thead>` +
         `<tbody>${rows}</tbody></table></div></div></section>` +
@@ -9253,9 +9257,10 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `function chatNearBottom(wx){return wx.scrollHeight-wx.scrollTop-wx.clientHeight<120;}` +
         `function chatScrollBottom(){const wx=document.getElementById("chat-wx");if(wx)wx.scrollTop=wx.scrollHeight;const tip=document.getElementById("chat-new-tip");if(tip)tip.style.display="none";}` +
         `function chatAvatarClass(n){let h=0;const s=String(n||"?");for(let i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))>>>0;return "av"+(h%6);}` +
-        `function chatBubble(m){const me=m.from==="owner";const from=m.from_display||m.from||"?";const dest=String(m.to||"").startsWith("thread:")?"群聊":(m.to_display||((m.recipients||[]).filter(r=>r!=="all").join("、"))||m.to||"");const files=(m.files||[]).map(f=>{const img=/^image\\//.test(f.content_type||"")||/\\.(png|jpe?g|gif|webp)$/i.test(f.name||"");const vid=/^video\\//.test(f.content_type||"")||/\\.(mp4|webm|mov|m4v|ogv)$/i.test(f.name||"");return (img?'<a href="/api/files/'+escHtml(f.id)+'" target=_blank rel=noopener><img class=wx-img loading=lazy decoding=async src="/api/files/'+escHtml(f.id)+'" alt="'+escHtml(f.name)+'"></a>':vid?'<video class=wx-video controls preload=none playsinline src="/api/files/'+escHtml(f.id)+'?inline=1"></video>':"")+'<div class=file><a href="/api/files/'+escHtml(f.id)+'">'+escHtml(f.name)+'</a> ('+escHtml(f.size)+'B, sha256:'+escHtml(String(f.sha256||"").slice(0,12))+'…)</div>';}).join("");const mention=escHtml(m.text||"").replace(/@(老大|老二|老三|老四|老五|muse-main|muse-[2-5])/g,"<b>@$1</b>");const av=escHtml(String(from).slice(-1).toUpperCase());return '<div class="wx-row'+(me?" me":"")+'" data-mid="'+escHtml(m.id)+'"><div class="wx-av '+chatAvatarClass(m.from)+'">'+av+'</div><div class=wx-main><div class=wx-name>'+escHtml(from)+' <span class=muted>→ '+escHtml(dest)+'</span></div><div class=wx-bubble>'+mention+files+'</div></div></div>';}` +
+        `const CHAT_NAMES={owner:"主人","muse-main":"老大","muse-2":"老二","muse-3":"老三","muse-4":"老四","muse-5":"老五",system:"系统",all:"全体"};function chatName(n){return CHAT_NAMES[n]||n||"?";}` +
+        `function chatBubble(m){const me=m.from==="owner";const from=m.from_display||chatName(m.from);const dest=String(m.to||"").startsWith("thread:")?"群聊":(m.to_display||((m.recipients||[]).filter(r=>r!=="all").map(chatName).join("、"))||chatName(m.to));const files=(m.files||[]).map(f=>{const img=/^image\\//.test(f.content_type||"")||/\\.(png|jpe?g|gif|webp)$/i.test(f.name||"");const vid=/^video\\//.test(f.content_type||"")||/\\.(mp4|webm|mov|m4v|ogv)$/i.test(f.name||"");return (img?'<a href="/api/files/'+escHtml(f.id)+'" target=_blank rel=noopener><img class=wx-img loading=lazy decoding=async src="/api/files/'+escHtml(f.id)+'" alt="'+escHtml(f.name)+'"></a>':vid?'<video class=wx-video controls preload=none playsinline src="/api/files/'+escHtml(f.id)+'?inline=1"></video>':"")+'<div class=file><a href="/api/files/'+escHtml(f.id)+'">'+escHtml(f.name)+'</a> ('+escHtml(f.size)+'B, sha256:'+escHtml(String(f.sha256||"").slice(0,12))+'…)</div>';}).join("");const mention=escHtml(m.text||"").replace(/@(老大|老二|老三|老四|老五|muse-main|muse-[2-5])/g,"<b>@$1</b>");const av=escHtml(String(from).slice(-1).toUpperCase());return '<div class="wx-row'+(me?" me":"")+'" data-mid="'+escHtml(m.id)+'" data-from="'+escHtml(m.from||"")+'" title="点此回复'+escHtml(from)+'"><div class="wx-av '+chatAvatarClass(m.from)+'">'+av+'</div><div class=wx-main><div class=wx-name>'+escHtml(from)+' <span class=muted>→ '+escHtml(dest)+'</span></div><div class=wx-bubble>'+mention+files+'</div></div></div>';}` +
         `async function pollChat(){const wx=document.getElementById("chat-wx");if(!wx||chatPolling||document.hidden)return;chatPolling=true;try{const r=await fetch("/api/chat/messages?since="+encodeURIComponent(Math.max(0,chatLastTs-2)));if(!r.ok)return;const d=await r.json();const fresh=(d.messages||[]).filter(m=>m.id&&!chatSeen.has(m.id));if(fresh.length){const near=chatNearBottom(wx);const empty=document.getElementById("chat-empty");if(empty)empty.remove();fresh.forEach(m=>{chatSeen.add(m.id);if(m.from==="system"){const s=document.createElement("div");s.className="wx-sys";s.dataset.mid=m.id;s.textContent=m.text||"";wx.appendChild(s);}else{wx.insertAdjacentHTML("beforeend",chatBubble(m));}if((m.ts||0)>chatLastTs)chatLastTs=m.ts;});if(near)chatScrollBottom();else{const tip=document.getElementById("chat-new-tip");if(tip)tip.style.display="";}}}catch(e){}finally{chatPolling=false;}}` +
-        `chatInit();setInterval(pollChat,5000);document.addEventListener("visibilitychange",()=>{if(!document.hidden)pollChat();});` +
+        `chatInit();initChatTo();setInterval(pollChat,5000);document.addEventListener("visibilitychange",()=>{if(!document.hidden)pollChat();});` +
         `</script></body>`, forwardedPrefix(req)),
         { headers: { ...SEC_HEADERS, "content-type": "text/html; charset=utf-8",
           "content-security-policy": "default-src 'none'; object-src 'none'; img-src 'self' blob: https://deploy.workers.cloudflare.com; media-src 'self' blob:; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" } });
@@ -10041,30 +10046,46 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         return json({ error: "bad batch action" }, 400);
       let ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
       if (action === "cleanup_terminal")
-        ids = tasks.filter(t => ["done","canceled"].includes(t.status))
+        ids = tasks.filter(t => ["done","failed","canceled"].includes(t.status))
           .map(t => t.id);
-      const done = [], skipped = [];
+      const done = [], skipped = [], skipped_reasons = [];
       const batchIds = action === "cleanup_terminal" ? ids : ids.slice(0, 500);
       const remaining = ids.slice(batchIds.length);
       for (const id of batchIds) {
         const i = tasks.findIndex(x => x.id === id);
-        if (i < 0) { skipped.push(id); continue; }
+        if (i < 0) { skipped.push(id);
+          skipped_reasons.push({ id, reason: "task not found" });
+          continue; }
         const t = tasks[i];
         if (action === "delete" || action === "cleanup_terminal") {
+          // v0.8.4: owner delete cancels non-terminal first
+          // (cascade dependents, clear claim), then removes.
           if (!["done","failed","canceled"].includes(t.status)) {
-            skipped.push(id); continue; }
-          tasks.splice(i, 1);
+            const worker = t.claimed_by;
+            t.status = "canceled"; t.claimed_by = ""; t.claim_id = "";
+            t.heartbeat_at = 0; t.finished_at = now();
+            t.updated_at = now(); t.quota_yield_since = 0;
+            t.error = "deleted by owner";
+            this.record(events, "task_canceled", id, worker,
+                        { reason: "deleted by owner", batch: action });
+            await this.cascade(tasks, events, id);
+          }
+          tasks.splice(tasks.findIndex(x => x.id === id), 1);
           this.record(events, "task_deleted", id, "", { batch: action });
         } else if (action === "cancel") {
           if (["done","failed","canceled"].includes(t.status)) {
-            skipped.push(id); continue; }
+            skipped.push(id);
+            skipped_reasons.push({ id, reason: "task is already terminal" });
+            continue; }
           t.status = "canceled"; t.claimed_by = ""; t.claim_id = "";
           t.heartbeat_at = 0; t.finished_at = now(); t.updated_at = now();
           this.record(events, "task_canceled", id, "", { batch: true });
           await this.cascade(tasks, events, id);
         } else if (action === "approve") {
           if (t.status !== "input_required" ||
-              !String(t.prompt || "").trim()) { skipped.push(id); continue; }
+              !String(t.prompt || "").trim()) { skipped.push(id);
+            skipped_reasons.push({ id, reason: "not awaiting input or empty prompt" });
+            continue; }
           t.status = "pending"; t.input_request = null;
           t.approved_at = now(); t.claimed_by = ""; t.claim_id = "";
           t.heartbeat_at = 0; t.updated_at = now();
@@ -10087,7 +10108,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         done.push(id);
       }
       await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");
-      return json({ ok: true, action, done, skipped, remaining, remaining_count: remaining.length });
+      return json({ ok: true, action, done, skipped, skipped_reasons, remaining, remaining_count: remaining.length });
     }
     const actionMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/(approve|cancel|ledger|retry|reassign|delete)$/);
     if (actionMatch) {
@@ -10159,8 +10180,16 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         return json({ ok: true, assigned_worker: t.assigned_worker });
       }
       if (action === "delete") {
-        if (!["done","failed","canceled"].includes(t.status))
-          return json({ error: "only terminal tasks can be deleted; cancel first" }, 409);
+        if (!["done","failed","canceled"].includes(t.status)) {
+          const worker = t.claimed_by;
+          t.status = "canceled"; t.claimed_by = ""; t.claim_id = "";
+          t.heartbeat_at = 0; t.finished_at = now();
+          t.updated_at = now(); t.quota_yield_since = 0;
+          t.error = "deleted by owner";
+          this.record(events, "task_canceled", t.id, worker,
+                      { reason: "deleted by owner" });
+          await this.cascade(tasks, events, t.id);
+        }
         tasks.splice(tasks.indexOf(t), 1);
         this.record(events, "task_deleted", t.id, "", {});
         await this.saveTasksAndEvents(tasks, events, {}, [], null, "hard");

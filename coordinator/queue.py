@@ -4952,8 +4952,15 @@ class TaskQueue:
             t=self._tasks.get(tid)
             if t is None: return None
             if action=="delete":
+                # v0.8.4: owner delete is a real delete for any
+                # status (board "select all -> delete" used to skip
+                # every non-terminal task). Cancel first so
+                # dependents cascade to failed and the worker claim
+                # is invalidated; _lock is an RLock, so cancel_task
+                # re-enters safely. Batch dependents deleted later
+                # in the same batch are already terminal by then.
                 if t.status not in TERMINAL_STATUSES:
-                    raise ValueError("only terminal tasks can be deleted; cancel first")
+                    self.cancel_task(tid, reason="deleted by owner")
                 del self._tasks[tid]
                 self.record_event("task_deleted", tid, detail={})
                 return t
