@@ -35,7 +35,8 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS tasks(
  notification_settled_no_channel INTEGER DEFAULT 0,
  assigned_worker TEXT DEFAULT '', attachments TEXT DEFAULT '[]',
  deadline_at REAL DEFAULT 0, deadline_action TEXT DEFAULT '',
- stale_notified INTEGER DEFAULT 0)"""
+ stale_notified INTEGER DEFAULT 0,
+ reap_count INTEGER NOT NULL DEFAULT 0)"""
 # Archived terminal tasks: same columns, own table, out of the
 # active quota but retained complete and restorable (queue.
 # archive_terminal). Create-idempotency records are rebuilt from
@@ -110,7 +111,7 @@ COLS = ("id,title,prompt,status,result,error,retries,created_at,finished_at,"
         "progress_ledger,stall_count,input_request,updated_at,claim_id,notified,created_by,"
         "notification_recovery_pending,notification_delivered_channels,"
         "quota_yield_since,result_json,error_json,"
-        "notification_settled_no_channel,assigned_worker,attachments,deadline_at,deadline_action,stale_notified")
+        "notification_settled_no_channel,assigned_worker,attachments,deadline_at,deadline_action,stale_notified,reap_count")
 NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT ''"),
             ("artifacts","TEXT DEFAULT '[]'"), ("required_capabilities","TEXT DEFAULT '[]'"),
             ("role","TEXT DEFAULT 'general'"), ("expected_output","TEXT DEFAULT ''"),
@@ -152,7 +153,9 @@ NEW_COLS = (("priority","INTEGER DEFAULT 0"), ("idempotency_key","TEXT DEFAULT '
             ("attachments", "TEXT DEFAULT '[]'"),
             ("deadline_at", "REAL DEFAULT 0"),
             ("deadline_action", "TEXT DEFAULT ''"),
-            ("stale_notified", "INTEGER DEFAULT 0"))
+            ("stale_notified", "INTEGER DEFAULT 0"),
+            # Lease-reap count (queue.Task.reap_count, v0.8.3).
+            ("reap_count", "INTEGER NOT NULL DEFAULT 0"))
 
 def _row_hash(row):
     """Content hash of one stored task row (tuple in COLS order).
@@ -755,7 +758,9 @@ class SQLiteStore:
                          json.dumps(getattr(t,"attachments",[]) or [], ensure_ascii=False),
                          float(getattr(t,"deadline_at",0) or 0),
                          _text(getattr(t,"deadline_action","") or ""),
-                         1 if getattr(t,"stale_notified",False) else 0)
+                         1 if getattr(t,"stale_notified",False) else 0,
+                         max(0, _int_col(getattr(t,"reap_count",0),
+                                         0, 9223372036854775807)))
                 # Active and archived sets sync EXACTLY, deletions
                 # included, in this transaction: an insert-only sync
                 # would resurrect an archived task as active on
@@ -1345,7 +1350,10 @@ class SQLiteStore:
                      attachments=(json.loads(r[36]) if len(r)>36 and r[36] else []),
                      deadline_at=float(r[37] or 0) if len(r)>37 else 0.0,
                      deadline_action=_text(r[38] or "") if len(r)>38 else "",
-                     stale_notified=bool(len(r)>39 and r[39]))
+                     stale_notified=bool(len(r)>39 and r[39]),
+                     reap_count=max(0, r[40] or 0)
+                         if len(r) > 40 and isinstance(r[40], int)
+                         and not isinstance(r[40], bool) else 0)
             return t
         for r in rows:
             t = build(r)

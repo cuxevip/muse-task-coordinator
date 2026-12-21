@@ -153,7 +153,8 @@ def _attachment_disposition(name, inline=False):
     return (("inline" if inline else "attachment") +
             "; filename=\"" + fallback + "\"; "
             "filename*=UTF-8''" + url_quote(name, safe=""))
-from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
+from .queue import (STALL_TIMEOUT_SEC, REDISPATCH_OFFLINE_SEC,
+                    PARKED_ALERT_SEC, TaskStatus, UpstreamTooLarge,
                     MAX_UPSTREAM_ENVELOPE_BYTES, sanitize_text_value,
                     channel_identity, has_lone_surrogate,
                     normalize_lone_surrogates, dumps_js_json,
@@ -724,14 +725,47 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             # to pending for re-claim instead of waiting on a
             # dead worker; executing-this-task stays protected
             # inside reap_stale. Then park long-stale runners.
+            # v0.8.3: offline designated tasks back to public pool;
+            # overdue input_required alert once per episode (group
+            # message only, no email wake).
+            _redispatched = queue.redispatch_offline_designated(
+                now=now, timeout=REDISPATCH_OFFLINE_SEC)
+            if _redispatched:
+                changed = True
+                sys_msg("🔀 定向任务离线改派：" + "、".join(
+                    f"{i['old_worker']}:{i['task_id'][:8]}"
+                    for i in _redispatched[:10])
+                    + (f" 等共 {len(_redispatched)} 个"
+                       if len(_redispatched) > 10 else "")
+                    + "，已回公共池待在线成员领取。")
+            _old_input = queue.alert_old_input_required(
+                now=now, threshold=PARKED_ALERT_SEC)
+            if _old_input:
+                changed = True
+                sys_msg("⏰ 停放任务超时未处理：" + "、".join(
+                    i['task_id'][:8] for i in _old_input[:10])
+                    + (f" 等共 {len(_old_input)} 个"
+                       if len(_old_input) > 10 else "")
+                    + "，已超 30 分钟，请老大检查 input_required。")
             _reaped = queue.reap_stale(heartbeat_timeout, now)
             if _reaped:
                 changed = True
-                sys_msg("♻️ 租约过期回收：" + "、".join(
-                    x[:8] for x in _reaped[:10])
-                    + (f" 等共 {len(_reaped)} 个"
-                       if len(_reaped) > 10 else "")
-                    + " 已回 pending 待重领。")
+                _rq = [x for x in _reaped
+                       if queue.get(x) is not None
+                       and queue.get(x).status == TaskStatus.PENDING]
+                _pk = [x for x in _reaped if x not in _rq]
+                if _rq:
+                    sys_msg("♻️ 租约过期回收：" + "、".join(
+                        x[:8] for x in _rq[:10])
+                        + (f" 等共 {len(_rq)} 个"
+                           if len(_rq) > 10 else "")
+                        + " 已回 pending 待重领。")
+                if _pk:
+                    sys_msg("🛑 租约回收达上限：" + "、".join(
+                        x[:8] for x in _pk[:10])
+                        + (f" 等共 {len(_pk)} 个"
+                           if len(_pk) > 10 else "")
+                        + " 已转 input_required，停止自动回队。")
             parked = queue.park_stale_running(now)
             if parked:
                 changed = True

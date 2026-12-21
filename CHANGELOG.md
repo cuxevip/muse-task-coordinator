@@ -1,5 +1,10 @@
 # 更新日志
 
+## v0.8.3
+- 定向任务离线自动改派：watchdog heavy sweep 中，pending 未领取、依赖已满足、定向 worker 离线超 300 秒（或无卡）的任务自动回公共池（清 assigned_worker 并剥离 `worker:<旧名>` capability，旧 worker 回来不再独占），群消息汇总；owner_chat_wake 唤醒任务与 muse-main/system/owner 定向任务不改派。input_required 停放超 30 分钟群消息告警老大，每 episode 只告警一次（标记持久化在 input_request，离开停放自动重置），不发邮件。
+- claim 租约两高危修复（GPT 三循环补丁核实适配，Gemini 访客墙未跑成）：worker presence 在线（≤120 秒）且 busy/executing 信号为真时不因任务 heartbeat 过期误回收（保护未写 executing.json 的长任务）；park_stale_running 不受 presence 保护，poller 活但 executor 卡授权 1800 秒仍停放。reap 独立计数 reap_count（SQLite 持久化、旧库迁移默认 0），上限 3 次回队，第 4 次转 input_required 停止自动回队并群报，不再无限循环。
+- 成员自救模板：新增 `scripts/member-self-rescue.sh` + `scripts/MEMBER-SELF-RESCUE.md`（flock 单实例、boot_id 检测、/etc systemd unit 缺失从 workspace 模板重装 enable、带时间戳日志、无凭据占位走环境变量），供成员更新时自装，不依赖 hook tick。
+
 ## v0.8.2
 - poller 代理 407 自动刷新：VM 重启后 environ 里代理凭据已轮换、但 `~/.muse-hub/proxy-env.json` 还是旧的，watchdog 拉起的 poller 只恢复旧缓存、CONNECT 全 407，直到人工带 `MUSE_HUB_USE_ENV_PROXY=1` 重启才刷新。现缓存本身即 opt-in 记录——已有缓存时，当前 environ 有有效 `https_proxy` 就自动刷新持久化（600）并立即用新代理（启动、ensure-running 拉子进程、`--install-watchdog` 三处一致）；显式 `MUSE_HUB_USE_ENV_PROXY=0` 仍权威、绝不读缓存；无缓存且无 `=1` 时杂散 `https_proxy` 不擅自 opt-in。`http()` 遇代理 407 尝试用当前 environ 代理刷新、重建 opener、持久化后重试一次——CONNECT tunnel 407（`URLError`）是代理拒绝 CONNECT、请求未达中枢，claim POST 重放不会双领；HTTPError 407 是穿过隧道回来的、可能源站生成，只重放幂等 GET、绝不重放 POST；同代理、`=0`、无 opt-in 证据则不重放。
 
