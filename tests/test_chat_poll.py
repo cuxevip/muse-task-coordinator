@@ -104,7 +104,11 @@ class TestBoardChatPollJs(unittest.TestCase):
         self.assertIn("visibilitychange", html)
         self.assertIn("insertAdjacentHTML", html)
         self.assertIn("chat-new-tip", html)
-        self.assertNotIn("location.reload", html)
+        # v0.8.4: batchManage/manageTask reload after delete;
+        # chat polling itself must still append without reload.
+        poll = html.split("async function pollChat()", 1)[1]
+        poll = poll.split("chatInit();", 1)[0]
+        self.assertNotIn("location.reload", poll)
         self.assertNotIn("不自动刷新", html)
 
 
