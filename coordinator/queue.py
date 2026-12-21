@@ -2259,7 +2259,54 @@ class TaskQueue:
                  and (not task_id or e["task_id"]==task_id)
                  and (not type or e["type"]==type)]
         return evs[-limit:]
-
+    @staticmethod
+    def _slice_events_locked(events, since=0, limit=100):
+        limit=max(1,min(int(limit or 100),1000))
+        since=max(0,int(since or 0))
+        first=events[0]["seq"] if events else 0
+        latest=events[-1]["seq"] if events else 0
+        gap=bool(since and first and since < first-1)
+        evs=[dict(e) for e in events if e["seq"]>since][:limit]
+        return {"events":evs,
+                "next_cursor":evs[-1]["seq"] if evs else since,
+                "latest_seq":latest,"gap":gap,
+                "has_more":bool(evs and evs[-1]["seq"]<latest)}
+    def events_after(self, since=0, limit=100):
+        """Persistent-queue cursor replay (v0.8.1): FIRST `limit`
+        events strictly after `since` (events() returns the LAST
+        limit, which would skip a backlog). next_cursor advances
+        only after handling; gap=True when `since` fell out of
+        the retained window (resync from pending, never silently
+        miss). Events persist in SQLite across hub restarts."""
+        with self._lock:
+            return self._slice_events_locked(
+                self._events, since, limit)
+    def wake_snapshot(self, worker, since=0, limit=100):
+        """Cursor + claimable backlog, ONE lock snapshot (no
+        torn events/tasks pair): replay after `since` plus
+        pending assigned to worker (or unassigned).
+        resync_required flags gap/truncated pending: client
+        must reconcile pending before advancing cursor."""
+        with self._lock:
+            snap=self._slice_events_locked(
+                self._events, since, limit)
+            pending=[{"id":t.id,"title":t.title,
+                      "priority":t.priority,
+                      "assigned_worker":t.assigned_worker or "",
+                      "created_at":t.created_at}
+                     for t in self._tasks.values()
+                     if t.status==TaskStatus.PENDING
+                     and (not t.assigned_worker
+                          or t.assigned_worker==worker)]
+        pending.sort(key=lambda x:(-x["priority"],
+                                   x["created_at"]))
+        snap["worker"]=worker
+        snap["pending"]=pending[:200]
+        snap["pending_total"]=len(pending)
+        snap["pending_truncated"]=len(pending)>200
+        snap["resync_required"]=bool(
+            snap["gap"] or snap["pending_truncated"])
+        return snap
     # ---- idempotent messages ----
     def mark_processed(self, key, task_id="", worker="",
                        replace_unverified=False):

@@ -92,7 +92,14 @@ def main():
               ntfy_topic_prefix=os.environ.get(
                   "NTFY_TOPIC_PREFIX", "muse-wake-"),
               ntfy_hmac_key=os.environ.get(
-                  "NTFY_WAKE_HMAC_KEY", "")))
+                  "NTFY_WAKE_HMAC_KEY", ""),
+              mbark_server=os.environ.get("MBARK_SERVER", ""),
+              mbark_topic_secret=os.environ.get(
+                  "MBARK_TOPIC_SECRET", ""),
+              mbark_topic_prefix=os.environ.get(
+                  "MBARK_TOPIC_PREFIX", "muse-wake-"),
+              mbark_hmac_key=os.environ.get(
+                  "MBARK_WAKE_HMAC_KEY", "")))
 
 if __name__ == "__main__":
     main()

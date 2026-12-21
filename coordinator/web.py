@@ -568,12 +568,16 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
     # episode into group chat as system messages. Lazy tick on
     # authenticated GETs (board/inbox polls) + background thread;
     # state persists in hub_settings so restarts do not re-alert.
-    # v0.8.0 heartbeat-timeout email wake: tick every 15s, a
-    # member silent > COORDINATOR_OFFLINE_WAKE_SEC (default 60)
-    # gets ONE wake email to its muse.ai mailbox per offline
-    # episode (SMTP env; no SMTP -> urgent wake task for
-    # muse-main to send the mail; no mailbox -> wake muse-main
-    # to alert the owner). Heavy sweeps stay on a 60s gate.
+    # v0.8.1 heartbeat-timeout long-connection wake (email wake
+    # retired: owner 2026-12-20, mail wake failed in practice):
+    # tick every 15s, a member silent >
+    # COORDINATOR_OFFLINE_WAKE_SEC (default 60) gets ONE mbark
+    # topic doorbell (ntfy fallback) per offline episode; the
+    # member script holds the SSE long connection, idle zero
+    # token, and on wake replays the persistent queue cursor
+    # (/api/wake-cursor) so nothing is lost. No channel
+    # configured -> one system message, never an email task.
+    # Heavy sweeps stay on a 60s gate.
     _watchdog_tick = {"at": 0.0, "heavy_at": 0.0}
     _watchdog_lock = threading.Lock()
     def tick_watchdog():
@@ -617,36 +621,19 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 "file_ids": [], "links": [], "reply_to": "",
                 "ts": time.time(), "read_by": {}})
 
-        def _offline_wake_fallback(w, age, addr, why):
-            """No SMTP / no mailbox / SMTP failed 3x: wake
-            muse-main at once to send the mail (or alert the
-            owner for a member with no mailbox). Once per
-            episode -- caller marks the episode done."""
+        def _offline_wake_doorbell(w, age):
+            """One mbark/ntfy doorbell per offline episode.
+            Returns True when a channel accepted it."""
             name = w["name"]
-            if name == "muse-main":
-                sys_msg(f"🚨 muse-main 心跳超时 {int(age)} 秒，"
-                        "无邮件通道可唤醒，请主人点开老大会话。")
-                return
+            _pub = getattr(notifier, "publish_wake", None)
+            if not callable(_pub):
+                return False
             try:
-                queue.add(
-                    "成员离线邮件唤醒：" + name,
-                    f"{name} 心跳超时 {int(age)} 秒（{why}）。"
-                    + (f"立即发邮件到 {addr} 唤醒他恢复 "
-                       "poll-hub/watchdog/hook 并群报心跳。"
-                       if addr else
-                       "他没有 muse.ai 邮箱，立即报主人并群里"
-                       "催他上线。")
-                    + "邮件不带令牌。处理完回传结果。",
-                    context="offline_email_wake worker=" + name,
-                    idempotency_key="offline-wake:" + name + ":"
-                    + str(int(w["last_seen"])),
-                    created_by="system",
-                    assigned_worker="muse-main", priority=960)
+                return bool(_pub(name, "中枢唤醒",
+                                 "heartbeat_timeout",
+                                 event="heartbeat_timeout"))
             except Exception:
-                pass
-            sys_msg(f"📧 {name} 心跳超时 {int(age)} 秒，已派老大"
-                    + (f"发邮件唤醒（{addr}）。" if addr
-                       else "处理（无邮箱）。"))
+                return False
 
         _wake_sec = _offline_wake_sec()
         for w in queue.workers():
@@ -654,10 +641,6 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             if name.startswith("verify-") or not w.get("last_seen"):
                 continue
             age = now - w["last_seen"]
-            # v0.8.0 heartbeat-timeout email wake, once per
-            # episode (episode = last_seen stamp), 5-min
-            # cross-episode cooldown against flap spam, SMTP
-            # failure bounded to 3 attempts then fallback task.
             _ep = offline_wake.get(name)
             if age <= _wake_sec:
                 if _ep:
@@ -665,7 +648,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     changed = True
                     if _ep.get("done"):
                         sys_msg(f"✅ {name} 已恢复在线"
-                                "（邮件唤醒后）。")
+                                "（长连唤醒后）。")
                         queue.record_event(
                             "member_back_online",
                             detail={"worker": name,
@@ -682,42 +665,29 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     changed = True
                 if now - float(offline_wake_last.get(name)
                                or 0) >= 300:
-                    from .notify import (send_offline_wake_email,
-                                         _worker_email)
-                    _addr = _worker_email(name, os.environ,
-                                          w.get("email"))
-                    _result = None
-                    try:
-                        _result = send_offline_wake_email(
-                            name, age, to=w.get("email"),
-                            busy=bool(w.get("busy")))
-                    except Exception:
-                        _ep["attempts"] = int(
-                            _ep.get("attempts") or 0) + 1
-                        changed = True
-                        if _ep["attempts"] >= 3:
-                            _offline_wake_fallback(
-                                w, age, _addr, "SMTP 连败3次")
-                            _ep["done"] = True
-                            offline_wake_last[name] = now
-                    if _result == "sent":
+                    _ep["attempts"] = int(
+                        _ep.get("attempts") or 0) + 1
+                    changed = True
+                    if _offline_wake_doorbell(w, age):
                         _ep["done"] = True
                         offline_wake_last[name] = now
-                        changed = True
-                        sys_msg(f"📧 {name} 心跳超时 {int(age)} "
-                                f"秒，已发邮件唤醒（{_addr}）。")
+                        sys_msg(f"🔔 {name} 心跳超时 {int(age)} "
+                                "秒，已发 mbark 长连唤醒。")
                         queue.record_event(
-                            "member_offline_email_wake",
+                            "member_offline_topic_wake",
                             detail={"worker": name,
                                     "offline_seconds": int(age)})
-                    elif _result in ("no_smtp", "no_address"):
-                        _offline_wake_fallback(
-                            w, age, _addr,
-                            "中枢未配 SMTP" if _result == "no_smtp"
-                            else "无 muse.ai 邮箱")
+                    elif _ep["attempts"] >= 3:
                         _ep["done"] = True
                         offline_wake_last[name] = now
-                        changed = True
+                        sys_msg(f"🚨 {name} 心跳超时 {int(age)} "
+                                "秒，长连唤醒无通道/连败3次，"
+                                "请主人点开其会话；任务在持久"
+                                "队列游标里不丢。")
+                        queue.record_event(
+                            "member_offline_wake_failed",
+                            detail={"worker": name,
+                                    "offline_seconds": int(age)})
             if 600 < age <= 86400 and \
                     offline_alerted.get(name) != w["last_seen"]:
                 offline_alerted[name] = w["last_seen"]
@@ -750,6 +720,18 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             # authorization card) and aggregate wake re-dispatch
             # notices into ONE system message per watchdog run
             # (no per-task spam storm).
+            # Lease回收 (v0.8.1): expired running leases return
+            # to pending for re-claim instead of waiting on a
+            # dead worker; executing-this-task stays protected
+            # inside reap_stale. Then park long-stale runners.
+            _reaped = queue.reap_stale(heartbeat_timeout, now)
+            if _reaped:
+                changed = True
+                sys_msg("♻️ 租约过期回收：" + "、".join(
+                    x[:8] for x in _reaped[:10])
+                    + (f" 等共 {len(_reaped)} 个"
+                       if len(_reaped) > 10 else "")
+                    + " 已回 pending 待重领。")
             parked = queue.park_stale_running(now)
             if parked:
                 changed = True
@@ -1001,58 +983,65 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         pass
 
     def flush_stale_notifications():
-        """Deadline/stale sweep and wake-up delivery under one critical section.
+        """Deadline/stale sweep; doorbell delivery OUTSIDE queue lock.
 
-        Two concurrent GET /api/tasks requests previously both read the
-        task list before either committed its attempt timestamp. The
-        60-second throttle only ordered those writes, so parallel requests
-        could each send the same wake-up email or duplicate the urgent
-        webhook. The queue lock already serializes task mutations; this
-        wrapper keeps the sweep, attempt marker, and best-effort delivery
-        inside the same critical section. Delivery stays synchronous here:
-        a slow SMTP/webhook channel must finish before another list request
-        can observe the same stale task and start a second wake-up attempt.
+        _stale_notify_lock serializes whole flushes (attempt
+        marker committed under queue lock first, so concurrent
+        GETs cannot double-ring); network publish runs after
+        releasing queue._lock so a slow mbark/ntfy cannot stall
+        claims (Gemini v0.8.1 round 1). Delivered marking
+        re-acquires the queue lock.
         """
         replay_auth_approvals()
-        with _stale_notify_lock, queue._lock:
-            _now = time.time()
-            _online = {w["name"] for w in queue.workers() if w.get("online")}
-            stale_targets = []
-            for _t in queue.all():
-                if _t.status.value == "pending" and getattr(_t, "deadline_at", 0) \
-                        and _now > _t.deadline_at \
-                        and getattr(_t, "deadline_action", "") == "fail":
-                    _t.status = type(_t.status).FAILED
-                    _t.error = "deadline exceeded"; _t.finished_at = _now
-                _urgent = _t.status.value == "pending" and _t.priority >= 900 \
-                    and (_now - _t.created_at) >= 60 and getattr(_t, "assigned_worker", "") \
-                    and _t.assigned_worker not in _online
-                _stale = _urgent or (_t.status.value == "pending" and (_now - _t.created_at) >= _stale_after()) \
-                    or (_t.status.value == "input_required" and (_now - getattr(_t, "updated_at", _t.created_at)) >= _stale_after()) \
-                    or (getattr(_t, "deadline_at", 0) and _now > _t.deadline_at and _t.status.value not in ("done", "failed", "canceled"))
-                if _stale and not getattr(_t, "stale_notified", False) \
-                        and _now - getattr(_t, "stale_notify_last_attempt", 0) >= 60:
-                    _t.stale_notify_last_attempt = _now
-                    stale_targets.append((_t, _urgent,
-                        {w["name"]: w for w in queue.workers()}))
+        with _stale_notify_lock:
+            with queue._lock:
+                _now = time.time()
+                _online = {w["name"] for w in queue.workers() if w.get("online")}
+                stale_targets = []
+                for _t in queue.all():
+                    if _t.status.value == "pending" and getattr(_t, "deadline_at", 0) \
+                            and _now > _t.deadline_at \
+                            and getattr(_t, "deadline_action", "") == "fail":
+                        _t.status = type(_t.status).FAILED
+                        _t.error = "deadline exceeded"; _t.finished_at = _now
+                    _urgent = _t.status.value == "pending" and _t.priority >= 900 \
+                        and (_now - _t.created_at) >= 60 and getattr(_t, "assigned_worker", "") \
+                        and _t.assigned_worker not in _online
+                    _stale = _urgent or (_t.status.value == "pending" and (_now - _t.created_at) >= _stale_after()) \
+                        or (_t.status.value == "input_required" and (_now - getattr(_t, "updated_at", _t.created_at)) >= _stale_after()) \
+                        or (getattr(_t, "deadline_at", 0) and _now > _t.deadline_at and _t.status.value not in ("done", "failed", "canceled"))
+                    if _stale and not getattr(_t, "stale_notified", False) \
+                            and _now - getattr(_t, "stale_notify_last_attempt", 0) >= 60:
+                        _t.stale_notify_last_attempt = _now
+                        stale_targets.append((_t, _urgent,
+                            {w["name"]: w for w in queue.workers()}))
             for _t, _urgent, _cards in stale_targets:
                 _delivered = False
                 try:
+                    # v0.8.1: stale wake is a long-connection
+                    # doorbell, never email.
                     if getattr(_t, "assigned_worker", ""):
                         _targets = [_t.assigned_worker]
                     else:
                         _targets = list(_cards)
-                    from .notify import send_stale_email
-                    for _name in _targets:
-                        _em = (_cards.get(_name) or {}).get("email", "")
-                        _delivered = bool(send_stale_email(_t, to=_em or None)) or _delivered
+                    _pub = getattr(notifier, "publish_wake", None)
+                    if callable(_pub):
+                        for _name in _targets:
+                            try:
+                                _delivered = bool(_pub(
+                                    _name, "中枢唤醒", _t.id,
+                                    event="task_stale",
+                                    task_id=_t.id)) or _delivered
+                            except Exception:
+                                pass
                 except Exception:
                     pass
                 if _urgent:
                     _delivered = bool(_notify_event(notifier, "task_stale_urgent", _t,
                                                   "urgent task stale / target offline")) or _delivered
                 if _delivered:
-                    _t.stale_notified = True
+                    with queue._lock:
+                        _t.stale_notified = True
             persist()
     def upstream_too_large_body(e):
         # The one structured 413 both claim paths share (ordinary
@@ -2730,6 +2719,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 return self._send(429, '{"error":"rate limited"}',
                                   headers={"Retry-After": "60"})
             if path not in ("/api/templates", "/api/whoami",
+                            "/api/wake-cursor",
                             "/api/client-config", "/api/locks", "/api/auth-requests",
                             "/api/chat/inbox", "/api/threads",
                             "/api/secrets", "/api/secrets/pubkey") \
@@ -2740,7 +2730,28 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             queue.reap_stale(heartbeat_timeout)
             tick_schedules()
             tick_watchdog()
-            if path == "/api/locks":
+            if path == "/api/wake-cursor":
+                _worker = qs.get("worker") or (
+                    principal[1] if principal[0] == "worker"
+                    else "")
+                if principal[0] == "worker" and \
+                        _worker != principal[1]:
+                    return self._send(403, '{"error":"own cursor only"}')
+                if not _worker or not valid_worker_name(_worker):
+                    return self._send(400, '{"error":"worker required"}')
+                try:
+                    _since = int(qs.get("since", 0))
+                    _limit = int(qs.get("limit", 100))
+                except ValueError:
+                    return self._send(400, '{"error":"bad query"}')
+                if _since < 0:
+                    return self._send(400, '{"error":"bad since"}')
+                return self._send(200, dumps_js_json(
+                    {"ok": True,
+                     **queue.wake_snapshot(_worker, _since,
+                                           _limit)},
+                    ensure_ascii=False))
+            elif path == "/api/locks":
                 return self._send(200, dumps_js_json(
                     {"ok": True, "locks": extras.list_locks()},
                     ensure_ascii=False))

@@ -8,6 +8,10 @@ NTFY_SERVER = ""                      # self-hosted ntfy base, empty disables
 NTFY_TOKEN = ""                       # ntfy access token (Bearer), env only
 NTFY_TOPIC_PREFIX = "muse-wake-"      # per-worker topic = prefix + worker
 NTFY_WAKE_HMAC_KEY = ""               # optional wake payload HMAC, env only
+MBARK_SERVER = ""                     # mbark base, empty disables
+MBARK_TOPIC_SECRET = ""               # mbark topic secret >=32, env only
+MBARK_TOPIC_PREFIX = "muse-wake-"     # per-worker topic = prefix + worker
+MBARK_WAKE_HMAC_KEY = ""              # wake payload HMAC >=32, env only
 # ===== 配置区结束 =====
 """Completion notifications: Bark / Telegram / generic webhook (stdlib only).
 
@@ -76,7 +80,11 @@ class Notifier:
                  webhook_url=WEBHOOK_URL, sender=None,
                  ntfy_server=NTFY_SERVER, ntfy_token=NTFY_TOKEN,
                  ntfy_topic_prefix=NTFY_TOPIC_PREFIX,
-                 ntfy_hmac_key=NTFY_WAKE_HMAC_KEY):
+                 ntfy_hmac_key=NTFY_WAKE_HMAC_KEY,
+                 mbark_server=MBARK_SERVER,
+                 mbark_topic_secret=MBARK_TOPIC_SECRET,
+                 mbark_topic_prefix=MBARK_TOPIC_PREFIX,
+                 mbark_hmac_key=MBARK_WAKE_HMAC_KEY):
         self.bark_key=bark_key; self.bark_server=bark_server.rstrip("/")
         self.telegram_token=telegram_token; self.telegram_chat=telegram_chat
         self.webhook_url=webhook_url; self._sender=sender or _post
@@ -84,6 +92,10 @@ class Notifier:
         self.ntfy_token=ntfy_token or ""
         self.ntfy_topic_prefix=ntfy_topic_prefix or ""
         self.ntfy_hmac_key=ntfy_hmac_key or ""
+        self.mbark_server=(mbark_server or "").rstrip("/")
+        self.mbark_topic_secret=mbark_topic_secret or ""
+        self.mbark_topic_prefix=mbark_topic_prefix or ""
+        self.mbark_hmac_key=mbark_hmac_key or ""
     @property
     def configured_channels(self):
         """Channels that will actually be attempted, in send order.
@@ -96,40 +108,68 @@ class Notifier:
             channels.append("telegram")
         if self.webhook_url: channels.append("webhook")
         return channels
-    def _wake_payload(self, worker, title, body, event, task_id):
+    def _wake_payload(self, worker, title, body, event, task_id, hmac_key=None, topic_prefix=None):
         event = event if isinstance(event,str) and _EVENT_RE.match(event) else "wake"
         hint = ""  # doorbell only: never ship body/title text (GPT V08)
         payload={"event_id":str(uuid.uuid4()),"ts":int(time.time()),
                  "worker":worker,"event":event,
                  "task_id":normalize_lone_surrogates(_js_string(task_id))[:128],
                  "hint":hint}
-        if self.ntfy_hmac_key:
-            topic=ntfy_topic(self.ntfy_topic_prefix, worker)
+        key=self.ntfy_hmac_key if hmac_key is None else hmac_key
+        if key:
+            topic=ntfy_topic(self.ntfy_topic_prefix if topic_prefix is None else topic_prefix, worker)
             canonical=dumps_js_json(["muse-wake-v1",topic,
                 payload["event_id"],payload["ts"],worker,event,
                 payload["task_id"],hint],
                 separators=(",",":")).encode()
-            payload["sig"]=hmac.new(self.ntfy_hmac_key.encode(),
+            payload["sig"]=hmac.new(key.encode(),
                 canonical,hashlib.sha256).hexdigest()
         return payload
-    def publish_wake(self, worker, title, body, event="wake",
-                     task_id=""):
-        """ntfy wake leg (best-effort doorbell, NOT a terminal
-        channel): payload is ids/event/short hint + optional HMAC,
-        never credentials or full body. False = unconfigured or
-        invalid worker; raises on delivery failure for recording."""
+    @staticmethod
+    def _check_wake_server(server, name):
+        parsed=urllib.parse.urlparse(server)
+        host=(parsed.hostname or "").lower()
+        if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("","/"):
+            raise ValueError("invalid "+name)
+        if not (parsed.scheme=="https" or (parsed.scheme=="http" and host in ("127.0.0.1","localhost","::1"))):
+            raise ValueError(name+" must be https or loopback")
+        check_url(server+"/")
+
+    def publish_mbark_wake(self, worker, title, body, event="wake",
+                           task_id=""):
+        """mbark topic doorbell: POST /topic/<topic>/publish with
+        the per-topic pub token HMAC(secret,"pub:"+topic). The
+        topic secret never leaves the hub; workers hold only
+        their own sub token. False = unconfigured/invalid."""
+        topic=ntfy_topic(self.mbark_topic_prefix, worker)
+        if not self.mbark_server or not topic:
+            return False
+        if len(self.mbark_topic_secret) < 32:
+            raise ValueError("mbark topic secret >=32 chars required")
+        if len(self.mbark_hmac_key) < 32:
+            raise ValueError("mbark wake HMAC key >=32 chars required")
+        self._check_wake_server(self.mbark_server, "mbark_server")
+        payload=self._wake_payload(
+            worker,title,body,event,task_id,
+            hmac_key=self.mbark_hmac_key,
+            topic_prefix=self.mbark_topic_prefix)
+        pub=hmac.new(self.mbark_topic_secret.encode(),
+                     ("pub:"+topic).encode(),
+                     hashlib.sha256).hexdigest()
+        self._sender(
+            self.mbark_server+"/topic/"
+            +urllib.parse.quote(topic,safe="")+"/publish",
+            payload, {"Authorization":"Bearer "+pub})
+        return True
+
+    def publish_ntfy_wake(self, worker, title, body, event="wake",
+                          task_id=""):
         topic=ntfy_topic(self.ntfy_topic_prefix, worker)
         if not self.ntfy_server or not topic:
             return False
         if len(self.ntfy_hmac_key) < 32:
             raise ValueError("ntfy wake HMAC key >=32 chars required")
-        parsed=urllib.parse.urlparse(self.ntfy_server)
-        host=(parsed.hostname or "").lower()
-        if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("","/"):
-            raise ValueError("invalid ntfy_server")
-        if not (parsed.scheme=="https" or (parsed.scheme=="http" and host in ("127.0.0.1","localhost","::1"))):
-            raise ValueError("ntfy_server must be https or loopback")
-        check_url(self.ntfy_server+"/")
+        self._check_wake_server(self.ntfy_server, "ntfy_server")
         payload=self._wake_payload(worker,title,body,event,task_id)
         headers={}
         if self.ntfy_token:
@@ -139,6 +179,33 @@ class Notifier:
             "message":dumps_js_json(payload,separators=(",",":")),
             "tags":[payload["event"]],"priority":4}, headers)
         return True
+
+    def publish_wake(self, worker, title, body, event="wake",
+                     task_id=""):
+        """Long-connection doorbell (mbark first, ntfy fallback):
+        payload is ids/event + HMAC, never credentials or body.
+        False = no channel configured or invalid worker; raises
+        only when every configured channel failed."""
+        errors=[]
+        configured=False
+        for server, fn in ((self.mbark_server,
+                            self.publish_mbark_wake),
+                           (self.ntfy_server,
+                            self.publish_ntfy_wake)):
+            if not server:
+                continue
+            configured=True
+            try:
+                if fn(worker,title,body,event=event,
+                      task_id=task_id):
+                    return True
+            except Exception as exc:
+                errors.append(exc)
+        if errors and len(errors)==sum(
+                1 for x in (self.mbark_server,
+                            self.ntfy_server) if x):
+            raise errors[0]
+        return False
     def notify_detailed(self, title, body, event="task", task_id="",
                         skip_channels=(), worker=""):
         """Attempt every configured channel not in skip_channels.
@@ -190,17 +257,28 @@ class Notifier:
         # settlement (Gemini+GPT): worker offline must not unsettle
         # a delivered Bark, nor ntfy 200 claim delivery.
         wake_attempts=[]
-        if worker and self.ntfy_server:
-            attempt={"channel":"ntfy_wake","worker":worker,"topic":ntfy_topic(self.ntfy_topic_prefix,worker),
-                     "ok":False,"error":None}
-            try:
-                attempt["ok"]=bool(self.publish_wake(
-                    worker,title,body,event=event,task_id=task_id))
-                if not attempt["ok"]:
-                    attempt["error"]="invalid_worker_or_unconfigured"
-            except Exception as exc:
-                attempt["error"]=type(exc).__name__
-            wake_attempts.append(attempt)
+        if worker:
+            for _ch,_srv,_pfx,_fn in (
+                    ("mbark_wake",self.mbark_server,
+                     self.mbark_topic_prefix,
+                     self.publish_mbark_wake),
+                    ("ntfy_wake",self.ntfy_server,
+                     self.ntfy_topic_prefix,
+                     self.publish_ntfy_wake)):
+                if not _srv:
+                    continue
+                attempt={"channel":_ch,"worker":worker,
+                         "topic":ntfy_topic(_pfx,worker),
+                         "ok":False,"error":None}
+                try:
+                    attempt["ok"]=bool(_fn(
+                        worker,title,body,event=event,
+                        task_id=task_id))
+                    if not attempt["ok"]:
+                        attempt["error"]="invalid_worker_or_unconfigured"
+                except Exception as exc:
+                    attempt["error"]=type(exc).__name__
+                wake_attempts.append(attempt)
         result={"configured":[name for name, _, _ in attempts],
                 "sent":sent, "failed":failed, "skipped":skipped}
         if wake_attempts:

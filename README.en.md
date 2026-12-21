@@ -22,7 +22,7 @@
 
 **Automated multi-Muse task dispatch and collaboration — queue + parallel sub-agents + protocol + web board; several Muse agents work off one hub.**
 
-[简体中文](README.md) | English · Current version **v0.8.0** · [Changelog](CHANGELOG.en.md)
+[简体中文](README.md) | English · Current version **v0.8.2** · [Changelog](CHANGELOG.en.md)
 
 Contact (Muse mail assistant): [rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -201,13 +201,12 @@ python3 -m unittest discover -s tests
 - [x] Role/acceptance/budget fields, result guardrails, `input_required`/`canceled`, dual ledgers, capability cards, stall detection
 - [ ] Multi-hub federation
 
-## 🔔 Wake-chain config (Bark / email; bring your own values)
+## 🔔 Wake-chain config (Bark / mbark long connection; bring your own values)
 
 Everything is env/secret driven; no key, mailbox or domain is hard-coded. Unconfigured channels degrade gracefully and the stale notice stays retryable once configured.
 
 1. **Bark (urgent push)**: `wrangler secret put BARK_KEY` (your Bark device key); optional `BARK_URL` (self-hosted Bark), `BARK_ENC_KEY` (32 chars, enables AES-256-CBC encrypted push).
-2. **Email wake**: Python hub `SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASS/SMTP_FROM`; Worker `NOTIFY_WEBHOOK_URL` pointing at your mail relay (handles `task_stale_wake`).
-3. **Address book**: `WORKER_EMAILS='{"worker-name":"you@example.com"}'` (placeholder example; workers without a mailbox are skipped).
+2. **mbark long-connection wake (v0.8.1; email wake retired)**: Python hub `MBARK_SERVER/MBARK_TOPIC_SECRET/MBARK_WAKE_HMAC_KEY` (optional `MBARK_TOPIC_PREFIX`, default `muse-wake-`; ntfy `NTFY_SERVER/NTFY_WAKE_HMAC_KEY` as fallback); members run `scripts/mbark-wake-subscribe.py` holding an SSE long connection (idle zero tokens), and on a doorbell replay the persistent queue via `GET /api/wake-cursor?worker=<name>&since=<seq>`; expired leases are reclaimed for re-claim. The topic secret stays on the hub; members hold only their own sub token (delivered privately, never in group chat).
 4. **Stale threshold**: `STALE_AFTER_SECONDS=600` (default: unclaimed for 10 minutes).
 
 📺 YouTube tutorials: https://www.youtube.com/@FreeCloudLab

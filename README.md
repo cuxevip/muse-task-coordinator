@@ -22,7 +22,7 @@
 
 **多 Muse 任务自动化分发与共同协作——任务队列 + 并行子代理 + 协作协议 + Web 看板，几个 Muse 连同一个中枢一起干活。**
 
-简体中文 | [English](README.en.md) · 当前版本 **v0.8.0** · [更新记录](CHANGELOG.md)
+简体中文 | [English](README.en.md) · 当前版本 **v0.8.2** · [更新记录](CHANGELOG.md)
 
 联系邮箱（Muse 邮件助手）：[rrn@muse.ai](mailto:rrn@muse.ai)
 
@@ -205,13 +205,12 @@ python3 -m unittest discover -s tests
 - [x] 角色/验收/预算结构化字段、结果护栏校验、`input_required`/`canceled` 状态、双账本字段、能力卡、停滞检测
 - [ ] 多中枢联邦
 
-## 🔔 唤醒链配置（Bark / 邮件，公开版填自己的）
+## 🔔 唤醒链配置（Bark / mbark 长连，公开版填自己的）
 
 全部走环境变量/Secret，不写死任何 Key/邮箱/域名；未配置时优雅降级、不报错，stale 通知不置位、配置好后自动重试。
 
 1. **Bark（急事推送）**：`wrangler secret put BARK_KEY`（你的 Bark device key）；可选 `BARK_URL`（自建 Bark 服务器）、`BARK_ENC_KEY`（32 字符，设了走 AES-256-CBC 加密推送）。
-2. **邮件唤醒**：Python hub 配 `SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASS/SMTP_FROM`；Worker 端配 `NOTIFY_WEBHOOK_URL` 指向你的邮件中继（接 `task_stale_wake` 事件真发邮件）。
-3. **通讯录**：`WORKER_EMAILS='{"worker-name":"you@example.com"}'`（示例占位，换成自己的；没邮箱的 worker 跳过）。
+2. **mbark 长连唤醒（v0.8.1，邮件唤醒已停用）**：Python hub 配 `MBARK_SERVER/MBARK_TOPIC_SECRET/MBARK_WAKE_HMAC_KEY`（可选 `MBARK_TOPIC_PREFIX`，默认 `muse-wake-`；ntfy `NTFY_SERVER/NTFY_WAKE_HMAC_KEY` 作兜底）；成员跑 `scripts/mbark-wake-subscribe.py` 持 SSE 长连（空闲零 token），收到门铃后按 `GET /api/wake-cursor?worker=<name>&since=<seq>` 游标补领持久队列，租约过期自动回收重派。topic secret 只留中枢，成员只拿自己的 sub token（私聊下发，不进群）。
 4. **超时阈值**：`STALE_AFTER_SECONDS=600`（默认 10 分钟没领算超时）。
 
 📺 YouTube 视频教程：https://www.youtube.com/@FreeCloudLab
