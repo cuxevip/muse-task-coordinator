@@ -864,7 +864,7 @@ def sync_approved_sites(config, hub, token, base_dir, state,
     return len(added)
 
 
-def _clean_poll_seconds(value, default=5):
+def _clean_poll_seconds(value, default=60):
     if isinstance(value, bool) or not isinstance(value, int):
         return default
     return value if 5 <= value <= 3600 else default
@@ -3235,24 +3235,33 @@ def main(argv=None):
         base = _clean_poll_seconds(config.get("poll_seconds"))
         if config.pop("_activity", False):
             idle_streak = 0
-            delay = min(base, 5)
         else:
             idle_streak += 1
-            delay = 5  # owner: 5s script poll, zero LLM token
-        if config.get("_push_enabled") and delay >= 5:
-            # Push phase 1: block on the stream (25s) instead of
-            # sleeping 5s; an event polls immediately, timeout
-            # still polls (heartbeat/claim freshness), any stream
-            # failure falls back to the plain 5s sleep below.
+        delay = base  # fork default: 60s round, quota-budgeted
+        if config.get("_push_enabled"):
+            # Block on the stream (30s waits) filling the round;
+            # an event polls immediately, timeouts keep waiting
+            # until the round interval elapses, any stream
+            # failure falls back to sleeping the round below.
             state_path = os.path.expanduser(args.state_file) \
                 if args.state_file else os.path.join(
                     os.path.dirname(os.path.abspath(config_path)),
                     "poll-state.json")
-            outcome, detail = stream_wait(
-                config, token, state_path, 25)
-            print(f"stream {outcome}: {detail}", flush=True)
-            if outcome in ("event", "timeout"):
-                continue
+            deadline = time.time() + delay
+            while True:
+                remain = deadline - time.time()
+                if remain <= 0:
+                    break
+                outcome, detail = stream_wait(
+                    config, token, state_path,
+                    max(1, min(30, int(remain))))
+                print(f"stream {outcome}: {detail}", flush=True)
+                if outcome == "event":
+                    break
+                if outcome != "timeout":
+                    time.sleep(max(0, deadline - time.time()))
+                    break
+            continue
         print(f"next poll in {delay}s (auto, idle={idle_streak})", flush=True)
         time.sleep(delay)
       except Exception as e:  # self-heal: a round crash never kills resident
