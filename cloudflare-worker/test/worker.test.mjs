@@ -7983,7 +7983,7 @@ test("v0.7.23 board: no auto-refresh, sidebar logo, stat filter, dispatch upload
     { headers: { authorization: "Bearer " + "o".repeat(40) } }));
   const html = await r.text();
   assert.ok(!html.includes("http-equiv=refresh"));
-  assert.ok(!html.includes("location.reload"));
+  assert.ok(!html.split("async function pollChat()")[1].split("chatInit();")[0].includes("location.reload")); // v0.8.4 batch delete reloads, chat poll does not
   assert.ok(html.indexOf("class=logo-mark") < html.indexOf("<aside class=sidebar>")); // logo in M_Bot topbar
   assert.ok(html.indexOf("id=menu-toggle") < html.indexOf("class=logo-mark"));
   assert.ok(html.includes('data-filter=pending'));

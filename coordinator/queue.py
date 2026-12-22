@@ -4,6 +4,9 @@ HEARTBEAT_TIMEOUT_SEC = 300  # running task with older heartbeat is requeued
 STALL_TIMEOUT_SEC = 900      # running task with no update this long is stalled
 WORKER_ONLINE_SEC = 120
 OFFLINE_ALERT_SEC = 600  # 10 min no heartbeat -> red alert
+REAP_LIMIT = 3               # lease reaps before input_required (v0.8.3)
+REDISPATCH_OFFLINE_SEC = 300 # designated worker offline -> public pool
+PARKED_ALERT_SEC = 1800      # input_required overdue alert (v0.8.3)
 EVENT_LIMIT = 10000          # append-only trace kept in memory / store
 EVENT_DETAIL_MAX_BYTES = 4096  # one event detail cap (Worker parity)
 MAX_TASKS = 10000            # stored-task quota; creation past it -> 429
@@ -2080,6 +2083,9 @@ class Task:
     # registration refresh or a repeated yield never extends
     # it) and cleared on claim and on terminal transitions.
     quota_yield_since: float = 0.0
+    # Automatic lease-reap count (v0.8.3), independent of business
+    # retries; persisted so the reap cap survives restarts.
+    reap_count: int = 0
     # Persistence revision: bumped on every attribute assignment
     # (direct mutation included) and on every in-place edit of a
     # container field (the tracked containers above mark their
@@ -4946,8 +4952,15 @@ class TaskQueue:
             t=self._tasks.get(tid)
             if t is None: return None
             if action=="delete":
+                # v0.8.4: owner delete is a real delete for any
+                # status (board "select all -> delete" used to skip
+                # every non-terminal task). Cancel first so
+                # dependents cascade to failed and the worker claim
+                # is invalidated; _lock is an RLock, so cancel_task
+                # re-enters safely. Batch dependents deleted later
+                # in the same batch are already terminal by then.
                 if t.status not in TERMINAL_STATUSES:
-                    raise ValueError("only terminal tasks can be deleted; cancel first")
+                    self.cancel_task(tid, reason="deleted by owner")
                 del self._tasks[tid]
                 self.record_event("task_deleted", tid, detail={})
                 return t
@@ -5019,29 +5032,306 @@ class TaskQueue:
                 self.record_event("stall_detected", tid, worker=worker,
                                   detail={"stall_timeout_sec":timeout})
             return [tid for tid,_ in detected]
-    def reap_stale(self, timeout=HEARTBEAT_TIMEOUT_SEC, now=None):
-        """Requeue running tasks whose heartbeat expired (worker died). Returns requeued ids."""
-        now=now or time.time(); out=[]
+    def redispatch_offline_designated(self, now=None, timeout=300):
+        """Return offline designated tasks redirected to the public pool.
+
+        Only pending, unclaimed tasks with satisfied dependencies qualify.
+        The old worker capability is removed together with assigned_worker,
+        preventing the old worker from retaining exclusive routing.
+        """
+        now = time.time() if now is None else float(now)
+        timeout = max(0.0, float(timeout))
+        excluded = {"muse-main", "system", "owner"}
+        redispatched = []
+
         with self._lock:
-            for t in self._tasks.values():
-                if t.status!=TaskStatus.RUNNING or not t.heartbeat_at or now-t.heartbeat_at<=timeout:
+            for t in list(self._tasks.values()):
+                if t.status != TaskStatus.PENDING:
                     continue
-                worker = t.claimed_by or t.assigned_worker or ""
+
+                # Never interfere with tasks already claimed.
+                if getattr(t, "claimed_by", ""):
+                    continue
+
+                # Wake tasks have their own redispatch mechanism.
+                context = getattr(t, "context", "") or ""
+                if context.startswith("owner_chat_wake"):
+                    continue
+
+                target = designated_worker(t)
+
+                # Empty means public pool; None means conflicting routes.
+                if not target or target is None:
+                    continue
+
+                if target in excluded:
+                    continue
+
+                # Owner-urgent directed tasks keep their route
+                # (stale-urgent alerting depends on the
+                # designation), and a fresh task gets the full
+                # timeout before redispatch so the worker's
+                # first heartbeat can still claim it.
+                if int(getattr(t, "priority", 0) or 0) >= 900:
+                    continue
+                if now - float(getattr(t, "created_at", 0) or 0) \
+                        <= timeout:
+                    continue
+
+                # Every dependency must exist and be DONE.
+                dependencies = getattr(t, "depends_on", []) or []
+                dependencies_ready = True
+
+                for dep_id in dependencies:
+                    dep = self._tasks.get(dep_id)
+                    if dep is None or dep.status != TaskStatus.DONE:
+                        dependencies_ready = False
+                        break
+
+                if not dependencies_ready:
+                    continue
+
+                # Missing worker card means offline.
+                card = self._workers.get(target)
+                if card is not None:
+                    last_seen = card.get("last_seen", 0) or 0
+                    try:
+                        last_seen = float(last_seen)
+                    except (TypeError, ValueError):
+                        last_seen = 0.0
+
+                    if now - last_seen <= timeout:
+                        continue
+
+                old_worker = target
+
+                t.assigned_worker = ""
+                t.required_capabilities = [
+                    capability
+                    for capability in (
+                        getattr(t, "required_capabilities", []) or []
+                    )
+                    if not (
+                        isinstance(capability, str)
+                        and capability == "worker:" + old_worker
+                    )
+                ]
+                t.updated_at = now
+
+                # Preserve other capabilities and task state.
+                self.record_event(
+                    "task_designated_redispatched",
+                    t.id,
+                    worker=old_worker,
+                    detail={
+                        "reason": "designated_worker_offline",
+                        "timeout": timeout,
+                        "last_seen": (
+                            float(card.get("last_seen", 0) or 0)
+                            if card is not None else 0.0
+                        ),
+                        "destination": "public_pool",
+                    },
+                )
+
+                redispatched.append({
+                    "task_id": t.id,
+                    "old_worker": old_worker,
+                    "reason": "designated_worker_offline",
+                })
+
+        return redispatched
+    def alert_old_input_required(self, now=None, threshold=1800):
+        """Return overdue input_required tasks not alerted in this episode.
+
+        parked_alerted_at is persisted inside input_request.
+        Leaving input_required and clearing input_request naturally
+        resets the alert episode.
+        """
+        now = time.time() if now is None else float(now)
+        threshold = max(0.0, float(threshold))
+        alerted = []
+
+        with self._lock:
+            for t in list(self._tasks.values()):
+                if t.status != TaskStatus.INPUT_REQUIRED:
+                    continue
+
+                request = getattr(t, "input_request", None)
+                if not isinstance(request, dict):
+                    request = {}
+
+                if request.get("parked_alerted_at"):
+                    continue
+
+                updated_at = getattr(t, "updated_at", 0) or 0
+                try:
+                    updated_at = float(updated_at)
+                except (TypeError, ValueError):
+                    updated_at = 0.0
+
+                if updated_at <= 0 or now - updated_at <= threshold:
+                    continue
+
+                new_request = dict(request)
+                new_request["parked_alerted_at"] = now
+                t.input_request = new_request
+                t.updated_at = now
+
+                worker = (
+                    getattr(t, "claimed_by", "")
+                    or getattr(t, "assigned_worker", "")
+                    or ""
+                )
+
+                self.record_event(
+                    "task_input_required_overdue",
+                    t.id,
+                    worker=worker,
+                    detail={
+                        "threshold": threshold,
+                        "parked_alerted_at": now,
+                    },
+                )
+
+                alerted.append({
+                    "task_id": t.id,
+                    "worker": worker,
+                    "reason": "input_required_overdue",
+                })
+
+        return alerted
+
+    def reap_stale(self, timeout=HEARTBEAT_TIMEOUT_SEC, now=None):
+        """Requeue expired running leases with bounded independent retries.
+
+        Worker presence protects a running lease from false reap when
+        the executor is alive but has not written executing.json.
+
+        This presence protection intentionally does NOT apply to
+        park_stale_running(), which must still park an executor stuck
+        on an authorization card after its independent stall threshold.
+
+        reap_count is independent of business retries:
+          1..3: return to pending
+          4+:   input_required
+        """
+        now = time.time() if now is None else float(now)
+        timeout = max(0.0, float(timeout))
+        online_window = WORKER_ONLINE_SEC
+        max_reaps = REAP_LIMIT
+
+        out = []
+
+        with self._lock:
+            for t in list(self._tasks.values()):
+                if t.status != TaskStatus.RUNNING:
+                    continue
+
+                heartbeat = getattr(t, "heartbeat_at", 0) or 0
+                try:
+                    heartbeat = float(heartbeat)
+                except (TypeError, ValueError):
+                    heartbeat = 0.0
+
+                if not heartbeat or now - heartbeat <= timeout:
+                    continue
+
+                worker = (
+                    getattr(t, "claimed_by", "")
+                    or getattr(t, "assigned_worker", "")
+                    or ""
+                )
+
                 card = self._workers.get(worker) if worker else None
-                # P1-03: fresh (<=WORKER_ONLINE_SEC) + busy/executing
-                # explicitly says it is executing THIS task; a
-                # merely-online worker must not block requeue of
-                # a task whose heartbeat expired (GPT patch bug
-                # caught by test_coordinator reap tests).
-                _meta = card.get("meta") if card and isinstance(
-                    card.get("meta"), dict) else {}
-                if (timeout > 0 and card and executing_this_task(card, t.id, now)):
+
+                # A live poller protects the lease from heartbeat-only
+                # reaping. Missing/invalid last_seen is not considered live.
+                if card:
+                    last_seen = card.get("last_seen", 0) or 0
+                    try:
+                        last_seen = float(last_seen)
+                    except (TypeError, ValueError):
+                        last_seen = 0.0
+
+                    meta = card.get("meta") if isinstance(
+                        card.get("meta"), dict) else {}
+                    active = (meta.get("busy") is True
+                              or meta.get("executing") is True)
+                    if (last_seen > 0
+                            and now - last_seen <= online_window
+                            and active):
+                        continue
+
+                # Preserve the existing explicit execution protection.
+                if card and executing_this_task(card, t.id, now):
                     continue
-                t.status=TaskStatus.PENDING; t.error="heartbeat expired, requeued"
-                t.updated_at=now
-                out.append((t.id,t.claimed_by)); t.claimed_by=""
-                t.heartbeat_at=0.0; t.claim_id=""
-            for tid,worker in out:
-                self.record_event("task_requeued", tid, worker=worker,
-                                  detail={"reason":"heartbeat_expired"})
-            return [tid for tid,_ in out]
+
+                try:
+                    reap_count = int(getattr(t, "reap_count", 0) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    reap_count = 0
+
+                reap_count = max(0, reap_count) + 1
+                t.reap_count = reap_count
+                t.updated_at = now
+
+                if reap_count > max_reaps:
+                    t.status = TaskStatus.INPUT_REQUIRED
+                    t.error = (
+                        "heartbeat expired repeatedly; automatic requeue "
+                        "limit exceeded"
+                    )
+                    t.input_request = {
+                        "reason": (
+                            "任务连续多次租约过期，已达到自动回队上限；"
+                            "请检查 worker 状态和执行环境后人工确认。"
+                        ),
+                        "reap_limit": max_reaps,
+                        "reap_count": reap_count,
+                        "worker": worker,
+                        "reap_limit_exceeded": True,
+                    }
+
+                    t.claimed_by = ""
+                    t.claim_id = ""
+                    t.heartbeat_at = 0.0
+
+                    self.record_event(
+                        "task_reap_limit_exceeded",
+                        t.id,
+                        worker=worker,
+                        detail={
+                            "reap_count": reap_count,
+                            "reap_limit": max_reaps,
+                            "reason": "heartbeat_expired",
+                        },
+                    )
+
+                    out.append(t.id)
+                    continue
+
+                t.status = TaskStatus.PENDING
+                t.error = "heartbeat expired, requeued"
+                t.claimed_by = ""
+                t.claim_id = ""
+                t.heartbeat_at = 0.0
+
+                # A fresh pending round must not inherit the old
+                # designated worker's claim lease.
+                t.quota_yield_since = 0.0
+
+                self.record_event(
+                    "task_requeued",
+                    t.id,
+                    worker=worker,
+                    detail={
+                        "reason": "heartbeat_expired",
+                        "reap_count": reap_count,
+                        "reap_limit": max_reaps,
+                    },
+                )
+
+                out.append(t.id)
+
+        return out

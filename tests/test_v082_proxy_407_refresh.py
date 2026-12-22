@@ -343,18 +343,18 @@ class Http407Retry(ProxyRefreshBase):
             ConnectionError("reset by peer")))
 
 
-class Version082(unittest.TestCase):
+class Version083(unittest.TestCase):
     def test_version_files_agree(self):
         self.assertEqual((ROOT / "VERSION").read_text().strip(),
-                         "0.8.2")
-        self.assertIn('__version__ = "0.8.2"',
+                         "0.8.4")
+        self.assertIn('__version__ = "0.8.4"',
                       (ROOT / "coordinator/__init__.py").read_text())
-        self.assertIn('const VERSION = "0.8.2";',
+        self.assertIn('const VERSION = "0.8.4";',
                       (ROOT / "cloudflare-worker/src/worker.js")
                       .read_text())
         for name in ("README.md", "README.en.md",
                      "CHANGELOG.md", "CHANGELOG.en.md"):
-            self.assertIn("v0.8.2", (ROOT / name).read_text(), name)
+            self.assertIn("v0.8.4", (ROOT / name).read_text(), name)
 
 
 if __name__ == "__main__":

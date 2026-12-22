@@ -357,7 +357,7 @@ test("v0.7.72 client-config poll5 + summary + scheduled update once", async () =
   const h = hub();
   const cfg0 = await (await get(h, "/api/client-config", OWNER)).json();
   assert.equal(cfg0.poll_seconds, 5);
-  assert.equal(cfg0.hub_version, "0.8.2");
+  assert.equal(cfg0.hub_version, "0.8.4");
   assert.equal((await post(h, "/api/client-config",
     { hub_url: "https://hub.example.com/muse", poll_seconds: 4 },
     OWNER)).status, 400);

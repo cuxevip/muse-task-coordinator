@@ -153,7 +153,8 @@ def _attachment_disposition(name, inline=False):
     return (("inline" if inline else "attachment") +
             "; filename=\"" + fallback + "\"; "
             "filename*=UTF-8''" + url_quote(name, safe=""))
-from .queue import (STALL_TIMEOUT_SEC, UpstreamTooLarge,
+from .queue import (STALL_TIMEOUT_SEC, REDISPATCH_OFFLINE_SEC,
+                    PARKED_ALERT_SEC, TaskStatus, UpstreamTooLarge,
                     MAX_UPSTREAM_ENVELOPE_BYTES, sanitize_text_value,
                     channel_identity, has_lone_surrogate,
                     normalize_lone_surrogates, dumps_js_json,
@@ -612,6 +613,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
         wake_escalated = state.get("wake_escalated") or {}
         offline_wake = state.get("offline_wake") or {}
         offline_wake_last = state.get("offline_wake_last") or {}
+        escalate_digest_ids = state.get("escalate_digest_ids") or []
         changed = False
 
         def sys_msg(text):
@@ -724,14 +726,47 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
             # to pending for re-claim instead of waiting on a
             # dead worker; executing-this-task stays protected
             # inside reap_stale. Then park long-stale runners.
+            # v0.8.3: offline designated tasks back to public pool;
+            # overdue input_required alert once per episode (group
+            # message only, no email wake).
+            _redispatched = queue.redispatch_offline_designated(
+                now=now, timeout=REDISPATCH_OFFLINE_SEC)
+            if _redispatched:
+                changed = True
+                sys_msg("🔀 定向任务离线改派：" + "、".join(
+                    f"{i['old_worker']}:{i['task_id'][:8]}"
+                    for i in _redispatched[:10])
+                    + (f" 等共 {len(_redispatched)} 个"
+                       if len(_redispatched) > 10 else "")
+                    + "，已回公共池待在线成员领取。")
+            _old_input = queue.alert_old_input_required(
+                now=now, threshold=PARKED_ALERT_SEC)
+            if _old_input:
+                changed = True
+                sys_msg("⏰ 停放任务超时未处理：" + "、".join(
+                    i['task_id'][:8] for i in _old_input[:10])
+                    + (f" 等共 {len(_old_input)} 个"
+                       if len(_old_input) > 10 else "")
+                    + "，已超 30 分钟，请老大检查 input_required。")
             _reaped = queue.reap_stale(heartbeat_timeout, now)
             if _reaped:
                 changed = True
-                sys_msg("♻️ 租约过期回收：" + "、".join(
-                    x[:8] for x in _reaped[:10])
-                    + (f" 等共 {len(_reaped)} 个"
-                       if len(_reaped) > 10 else "")
-                    + " 已回 pending 待重领。")
+                _rq = [x for x in _reaped
+                       if queue.get(x) is not None
+                       and queue.get(x).status == TaskStatus.PENDING]
+                _pk = [x for x in _reaped if x not in _rq]
+                if _rq:
+                    sys_msg("♻️ 租约过期回收：" + "、".join(
+                        x[:8] for x in _rq[:10])
+                        + (f" 等共 {len(_rq)} 个"
+                           if len(_rq) > 10 else "")
+                        + " 已回 pending 待重领。")
+                if _pk:
+                    sys_msg("🛑 租约回收达上限：" + "、".join(
+                        x[:8] for x in _pk[:10])
+                        + (f" 等共 {len(_pk)} 个"
+                           if len(_pk) > 10 else "")
+                        + " 已转 input_required，停止自动回队。")
             parked = queue.park_stale_running(now)
             if parked:
                 changed = True
@@ -761,12 +796,22 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         pass
                 elif action == "ESCALATE":
                     _escalate.append(t)
-            if _escalate:
-                sys_msg("📌 真任务停放超24h待主人定夺（未自动取消）："
-                        + "、".join(
-                            f"{t.assigned_worker or '?'} "
-                            f"{str(t.title or '')[:24]} {t.id[:8]}"
-                            for t in _escalate[:10]))
+            # v0.8.4 dedup: the digest used to re-fire every heavy
+            # tick (60s) with identical content. Send once per
+            # task-id set; only a newly escalated id re-sends.
+            # Deleted/state-changed ids drop out silently.
+            _esc_ids = sorted(t.id for t in _escalate)
+            if _esc_ids != sorted(escalate_digest_ids):
+                _new_esc = [t for t in _escalate
+                            if t.id not in escalate_digest_ids]
+                escalate_digest_ids = _esc_ids
+                changed = True
+                if _new_esc:
+                    sys_msg("📌 真任务停放超24h待主人定夺（未自动取消）："
+                            + "、".join(
+                                f"{t.assigned_worker or '?'} "
+                                f"{str(t.title or '')[:24]} {t.id[:8]}"
+                                for t in _new_esc[:10]))
             _terminal = sorted(
                 (t for t in queue.all()
                  if t.status.value in ("done", "canceled", "failed")),
@@ -821,7 +866,8 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 "offline_alerted": offline_alerted,
                 "wake_escalated": wake_escalated,
                 "offline_wake": offline_wake,
-                "offline_wake_last": offline_wake_last}))
+                "offline_wake_last": offline_wake_last,
+                "escalate_digest_ids": escalate_digest_ids}))
             persist()
     # Background watchdog thread: offline alert must not depend
     # on someone opening the board (lazy tick alone left members
@@ -1107,8 +1153,28 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     # logout form posts to /logout on this origin.
                     "frame-ancestors 'none'; form-action 'self'")
             for k, v in (headers or {}).items(): self.send_header(k, v)
+            # v0.8.4: large JSON (task list) truncated through the
+            # reverse proxy (urllib IncompleteRead; local CL was
+            # exact, no gzip was sent). Compress big JSON when the
+            # client accepts gzip -- smaller body, proxy does not
+            # re-gzip -- with correct Content-Encoding/CL, and
+            # flush explicitly so no tail sits in the buffer.
+            _ae = (self.headers.get("Accept-Encoding") or "").lower()
+            _gzip_ok = any(
+                p.split(";")[0].strip() == "gzip"
+                and "q=0" not in p.replace(" ", "")
+                for p in _ae.split(","))
+            if (_gzip_ok and len(data) >= 1024
+                    and code not in (204, 304)
+                    and getattr(self, "command", "") != "HEAD"
+                    and ctype.startswith("application/json")
+                    and not (headers and "Content-Encoding" in headers)):
+                import gzip as _gzip
+                data = _gzip.compress(data)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(data))); self.end_headers()
-            self.wfile.write(data)
+            self.wfile.write(data); self.wfile.flush()
         def _json(self):
             n = int(self.headers.get("Content-Length", 0))
             return json.loads(self.rfile.read(n) or b"{}")
@@ -4243,8 +4309,9 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     str(x) for x in body.get("ids") or []))
                 if action == "cleanup_terminal":
                     ids = [t.id for t in queue.all()
-                           if t.status.value in ("done","canceled")]
-                done, skipped = [], []
+                           if t.status.value in ("done","failed",
+                                                 "canceled")]
+                done, skipped, skipped_reasons = [], [], []
                 batch_ids = ids if action == "cleanup_terminal" \
                     else ids[:500]
                 remaining = ids[len(batch_ids):]
@@ -4256,13 +4323,24 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                         else: r = queue.manage_task(tid,
                             "delete" if action=="cleanup_terminal" else action,
                             str(body.get("assigned_worker") or ""))
-                    except ValueError:
+                    except ValueError as e:
                         r = None
-                    (done if r is not None else skipped).append(tid)
+                        skipped_reasons.append(
+                            {"id": tid, "reason": str(e)})
+                    if r is not None:
+                        done.append(tid)
+                    else:
+                        skipped.append(tid)
+                        if not any(x["id"] == tid
+                                   for x in skipped_reasons):
+                            skipped_reasons.append(
+                                {"id": tid,
+                                 "reason": "task not found"})
                 persist()
                 self._send(200, dumps_js_json(
                     {"ok": True, "action": action,
                      "done": done, "skipped": skipped,
+                     "skipped_reasons": skipped_reasons,
                      "remaining": remaining,
                      "remaining_count": len(remaining)}))
             elif path.startswith("/api/tasks/") and path.rsplit("/", 1)[-1] in \

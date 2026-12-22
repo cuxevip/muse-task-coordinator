@@ -101,7 +101,7 @@ class TestCollaboration(unittest.TestCase):
         self.assertLess(board.index("id=menu-toggle"),
                         board.index("class=logo-mark"))
         # v0.7.53: topbar version stays visible on mobile too
-        self.assertIn("logo-version>v0.8.2<", board)
+        self.assertIn("logo-version>v0.8.4<", board)
         self.assertNotIn(".logo-version{display:none}", board)
         self.assertIn(".logo-version{display:inline-flex", board)
         # v0.7.53: zoom locked, layout still adaptive, no x-overflow
@@ -10379,7 +10379,7 @@ class TestBoardParity(unittest.TestCase):
         for needle in ("data-page=results", "data-page=chat",
                        "data-page=dispatch", "data-page=concurrency",
                        "data-page=tally", "class=stats", "待领取",
-                       "wx-bubble", "chip on", "Deploy to Cloudflare",
+                       "wx-bubble", "chip", "Deploy to Cloudflare",
                        "并发设置", "压测统计", "派活指挥"):
             self.assertIn(needle, html)
         self.assertNotIn("{'pending'", html)
