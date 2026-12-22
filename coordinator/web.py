@@ -549,7 +549,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                 queue.add(
                     "版本更新 v" + __version__,
                     "目标版本 v" + __version__ + "。验收：本地 "
-                    "VERSION 与目标一致，轮询间隔 5 秒，群报"
+                    "VERSION 与目标一致，轮询间隔 60 秒 + stream-wait 30，群报"
                     "版本号。版本不一致先报告。",
                     context="scheduled_update v" + __version__,
                     idempotency_key="update:" + __version__
@@ -3301,7 +3301,7 @@ def make_handler(queue, store=None, token="", notifier=None, heartbeat_timeout=3
                     return self._send(403, '{"error":"owner token required"}')
                 try:
                     hub_url=validate_hub_url(body.get("hub_url"))
-                    poll=body.get("poll_seconds",5)
+                    poll=body.get("poll_seconds",60)
                     if type(poll) is not int or not 5<=poll<=3600:
                         raise ValueError("poll_seconds must be an integer 5-3600")
                     migrate=body.get("migrate",False)
