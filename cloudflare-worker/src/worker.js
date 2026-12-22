@@ -2455,6 +2455,10 @@ export class CoordinatorHub {
     // claim wait loop compares versions instead of full-
     // loading (deserializing) the whole task list every 2s.
     this._tasksVersion = 0;
+    // Long-poll stream waiters (push phase 1): resolve fns woken
+    // by storeChat so /api/stream returns within ~1s of a new
+    // message instead of waiting for the next 5s poll round.
+    this._streamWaiters = new Set();
   }
   withExtrasLock(fn) {
     const run = this._extrasChain.then(fn, fn);
@@ -2997,6 +3001,68 @@ export class CoordinatorHub {
       { ["chat:" + msg.id]: msg, "chat-tail": this._chatTail,
         "chat-last-ts": this._lastChatTs });
     this.cacheChat(msg);
+    if (isNew) this.notifyStreamWaiters();
+  }
+  notifyStreamWaiters() {
+    const waiters = [...(this._streamWaiters || [])];
+    this._streamWaiters = new Set();
+    for (const resolve of waiters) { try { resolve(); } catch {} }
+  }
+  // Push phase 1: long-poll event stream. Reuses the inbox
+  // (ts,id) cursor + visibility filter via chatInboxData summary;
+  // returns as soon as a visible message lands, otherwise holds
+  // up to timeout seconds (clamped 0-30, default 25). No cursor =
+  // baseline only (no replay), mirroring the inbox first poll.
+  // Gated by client-config push_enabled so the owner can roll
+  // back to plain 5s polling with one config write.
+  async handleStream(principal, url) {
+    const cfgRec = await this.state.storage.get("client-config");
+    if (cfgRec?.push_enabled !== true)
+      return json({ error: "push stream disabled",
+        push_enabled: false }, 409);
+    const me = await this.chatIdentity(principal,
+      url.searchParams.get("worker") || "");
+    if (!me) return json({ error:
+      "unknown or mismatched worker" }, 403);
+    const after = url.searchParams.get("after") || "";
+    const timeoutRaw = Number(url.searchParams.get("timeout"));
+    const timeout = Number.isFinite(timeoutRaw)
+      ? Math.min(30, Math.max(0, timeoutRaw)) : 25;
+    const deadline = Date.now() + timeout * 1000;
+    for (;;) {
+      const inboxUrl = new URL(url);
+      inboxUrl.searchParams.set("summary", "1");
+      inboxUrl.searchParams.set("limit", "50");
+      inboxUrl.searchParams.delete("timeout");
+      if (after) inboxUrl.searchParams.set("after", after);
+      else inboxUrl.searchParams.delete("after");
+      const data = await this.chatInboxData(principal, inboxUrl);
+      if (!data) return json({ error:
+        "unknown or mismatched worker" }, 403);
+      if (data.__status)
+        return json({ error: data.error }, data.__status);
+      const events = (data.messages || [])
+        .filter(m => m.from !== me)
+        .map(m => ({ kind: "chat", msg_id: m.id, from: m.from,
+          to: m.to, thread_id: m.thread_id, ts: m.ts }));
+      const cursor = data.scanned_after || data.next_after ||
+        after || null;
+      if (events.length || !after || cursor !== after ||
+          Date.now() >= deadline)
+        return json({ ok: true, push: true, worker: me,
+          events, cursor, has_more: !!data.has_more });
+      const remain = deadline - Date.now();
+      if (remain <= 0)
+        return json({ ok: true, push: true, worker: me,
+          events: [], cursor, has_more: false });
+      await new Promise(resolve => {
+        const timer = setTimeout(() => {
+          this._streamWaiters.delete(wake); resolve();
+        }, remain);
+        const wake = () => { clearTimeout(timer); resolve(); };
+        this._streamWaiters.add(wake);
+      });
+    }
   }
   cacheThread(thread) { if (this._threadCache && thread?.id)
     this._threadCache.set(thread.id, thread); }
@@ -8127,6 +8193,7 @@ export class CoordinatorHub {
         url.pathname !== "/api/whoami" &&
         url.pathname !== "/api/client-config" &&
         url.pathname !== "/api/chat/inbox" &&
+        url.pathname !== "/api/stream" &&
         url.pathname !== "/api/threads" &&
         url.pathname !== "/api/locks" &&
         url.pathname !== "/api/auth-requests" &&
@@ -8237,6 +8304,7 @@ export class CoordinatorHub {
         { version: 0, hub_url: "", poll_seconds: 5,
           updated_at: null, migrate: false }),
         hub_url: stored || "",
+        push_enabled: cfgRec?.push_enabled === true,
         migrate: cfgRec?.migrate === true,
         approved_sites: approvedSites,
         approved_sites_version: approvedSitesVersion });
@@ -8252,9 +8320,14 @@ export class CoordinatorHub {
       if (body.migrate !== undefined &&
           typeof body.migrate !== "boolean")
         return json({ error: "migrate must be a boolean" }, 400);
+      if (body.push_enabled !== undefined &&
+          typeof body.push_enabled !== "boolean")
+        return json({ error: "push_enabled must be a boolean" }, 400);
       const prev = await this.state.storage.get("client-config");
       const rec = { version: (prev?.version || 0) + 1,
         hub_url: hubUrl, poll_seconds: poll,
+        push_enabled: body.push_enabled !== undefined
+          ? body.push_enabled : prev?.push_enabled === true,
         migrate: body.migrate === true,
         updated_at: Date.now() / 1000 };
       await this.state.storage.put("client-config", rec);
@@ -8320,6 +8393,8 @@ export class CoordinatorHub {
     if (req.method === "POST" &&
         url.pathname === "/api/enroll/switch-package")
       return this.handleEnrollSwitchPackage(principal, body, cfg, url);
+    if (req.method === "GET" && url.pathname === "/api/stream")
+      return this.handleStream(principal, url);
     if (req.method === "GET" && url.pathname === "/api/chat/inbox")
       return this.handleChatInbox(principal, url);
     if (req.method === "GET" && url.pathname === "/api/chat/messages")
